@@ -34,10 +34,10 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   const boot = bootViewOf(bootInputOf(relay, allSessions.length))
 
   useEffect(() => {
-    if (!relay.authed || !relay.online) return
+    if (!relay.authed) return
     relay.refreshRemoteControllers?.()
     preloadSettingsPage(variant)
-  }, [relay.authed, relay.online, variant])
+  }, [relay.authed, variant])
 
   const cards = useMemo(
     () =>
@@ -124,7 +124,7 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       cards={cards}
       remoteControllers={relay.remoteControllers}
       relayUrl={relay.relayUrl}
-      viewerToken={relay.token || ""}
+      viewerToken={relay.authed ? relay.token || "" : ""}
       onRefreshControllers={() => relay.refreshRemoteControllers?.()}
       onNotify={(title) => relay.pushNotice({ level: "info", title })}
       onSelectDevice={selectDevice}

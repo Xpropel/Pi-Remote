@@ -650,7 +650,7 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func start(_ call: CAPPluginCall) {
-        let lang = call.getString("lang") ?? "zh-CN"
+        let lang = call.getString("lang")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         SFSpeechRecognizer.requestAuthorization { [weak self] speechStatus in
             guard let self else {
                 call.resolve(["ok": false, "error": "unavailable"])
@@ -881,7 +881,7 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
         sessionToken += 1
         let activeToken = sessionToken
 
-        let locale = Locale(identifier: lang.isEmpty ? "zh-CN" : lang)
+        let locale = Locale(identifier: lang.isEmpty ? "en-US" : lang)
         guard let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
               speechRecognizer.isAvailable else {
             call.resolve(["ok": false, "error": "service-not-allowed"])

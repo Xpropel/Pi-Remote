@@ -25,13 +25,25 @@ function readLegacyRaw(): string | null {
   }
 }
 
-export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<string>) {
+export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<string>, rooms: ReadonlyArray<{ id: string }>) {
   const dialogSyncRef = useRef(new Map<string, SwitchSyncEntry>())
   const gateSyncRef = useRef(new Map<string, SwitchSyncEntry>())
   const askSyncRef = useRef(new Map<string, SwitchSyncEntry>())
   const [switchSyncView, setSwitchSyncView] = useState<SwitchSyncView>(SWITCH_SYNC_PENDING_VIEW)
   const [adoptedSwitches, setAdoptedSwitches] = useState<AdoptedSwitchValues | null>(null)
   const adoptedSwitchesSigRef = useRef("")
+
+  useEffect(() => {
+    const visible = new Set(rooms.map(room => room.id))
+    if (roomId) visible.add(roomId)
+    for (const ref of [dialogSyncRef, gateSyncRef, askSyncRef]) {
+      for (const key of ref.current.keys()) if (!visible.has(key)) ref.current.delete(key)
+    }
+    if (!visible.size) {
+      adoptedSwitchesSigRef.current = ""
+      setAdoptedSwitches(null)
+    }
+  }, [roomId, rooms])
 
   const refreshSwitchSyncView = (room: string | null) => {
     setSwitchSyncView(

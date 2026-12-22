@@ -814,3 +814,16 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
     (e) => e.code === "bad_args",
   )
 })
+
+test("approval policy rejects a malformed combined update without changing the existing scope", async () => {
+  const bridge = new ext.Bridge()
+  const expected = { scope: "read-only", allowlist: ["git status"] }
+  await bridge.executeCommand("set_approval_policy", expected)
+  for (const allowlist of [{}, [123], [""], ["bad\nentry"], ["x".repeat(161)], Array(65).fill("git status")]) {
+    await assert.rejects(
+      () => bridge.executeCommand("set_approval_policy", { scope: "workspace", allowlist }),
+      err => err.code === "bad_args",
+    )
+    assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), expected)
+  }
+})

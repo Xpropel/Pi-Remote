@@ -424,6 +424,53 @@ const lastQueue = (sent) => {
   return all[all.length - 1];
 };
 
+test("message retries with the same cid survive socket replacement without duplicating a queue item or injection", async () => {
+  const { bridge, delivered, setIdle } = wiredBusy();
+  try {
+    const args = { message: "again", cid: "one" };
+    const first = await bridge.cmdSendLike("steer", args);
+    bridge.socketGone();
+    bridge.ws = { bufferedAmount: 0, send() {}, close() {} };
+    bridge.connected = bridge.authed = true;
+    const retry = await bridge.cmdSendLike("follow_up", args);
+    assert.equal(retry.queueId, first.queueId);
+    await bridge.inject(args.message, args.cid);
+    assert.equal(bridge.remoteQueue.length, 1);
+    assert.equal(bridge.remoteQueueRev, 1);
+    bridge.flushRemoteQueue("turn_end");
+    assert.equal(delivered.length, 1);
+    bridge.trackDelivery({ type: "message_start", message: { role: "user", content: args.message } });
+    setIdle(true);
+    await assert.rejects(bridge.cmdSendLike("prompt", args), { code: "result_unknown" });
+    await bridge.cmdSendLike("prompt", { ...args, cid: "two" });
+    await bridge.inject(args.message, "two");
+    assert.equal(delivered.length, 2, "identical text with a distinct cid still injects");
+    bridge.resetRemoteQueueForSession("switch", "session_switched");
+    bridge.roomId = "r2";
+    await bridge.cmdSendLike("prompt", args);
+    assert.equal(delivered.length, 3, "the same cid in a different room is independent");
+  } finally {
+    quiet(bridge);
+  }
+});
+
+test("a failed preflight can retry its cid, but a canceled queue item cannot be resurrected", async () => {
+  const { bridge, delivered } = wiredBusy();
+  try {
+    const args = { message: "retry", cid: "same" };
+    bridge.compacting = true;
+    await assert.rejects(bridge.cmdSendLike("steer", args), { code: "compacting" });
+    bridge.compacting = false;
+    const queued = await bridge.cmdSendLike("steer", args);
+    bridge.cmdQueueCancel({ id: queued.queueId });
+    await assert.rejects(bridge.cmdSendLike("steer", args), { code: "result_unknown" });
+    assert.equal(bridge.remoteQueue.length, 0);
+    assert.equal(delivered.length, 0);
+  } finally {
+    quiet(bridge);
+  }
+});
+
 test("remote queue: enqueues in order when busy with stable id/segment/source/status; idle sends still inject immediately", async () => {
   const { bridge, sent, delivered } = wiredBusy();
   try {
@@ -1655,6 +1702,11 @@ test("P9: cmdDeleteSession returns method and blocks deleting the current sessio
 
   // Normal deletion returns method=unlink.
   const other = makeBridge("");
+  assert.throws(() => other.cmdDeleteSession({ sessionPath: file }), /header/i);
+  assert.ok(fs.existsSync(file), "a failed header read never authorizes a deletion");
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "s1" }) + "\n");
+  assert.throws(() => other.cmdDeleteSession({ sessionPath: file, sessionId: "other" }), e => e.code === "session_switched");
+  assert.ok(fs.existsSync(file));
   const out = other.cmdDeleteSession({ sessionPath: file });
   assert.equal(out.ok, true);
   assert.equal(out.method, "unlink");
@@ -1666,7 +1718,7 @@ test("P9: cmdDeleteSession returns method and blocks deleting the current sessio
   const moved = path.join(dir, "moved");
   process.env.PATH = fakeTrashEnv(bin, moved).PATH;
   const file2 = path.join(dir, "1700_s2.jsonl");
-  fs.writeFileSync(file2, "{}\n");
+  fs.writeFileSync(file2, JSON.stringify({ type: "session", id: "s2" }) + "\n");
   const out2 = makeBridge("").cmdDeleteSession({ sessionPath: file2 });
   assert.equal(out2.method, "trash");
   assert.equal(fs.existsSync(file2), false);
@@ -2132,4 +2184,355 @@ test("Track1A: relay/viewer.js session.file_ops routes directly without rooms or
   const ackRn = await viewer.waitFor((f) => f.type === "ack" && f.id === "v-rn-1", "ack v-rn-1");
   assert.equal(ackRn.ok, true);
   assert.equal(relay.index.getSession("admin", DEV, "sess-b").name, "Cross-project new name");
+});
+
+test("queue_cancel emits one content-free cancellation receipt with the right cid", async () => {
+  const { bridge, sent, delivered, setIdle } = wiredBusy();
+  try {
+    const q = await bridge.cmdSendLike("follow_up", {message: "never send", cid:"test-cancel"});
+    bridge.cmdQueueCancel({ id: q.queueId });
+    const result = events(sent, "remote_message_canceled");
+    assert.equal(result.length, 1);
+    assert.equal(result[0].cid, "test-cancel");
+    assert.equal(result[0].text, undefined);
+    setIdle(true);
+    bridge.flushRemoteQueue("idle");
+    assert.equal(delivered.length, 0);
+    assert.equal(events(sent, "remote_message_failed").length, 0);
+  } finally {
+    quiet(bridge);
+  }
+});
+
+test("host receipt replay only retains bounded terminal metadata until a matching acknowledgement", () => {
+  const { bridge, sent } = wired();
+  try {
+    bridge.relayCaps = new Set(["msg.receipts"]);
+    bridge.authed = false;
+    bridge.sendEvent({ type: "remote_message", cid: "never", text: "private body" }, true);
+    bridge.sendEvent({ type: "remote_message_failed", cid: "fail", text: "private body", error: "private details" }, true);
+    bridge.sendEvent({ type: "remote_message_delivered", cid: "ok" }, true);
+    bridge.sendEvent({ type: "remote_message_canceled", cid: "cancel" }, true);
+    assert.equal(sent.length, 0);
+    assert.equal(bridge.pendingMessageReceipts.size, 3);
+    assert.ok(!JSON.stringify([...bridge.pendingMessageReceipts]).includes("private"));
+    bridge.authed = true;
+    bridge.syncSnapshot = () => {};
+    bridge.handle({ type: "room_registered", room: "other" });
+    assert.equal(sent.length, 0);
+    bridge.handle({ type: "room_registered", room: "r1" });
+    const replayed = sent.filter(f => f.receiptReplay);
+    assert.deepEqual(replayed.map(f => f.event.cid), ["fail", "ok", "cancel"]);
+    assert.ok(!JSON.stringify(replayed).includes("private"));
+    assert.equal(events(sent, "remote_message").length, 0);
+    const ack = { type: "message_receipt", room: "r1", cid: "ok", eventType: "remote_message_delivered" };
+    bridge.handle({ ...ack, room: "other" });
+    bridge.handle({ ...ack, eventType: "remote_message_failed" });
+    assert.equal(bridge.pendingMessageReceipts.size, 3);
+    bridge.handle(ack);
+    assert.equal(bridge.pendingMessageReceipts.size, 2);
+    bridge.handle({ type: "room_registered", room: "r1" });
+    assert.equal(events(sent, "remote_message_delivered").length, 1);
+    bridge.authed = false;
+    for (let n = 0; n < 215; n++) bridge.sendEvent({ type: "remote_message_delivered", cid: "test-" + n }, true);
+    assert.equal(bridge.pendingMessageReceipts.size, 200);
+    for (const pending of bridge.pendingMessageReceipts.values()) pending.observed -= 600001;
+    bridge.authed = true;
+    bridge.handle({ type: "room_registered", room: "r1" });
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+    assert.equal(events(sent, "remote_message_delivered").length, 1);
+  } finally { quiet(bridge); }
+});
+
+test("host receipt replay never crosses rooms and legacy relays do not wait for an acknowledgement", () => {
+  const { bridge, sent } = wired();
+  try {
+    bridge.syncSnapshot = () => {};
+    bridge.sendEvent({ type: "remote_message_delivered", cid: "live" }, true);
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+    bridge.authed = false;
+    bridge.sendEvent({ type: "remote_message_delivered", cid: "lost" }, true);
+    bridge.roomId = "other";
+    bridge.authed = true;
+    bridge.handle({ type: "room_registered", room: "other" });
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+    assert.equal(events(sent, "remote_message_delivered").length, 1);
+    bridge.authed = false;
+    bridge.sendEvent({ type: "remote_message_canceled", cid: "canceled" }, true);
+    bridge.authed = true;
+    bridge.handle({ type: "room_registered", room: "other" });
+    bridge.handle({ type: "room_registered", room: "other" });
+    assert.equal(events(sent, "remote_message_canceled").length, 1);
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: preflight and both lifecycle frames for one message cannot acknowledge two identical requests", async () => {
+  const { bridge, sent } = wired();
+  try {
+    for (const cid of ["a", "b", "c"]) await bridge.executeCommand("prompt", { message: "same", cid });
+    const confirmed = () => events(sent, "remote_message_delivered").map(e => e.cid);
+    bridge.trackDelivery({ type: "before_agent_start", prompt: "same" });
+    assert.deepEqual(confirmed(), [], "preflight can still be aborted");
+    const message = { role: "user", content: "same", timestamp: 15 };
+    bridge.trackDelivery({ type: "message_start", message });
+    bridge.trackDelivery({ type: "message_end", message: { ...message } });
+    assert.deepEqual(confirmed(), ["a"]);
+    bridge.trackDelivery({ type: "message_start", message: { ...message, timestamp: 16 } });
+    bridge.trackDelivery({ type: "message_end", message: { ...message, timestamp: 16 } });
+    assert.deepEqual(confirmed(), ["a", "b"]);
+    bridge.trackDelivery({ type: "message_end", message: { ...message, timestamp: 17 } });
+    assert.deepEqual(confirmed(), ["a", "b", "c"], "end-only hosts still settle");
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: a late end matching a previously started user message cannot consume the next request", async () => {
+  const { bridge, sent } = wired();
+  try {
+    const message = { role: "user", content: "test" };
+    await bridge.executeCommand("prompt", { message: "test", cid: "first" });
+    bridge.trackDelivery({ type: "message_start", message });
+    await bridge.executeCommand("prompt", { message: "test", cid: "next" });
+    bridge.trackDelivery({ type: "message_end", message });
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["first"]);
+    assert.equal(bridge.pendingDeliveries.length, 1);
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: messages with a shared long prefix, image hints and abort matching retain distinct identities", async () => {
+  const { bridge, sent } = wired();
+  try {
+    const prefix = "weekly report. ".repeat(150);
+    const a = prefix + "one", b = prefix + "two";
+    await bridge.executeCommand("prompt", { message: a, cid: "one" });
+    await bridge.executeCommand("prompt", { message: b, cid: "two" });
+    assert.equal(bridge.matchQueueDeliveries([b])[0].cid, "two");
+    bridge.trackDelivery({ type: "message_start", message: { role: "user", content: b + "\n\n[Image: original 100x100]" } });
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["two"]);
+    assert.equal(bridge.pendingDeliveries[0].cid, "one");
+    bridge.steeringQueue = [a];
+    bridge.consumeQueuedUser({ role: "user", content: b });
+    assert.deepEqual(bridge.steeringQueue, [a]);
+    assert.equal(bridge.dropDelivery(b), false);
+    assert.equal(bridge.pendingDeliveries.length, 1);
+  } finally { quiet(bridge); }
+});
+
+test("abort barrier covers synchronous and asynchronous settle events for commands and legacy aborts", async () => {
+  for (const legacy of [false,true]) for (const asynchronous of [false,true]) {
+    const {bridge,setIdle,delivered,sent}=wiredBusy();
+    try {
+      await bridge.cmdSendLike("steer",{message:"stop this too",cid:"steer"});
+      await bridge.cmdSendLike("follow_up",{message:"never inject",cid:"follow"});
+      const settle = () => {
+        setIdle(true);
+        bridge.forward({type:"turn_end"});
+        bridge.forward({type:"agent_settled"});
+      };
+      bridge.ctx.abort = () => asynchronous ? Promise.resolve().then(settle) : settle();
+      if(legacy) bridge.handle({type:"abort",room:bridge.roomId});
+      else await bridge.cmdAbort();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(delivered.length,0,JSON.stringify({legacy,asynchronous}));
+      assert.deepEqual(events(sent,"remote_message_failed").map(event=>event.cid),["steer","follow"]);
+      assert.ok(bridge.remoteQueue.every(item=>item.status==="failed"&&item.code==="aborted"));
+    } finally { quiet(bridge); }
+  }
+});
+
+test("abort barrier belongs to its original session and never clears a later room's queue", async () => {
+  const {bridge,delivered,sent}=wiredBusy();
+  try {
+    await bridge.cmdSendLike("follow_up",{message:"old",cid:"old"});
+    let release;
+    bridge.ctx.abort=()=>new Promise(resolve=>{release=resolve;});
+    const stopped=bridge.cmdAbort();
+    bridge.resetRemoteQueueForSession("switch","session_switched","r1");
+    bridge.roomId="different";
+    bridge.ctx={model:{id:"m"},isIdle:()=>false};
+    await bridge.cmdSendLike("follow_up",{message:"new message",cid:"new"});
+    release();
+    await assert.rejects(stopped,error=>error.code==="session_switched");
+    assert.equal(bridge.remoteQueue[0].status,"pending");
+    assert.equal(events(sent,"remote_message_failed").some(event=>event.cid==="new"),false);
+    assert.equal(delivered.length,0);
+  } finally { quiet(bridge); }
+});
+
+test("abort barrier prevents concurrent injection and reports a host that never became idle", async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"]});
+  const {bridge,delivered}=wiredBusy();
+  try {
+    const queued=await bridge.cmdSendLike("follow_up",{message:"queued",cid:"queued"});
+    bridge.ctx.abort=()=>{};
+    const stopped=bridge.cmdAbort();
+    await assert.rejects(bridge.cmdQueueSend({id:queued.queueId,interrupt:false}),error=>["busy","queue_locked"].includes(error.code));
+    const timeout=assert.rejects(stopped,error=>error.code==="timeout"||error.code==="busy");
+    for(let i=0;i<75;i++) {t.mock.timers.tick(155);await Promise.resolve();}
+    await timeout;
+    assert.equal(delivered.length,0);
+  } finally { quiet(bridge); }
+});
+
+test("conditional prompts require confirmed model, provider, reasoning and tools before injection and after waiting", async () => {
+  const { bridge, sent, delivered } = wired();
+  try {
+    const model = { provider: "fixture", id: "example", reasoning: true, thinkingLevelMap: { low: null } };
+    bridge.ctx.model = model;
+    let changes = 0;
+    bridge.pi.setThinkingLevel = () => { changes++ };
+    bridge.pi.getThinkingLevel = () => "high";
+    bridge.pi.getActiveTools = () => ["read", "ls"];
+    await assert.rejects(bridge.executeCommand("set_thinking_level", { level: "low" }), { code: "bad_args" });
+    assert.equal(changes, 0);
+    const choice = { model: { provider: model.provider, modelId: model.id }, thinkingLevel: "high", askOnly: true };
+    for (const other of [
+      { model: { ...choice.model, provider: "unrelated" } },
+      { model: { ...choice.model, modelId: "something-else" } },
+      { thinkingLevel: "off" },
+    ]) {
+      await assert.rejects(bridge.cmdSendLike("prompt", { message: "not approved", expectedSelection: other }), { code: "not_ready" });
+    }
+    bridge.ctx.isIdle = () => false;
+    const queued = await bridge.cmdSendLike("follow_up", { message: "waiting", expectedSelection: choice, cid: "expected" });
+    assert.equal(queued.disposition, "queued");
+    assert.ok(!JSON.stringify(queued.queue).includes("expectedSelection"));
+    bridge.pi.getActiveTools = () => ["read", "write"];
+    let aborted = false;
+    bridge.ctx.abort = () => { aborted = true };
+    await assert.rejects(bridge.cmdQueueSend({ id: queued.queueId, interrupt: true }), { code: "not_ready" });
+    assert.equal(aborted, false, "a blocked queued item must not stop the current request");
+    bridge.ctx.isIdle = () => true;
+    bridge.flushRemoteQueue("idle");
+    assert.equal(delivered.length, 0);
+    assert.equal(bridge.remoteQueue[0].status, "failed");
+    assert.deepEqual(events(sent, "remote_message_failed").map(e => e.cid), ["expected"]);
+    bridge.pi.getActiveTools = () => ["read"];
+    await bridge.cmdSendLike("prompt", { message: "approved", expectedSelection: choice });
+    assert.equal(delivered.length, 1);
+  } finally { quiet(bridge); }
+});
+
+test("image restrictions are enforced before queueing and once again before consuming a queued image", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-image-restrictions-"));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = home;
+  t.after(() => {
+    if (original == null) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = original;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const file = path.join(home, "settings.json");
+  const args = { message: "image", images: [{ data: "c2FtcGxl", mimeType: "image/png" }], cid: "photo" };
+  const { bridge, sent, delivered } = wired();
+  try {
+    bridge.ctx.isIdle = () => false;
+    bridge.ctx.model.input = ["text"];
+    await assert.rejects(bridge.cmdSendLike("steer", args), { code: "unsupported" });
+    bridge.ctx.model.input = ["text", "image"];
+    fs.writeFileSync(file, "{");
+    await assert.rejects(bridge.cmdSendLike("follow_up", args), { code: "not_ready" });
+    fs.writeFileSync(file, '{"images":{"blockImages":true}}');
+    await assert.rejects(bridge.cmdSendLike("follow_up", args), { code: "bad_args" });
+    assert.equal(bridge.remoteQueue.length, 0);
+    fs.writeFileSync(file, "{}");
+    await bridge.cmdSendLike("follow_up", args);
+    fs.writeFileSync(file, '{"images":{"blockImages":true}}');
+    bridge.ctx.isIdle = () => true;
+    bridge.flushRemoteQueue();
+    assert.equal(bridge.remoteQueue[0].status, "failed");
+    assert.equal(delivered.length, 0);
+    assert.deepEqual(events(sent, "remote_message_failed").map(e => e.cid), ["photo"]);
+  } finally { quiet(bridge); }
+});
+
+test("session.resync requires a current device and never publishes an earlier room generation", async t => {
+  const prior = process.env.PI_REMOTE_DEVICE_ID;
+  process.env.PI_REMOTE_DEVICE_ID = "desktop";
+  const { bridge, sent } = wired();
+  t.after(() => {
+    quiet(bridge);
+    if (prior === undefined) delete process.env.PI_REMOTE_DEVICE_ID;
+    else process.env.PI_REMOTE_DEVICE_ID = prior;
+  });
+  const request = { type: "session_resync", deviceId: "desktop", resyncId: "6f".repeat(16) };
+  bridge.handle(request);
+  assert(!bridge.pendingManifest);
+  bridge.applyRelayCaps({ ok: true, proto: 4, caps: ["session.resync"] });
+  bridge.handle({ ...request, resyncId: "bad" });
+  bridge.handle({ ...request, deviceId: "foreign" });
+  assert(!bridge.pendingManifest);
+  bridge.handle(request);
+  quiet(bridge);
+  const row = { id: bridge.roomId, cwd: "/notes", path: "/notes/log.jsonl", name: "Archive", updatedAt: 123 };
+  bridge.collectSessions = async () => [row];
+  await bridge.flushManifest();
+  const response = sent.find(f => f.type === "session_manifest");
+  assert(response.full);
+  assert.equal(response.deviceId, request.deviceId);
+  assert.equal(response.resyncId, request.resyncId);
+  bridge.collectSessions = async () => {
+    bridge.gen++;
+    return [row];
+  };
+  bridge.handle({ ...request, resyncId: "f0".repeat(16) });
+  quiet(bridge);
+  await bridge.flushManifest();
+  assert.equal(sent.filter(f => f.type === "session_manifest").length, 1);
+});
+
+test("reconnecting after a clock correction replays receipts without exposing the local timer", () => {
+  const { bridge, sent } = wired();
+  try {
+    bridge.relayCaps = new Set(["msg.receipts"]);
+    bridge.authed = false;
+    for (const [cid, skew] of [["late", 3600000], ["early", -3600000]]) {
+      bridge.sendEvent({ type: "remote_message_delivered", cid }, true);
+      bridge.pendingMessageReceipts.get(cid).at += skew;
+    }
+    bridge.authed = true;
+    bridge.syncSnapshot = () => {};
+    bridge.handle({ type: "room_registered", room: "r1" });
+    const recovered = sent.filter(f => f.receiptReplay).map(f => f.event);
+    assert.deepEqual(recovered.map(f => f.cid), ["late", "early"]);
+    for (const event of recovered) {
+      assert.deepEqual(Object.keys(event).sort(), ["at", "cid", "type"]);
+      assert.equal(bridge.pendingMessageReceipts.get(event.cid).at, event.at);
+    }
+  } finally { quiet(bridge); }
+});
+
+test("search ignores unrelated JSONL with message-like records in a shared directory", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shared-directory-"));
+  try {
+    const active = path.join(dir, "work.jsonl");
+    const line = JSON.stringify({ type: "message", id: "entry", message: { role: "user", content: "visible note" } }) + "\n";
+    fs.writeFileSync(active, JSON.stringify({ type: "session", version: 3, id: "work", cwd: dir }) + "\n" + line);
+    fs.writeFileSync(path.join(dir, "log.jsonl"), '{"type":"diagnosis"}\n' + line);
+    fs.writeFileSync(path.join(dir, "raw.jsonl"), line);
+    const bridge = fileBridge(dir, active);
+    const result = await bridge.executeCommand("search_session_bodies", { query: "visible note" });
+    assert.deepEqual(result.results.map(s => s.id), ["work"]);
+  } finally { cleanup(dir); }
+});
+
+test("switching by id refuses a duplicate and a renamed file with another header", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-switch-id-"));
+  try {
+    const file = path.join(dir, "123_my_session.jsonl");
+    const copy = path.join(dir, "456_my_session.jsonl");
+    const bridge = fileBridge(dir, path.join(dir, "active.jsonl"));
+    const row = id => JSON.stringify({ type: "session", id, version: 3, cwd: dir }) + "\n";
+    const resolve = () => bridge.normalizeOpArgs("switch_session", { sessionId: "my_session" });
+    const refused = error => error.code === "session_switched";
+    fs.writeFileSync(file, row("my_session"));
+    fs.copyFileSync(file, copy);
+    assert.throws(resolve, refused);
+    fs.unlinkSync(copy);
+    const selected = resolve();
+    assert.equal(fs.realpathSync(selected.sessionPath), fs.realpathSync(file));
+    fs.writeFileSync(file, row("another"));
+    assert.throws(resolve, refused);
+    assert.throws(() => bridge.normalizeOpArgs("switch_session", { sessionPath: file, sessionId: "my_session" }), refused);
+  } finally { cleanup(dir); }
 });

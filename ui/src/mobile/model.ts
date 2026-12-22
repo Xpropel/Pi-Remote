@@ -1,3 +1,4 @@
+import { sessionTime } from "../i18n/relative.ts"
 /**
  * Pure logic layer for Chapter 3 mobile P0 (zero React / DOM deps, directly testable in Node).
  *
@@ -149,15 +150,7 @@ export function deviceSessionCount(deviceMode: boolean, listedCount: number, roo
  * parts.tsx (source test forbids relativeTime in parts.tsx).
  */
 export function mobileSessionTime(ts: number | null | undefined, now = Date.now()): string {
-  const at = Number(ts) || 0
-  if (!at) return ""
-  const diff = now - at
-  if (diff < 60_000) return t("Just now")
-  if (diff < 3_600_000) return tpl`${Math.floor(diff / 60_000)} minutes ago`
-  if (diff < 86_400_000) return tpl`${Math.floor(diff / 3_600_000)} hours ago`
-  if (diff < 7 * 86_400_000) return tpl`${Math.floor(diff / 86_400_000)} days ago`
-  const date = new Date(at)
-  return tpl`${date.getMonth() + 1}/${date.getDate()}`
+  return sessionTime(ts, now)
 }
 
 /** Routing check: treat current page as list or conversation. */

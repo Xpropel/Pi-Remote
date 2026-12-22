@@ -1,4 +1,5 @@
 import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from "react"
+import { watchDisplayClock } from "./displayClock.ts"
 
 /*
  * Container clock (plan §7.0: "containers displaying relative time call useNow(1000) and pass now into view models; view models never read the clock").
@@ -18,8 +19,7 @@ export function useNow(intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     if (fixed != null) return
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs)
-    return () => window.clearInterval(timer)
+    return watchDisplayClock(intervalMs, setNow)
   }, [fixed, intervalMs])
   return fixed ?? now
 }

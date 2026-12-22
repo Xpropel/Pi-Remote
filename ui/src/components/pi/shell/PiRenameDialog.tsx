@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent } from "react"
 import { cn } from "@/lib/utils"
 import { PiButton } from "@/components/pi/shared/PiButton"
+import { guardDialogClick } from "@/components/pi/shared/dialogClick"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
 import type { PiOverlayControl, PiReturnFocus } from "@/components/pi/shared/layers"
 import type { PiLayout } from "@/components/pi/shared/viewport"
@@ -55,8 +56,8 @@ export function PiRenameDialog({ viewport, title, onSave, note, returnFocus, ope
       returnFocus={returnFocus}
       footer={
         <>
-          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} onClick={() => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
-          <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={!next || saving} data-cw-id="pi-rename-save" onClick={() => void save()}>
+          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} onClick={(event) => { guardDialogClick(event); onOpenChange?.(false) }}>{t("Cancel")}</PiButton>
+          <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={!next || saving} data-cw-id="pi-rename-save" onClick={(event) => { guardDialogClick(event); void save() }}>
             {saving ? t("Saving…") : t("Save")}
           </PiButton>
         </>

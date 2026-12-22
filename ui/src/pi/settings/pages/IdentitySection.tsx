@@ -21,6 +21,7 @@
  * of one submit, are cleared immediately afterwards, and are never logged,
  * persisted, or sent anywhere.
  */
+import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { KeyRound, MonitorSmartphone, ShieldCheck } from "lucide-react"
 import { useSettings } from "../SettingsContext"
@@ -173,18 +174,21 @@ export function IdentitySection() {
 
   /* ---------------- enable ---------------- */
 
+  const registration = useRegistrationToken(p.relay.adminToken || "", false)
   const [enableAcked, setEnableAcked] = useState(false)
   const enableIdentity = async () => {
     if (!bridge || busy) return
     setBusy("enable")
     try {
-      await bridge.enable()
+      await bridge.enable(registration.token || undefined)
+      registration.clear()
       setPanel("none")
       setEnableAcked(false)
       setJustEnabled(true)
       await refresh(bridge)
       act.notify(t("Viewer identity enabled. This browser will use a key to sign in from now on."))
     } catch (error) {
+      if (viewerRosterAdminOnlyOf(error)) registration.reject()
       act.notify(tpl`Enable failed: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
@@ -350,23 +354,24 @@ export function IdentitySection() {
                 type="button"
                 className="settings-device-action"
                 disabled={busy !== null || view?.webCryptoSupported === false}
-                onClick={() => setPanel(panel === "enable" ? "none" : "enable")}
+                onClick={() => { registration.clear(); setPanel(panel === "enable" ? "none" : "enable") }}
               >{t("Enable viewer identity")}</button>
             </SettingsRow>
             {view?.webCryptoSupported === false ? <SettingsNote>{IDENTITY_INSECURE_CONTEXT_NOTE}</SettingsNote> : null}
             {view?.webCryptoSupported !== false && panel === "enable" ? (
               <div className="settings-identity-panel" data-settings-identity-panel="enable">
+                {registration.field}
                 <p className="settings-identity-warning">{IDENTITY_UNRECOVERABLE_WARNING}</p>
                 <label className="settings-identity-check">
                   <input type="checkbox" checked={enableAcked} onChange={(event) => setEnableAcked(event.target.checked)} />
-                  <span>{t("I understand: without a password-protected backup, if all devices holding the key are lost, history cannot be recovered.")}</span>
+                  <span>{t("I understand the risk of losing my encrypted history.")}</span>
                 </label>
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>{t("Think again")}</button>
+                  <button type="button" className="settings-device-action" onClick={() => { registration.clear(); setPanel("none") }}>{t("Cancel")}</button>
                   <button
                     type="button"
                     className="settings-device-action is-danger"
-                    disabled={!enableAcked || busy !== null}
+                    disabled={!enableAcked || busy !== null || registration.missing}
                     onClick={() => void enableIdentity()}
                   >
                     {busy === "enable" ? t("Generating keys…") : t("Confirm enable")}
@@ -414,7 +419,7 @@ export function IdentitySection() {
                   <button
                     type="button"
                     className="settings-device-action"
-                    disabled={busy !== null}
+                    disabled={busy !== null || (phase === "not-registered" && registration.missing)}
                     onClick={() => void enableIdentity()}
                   >
                     {busy === "enable" ? t("Registering…") : t("Register again")}
@@ -450,7 +455,8 @@ export function IdentitySection() {
               </span>
             </div>
 
-            {phase === "not-registered" && view ? (
+            {(phase === "not-registered" || (phase === "ready" && registration.rejected)) && registration.field}
+                {phase === "not-registered" && view ? (
               <div className="settings-row">
                 <span className="settings-identity-error">
                   {registrationErrorTextOf(view)}

@@ -1,12 +1,13 @@
 /**
  * Settings v2 · pure data layer (no React / no DOM; directly loadable via node --test).
  *
- * Sole persistence key: `pi_remote_pi_settings_v2` (versioned + validated per field).
+ * Main persistence key: `pi_remote_pi_settings_v2` (versioned + validated per field).
  * Never reads or writes legacy preference keys (those belong to host shell theme / sidebar width etc.);
  * settings v2 preferences stay isolated without cross-pollution.
  * Legacy `appearanceStyle` (cursor / claude / codex) is dropped as an unknown field without bumping schema version.
  */
-import { browserLanguage } from "../../i18n/locale.ts"
+import { preferenceObject, writePreferenceRecord } from "../model/localPreferences.ts"
+import { DEFAULT_LANGUAGE } from "../../i18n/locale.ts"
 import {
   SETTINGS_ACCENTS,
   SETTINGS_APPROVAL_ALLOWLIST_DEFAULT,
@@ -61,7 +62,7 @@ export function defaultSettingsShortcuts(): SettingsShortcutMap {
 export const DEFAULT_SETTINGS_PREFS: SettingsPrefs = {
   startView: "last",
   sidebarPersistentSearch: true,
-  language: browserLanguage(),
+  language: DEFAULT_LANGUAGE,
   sendKey: "enter",
   autoScroll: true,
   autoArchive: "never",
@@ -343,6 +344,18 @@ export function parseSettingsLocal(value: unknown): SettingsLocal {
   }
 }
 
+/** A running UI keeps the last readable snapshot on failure. An explicit
+ * deletion is a valid reset. */
+export function liveSettingsPrefs(raw: string | null | undefined): SettingsPrefs | null {
+  if (raw === null) return createDefaultSettingsPrefs()
+  if (raw === undefined) return null
+  try {
+    const value: unknown = JSON.parse(raw)
+    if (!preferenceObject(value) || value.v !== SETTINGS_LOCAL_VERSION || !preferenceObject(value.prefs)) return null
+    return normalizeSettingsPrefs(value.prefs)
+  } catch { return null }
+}
+
 /** Read from injected Storage; never throws on access/parse failure, falling back to defaults. */
 export function loadSettingsLocal(storage: SettingsStorage | null | undefined): SettingsLocal {
   if (!storage) return { v: SETTINGS_LOCAL_VERSION, prefs: createDefaultSettingsPrefs(), updatedAt: 0 }
@@ -353,30 +366,40 @@ export function loadSettingsLocal(storage: SettingsStorage | null | undefined): 
   }
 }
 
-/** Persist local settings; returns whether write succeeded (private mode / quota full -> false, never throws). */
-export function saveSettingsLocal(storage: SettingsStorage | null | undefined, prefs: SettingsPrefs, now = Date.now()): boolean {
-  if (!storage) return false
-  try {
-    storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settingsLocalEnvelopeOf(prefs, now)))
-    return true
-  } catch {
-    return false
-  }
+/** Edit the latest readable version. Keep fields added by other builds,
+ * including shortcut actions unknown to this build. Never patch defaults
+ * over a failed read or a document written by another schema version. */
+export function editSettingsLocal(
+  storage: SettingsStorage | null | undefined,
+  change: (latest: SettingsPrefs) => SettingsPrefs,
+  now = Date.now(),
+) {
+  let prefs = createDefaultSettingsPrefs()
+  const result = writePreferenceRecord(storage, SETTINGS_STORAGE_KEY, SETTINGS_LOCAL_VERSION, current => {
+    const raw = obj(current?.prefs)
+    const envelope = settingsLocalEnvelopeOf(change(normalizeSettingsPrefs(raw)), now)
+    prefs = envelope.prefs
+    const merged: Obj = { ...raw, ...prefs, shortcuts: { ...obj(raw?.shortcuts), ...prefs.shortcuts } }
+    delete merged.appearanceStyle
+    return { ...current, ...envelope, prefs: merged }
+  }, { envelope: true })
+  return { ...result, prefs }
 }
 
-/**
- * Cross-tab safe write: read latest stored prefs first, merge only this patch, then write back.
- * Concurrent edits to different fields across tabs do not clobber each other; returns merged prefs as authoritative state.
- * Falls back to defaults if storage cannot be read, matching `loadSettingsLocal`.
- */
+/** Explicit replacement. Private mode, quota errors, read failures and
+ * incompatible versions all return false. */
+export function saveSettingsLocal(storage: SettingsStorage | null | undefined, prefs: SettingsPrefs, now = Date.now()): boolean {
+  return editSettingsLocal(storage, () => prefs, now).ok
+}
+
+/** Merge only this patch. Return persisted prefs, or the last readable state on failure. */
 export function patchSettingsLocal(
   storage: SettingsStorage | null | undefined,
   patch: Partial<SettingsPrefs>,
   now = Date.now(),
 ): SettingsPrefs {
-  const next = mergeSettingsPrefs(loadSettingsLocal(storage).prefs, patch)
-  saveSettingsLocal(storage, next, now)
-  return next
+  const result = editSettingsLocal(storage, latest => mergeSettingsPrefs(latest, patch), now)
+  return result.ok ? result.prefs : loadSettingsLocal(storage).prefs
 }
 
 /** Replace all local preferences (reset / import); returns normalized object. */
@@ -386,8 +409,7 @@ export function replaceSettingsLocal(
   now = Date.now(),
 ): SettingsPrefs {
   const next = normalizeSettingsPrefs(prefs)
-  saveSettingsLocal(storage, next, now)
-  return next
+  return saveSettingsLocal(storage, next, now) ? next : loadSettingsLocal(storage).prefs
 }
 
 /* ------------------------------------------------------------------ */

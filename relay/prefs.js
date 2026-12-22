@@ -10,13 +10,14 @@
  * tmp + fsync + rename (mode 0o600). Memory is primary and disk is only for restart recovery:
  * write failures log and degrade to memory-only without failing sync.
  */
-const fs = require("node:fs");
+const { readMetadata, writeMetadata } = require("./metadata");
 const path = require("node:path");
 const { safeKey } = require("./index");
 const { log } = require("./util");
 
 /** Sync whitelist fields: faces/color are internal skin details; per-device behavior fields are excluded. */
 const PREFS_FIELDS = ["theme", "chrome", "font", "size", "mono", "mobileNav"];
+const PREFS_EDIT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const FIELD_VALUE_RE = /^[A-Za-z0-9_-]+$/;
 
 /**
@@ -43,20 +44,6 @@ function cleanPrefsSubset(raw) {
   return Object.keys(out).length ? out : null;
 }
 
-function fsyncFile(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, "r+");
-    fs.fsyncSync(fd);
-    return true;
-  } catch (fsyncError) {
-    log("prefs fsync failed (data may reside only in page cache):", file, fsyncError.message);
-    return false;
-  } finally {
-    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
-  }
-}
-
 /**
  * Subset equality for the no-change short-circuit in PrefsStore.set. Cleaned
  * subsets are flat maps of primitives (strings plus the integer `size`) over a
@@ -71,21 +58,29 @@ function prefsSubsetsEqual(left, right) {
   return true;
 }
 
-/** Validate persisted record shape: treat corrupted files/entries as missing rather than breaking the channel. */
+/** An unreadable record stays unavailable. Do not overwrite it with defaults. */
 function cleanRecord(raw) {
   if (!raw || typeof raw !== "object") return null;
   const subset = cleanPrefsSubset(raw.subset);
-  const rev = typeof raw.rev === "number" && Number.isInteger(raw.rev) && raw.rev >= 0 ? raw.rev : null;
+  const rev = Number.isSafeInteger(raw.rev) && raw.rev >= 0 ? raw.rev : null;
   if (!subset || rev == null) return null;
   const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
-  return { subset, rev, updatedAt };
+  // Pre-confirm records have only a global revision. Count that as the
+  // last possible nav change. Appearance-only writes leave this stamp alone.
+  const navRev = subset.mobileNav ? (raw.navRev ?? rev) : 0;
+  if (!Number.isSafeInteger(navRev) || navRev < 0 || navRev > rev) return null;
+  const navEdit = subset.mobileNav && typeof raw.navEdit === "string" && PREFS_EDIT_RE.test(raw.navEdit) ? raw.navEdit : null;
+  return { subset, rev, updatedAt, navRev, ...(navEdit ? { navEdit } : {}) };
 }
 
 class PrefsStore {
   /** @param {string} accountsDir same root as AccountIndex (data/accounts) */
-  constructor(accountsDir) {
+  constructor(accountsDir, onRecovered) {
+    this.onRecovered = onRecovered;
     this.dir = accountsDir;
     /** @type {Map<string, {subset: object, rev: number, updatedAt: number} | null>} accountId -> record (null = checked, absent) */
+    this._pendingReads = new Set();
+    this._pendingWrites = new Set();
     this.cache = new Map();
   }
 
@@ -96,13 +91,14 @@ class PrefsStore {
   /** Current record (or null). Lazy-loads from disk on first access, then serves from memory. */
   get(accountId) {
     if (this.cache.has(accountId)) return this.cache.get(accountId);
-    let record = null;
-    try {
-      record = cleanRecord(JSON.parse(fs.readFileSync(this._file(accountId), "utf8")));
-    } catch (readError) {
-      if (!readError || readError.code !== "ENOENT") log("failed to read persisted prefs (treating as absent):", accountId, readError && readError.message);
+    const raw = readMetadata(this._file(accountId), cleanRecord, this._pendingReads.has(accountId));
+    if (raw === undefined) {
+      this._pendingReads.add(accountId);
+      return undefined;
     }
+    const record = raw ? cleanRecord(raw) : null;
     this.cache.set(accountId, record);
+    if (this._pendingReads.delete(accountId)) this.onRecovered?.(accountId, record);
     return record;
   }
 
@@ -120,32 +116,55 @@ class PrefsStore {
    * while still answering the sender with prefs_saved. The flag rides on a
    * shallow copy so the stored record (and its on-disk JSON) never carries it.
    */
-  set(accountId, subset, now = Date.now(), baseRev = null) {
+  set(accountId, subset, now = Date.now(), baseRev = null, edit = null) {
     const current = this.get(accountId);
+    if (current === undefined) return null;
+    if (edit?.expectedNavRev !== undefined && edit.expectedNavRev !== (current?.navRev ?? 0)) {
+      const snapshot = current ?? { subset: {}, rev: 0, navRev: 0, updatedAt: 0 };
+      return { ...this._receipt(accountId, snapshot, false), conflict: true };
+    }
     const merged = current && current.subset ? { ...current.subset, ...subset } : { ...subset };
-    if (current && prefsSubsetsEqual(merged, current.subset)) return { ...current, changed: false };
+    if (current && prefsSubsetsEqual(merged, current.subset)) return this._receipt(accountId, current, false);
     if (current && Number.isInteger(baseRev) && baseRev >= 0 && baseRev < current.rev) {
       log("prefs sync: stale baseRev (baseRev=" + baseRev + ", current rev=" + current.rev + "); merging fields in arrival order");
     }
-    const record = { subset: merged, rev: (current ? current.rev : 0) + 1, updatedAt: now };
+    const rev = (current?.rev ?? 0) + 1;
+    if (!Number.isSafeInteger(rev)) return null;
+    const navChanged = merged.mobileNav !== current?.subset.mobileNav;
+    const navRev = navChanged ? rev : (current?.navRev ?? 0);
+    const navEdit = navChanged ? edit?.id : current?.navEdit;
+    const record = { subset: merged, rev, updatedAt: now, navRev, ...(navEdit ? { navEdit } : {}) };
     this.cache.set(accountId, record);
     this._persist(accountId, record);
-    return { ...record, changed: true };
+    return this._receipt(accountId, record, true);
+  }
+
+  _receipt(accountId, record, changed) {
+    return { ...record, changed, ...(this._pendingWrites.has(accountId) ? { persisted: false } : {}) };
+  }
+
+  get writePending() { return this._pendingWrites.size > 0; }
+  get readPending() { return this._pendingReads.size > 0; }
+
+  retryWrites() {
+    for (const accountId of this._pendingReads) this.get(accountId);
+    for (const accountId of this._pendingWrites) this._persist(accountId, this.cache.get(accountId));
   }
 
   _persist(accountId, record) {
     const file = this._file(accountId);
-    const temporaryFile = file + ".tmp";
+    const commit = {};
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(temporaryFile, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 });
-      if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
-      fs.renameSync(temporaryFile, file);
+      writeMetadata(file, record, commit);
+      this._pendingWrites.delete(accountId);
     } catch (writeError) {
-      log("failed to persist prefs (degrading to memory-only; sync unaffected):", accountId, writeError.message);
-      try { fs.unlinkSync(temporaryFile); } catch {}
+      if (!this._pendingWrites.has(accountId)) {
+        if (commit.syncing || commit.installed) log("prefs fsync failed (will retry)", writeError.code || "io");
+        else log("failed to persist prefs (will retry)", writeError.code || "io");
+      }
+      this._pendingWrites.add(accountId);
     }
   }
 }
 
-module.exports = { PrefsStore, cleanPrefsSubset, PREFS_FIELDS };
+module.exports = { PrefsStore, cleanPrefsSubset, PREFS_FIELDS, PREFS_EDIT_RE };

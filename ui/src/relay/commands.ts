@@ -4,11 +4,9 @@
  * Timeout coordination: after send, wait for relay command_accepted (ACCEPT_TIMEOUT_MS), then reset timer
  * to relay authoritative timeoutMs + margin so frontend stops guessing each command timeout.
  *
- * Retries and dedupe: each logical request generates a dedupeKey preserved on resend. Relay coalesces in-flight
- * requests by (room, dedupeKey) and replays finished results, so resending inside the same relay process never double-executes.
- *  - No acceptance ack → resend once on the same connection
- *  - Disconnect → park; on reconnect, resend to fetch result if relay boot is unchanged; if boot changed (relay restarted,
- *    dedupe table lost), resend only read-only commands and report "result unknown" for mutating commands
+ * Read-only commands can run again. Automated write retries can only look
+ * up a previous result or join an in-flight command on the same relay.
+ * Without safe lookup, or across a relay restart, surface an unknown result.
  */
 
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
@@ -24,6 +22,8 @@ type Pending = {
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout> | null
   boot: string
+  sent: boolean
+  acceptedUntil: number | null
   sends: number
   retry: boolean
   parked: boolean
@@ -32,12 +32,30 @@ type Pending = {
   deadlineAt: number | null
 }
 
+type RoomTarget = { deviceId: string; accountId: string; clearedAt?: number }
+
 export type CommandChannelOptions = {
   acceptTimeoutMs?: number
   /** Extra margin waited beyond relay timeout after command_accepted */
   slackMs?: number
   /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
+}
+
+/** The inbound WebSocket limit is on the entire serialized UTF-8 payload.
+ * JSON escaping, CJK text and image bytes all count. */
+const DEFAULT_PAYLOAD_BYTES = 256 * 1024
+const utf8 = new TextEncoder()
+export function payloadLimitMessage(): string {
+  return t("Message too large for this relay. Shorten the text or remove an attachment.")
+}
+
+function roomFrame(id: string, room: string, command: string, args?: Record<string, unknown>, key?: string, target?: RoomTarget | null) {
+  return JSON.stringify({
+    type: "command", id, room, command, args: args ?? {}, dedupeKey: key || id,
+    expectedClearedAt: target ? target.clearedAt || 0 : undefined,
+    expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId,
+  })
 }
 
 const OPEN = 1
@@ -59,8 +77,11 @@ export function isReadOnlyCommand(command: string): boolean {
 export class CommandChannel {
   private pending = new Map<string, Pending>()
   private seq = 0
+  private maxPayloadBytes = DEFAULT_PAYLOAD_BYTES
+  private supportsLookup = false
   private boot = ""
   private ws: SocketLike | null = null
+  private roomTarget?: (room: string) => RoomTarget | null
   private readonly acceptTimeoutMs: number
   private readonly slackMs: number
   private readonly graceMs: number
@@ -76,14 +97,26 @@ export class CommandChannel {
   }
 
   /** Current connection (swapped on new socket; in-flight commands still resend accept only on originating connection) */
-  attach(ws: SocketLike | null): void {
+  attach(ws: SocketLike | null, roomTarget?: (room: string) => RoomTarget | null): void {
     this.ws = ws
+    if (roomTarget) this.roomTarget = roomTarget
+  }
+
+  acceptsFrame(frame: string): boolean {
+    if (frame.length > this.maxPayloadBytes) return false
+    return frame.length * 3 <= this.maxPayloadBytes || utf8.encode(frame).byteLength <= this.maxPayloadBytes
+  }
+
+  /** Check before clearing a draft, starting a session or persisting a queued message. */
+  acceptsMessage(room: string, command: string, message: string, cid: string, images?: readonly unknown[], key?: string): boolean {
+    const args = { message, ...(cid ? { cid } : {}), ...(images ? { images } : {}) }
+    return this.acceptsFrame(roomFrame("c" + (this.seq + 1) + "_000000", room, command, args, key, this.roomTarget?.(room)))
   }
 
   /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
   command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
     const id = this.nextId("c")
-    const frame = JSON.stringify({ type: "command", id, room, command, args: args ?? {}, dedupeKey: dedupeKey || id })
+    const frame = roomFrame(id, room, command, args, dedupeKey, this.roomTarget?.(room))
     return this.start(id, command, frame, true, lostMessage, null)
   }
 
@@ -109,8 +142,9 @@ export class CommandChannel {
     const p = typeof id === "string" ? this.pending.get(id) : undefined
     if (!p) return false
     const ms = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 60000
-    const want = ms + this.slackMs
-    if (p.deadlineAt) p.deadlineAt = Date.now() + want
+    // A repeated acceptance confirms the same work, not a fresh timeout.
+    p.acceptedUntil ??= Date.now() + ms + this.slackMs
+    const want = Math.max(0, p.acceptedUntil - Date.now())
     this.arm(p, want, () => this.fail(p, coded("result_unknown", p.lostMessage)))
     return true
   }
@@ -158,13 +192,18 @@ export class CommandChannel {
         this.fail(p, coded("offline", t("Connection disconnected")))
         continue
       }
+      if (p.parked) continue
       p.parked = true
-      this.arm(p, this.graceMs, () => this.fail(p, coded("result_unknown", t("Connection disconnected; command result unknown"))))
+      const remaining = p.acceptedUntil == null ? this.graceMs : Math.min(this.graceMs, Math.max(0, p.acceptedUntil - Date.now()))
+      this.arm(p, remaining, () => this.fail(p, coded("result_unknown", t("Connection disconnected; command result unknown"))))
     }
   }
 
   /** Re-auth succeeded (boot = relay process instance id) */
-  connected(boot: string): void {
+  connected(boot: string, supportsLookup = false, maxPayloadBytes?: unknown): void {
+    this.maxPayloadBytes = typeof maxPayloadBytes === "number" && Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes > 0
+      ? maxPayloadBytes : DEFAULT_PAYLOAD_BYTES
+    this.supportsLookup = supportsLookup
     const previous = this.boot
     this.boot = boot || ""
     for (const p of [...this.pending.values()]) {
@@ -192,7 +231,7 @@ export class CommandChannel {
 
   private start(id: string, command: string, frame: string, retry: boolean, lostMessage: string, deadlineAt: number | null): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
-      const p: Pending = { id, command, frame, resolve, reject, timer: null, boot: this.boot, sends: 0, retry, parked: false, lostMessage, deadlineAt }
+      const p: Pending = { id, command, frame, resolve, reject, timer: null, boot: this.boot, sent: false, acceptedUntil: null, sends: 0, retry, parked: false, lostMessage, deadlineAt }
       this.pending.set(id, p)
       this.transmit(p)
     })
@@ -200,19 +239,38 @@ export class CommandChannel {
 
   private transmit(p: Pending): void {
     const ws = this.ws
+    const lookup = p.sent && !isReadOnlyCommand(p.command)
+    if (lookup && !this.supportsLookup) {
+      this.fail(p, coded("result_unknown", p.lostMessage))
+      return
+    }
+    const remaining = p.acceptedUntil == null ? Infinity : p.acceptedUntil - Date.now()
+    if (remaining <= 0) {
+      this.fail(p, coded("result_unknown", p.lostMessage))
+      return
+    }
+    // A local failure during a second attempt says nothing about the first.
+    // Reporting offline here used to put an already submitted message back in the outbox.
+    const unsent = (reason: string) => lookup ? coded("result_unknown", p.lostMessage) : coded("offline", reason)
     if (!ws || ws.readyState !== OPEN) {
-      this.fail(p, coded("offline", t("Connection unavailable")))
+      this.fail(p, unsent(t("Connection unavailable")))
       return
     }
     p.parked = false
     p.sends += 1
     try {
-      ws.send(p.frame)
+      const frame = lookup ? JSON.stringify({ ...JSON.parse(p.frame), lookupOnly: true }) : p.frame
+      if (!this.acceptsFrame(frame)) {
+        this.fail(p, lookup ? coded("result_unknown", p.lostMessage) : coded("payload_too_large", payloadLimitMessage(), false))
+        return
+      }
+      ws.send(frame)
+      p.sent = true
     } catch {
-      this.fail(p, coded("offline", t("Send failed")))
+      this.fail(p, unsent(t("Send failed")))
       return
     }
-    const initial = p.deadlineAt ? Math.max(0, p.deadlineAt - Date.now()) : this.acceptTimeoutMs
+    const initial = Math.min(remaining, p.deadlineAt != null ? Math.max(0, p.deadlineAt - Date.now()) : this.acceptTimeoutMs)
     this.arm(p, initial, () => {
       if (p.retry && p.sends < 2 && this.ws === ws && ws.readyState === OPEN) this.transmit(p)
       else this.fail(p, coded("result_unknown", p.lostMessage))

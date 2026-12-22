@@ -192,7 +192,7 @@ export function MobileDrawerNav({
               <button
                 type="button"
                 className="pm-drawer-naive-row"
-                aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : undefined}
+                aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : undefined}
                 onClick={() => {
                   actions.openInbox?.()
                   beginClose()

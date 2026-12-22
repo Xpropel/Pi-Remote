@@ -1119,7 +1119,7 @@ function createSttHttpHandler({
             provider: candidate,
             audioBuffer: testWav,
             audioInfo: { format: "wav", mime: "audio/wav", ext: "wav" },
-            language: "zh",
+            language: "en",
             fetchImpl,
           });
           sendJson(response, 200, {

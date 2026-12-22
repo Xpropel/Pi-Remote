@@ -8,7 +8,6 @@
 import {
   platformLabel,
   relativeTime,
-  windowRemainText,
   type Device,
   type ListedSession,
 } from "../relay/devices.ts"
@@ -90,7 +89,7 @@ export function deviceGlyph(platform: string | null | undefined): DeviceGlyph {
 
 /**
  * Tooltip reads only real relay fields.
- * - Online: platform / connected / connected how long ago / connection window remaining (when windowExpiresAt exists)
+ * - Online: platform / connected / connected how long ago
  * - Offline: platform / not connected / last online (when lastAttachAt exists)
  * No RTT, throughput, or extrapolated uptime: relay does not send those fields.
  */
@@ -98,10 +97,6 @@ export function deviceTooltipData(device: StripDevice, now = Date.now()): Device
   const details: string[] = []
   if (device.online) {
     if (device.lastAttachAt) details.push(tpl`Connected at ${relativeTime(device.lastAttachAt, now)}`)
-    if (device.windowExpiresAt != null) {
-      const remain = windowRemainText(device.windowExpiresAt - now)
-      details.push(remain === t("Expired") ? t("Connection window expired") : tpl`Connection window: ${remain} remaining`)
-    }
   } else if (device.lastAttachAt) {
     details.push(tpl`Last online ${relativeTime(device.lastAttachAt, now)}`)
   }

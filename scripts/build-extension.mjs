@@ -22,10 +22,12 @@ export const SRC_DIR = path.join(ROOT, "extension", "src");
 export const OUT_FILE = path.join(ROOT, "extension", "pi-remote-sync.ts");
 
 export const AUTO_GEN_BANNER =
-  "// AUTO-GENERATED from extension/src/*.ts by scripts/build-extension.mjs — DO NOT EDIT DIRECTLY.";
+  "// AUTO-GENERATED from extension/src/*.ts by scripts/build-extension.mjs — DO NOT EDIT DIRECTLY.\n// Pi-Remote supports session.launch";
 
 export const MANIFEST = [
   "constants.ts",
+  "diagnostic-log.ts",
+  "diagnostic-text.ts",
   "diag.ts",
   "auto-online.ts",
   "file-prefetch.ts",
@@ -33,11 +35,14 @@ export const MANIFEST = [
   "event-projection.ts",
   "crypto.ts",
   "session-files.ts",
+  "config-providers.ts",
+  "config-io.ts",
   "config-bridge.ts",
   "usage-scanner.ts",
   "pty-shell.ts",
   "bridge-dialog.ts",
   "bridge-crypto.ts",
+  "bridge-manifest.ts",
   "bridge-sync.ts",
   "bridge-queue.ts",
   "bridge-commands.ts",
@@ -358,6 +363,30 @@ function firstDiffLine(expected, actual) {
 
 function main() {
   const check = process.argv.includes("--check");
+  // Keep UI-only Docker builds, the Linux attach kit and the Pi extension
+  // self-contained while maintaining one plain-text privacy filter.
+  const banner = "// Generated from extension/src/diagnostic-text.ts. Run npm run build:extension.\n";
+  const source = fs.readFileSync(path.join(SRC_DIR, "diagnostic-text.ts"), "utf8").replace(/\r\n/g, "\n");
+  const writer = fs.readFileSync(path.join(SRC_DIR, "diagnostic-log.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace('import * as fs from "node:fs";', 'const fs = require("node:fs");')
+    .replace(/^export (function|const) /gm, "$1 ");
+  const providerCode = fs.readFileSync(path.join(SRC_DIR, "config-providers.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace(/^export (async )?function /gm, "$1function ");
+  const configIo = fs.readFileSync(path.join(SRC_DIR, "config-io.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace(/^import .* from "\.\/config-providers";\n/m, "")
+    .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
+    .replace(/^export function /gm, "function ");
+  const copies = [
+    [path.join(ROOT, "deploy/lib/config-io.cjs"), "// Generated from extension/src/config-io.ts and config-providers.ts. Run npm run build:extension.\n" +
+      '"use strict";\n' + providerCode + "\n" + configIo + "\nmodule.exports = { readProfileDocument, editProfileFiles, saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList, profileRuntimeOverrides, checkRuntimePatch, profileDirectories };\n"],
+    [path.join(ROOT, "ui/src/relay/diagnosticText.ts"), banner + source],
+    [path.join(ROOT, "deploy/lib/diagnostic-text.cjs"), banner + '"use strict";\n' +
+      source.replace("export function redactDiagnosticText", "function redactDiagnosticText") +
+      "\n// Shared writer from extension/src/diagnostic-log.ts\n" + writer +
+      "\nmodule.exports = { redactDiagnosticText, appendPrivateLog };\n"],
+  ];
+  const stale = copies.filter(([file, text]) => !fs.existsSync(file) || fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") !== text);
+  if (check && stale.length) throw new Error("Shared extension modules are out of sync. Run npm run build:extension.");
   const generated = assembleExtension();
 
   if (check) {
@@ -381,6 +410,7 @@ function main() {
     return;
   }
 
+  for (const [file, text] of stale) fs.writeFileSync(file, text, "utf8");
   fs.writeFileSync(OUT_FILE, generated, "utf8");
   console.log(
     `Built ${path.relative(ROOT, OUT_FILE)} from ${MANIFEST.length} modules (${generated.split("\n").length - 1} lines).`,

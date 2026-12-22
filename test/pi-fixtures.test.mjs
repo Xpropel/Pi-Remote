@@ -15,7 +15,6 @@ import {
   pairCommands,
   deviceAuthState,
   canRevoke,
-  windowRemainText,
   adminTokenReady,
   cwdInProjects,
   pickDefaultDevice,
@@ -303,8 +302,8 @@ test("a/device-pairing: pair code K7Q4-MX2P with 9:12 remaining, two attach comm
   assert.equal(commands.windows, "node deploy\\attach.cjs --pair K7Q4-MX2P")
   assert.deepEqual(relay.devices.map((d) => deviceAuthState(d).text), ["Paired", "Paired", "Paired"])
   assert.equal(canRevoke(THINKPAD), true)
-  // windowRemainText formats as 21:00
-  assert.equal(windowRemainText(STUDIO.windowExpiresAt - fx.now), "21:00")
+  assert.equal(STUDIO.windowExpiresAt, null)
+  assert.ok(relay.devices.every(d => d.windowExpiresAt == null))
 })
 
 test("a/background-alerts: 1 warning notice shown with 2 queued; attention count 2", async () => {
@@ -591,13 +590,13 @@ test("c/dialog-usage: 48 messages = 8 user + 20 assistant + 20 tool results; con
 })
 
 test("c/settings: empty storage uses defaults; device auth state and remaining window", async () => {
-  const { relay, fx } = await load("settings")
+  const { relay } = await load("settings")
   const prefs = migratePiPrefs(null, null)
   assert.deepEqual(prefs, DEFAULT_PI_PREFS)
   assert.equal(prefs.delivery, "steer")
   assert.equal(prefs.completionSound, false)
   assert.equal(deviceAuthState(THINKPAD).text, "Paired")
-  assert.equal(windowRemainText(MBP.windowExpiresAt - fx.now), "5:12")
+  assert.equal(MBP.windowExpiresAt, null)
   assert.ok(relay.serverCaps.includes("device.token"))
 })
 

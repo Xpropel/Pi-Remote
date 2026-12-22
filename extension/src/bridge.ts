@@ -10,11 +10,12 @@ import { bridgeBuildShellEnv, bridgeClampShellSize, bridgeCloseActiveShell, brid
 import type { ActiveShellState } from "./pty-shell";
 import { bridgeActivateHeldDialog, bridgeActivateNextHeldDialog, bridgeApprovalSelectHeldOrLocal, bridgeAskConfirmHeldOrLocal, bridgeAskInputHeldOrLocal, bridgeAskMultiLocalFallback, bridgeAskSelectHeldOrLocal, bridgeAskSelectLocal, bridgeBeginDialog, bridgeCanRemoteAnswerDirect, bridgeCheckToolCallApproval, bridgeDialogAnswerValue, bridgeDialogCancelValue, bridgeDialogSealContext, bridgeDropQueuedDialog, bridgeEmitExtStatus, bridgeExecuteAskMulti, bridgeExecuteAskUser, bridgeFireDialogSettle, bridgeForeignAskUserPresent, bridgeGetApprovalPolicy, bridgeInstallDialogTap, bridgeNoteDialogAnswer, bridgeNoteDialogCapture, bridgeNoteDialogClosed, bridgeNoteSealFailure, bridgeNoteSealKeyFileFault, bridgeNoteSealSuccess, bridgeNoteUiObserve, bridgeNoteUiPromptSignal, bridgeOpenSealedAnswer, bridgePumpLocalReleases, bridgeReclaimLocalDialogs, bridgeReleaseAllHeldDialogs, bridgeReleaseHeldDialogToLocal, bridgeRepublishLocalDialogs, bridgeSealInteractionEvent, bridgeSealKeyFileInvalid, bridgeSetApprovalGate, bridgeSetApprovalPolicy, bridgeSetAskUserEnabled, bridgeSettleHeldDialog, bridgeSyncAskUserActivation, bridgeUninstallDialogTap } from "./bridge-dialog";
 import { bridgeAcceptContentKeyGrant, bridgeAccountAck, bridgeAccountAckCandidates, bridgeAdoptRoomWrap, bridgeAnswerContentKeyRequest, bridgeApplyRelayCaps, bridgeClearRoomKeyStale, bridgeConsumeRemoteEcho, bridgeContentReady, bridgeEncEntry, bridgeEncryptEventForRoom, bridgeEnsureRoomKey, bridgeIsRoomEncrypted, bridgeMaybeContentBecameReady, bridgeMaybeMigrateRoom, bridgeNoteKeyAuthed, bridgeNoteKeyMismatch, bridgeNoteRoomCrypto, bridgeNoteRoomKeyStale, bridgeReportAckFp } from "./bridge-crypto";
-import { bridgeAlignTail, bridgeBindSession, bridgeBumpEpoch, bridgeClearSessionContextDirty, bridgeCollectSessions, bridgeContextMsgKey, bridgeEnqueueManifest, bridgeFlushManifest, bridgeForward, bridgeHandle, bridgeIsIdleNow, bridgeLiveMessageCount, bridgeMarkSessionContextDirty, bridgeMirror, bridgeNoteManifestActivity, bridgeNoteSessionBound, bridgeNoteTurnStopped, bridgeOnAuthSuccess, bridgePushSnapshot, bridgeReconcileDirtyContext, bridgeRefreshUsage, bridgeRequestSync, bridgeRetryAuthLater, bridgeRoomPayload, bridgeScheduleProbe, bridgeSerializeSnapshot, bridgeSetBusy, bridgeSnapshotPreSwitchContext, bridgeStampSession, bridgeSyncSnapshot, bridgeSyntheticSession, bridgeTranslateCompactionHook } from "./bridge-sync";
+import { bridgeAlignTail, bridgeBindSession, bridgeBumpEpoch, bridgeClearSessionContextDirty, bridgeContextMsgKey, bridgeForward, bridgeHandle, bridgeIsIdleNow, bridgeMarkSessionContextDirty, bridgeMirror, bridgeNoteTurnStopped, bridgeOnAuthSuccess, bridgePushSnapshot, bridgeReconcileDirtyContext, bridgeRefreshUsage, bridgeRequestSync, bridgeRetryAuthLater, bridgeRoomPayload, bridgeScheduleProbe, bridgeSerializeSnapshot, bridgeSetBusy, bridgeSnapshotPreSwitchContext, bridgeSyncSnapshot, bridgeTranslateCompactionHook } from "./bridge-sync";
+import { bridgeCollectSessions, bridgeEnqueueManifest, bridgeFlushManifest, bridgeLiveMessageCount, bridgeNoteManifestActivity, bridgeNoteSessionBound, bridgeStampSession, bridgeSyntheticSession } from "./bridge-manifest";
 import { bridgeAbandonDeliveries, bridgeCannotPrompt, bridgeCaptureAbortQueue, bridgeClearQueueIfIdle, bridgeCmdAbort, bridgeCmdQueueCancel, bridgeCmdQueueEdit, bridgeCmdQueueGet, bridgeCmdQueueSend, bridgeCmdSendLike, bridgeCmdSetModel, bridgeCommandCatalog, bridgeConsumeQueuedUser, bridgeDeliverText, bridgeDropDelivery, bridgeDropDeliveryEntry, bridgeEchoRemote, bridgeEditorTextApi, bridgeEnqueueRemoteMessage, bridgeFailAllPendingRemoteQueue, bridgeFailRemote, bridgeFindRemoteQueueItem, bridgeFlushRemoteQueue, bridgeHandBackAbortedQueue, bridgeInject, bridgeInjectRemoteQueueItem, bridgeIsExtensionCommand, bridgeMarkRemoteQueueFailed, bridgeMatchQueueDeliveries, bridgeNoteQueuedInput, bridgePendingMessagesNow, bridgePublishQueue, bridgePublishRemoteQueue, bridgeRemoteQueueSnapshot, bridgeResetRemoteQueueForSession, bridgeShiftDeliveredText, bridgeShiftPlaceholderHead, bridgeSyncOutboundQueue, bridgeTouchRemoteQueue, bridgeTrackDelivery, bridgeTrimRemoteQueue, bridgeTuiJoinedQueue, bridgeWatchDelivery } from "./bridge-queue";
 import { bridgeBashCwdAllowed, bridgeBuildUsage, bridgeCmdAbortBash, bridgeCmdBash, bridgeCmdCompact, bridgeCmdDeleteMcpServer, bridgeCmdDeleteModelProvider, bridgeCmdDeleteProviderModel, bridgeCmdDeleteSession, bridgeCmdExportSession, bridgeCmdFetchProviderModels, bridgeCmdGetAllTools, bridgeCmdGetChildren, bridgeCmdGetEntries, bridgeCmdGetEntry, bridgeCmdGetFile, bridgeCmdGetFlags, bridgeCmdGetGitBranch, bridgeCmdGetHostDiag, bridgeCmdGetImage, bridgeCmdGetLabels, bridgeCmdGetLastAssistantText, bridgeCmdGetMcpServers, bridgeCmdGetMessages, bridgeCmdGetModels, bridgeCmdGetProjection, bridgeCmdGetProviderAuth, bridgeCmdGetRouting, bridgeCmdGetScopedModels, bridgeCmdGetSessionStats, bridgeCmdGetSettings, bridgeCmdGetState, bridgeCmdGetSystemPrompt, bridgeCmdSettingsSet, bridgeCmdToggleMcpServer, bridgeCmdUpsertMcpServer, bridgeCmdUpsertModelProvider, bridgeCmdUpsertProviderModel, bridgeCmdUpsertProviderModels, bridgeEntryContentBlocks, bridgeExecuteCommand, bridgePushUsage, bridgeRunCommand, bridgeSafeRead, bridgeSendResult, bridgeSessionCwd, bridgeWithTimeout, bridge_DefaultModelSetting, bridge_RefreshModelRegistry, bridge_SettingOr } from "./bridge-commands";
 import { bridgeCmdExportSessionFile, bridgeCmdForkSessionFile, bridgeCmdGetForkMessages, bridgeCmdGetTree, bridgeCmdListSessions, bridgeCmdRenameSessionFile, bridgeCmdSearchSessionBodies, bridgeCurrentSessionFile, bridgeForkSessionFileReadOnly, bridgeJailInactiveSessionPath, bridgeJailSessionPath, bridgeLoadPiPackage, bridgeNavigateTreeError, bridgeNavigateTreeWithSummary, bridgeNormalizeOpArgs, bridgeNotifyRemote, bridgeNotifySafe, bridgeParseSessionFile, bridgeResolveNavigateTree, bridgeResolveSession, bridgeResolveSessionJailPath, bridgeRunManualOp, bridgeRunSessionOp, bridgeScanSessionBody, bridgeSessionDir, bridgeSettleBeforeSessionOp } from "./bridge-sessions";
-import { bridgeAppendDelta, bridgeArmAttachWatch, bridgeArmAuthDeadline, bridgeArmCoalesce, bridgeArmExactExpiry, bridgeArmLiveness, bridgeBeginImageAddressWait, bridgeBranchTaskList, bridgeCapDeltaEvent, bridgeCheckLiveness, bridgeClearAuthDeadline, bridgeClearExactExpiry, bridgeClearTimers, bridgeConnect, bridgeDetachSocket, bridgeDropPendingImageAddress, bridgeEmitEvent, bridgeEmitEventNow, bridgeEmitTaskList, bridgeEvaluateGate, bridgeFinishImageAddress, bridgeFlushPending, bridgeGateOpen, bridgeNoteStreamTruncated, bridgePersistedMessageEntry, bridgePushTaskList, bridgePushTaskListFromEntry, bridgePushTaskListFromTool, bridgeReconnectForBacklog, bridgeReleaseAttachWatch, bridgeResolveImageAddress, bridgeReviveConnection, bridgeScheduleImageAddressResolve, bridgeScheduleReconnect, bridgeSend, bridgeSendEvent, bridgeSendRaw, bridgeSocketGone, bridgeStart, bridgeStop, bridgeSuspendConnection, bridgeTryResolveImageAddress } from "./bridge-transport";
+import { updateBridgePidRoom, bridgeAppendDelta, bridgeArmAttachWatch, bridgeArmAuthDeadline, bridgeArmCoalesce, bridgeArmExactExpiry, bridgeArmLiveness, bridgeBeginImageAddressWait, bridgeBranchTaskList, bridgeCapDeltaEvent, bridgeCheckLiveness, bridgeClearAuthDeadline, bridgeClearExactExpiry, bridgeClearTimers, bridgeConnect, bridgeDetachSocket, bridgeDropPendingImageAddress, bridgeEmitEvent, bridgeEmitEventNow, bridgeEmitTaskList, bridgeEvaluateGate, bridgeFinishImageAddress, bridgeFlushPending, bridgeGateOpen, bridgeNoteStreamTruncated, bridgePersistedMessageEntry, bridgePushTaskList, bridgePushTaskListFromEntry, bridgePushTaskListFromTool, bridgeReconnectForBacklog, bridgeReleaseAttachWatch, bridgeResolveImageAddress, bridgeReviveConnection, bridgeScheduleImageAddressResolve, bridgeScheduleReconnect, bridgeSend, bridgeSendEvent, bridgeSendRaw, bridgeSocketGone, bridgeStart, bridgeStop, bridgeSuspendConnection, bridgeTryResolveImageAddress } from "./bridge-transport";
 
 export class Bridge {
 
@@ -77,6 +78,7 @@ export class Bridge {
 
   /** This turn was stopped by the user: until the next before_agent_start / agent_start, trailing events carry stopped:true.
    *  After stopping, pi may start one more turn that ends as "request aborted" (stopReason=error); clients rely on this flag to show neither error nor completion. */
+  lastPlanEntry: string | null = null;
   turnStopped = false;
 
   /** Serial command queue: state-mutating remote commands execute one at a time so set_model/compact etc. never interleave (read-only commands bypass the queue) */
@@ -104,14 +106,26 @@ export class Bridge {
   syntheticRetryActive = false;
   lastRetryError: string | null = null;
 
-  /** Idle auto-kill state for hidden/remote-managed background sessions (default 30 min after last reply; 0 = disabled). */
+  /** Managed background sessions stay online until stopped unless idle cleanup was explicitly enabled. */
   lastReplyAt = 0;
   idleKillTimer: any = null;
   idleKillAt: number | null = null;
   idlePollTimer: any = null;
 
+  // This belongs to the first room only. Keep it across reconnects, but
+  // never let a nested Pi process inherit the launch from its parent.
+  launchId = (() => {
+    const id = process.env.PI_REMOTE_LAUNCH_ID;
+    delete process.env.PI_REMOTE_LAUNCH_ID;
+    return id && /^[a-f0-9]{32}$/.test(id) ? id : "";
+  })();
+
+  launchRoomId: string | null = null;
+
   /** PID file and stop-signal watcher injected by attach when launched in a standalone window (Windows console / macOS Terminal) */
   pidFilePath: string | null = null;
+
+  pidRecord: { pid: number; instance?: string; birth?: string; managed?: boolean; sessionId?: string; sessionFile?: string; emptySession?: boolean } | null = null;
 
   pidStopTimer: any = null;
 
@@ -126,6 +140,7 @@ export class Bridge {
 
   exactExpiry: any = null;
 
+  manifestFlight: { socket: any; gen: number; promise: Promise<void> } | null = null;
   manifestTimer: any = null;
 
   pendingManifest: any = null;
@@ -375,11 +390,20 @@ export class Bridge {
   /** Self-managed remote pending queue: holds only remote messages in enqueue order; pending items can be edited or canceled. */
   private remoteQueue: RemoteQueueItem[] = [];
 
+  /** Accepted message IDs survive reconnects, without retaining prompt or attachment bodies. */
+  private acceptedMessageCids = new Map<string, number>();
+
+  /** Unacknowledged final metadata only. Never retain the original event or socket. */
+  private pendingMessageReceipts = new Map<string, { type: string; scope: string; at: number; observed: number }>();
+
   /** State frame revision: incremented on every enqueue/edit/cancel/status change; web clients replace the full snapshot. */
   private remoteQueueRev = 0;
 
   /** Re-entrancy guard for injection: deliverText may synchronously trigger message_start -> forward -> refresh. */
   private remoteQueueFlushing = false;
+
+  /** Explicit stop is scoped to one session and excludes new injections until idle. */
+  private pendingStop: symbol | null = null;
 
   /** Send-now aborts the current run first; prevent agent_settled from batch-injecting other pending items meanwhile. */
   private remoteQueueInterrupting = false;
@@ -445,7 +469,9 @@ export class Bridge {
   /** Whether this connection authenticated with a device token (token) or shared token (legacy) */
   relayAuth: string | null = null;
 
-  private pendingDeliveries: { text: string; key: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
+  private startedUserMessages: { stamp: number | null; digest: string; at: number }[] = [];
+
+  private pendingDeliveries: { text: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
 
 
 
@@ -593,7 +619,10 @@ export class Bridge {
   contextMsgKey(m: any): string { return bridgeContextMsgKey(this, m); }
   reconcileDirtyContext(canonical: any[], rawIncoming: any[]): any[] { return bridgeReconcileDirtyContext(this, canonical, rawIncoming); }
   bindSession(ctx: any, opts?: { preserveContextDirty?: boolean }) { return bridgeBindSession(this, ctx, opts); }
-  noteSessionBound(changed: boolean, previousId: any) { return bridgeNoteSessionBound(this, changed, previousId); }
+  noteSessionBound(changed: boolean, previousId: any) {
+    updateBridgePidRoom(this);
+    return bridgeNoteSessionBound(this, changed, previousId);
+  }
   noteManifestActivity() { return bridgeNoteManifestActivity(this); }
   enqueueManifest(partial: any) { return bridgeEnqueueManifest(this, partial); }
   async collectSessions() { return bridgeCollectSessions(this); }
@@ -609,7 +638,13 @@ export class Bridge {
   serializeSnapshot(msgs: any[], extra: any, allowDrop = false, roomId?: string, preEnveloped = false): { json: string; dropped: number } | null { return bridgeSerializeSnapshot(this, msgs, extra, allowDrop, roomId, preEnveloped); }
   pushSnapshot(reason: string, pre?: any[], roomId?: string) { return bridgePushSnapshot(this, reason, pre, roomId); }
   private translateCompactionHook(event: any): boolean { return bridgeTranslateCompactionHook(this, event); }
-  forward(event: any, translate = true) { return bridgeForward(this, event, translate); }
+  forward(event: any, translate = true) {
+    if (this.pidRecord?.emptySession && (event?.type === "agent_start" || event?.type === "before_agent_start" ||
+        event?.type === "message_start" || event?.type === "entry_appended" && event.entry?.type === "message")) {
+      updateBridgePidRoom(this, true);
+    }
+    return bridgeForward(this, event, translate);
+  }
   setBusy(b: boolean) { return bridgeSetBusy(this, b); }
   isIdleNow(): boolean { return bridgeIsIdleNow(this); }
   noteTurnStopped(source: "remote" | "local") { return bridgeNoteTurnStopped(this, source); }
@@ -640,7 +675,7 @@ export class Bridge {
   publishRemoteQueue() { return bridgePublishRemoteQueue(this); }
   private trimRemoteQueue() { return bridgeTrimRemoteQueue(this); }
   private touchRemoteQueue() { return bridgeTouchRemoteQueue(this); }
-  private enqueueRemoteMessage(segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem { return bridgeEnqueueRemoteMessage(this, segment, text, images, cid); }
+  private enqueueRemoteMessage(segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null, expectedSelection?: unknown): RemoteQueueItem { return bridgeEnqueueRemoteMessage(this, segment, text, images, cid, expectedSelection); }
   private findRemoteQueueItem(id: string): RemoteQueueItem | undefined { return bridgeFindRemoteQueueItem(this, id); }
   private markRemoteQueueFailed(queueId: string | null | undefined, error: string, code?: string) { return bridgeMarkRemoteQueueFailed(this, queueId, error, code); }
   private failAllPendingRemoteQueue(error: string, code: string, room?: string | null) { return bridgeFailAllPendingRemoteQueue(this, error, code, room); }
@@ -675,7 +710,7 @@ export class Bridge {
   cmdGetEntries(args: any) { return bridgeCmdGetEntries(this, args); }
   cmdGetLastAssistantText() { return bridgeCmdGetLastAssistantText(this); }
   _defaultModelSetting(): any { return bridge_DefaultModelSetting(this); }
-  cmdGetModels() { return bridgeCmdGetModels(this); }
+  cmdGetModels(args?: any) { return bridgeCmdGetModels(this, args); }
   cmdGetAllTools() { return bridgeCmdGetAllTools(this); }
   cmdGetGitBranch() { return bridgeCmdGetGitBranch(this); }
   cmdGetProjection() { return bridgeCmdGetProjection(this); }

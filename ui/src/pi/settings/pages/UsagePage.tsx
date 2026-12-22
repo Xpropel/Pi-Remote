@@ -112,11 +112,11 @@ export function UsagePage() {
   const offlineText = deviceOffline
     ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
     : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
-  const [tip, setTip] = useState<{ date: string; day: UsageDay | null; x: number; y: number } | null>(null)
+  const [tip, setTip] = useState<{ snapshot: UsageSnapshotV1 | null; date: string; day: UsageDay | null; x: number; y: number } | null>(null)
 
   const showTip = (date: string, day: UsageDay | null, element: HTMLElement) => {
     const rect = element.getBoundingClientRect()
-    setTip({ date, day, x: rect.left + rect.width / 2, y: rect.top - 8 })
+    setTip({ snapshot, date, day, x: rect.left + rect.width / 2, y: rect.top - 8 })
   }
 
   const header = (
@@ -584,7 +584,7 @@ export function UsagePage() {
         </section>
       </div>
 
-      {tip ? (
+      {tip && tip.snapshot === snapshot ? (
         <div
           className="settings-usage-tip"
           role="tooltip"

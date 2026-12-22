@@ -380,6 +380,12 @@ test("window-launched PID file registration & .stop signal handler cleanly stop 
     assert.equal(ext.checkBridgeStopSignal(fakeBridge, { pid: 42424, exit: (c) => { exitCode = c; }, exitDelayMs: 10 }), false);
     assert.equal(stopped, false);
 
+    for (const pending of ["", "{", "{}", '{"pid":"42424"}', '{"pid":42424,"birth":"stale"}', '{"pid":42424,"sessionId":"other-room"}', '{"pid":42424,"instance":"other"}']) {
+      fs.writeFileSync(stopFile, pending);
+      assert.equal(ext.checkBridgeStopSignal(fakeBridge, { pid: 42424, exit: () => {} }), false);
+      assert.equal(stopped, false);
+    }
+
     // Matching PID triggers clean stop, shutdown, cleanup, and exit(0)
     fs.writeFileSync(stopFile, JSON.stringify({ pid: 42424 }) + "\n");
     assert.equal(ext.checkBridgeStopSignal(fakeBridge, { pid: 42424, exit: (c) => { exitCode = c; }, exitDelayMs: 10 }), true);

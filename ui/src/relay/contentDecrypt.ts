@@ -198,13 +198,18 @@ export async function sealRoomKey(ackKey: CryptoKey, rckRaw: Uint8Array, subtle?
   }
 }
 
-/**
- * In-memory RCK cache keyed by (room, ackFp, rckWrap): a re-wrapped room
- * (new rckWrap under the same or a rotated ACK) unwraps afresh, an
- * unchanged wrap is never opened twice. Failed unwraps are cached too --
- * retrying a bad wrap cannot succeed and would only spam the failure
- * path; a different wrap or ACK fingerprint is a different cache key.
- */
+/** Bound the single-key and rotation caches independently. A changed
+ * wrapper or fingerprint uses a new entry, while concurrent requests
+ * for the same room reuse the pending promise. */
+const ROOM_KEY_CACHE_LIMIT = 128
+type KeyResult = Promise<CryptoKey | null>
+
+function rememberKey(cache: Map<string, KeyResult>, id: string, value: KeyResult) {
+  cache.delete(id)
+  cache.set(id, value)
+  if (cache.size > ROOM_KEY_CACHE_LIMIT) cache.delete(cache.keys().next().value!)
+}
+
 export class RoomKeyCache {
   private readonly entries = new Map<string, Promise<CryptoKey | null>>()
   private readonly candidateEntries = new Map<string, Promise<CryptoKey | null>>()
@@ -214,8 +219,8 @@ export class RoomKeyCache {
     let pending = this.entries.get(cacheKey)
     if (!pending) {
       pending = unwrapRoomKey(ackKey, rckWrap, subtle)
-      this.entries.set(cacheKey, pending)
     }
+    rememberKey(this.entries, cacheKey, pending)
     return pending
   }
 
@@ -245,8 +250,16 @@ export class RoomKeyCache {
         }
         return null
       })()
-      this.candidateEntries.set(cacheKey, pending)
+      // Missing candidates are temporary. A later grant can make a
+      // previous miss usable. Never keep a negative result across grants.
+      const request = pending
+      void request.then(result => {
+        if (!result && this.candidateEntries.get(cacheKey) === request) this.candidateEntries.delete(cacheKey)
+      }, () => {
+        if (this.candidateEntries.get(cacheKey) === request) this.candidateEntries.delete(cacheKey)
+      })
     }
+    rememberKey(this.candidateEntries, cacheKey, pending)
     return pending
   }
 
@@ -502,7 +515,7 @@ export async function decryptRoomEvent(
 /**
  * B-2: is this room event a delivery receipt that may be applied even
  * while the room key is still waiting on a grant? remote_message_delivered
- * and remote_message_failed settle the viewer's own optimistic bubbles by
+ * and the matching failure/cancellation events settle optimistic bubbles by
  * cid -- they are the ONLY signal that moves a bubble out of "sending".
  * Their enc forms carry no content the room key could open (delivered is
  * {cid, at}; a failure is {cid, h, code, error} -- h is a keyed hash, not
@@ -516,7 +529,7 @@ export async function decryptRoomEvent(
  * pass would otherwise open -- anything else still waits for the key.
  */
 export function isKeylessDeliveryReceipt(event: Record<string, unknown>): boolean {
-  if (event.type !== "remote_message_delivered" && event.type !== "remote_message_failed") return false
+  if (event.type !== "remote_message_delivered" && event.type !== "remote_message_failed" && event.type !== "remote_message_canceled") return false
   if (isContentEnvelope(event)) return false
   if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return false
   if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return false

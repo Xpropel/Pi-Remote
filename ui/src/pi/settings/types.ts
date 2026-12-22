@@ -366,7 +366,7 @@ export interface SettingsStorage {
 /* ------------------------------------------------------------------ */
 
 /** Generic setter: binds K to value type so strings cannot be written to boolean fields. */
-export type SettingsSetPref = <K extends keyof SettingsPrefs>(key: K, value: SettingsPrefs[K]) => void
+export type SettingsSetPref = <K extends keyof SettingsPrefs>(key: K, value: SettingsPrefs[K]) => boolean
 
 /** Local pref writers; supplied by useSettingsLocalState(). */
 export interface SettingsPrefsActions {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom"
 import type { PiImageLoad, PiTranscriptActions } from "@/components/pi/conversation/actions"
 import { piImageSrcOf } from "@/components/pi/conversation/actions"
+import { LaunchHelp } from "./LaunchHelp"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
 import { PiLightbox, type PiLightboxImage } from "@/components/pi/conversation/PiLightbox"
 import { PiStreamTopLine, type PiStreamTopLineItem } from "@/components/pi/conversation/PiStreamLines"
@@ -11,6 +12,7 @@ import { loadRemoteImage, remoteImageRef, type RemoteImageRef } from "@/conversa
 import { hapticImpact } from "@/platform/haptics"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
+import { useVisibleTurn } from "@/pi/hooks/useVisibleTurn"
 import { piTranscriptStick } from "@/pi/hooks/useTranscriptStick"
 import {
   archiveTopLinesOf,
@@ -31,9 +33,10 @@ import {
   type PiTreeLike,
 } from "@/pi/model/transcriptView"
 import { COPY } from "@/relay/devices"
+import { useMessageRetry } from "./useMessageRetry"
 import { lazySendPhaseText } from "@/relay/lazySession"
 import { forkedSessionRow } from "@/relay/useRelay"
-import { rememberSettingsPage } from "@/pi/settings/rememberPage"
+import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useSessionLaunching } from "@/pi/model/sessionLaunch"
 import type { Item } from "@/relay/transcript"
 import { resolveFileRefFromItems } from "@/shell/filePreview"
@@ -145,7 +148,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     !activeLazySend &&
     !activePendingStart &&
     launchingAt == null &&
-    lastLive?.kind === "user" &&
+    lastLive?.kind === "user" && !lastLive.failed &&
     (lastLive.status === "sending" || lastLive.status === "awaiting")
   const activeRetry = !lazy && !activeLazySend && !activePendingStart && launchingAt == null ? (relay.autoRetry ?? null) : null
   const busy = (relay.busy && !lazy) || Boolean(activeLazySend) || Boolean(activePendingStart) || launchingAt != null || Boolean(activeRetry)
@@ -221,8 +224,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   useLayoutEffect(() => {
     itemsRef.current = source
   })
-  const retryReady = relay.retryReady
-  const sendText = relay.sendText
+  const retrySend = useMessageRetry(relay)
   const notify = relay.notify
   const queueSendNow = relay.queueSendNow
   const queueCancel = relay.queueCancel
@@ -232,21 +234,21 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const lazySessionId = relay.lazySession?.id ?? null
   const forkingRef = useRef(false)
   const busyRef = useRef(false)
-  busyRef.current = relay.busy
   const lazyTargetPath = lazy
     ? lazy.path || (relay.sessionsByDevice[lazy.deviceId] ?? []).find((s) => s.id === lazy.id)?.path || null
     : null
   const lazyTargetPathRef = useRef<string | null>(null)
-  lazyTargetPathRef.current = lazyTargetPath
   const legacy = useLegacyStyle()
   const legacyRef = useRef(legacy)
-  legacyRef.current = legacy
+  useLayoutEffect(() => {
+    busyRef.current = relay.busy
+    lazyTargetPathRef.current = lazyTargetPath
+    legacyRef.current = legacy
+  }, [relay.busy, lazyTargetPath, legacy])
   const actions = useMemo<PiTranscriptActions>(
     () => ({
       openFile: (path) => act.openFile(resolveFileRefFromItems(path, itemsRef.current)),
-      retrySend: (item: PiUserItem) => {
-        if (retryReady) void sendText(item.text, item.key)
-      },
+      retrySend,
       // F4: queued-bubble actions. Send-now shares the queue panel's lock
       // and honors the same "send-now behavior" preference; cancel drops
       // the bubble via the relay's queue-drop path; edit opens the queue
@@ -281,6 +283,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       },
       forkReply: async (item) => {
         if (!roomId || forkingRef.current) return
+        const selection = relay.captureDraft()
         if (lazySessionId === roomId) {
           const targetPath = lazyTargetPathRef.current
           if (!targetPath) {
@@ -291,6 +294,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           forkingRef.current = true
           try {
             const data = await forkSessionFile(targetPath, archiveEntryId ? { entryId: archiveEntryId, position: "at" } : undefined)
+            if (!selection.active()) return
             const forked = forkedSessionRow(data)
             if (forked) selectListedSession(forked)
             notify(t("Branched from here into a new session"))
@@ -316,6 +320,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
             await runCommand("clone")
           } else {
             const tree = (await runCommand("get_tree")) as PiTreeLike | null
+            if (!selection.active()) return
             const entryId = forkEntryIdForTurn(tree, turn)
             if (!entryId) throw new Error(t("Could not locate this turn in the session tree"))
             await runCommand("fork", { entryId, position: "at" })
@@ -346,7 +351,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         input?.focus()
       },
     }),
-    [act, variant, roomId, lazySessionId, retryReady, sendText, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
+    [act, variant, roomId, lazySessionId, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
   )
 
   // Stream top line: shell notice + local archive / loading snapshot + backfill status
@@ -363,9 +368,18 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   if (!lazy) {
     if (relay.roomCryptoStatus === "waiting-ack") own.push({ text: t("This room is encrypted. Waiting for the content key to arrive"), tone: "muted" })
     if (relay.roomCryptoStatus === "mismatch") own.push({ text: t("Content key mismatch: The content key on this device is different from the key for this room. Messages cannot be decrypted"), tone: "error" })
+    if (relay.roomCryptoStatus === "failed") own.push({ text: t("Unable to open this encrypted session. Check your viewer identity and reconnect."), tone: "error", action: "enable-identity", actionText: t("Devices") })
     if (relay.roomCryptoStatus === "crypto-required") own.push(cryptoRequiredTopLineOf())
     if (relay.decryptFailureCount > 0) own.push({ text: tpl`${relay.decryptFailureCount} messages could not be decrypted`, tone: "muted" })
   }
+  const storage = lazy ? null : relay.rooms.find(room => room.id === roomId)
+  const readFailure = !lazy && (storage?.historyIncomplete || (relay.history.room === roomId && relay.history.historyIncomplete))
+  const missingHistory = !storage?.fileCapped && (storage?.dropped ?? 0) > 0
+  useVisibleTurn(relay, !lazy && !busy && !snapshotPending && !readFailure && !missingHistory &&
+    !relay.roomCryptoStatus && !relay.decryptFailureCount && !!lastLive && lastLive.kind !== "user" &&
+    ui.view === "session" && !ui.deviceHub && !ui.paletteOpen && !ui.dialog && !ui.sheet && !ui.menu && !ui.blockedBy &&
+    (!storage?.deviceId || !relay.inbox.some(row => row.roomId === roomId && row.subkind === "turn" &&
+      row.deviceId && row.deviceId !== storage.deviceId)))
   const history = lazy ? null : historyTopLineOf(relay.history, roomId)
   if (history) own.push(history)
   const lines: PiStreamTopLineItem[] = own.map((l) => ({
@@ -380,6 +394,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           ? () => {
               // The viewer identity is enabled on the settings devices
               // tab; preselect it so opening settings lands right there.
+              rememberMobileSettingsPage("devices")
               rememberSettingsPage("devices")
               act.openSettings()
             }
@@ -401,6 +416,24 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
 
   return (
     <>
+      {activePendingStart && now - activePendingStart.at >= 4000 && <LaunchHelp key={activePendingStart.at} session={activePendingStart.tmuxSession} />}
+      {(readFailure || storage?.writePending || missingHistory || storage?.receiptState) && (
+        <div role="status" data-pi-write-state={readFailure ? "paused" : missingHistory ? "incomplete" : "pending"}
+          className="shrink-0 border-b border-(--cw-divider-soft) px-4 py-2 text-center text-(length:--cw-text-sm) leading-5 text-(--cw-pi-error)">
+          {readFailure && <div>{t("The relay could not read all messages and has paused saving this session. Check the original in Pi and the relay disk before restarting.")}</div>}
+          {storage?.writePending && (storage.writeConflict
+            ? <div data-pi-history-conflict>{t("Keep Pi open. The relay history file changed or is missing. New messages are unsaved until the original file is back.")}</div>
+            : <div>{t("The relay is retrying unsaved messages. Check disk space and write access.")}</div>)}
+          {storage?.receiptState && (
+            <div data-pi-receipt-state={storage.receiptState}>
+              {storage.receiptState === "pending"
+                ? t("Some delivery receipts are unsaved. Keep Pi open and check disk space on the relay.")
+                : t("Delivery records are unavailable. Check the session in Pi before resending.")}
+            </div>
+          )}
+          {missingHistory && <div>{t("Some messages could not be saved on the relay. Check the original session on your computer.")}</div>}
+        </div>
+      )}
       <PiTranscript
         ref={stickRef}
         items={markedItems}

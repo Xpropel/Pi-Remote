@@ -10,9 +10,11 @@
  *
  * Never writes local UI prefs (`pi_remote_pi_settings_v2`); overlay only stores whitelisted settings values (no bodies/tokens).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { writePreferenceRecord } from "../../model/localPreferences.ts"
 import { useSettings } from "../SettingsContext.tsx"
 import {
+  SETTINGS_OVERLAY_VERSION,
   SETTINGS_OVERLAY_STORAGE_KEY,
   SETTINGS_RESTART_APPLIED_TEXT,
   SETTINGS_WRITE_OFFLINE_TEXT,
@@ -25,12 +27,13 @@ import {
   recordSettingsOverlayApplied,
   reconcileSettingsOverlay,
   settingsCommandsReady,
-  settingsFallbackDeviceIdOf,
   settingsHostVersionOf,
   settingsOverlayAppliedOf,
   settingsOverlayBookOf,
-  settingsOverlayEnvelopeOf,
+  parseSettingsOverlayBook,
   settingsOverlayTargetKey,
+  settingsEditorKey,
+  settingsTargetOf,
   settingsReadErrorOf,
   settingsRunCommand,
   isSettingsDocumentResponse,
@@ -77,36 +80,65 @@ function overlayBookSnapshot(): SettingsOverlayBook {
   return overlayBookCache
 }
 
-function commitOverlayBook(next: SettingsOverlayBook): void {
-  if (next === overlayBookCache) return
-  overlayBookCache = next
-  try {
-    const storage = overlayStorage()
-    if (storage) {
-      // Delete key once fully converged instead of leaving an empty envelope.
-      if (Object.keys(next).length === 0) storage.removeItem(SETTINGS_OVERLAY_STORAGE_KEY)
-      else storage.setItem(SETTINGS_OVERLAY_STORAGE_KEY, settingsOverlayEnvelopeOf(next))
-    }
-  } catch {
-    // Private mode / quota exceeded: keep in-memory overlay for this session without blocking writes.
-  }
+function changedOverlay(book: SettingsOverlayBook) {
+  if (book === overlayBookCache) return
+  overlayBookCache = book
   for (const listener of overlayListeners) listener()
+}
+
+// Each write belongs to one target. Rebase on the latest document even if
+// the browser has not delivered another tab's storage event yet.
+function updateOverlayBook(target: string, update: (book: SettingsOverlayBook) => SettingsOverlayBook): void {
+  const current = overlayBookSnapshot()
+  let next = update(current)
+  if (next === current) return
+  const result = writePreferenceRecord(overlayStorage(), SETTINGS_OVERLAY_STORAGE_KEY, SETTINGS_OVERLAY_VERSION, latest => {
+    const stored = latest ? parseSettingsOverlayBook(latest) : {}
+    next = update(stored)
+    if (next === stored) return null
+    return { v: SETTINGS_OVERLAY_VERSION, entries: next }
+  })
+  // Successful disk writes on the computer still matter in private mode.
+  if (!result.ok) next = update(current)
+  changedOverlay(next)
   try {
-    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pi-settings-overlay-change"))
-  } catch {
-    // Ignore event dispatch errors in non-browser / restricted environments.
-  }
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pi-settings-overlay-change", { detail: { target } }))
+  } catch { /* restricted environment */ }
+}
+
+function refreshOverlay(event: StorageEvent) {
+  if (event.key !== null && event.key !== SETTINGS_OVERLAY_STORAGE_KEY) return
+  try {
+    const raw = overlayStorage()?.getItem(SETTINGS_OVERLAY_STORAGE_KEY)
+    if (raw === undefined) return
+    if (raw !== null && JSON.parse(raw)?.v !== SETTINGS_OVERLAY_VERSION) return
+    changedOverlay(settingsOverlayBookOf(raw))
+  } catch { /* keep the last readable entries */ }
 }
 
 function subscribeOverlay(listener: () => void): () => void {
+  if (!overlayListeners.size && typeof window !== "undefined") window.addEventListener("storage", refreshOverlay)
   overlayListeners.add(listener)
   return () => {
     overlayListeners.delete(listener)
+    if (!overlayListeners.size && typeof window !== "undefined") {
+      window.removeEventListener("storage", refreshOverlay)
+      // If storage is available read it again on remount, after a period
+      // without listeners. Retain the in-memory copy in private mode.
+      try {
+        const raw = overlayStorage()?.getItem(SETTINGS_OVERLAY_STORAGE_KEY)
+        if (raw !== undefined && settingsOverlayBookMatches(raw)) overlayBookCache = null
+      } catch { /* unavailable */ }
+    }
   }
 }
 
-function commitOverlayApplied(target: string, applied: SettingsApplied): void {
-  commitOverlayBook(recordSettingsOverlayApplied(overlayBookSnapshot(), target, applied))
+function settingsOverlayBookMatches(raw: string | null): boolean {
+  return JSON.stringify(settingsOverlayBookOf(raw)) === JSON.stringify(overlayBookCache)
+}
+
+function commitOverlayApplied(target: string, applied: SettingsApplied, restartRequired: boolean): void {
+  updateOverlayBook(target, book => recordSettingsOverlayApplied(book, target, applied, { restartRequired }))
 }
 
 /* ------------------------------------------------------------------ */
@@ -114,9 +146,8 @@ function commitOverlayApplied(target: string, applied: SettingsApplied): void {
 /* ------------------------------------------------------------------ */
 
 let restartEpoch = 0
-let lastRestartedDeviceId = ""
+let lastRestartedTarget = ""
 const restartListeners = new Set<() => void>()
-const restartedDeviceIds = new Set<string>()
 
 function restartEpochSnapshot(): number {
   return restartEpoch
@@ -132,25 +163,21 @@ function subscribeRestart(listener: () => void): () => void {
 /** Clear pending overlay for a target key (e.g. after Pi finished restarting). */
 export function clearSettingsOverlayTarget(target: string): void {
   if (!target) return
-  const current = overlayBookSnapshot()
-  if (!current[target]) return
-  const next = { ...current }
-  delete next[target]
-  commitOverlayBook(next)
+  updateOverlayBook(target, current => {
+    if (!current[target]) return current
+    const next = { ...current }
+    delete next[target]
+    return next
+  })
 }
 
 /** Notify all settings hooks that Pi restarted on the given device so runtime settings and banners realign. */
-export function notifySettingsPiRestarted(deviceId: string | null | undefined, roomId?: string | null): void {
+export function notifySettingsPiRestarted(deviceId: string | null | undefined, roomId?: string | null, owner?: SettingsRelayLike["sidebarOwner"]): void {
   const id = (deviceId ?? "").trim()
   const rid = (roomId ?? "").trim()
-  lastRestartedDeviceId = id
-  if (id) {
-    restartedDeviceIds.add(id)
-    clearSettingsOverlayTarget(settingsOverlayTargetKey({ deviceId: id, roomId: rid || null }))
-  }
-  if (rid) {
-    clearSettingsOverlayTarget(settingsOverlayTargetKey({ deviceId: null, roomId: rid }))
-  }
+  lastRestartedTarget = settingsOverlayTargetKey({ ...owner, deviceId: id, roomId: rid })
+  clearSettingsOverlayTarget(lastRestartedTarget)
+  if (id && rid) clearSettingsOverlayTarget(settingsOverlayTargetKey({ ...owner, roomId: rid }))
   restartEpoch += 1
   for (const listener of restartListeners) listener()
 }
@@ -159,14 +186,10 @@ export function notifySettingsPiRestarted(deviceId: string | null | undefined, r
 export function useSettingsPendingRestart(relay: SettingsRelayLike): boolean {
   const target = overlayTargetOf(relay)
   const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  return Object.keys(settingsOverlayAppliedOf(overlayBook, target)).length > 0
+  return overlayBook[target]?.restartRequired !== false && Object.keys(settingsOverlayAppliedOf(overlayBook, target)).length > 0
 }
 
-/** Target key: settings file is global per device, so key by device first and fall back to room. */
-function overlayTargetOf(relay: SettingsRelayLike): string {
-  const deviceId = relay.selectedDeviceId || settingsFallbackDeviceIdOf(relay)
-  return settingsOverlayTargetKey({ deviceId, roomId: relay.roomId })
-}
+const overlayTargetOf = settingsTargetOf
 
 /**
  * Reconcile overlay after a get_settings read: remove keys matching runtime values first,
@@ -180,9 +203,12 @@ function reconcileOverlayAfterRead(
 ): void {
   const current = overlayBookSnapshot()
   if (!current[target]) return
-  const reconciled = reconcileSettingsOverlay({ book: current, target, data })
-  if (reconciled.book !== current) commitOverlayBook(reconciled.book)
-  if (!reconciled.book[target] || !readHostDiag) return
+  const seen = JSON.stringify(current[target])
+  updateOverlayBook(target, book => JSON.stringify(book[target]) === seen
+    ? reconcileSettingsOverlay({ book, target, data }).book : book)
+  const pendingEntry = overlayBookSnapshot()[target]
+  if (!pendingEntry || !readHostDiag) return
+  const expected = JSON.stringify(pendingEntry)
 
   let pending: Promise<unknown> | null = null
   try {
@@ -196,10 +222,8 @@ function reconcileOverlayAfterRead(
       if (!isAlive()) return
       const hostVersion = settingsHostVersionOf(diag)
       if (!hostVersion) return
-      const latest = overlayBookSnapshot()
-      if (!latest[target]) return
-      const versioned = reconcileSettingsOverlay({ book: latest, target, data, hostVersion })
-      if (versioned.book !== latest) commitOverlayBook(versioned.book)
+      updateOverlayBook(target, book => JSON.stringify(book[target]) === expected
+        ? reconcileSettingsOverlay({ book, target, data, hostVersion }).book : book)
     },
     () => {
       // Legacy extension / offline device: skip version clearing; overlay still converges against runtime values.
@@ -223,14 +247,13 @@ export interface SettingsDocumentState {
  */
 export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentState {
   const relayRef = useRef(relay)
-  relayRef.current = relay
+  useLayoutEffect(() => { relayRef.current = relay }, [relay])
   const ready = settingsCommandsReady(relay)
-  const fallbackDeviceId = settingsFallbackDeviceIdOf(relay)
   const run = useCallback(
     (command: string, args?: Record<string, unknown>) => settingsRunCommand(relayRef.current, command, args),
     [],
   )
-  const key = `${relay.selectedDeviceId ?? fallbackDeviceId ?? ""}|${relay.roomId ?? ""}`
+  const key = settingsEditorKey(relay)
   const target = overlayTargetOf(relay)
   const restartedAt = useSyncExternalStore(subscribeRestart, restartEpochSnapshot, restartEpochSnapshot)
   const relayOnline = Boolean((relay as { online?: boolean }).online)
@@ -247,6 +270,7 @@ export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentS
   useEffect(() => {
     if (!ready) return
     let alive = true
+    const startingEntry = overlayBookSnapshot()[target]
     Promise.resolve()
       .then(() => run("get_settings"))
       .then(
@@ -265,16 +289,9 @@ export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentS
           setState({ phase: "ready", data, error: "", failure: null, sig })
           // Only reconcile overlay on a clean read; internal read failures (settings:{} + error) don't mean runtime changed.
           // Version probe uses the same room command so it hits the exact same pi process as get_settings / settings_set.
-          if (!settingsReadErrorOf(data)) {
-            const resolvedDeviceId = (
-              relayRef.current.selectedDeviceId ||
-              settingsFallbackDeviceIdOf(relayRef.current) ||
-              ""
-            ).trim()
-            if (resolvedDeviceId && restartedDeviceIds.has(resolvedDeviceId)) {
-              clearSettingsOverlayTarget(target)
-              restartedDeviceIds.delete(resolvedDeviceId)
-            }
+          if (!settingsReadErrorOf(data) && overlayBookSnapshot()[target] === startingEntry) {
+            // The restart handler clears the old entry once. A newer write
+            // made before this read must still be reconciled by value.
             reconcileOverlayAfterRead(target, data, () => alive, () => run("get_host_diag"))
           }
         },
@@ -314,25 +331,11 @@ export function useAppliedDefaultModel(
   relay: SettingsRelayLike,
   deviceId?: string | null,
 ): { provider: string; modelId: string; key: string } | null {
-  const target = deviceId
-    ? settingsOverlayTargetKey({ deviceId, roomId: null })
-    : overlayTargetOf(relay)
-  const fallbackTarget = overlayTargetOf(relay)
+  const target = settingsTargetOf(relay, deviceId)
   const book = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
   const primary = settingsOverlayAppliedOf(book, target)
-  const secondary = fallbackTarget !== target ? settingsOverlayAppliedOf(book, fallbackTarget) : {}
-  const p =
-    typeof primary.defaultProvider === "string" && primary.defaultProvider.trim()
-      ? primary.defaultProvider.trim()
-      : typeof secondary.defaultProvider === "string" && secondary.defaultProvider.trim()
-        ? secondary.defaultProvider.trim()
-        : ""
-  const m =
-    typeof primary.defaultModel === "string" && primary.defaultModel.trim()
-      ? primary.defaultModel.trim()
-      : typeof secondary.defaultModel === "string" && secondary.defaultModel.trim()
-        ? secondary.defaultModel.trim()
-        : ""
+  const p = typeof primary.defaultProvider === "string" ? primary.defaultProvider.trim() : ""
+  const m = typeof primary.defaultModel === "string" ? primary.defaultModel.trim() : ""
   return p && m ? { provider: p, modelId: m, key: `${p}/${m}` } : null
 }
 
@@ -382,10 +385,9 @@ export interface SettingsWriter {
 export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   const { act } = useSettings()
   const relayRef = useRef(relay)
-  relayRef.current = relay
+  useLayoutEffect(() => { relayRef.current = relay }, [relay])
   const ready = settingsCommandsReady(relay)
-  const fallbackDeviceId = settingsFallbackDeviceIdOf(relay)
-  const key = `${relay.selectedDeviceId ?? fallbackDeviceId ?? ""}|${relay.roomId ?? ""}`
+  const key = settingsEditorKey(relay)
   const target = overlayTargetOf(relay)
   const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
   const overlayApplied = useMemo(() => settingsOverlayAppliedOf(overlayBook, target), [overlayBook, target])
@@ -400,7 +402,7 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   const restartedAt = useSyncExternalStore(subscribeRestart, restartEpochSnapshot, restartEpochSnapshot)
   const prevRestartRef = useRef(restartedAt)
   const applied = useMemo(() => mergeSettingsApplied(overlayApplied, optimistic), [overlayApplied, optimistic])
-  const pendingRestart = Object.keys(overlayApplied).length > 0
+  const pendingRestart = overlayBook[target]?.restartRequired !== false && Object.keys(overlayApplied).length > 0
 
   // Device / session switch: drop optimistic state from the previous target; overlay is already scoped by target.
   useEffect(() => {
@@ -415,8 +417,7 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   useEffect(() => {
     if (restartedAt === prevRestartRef.current) return
     prevRestartRef.current = restartedAt
-    const currentDeviceId = (relayRef.current.selectedDeviceId || settingsFallbackDeviceIdOf(relayRef.current) || "").trim()
-    if (lastRestartedDeviceId && currentDeviceId && lastRestartedDeviceId !== currentDeviceId) return
+    if (lastRestartedTarget !== settingsTargetOf(relayRef.current)) return
     setFeedback((prev) =>
       prev && prev.text === SETTINGS_WRITE_OK_TEXT
         ? {
@@ -461,13 +462,14 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
         // If reply omitted applied despite ok:true, fall back to the sent patch (extension contract always returns applied).
         const confirmed = Object.keys(result.applied).length > 0 ? result.applied : optimisticPatch
         // Commit overlay before reverting optimistic state to avoid a single-frame flash back to stale get_settings value.
-        commitOverlayApplied(target, confirmed)
+        const needsRestart = (data as { restartRequired?: boolean }).restartRequired !== false
+        commitOverlayApplied(target, confirmed, needsRestart)
         setOptimistic(before)
         setFeedback({
           id,
           tone: "ok",
-          text: SETTINGS_WRITE_OK_TEXT,
-          hint: result.reloadHint || SETTINGS_WRITE_RELOAD_FALLBACK,
+          text: needsRestart ? SETTINGS_WRITE_OK_TEXT : t("Saved. New sessions will use these settings."),
+          hint: needsRestart ? result.reloadHint || SETTINGS_WRITE_RELOAD_FALLBACK : undefined,
           detail: result.restartReason || undefined,
         })
         return true
@@ -542,10 +544,9 @@ export function useSettingsCommand<T = unknown>(
   extraKey = "",
 ): SettingsCommandState<T> {
   const relayRef = useRef(relay)
-  relayRef.current = relay
+  useLayoutEffect(() => { relayRef.current = relay }, [relay])
   const ready = Boolean(relay && enabled && command && settingsCommandsReady(relay, command))
-  const fallbackDeviceId = relay ? settingsFallbackDeviceIdOf(relay) : null
-  const key = `${fallbackDeviceId ?? relay?.selectedDeviceId ?? ""}|${relay?.roomId ?? ""}|${extraKey}`
+  const key = JSON.stringify([settingsEditorKey(relay ?? {}), extraKey])
   const [nonce, setNonce] = useState(0)
   const [state, setState] = useState<{ phase: SettingsDocumentPhase; data: T | undefined; error: string; sig: string }>({
     phase: ready ? "loading" : "idle",

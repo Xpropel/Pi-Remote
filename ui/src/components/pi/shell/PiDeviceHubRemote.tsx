@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils"
 import { Check, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "@/components/kit/icons"
 import { PiActionButton, PiMiddleTruncate, PiNumberTicker, PiSegmentedControl, PiSplitButton } from "@/components/pi/shared"
 import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
+import { LocalAccessSteps } from "./LocalAccessSteps"
 import { useNow } from "@/pi/hooks/useNow"
 import { lastOnlineTextOf } from "@/pi/settings/pages/devicesLogic"
 import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
@@ -137,7 +138,7 @@ export function PiDeviceHubRemote({
 
   const activeOrigin = useMemo(() => {
     if (customMode) return normalizeOriginUrl(customInput)
-    return normalizeOriginUrl(selectedUrl) || accessOptions[0]?.url || ""
+    return accessOptions.find(option => option.url === selectedUrl)?.url || accessOptions[0]?.url || ""
   }, [customMode, customInput, selectedUrl, accessOptions])
 
   const effectiveServerName = state.access.serverName || serverName
@@ -300,9 +301,9 @@ export function PiDeviceHubRemote({
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-(length:--cw-text-base) font-semibold text-(--cw-text)">
                 <QrCode size={16} strokeWidth={1.8} aria-hidden />
-                <span>{t("Scan QR to add controller device")}</span>
+                <span>{qrPayload ? t("Scan QR to add controller device") : t("Add controller device")}</span>
               </div>
-              <p className="pi-balance mt-1 mb-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</p>
+              {qrPayload && <p className="pi-balance mt-1 mb-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</p>}
             </div>
             <button
               type="button"
@@ -318,9 +319,9 @@ export function PiDeviceHubRemote({
             </button>
           </div>
 
-          <div className={cn("mt-4 grid gap-5", phone ? "grid-cols-1" : "md:grid-cols-[204px_minmax(0,1fr)] md:items-start")}>
+          <div className={cn("mt-4 grid gap-5", phone || !qrPayload ? "grid-cols-1" : "md:grid-cols-[204px_minmax(0,1fr)] md:items-start")}>
             {/* Left high-contrast white QR frame (concentric inner radius + named colors, scannable in light and dark themes) */}
-            <div className="flex flex-col items-center">
+            {qrPayload && <div className="flex flex-col items-center">
               <div
                 className="flex items-center justify-center rounded-[16px] border border-(--cw-divider-soft) p-3 shadow-(--cw-shadow-card)"
                 style={{ background: "white" }}
@@ -343,12 +344,12 @@ export function PiDeviceHubRemote({
                   <PiMiddleTruncate text={activeOrigin} maxChars={30} mono />
                 </div>
               )}
-            </div>
+            </div>}
 
             {/* Right configuration and share actions */}
             <div className="min-w-0 space-y-3.5">
               {/* Shared sliding segmented control for QR type */}
-              <PiSegmentedControl
+              {qrPayload && <PiSegmentedControl
                 ariaLabel={t("QR code type")}
                 value={mode}
                 onChange={setMode}
@@ -362,7 +363,7 @@ export function PiDeviceHubRemote({
                       ]
                     : [{ value: "url", label: t("URL only") }]
                 }
-              />
+              />}
 
               {/* Access URL selector */}
               <div className="flex flex-wrap gap-1.5">
@@ -426,10 +427,9 @@ export function PiDeviceHubRemote({
                 </div>
               )}
 
-              {loopbackOnly && (
-                <p className="m-0 rounded-[12px] border border-(--pi-tint-amber-border) bg-(--pi-tint-amber) px-3 py-2 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-warning)">{t("Only a local loopback address was detected, which other devices cannot reach. Enable a temporary tunnel (--tunnel) on the host, use a LAN IP, or click Custom above to enter your tunnel URL.")}</p>
-              )}
+              {loopbackOnly && <LocalAccessSteps />}
 
+              {qrPayload && <>
               <p className="m-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">
                 {mode === "join"
                   ? t("The one-scan join QR passes the viewer token via the #t= fragment (never sent to proxy logs). Share only with your own trusted devices.")
@@ -484,6 +484,7 @@ export function PiDeviceHubRemote({
                   onClick={() => void handleSavePng()}
                 >{t("Save QR")}</PiActionButton>
               </div>
+              </>}
             </div>
           </div>
         </div>

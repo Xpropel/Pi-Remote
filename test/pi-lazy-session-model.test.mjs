@@ -285,6 +285,11 @@ test("attach.cjs fallback mode (no pi package / loadPiModelRegistry null or thro
 
       const modelsRes = await send("get_available_models");
       assert.equal(modelsRes.ok, true);
+      const compact = await send("get_available_models", { availableOnly: true });
+      assert.equal(compact.ok, true);
+      assert.deepEqual(compact.data.models, []);
+      assert.deepEqual(compact.data.available, modelsRes.data.available);
+      assert.deepEqual(compact.data.defaultModel, modelsRes.data.defaultModel);
       const rawModelsStr = JSON.stringify(modelsRes);
       assert.equal(rawModelsStr.includes(secretModelKey), false);
       assert.equal(rawModelsStr.includes(secretAuthKey), false);
@@ -432,6 +437,11 @@ test("attach.cjs ModelRegistry mode -> models.ts: surfaces built-in + custom mod
 
       const modelsRes = await send("get_available_models");
       assert.equal(modelsRes.ok, true);
+      const compact = await send("get_available_models", { availableOnly: true });
+      assert.equal(compact.ok, true);
+      assert.deepEqual(compact.data.models, []);
+      assert.deepEqual(compact.data.available, modelsRes.data.available);
+      assert.deepEqual(compact.data.defaultModel, modelsRes.data.defaultModel);
       const rawModelsStr = JSON.stringify(modelsRes);
       assert.equal(rawModelsStr.includes(secretAuthKey), false);
       assert.equal(rawModelsStr.includes(secretHeader), false);
@@ -500,12 +510,12 @@ test("attach.cjs ModelRegistry mode -> models.ts: surfaces built-in + custom mod
 
 /* ---------------- 3. Source contracts for cShared.ts & useRelay.ts ---------------- */
 
-test("cShared.ts: useModelData queries runDeviceCommand for unloaded/lazy sessions, derives fallback thinking levels, keeps useDeviceDefaultModelName read-only", () => {
+test("cShared.ts: useModelData queries runDeviceCommand for unloaded/lazy sessions, derives fallback thinking levels, keeps useDeviceDefaultModel read-only", () => {
   const src = fs.readFileSync(path.resolve("ui/src/pi/containers/cShared.ts"), "utf8");
   assert.match(src, /function sessionDeviceIdOf\(/);
   assert.match(src, /if \(relay\.lazySession && relay\.lazySession\.id === relay\.roomId && relay\.lazySession\.deviceId\)/);
 
-  const modelDataSection = src.slice(src.indexOf("export function useModelData"), src.indexOf("export function useDeviceDefaultModelName"));
+  const modelDataSection = src.slice(src.indexOf("export function useModelData"), src.indexOf("export function useDeviceDefaultModel"));
   assert.match(modelDataSection, /mode = roomReady \? "room" : deviceOnline \? "device" : "off"/);
   assert.match(modelDataSection, /cur\.runDeviceCommand\(targetDevice, command, args\)/);
   assert.match(modelDataSection, /open && mode !== "off" \? "get_available_models" : null/);
@@ -513,7 +523,7 @@ test("cShared.ts: useModelData queries runDeviceCommand for unloaded/lazy sessio
   assert.match(modelDataSection, /open && !isStatic && mode === "off"/);
   assert.match(modelDataSection, /listPhase = "error"/);
 
-  const defaultSection = src.slice(src.indexOf("export function useDeviceDefaultModelName"), src.indexOf("export function useDeviceDefaultModelName") + 1500);
+  const defaultSection = src.slice(src.indexOf("export function useDeviceDefaultModel"), src.indexOf("export function useDeviceDefaultModel") + 1500);
   assert.equal(defaultSection.includes("set_model"), false);
   assert.equal(defaultSection.includes("set_thinking_level"), false);
 });
@@ -538,10 +548,10 @@ test("useRelay.ts: supports model/thinking queries & staging on lazySession and 
   assert.match(runCmdSection, /throw new RelayError\("not_loaded"/);
 
   const flushSection = src.slice(src.indexOf("const flushLazySend = useCallback"), src.indexOf("const flushLazySend = useCallback") + 2800);
-  assert.match(flushSection, /pendingModel\?\.model/);
-  assert.match(flushSection, /commandSendRef\.current\("set_model"/);
-  assert.match(flushSection, /pendingModel\?\.thinkingLevel/);
-  assert.match(flushSection, /commandSendRef\.current\("set_thinking_level"/);
+  assert.match(flushSection, /await prepareInitialPrompt\(/);
+  assert.match(flushSection, /model: pendingModel\.model, thinkingLevel: pendingModel\.thinkingLevel/);
+  assert.match(flushSection, /args\.expectedSelection = expected/);
+  assert.match(flushSection, /if \(!expected \|\| !isStillActive\(\)\) return/);
 
   const subIdx = src.indexOf('if (type === "subscribed")');
   const getStateIdx = src.indexOf('commandSendRef.current("get_state")', subIdx);

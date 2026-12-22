@@ -136,6 +136,7 @@ test("Capacitor iOS config, SwiftPM package, AppDelegate, and Info.plist meet iO
   assert.match(bridgeVc, /registerPluginInstance\(PiLiveUpdatePlugin\(\)\)/);
 
   const infoPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "Info.plist"), "utf8");
+  assert.match(infoPlist, /<key>CFBundleDevelopmentRegion<\/key>\s*<string>en<\/string>/);
   assert.match(infoPlist, /<key>CFBundleDisplayName<\/key>\s*<string>Pi-Remote<\/string>/);
   assert.match(infoPlist, /<key>NSAllowsArbitraryLoads<\/key>\s*<true\/>/);
   // Apple iOS 10+ ATS ignores NSAllowsArbitraryLoads if NSAllowsLocalNetworking is also set,
@@ -335,6 +336,7 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(plugin, /call\.getInt\("contextPercent"\)/);
 
   const extPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "PiLiveActivityExtension", "Info.plist"), "utf8");
+  assert.match(extPlist, /<key>CFBundleDevelopmentRegion<\/key>\s*<string>en<\/string>/);
   assert.match(extPlist, /<string>com\.apple\.widgetkit-extension<\/string>/);
   assert.match(extPlist, /<string>com\.piremote\.app\.LiveActivity<\/string>/);
   assert.match(extPlist, /<string>XPC!<\/string>/);
@@ -371,6 +373,7 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(bridgeVc, /CIColorInvert/);
   assert.match(bridgeVc, /class PiSpeechPlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
   assert.match(bridgeVc, /SFSpeechRecognizer/);
+  assert.match(bridgeVc, /Locale\(identifier: lang\.isEmpty \? "en-US" : lang\)/);
   assert.match(bridgeVc, /AVAudioEngine/);
   assert.equal(HAS_CJK.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
 
@@ -736,8 +739,8 @@ test("mobile composer shows truncated model name, TranscriptContainer surfaces l
     path.join(ROOT, "ui", "src", "pi", "containers", "NewSessionContainer.tsx"),
     "utf8",
   );
-  assert.match(newSess, /markSessionLaunching\(targetRoomId\)/);
-  assert.match(newSess, /clearSessionLaunching\(targetRoomId\)/);
+  assert.match(newSess, /markSessionLaunching\(id\)/);
+  assert.match(newSess, /clearSessionLaunching\(id\)/);
 
   const phoneApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PhoneApp.tsx"), "utf8");
   assert.equal(/top:\s*`calc\(var\(--cw-pi-safe-top/.test(phoneApp), false, "no floating top notice banner on mobile");

@@ -2,6 +2,7 @@
 /** Relay config: defaults, config.json, and environment variables */
 const fs = require("node:fs");
 const path = require("node:path");
+const { validateAccess, ACCESS_FILE } = require("./access");
 const { DEFAULT_ACCOUNT } = require("./index");
 const PROTOCOL = require("./protocol.json");
 const { sanitizeNotifyEvents } = require("./notify");
@@ -50,6 +51,8 @@ const DEFAULT_CONFIG = {
   dataDir: path.join(ROOT, "data", "rooms"),
   cacheSize: 500,        // Per-room hot cache entry cap (excess resides on disk and loads on demand for snapshots)
   cacheMaxBytes: 16 * 1024 * 1024, // Per-room hot cache byte cap (large tool outputs must not exhaust memory)
+  cacheTotalMaxBytes: 96 * 1024 * 1024, // Soft aggregate target. Never discard the only copy to satisfy this.
+  snapshotCacheMaxBytes: 32 * 1024 * 1024, // Aggregate limit for disposable serialized responses
   maxSnapshotRecords: 10000, // Snapshot safety valve: max records delivered per room
   maxSnapshotBytes: 24 * 1024 * 1024, // Snapshot safety valve: max bytes delivered per room (must remain digestible on mobile)
   flushIntervalMs: 200,  // Batch flush interval
@@ -121,6 +124,9 @@ const DEFAULT_CONFIG = {
  * and out-of-range values fall back to defaults with a warning, since they drive rate limiting,
  * backpressure, and cleanup logic where NaN would silently disable limits or eviction.
  */
+// Node maps oversized timer delays to one millisecond. Leave room for
+// the pair-expiry grace and the second command reconciliation window.
+const MAX_TIMER_MS = 0x7fffffff;
 const NUMERIC_CONFIG_FIELDS = {
   localPort: { min: 1, max: 65535 },
   viewerPort: { min: 1, max: 65535 },
@@ -134,22 +140,24 @@ const NUMERIC_CONFIG_FIELDS = {
   viewerAuthLockMs: { min: 1 },
   maxUnauthenticatedViewers: { min: 1 },
   cacheSize: { min: 1 },
+  cacheTotalMaxBytes: { min: 0 },
+  snapshotCacheMaxBytes: { min: 0 },
   cacheMaxBytes: { min: 1 },
   maxSnapshotRecords: { min: 1 },
   maxSnapshotBytes: { min: 1 },
-  flushIntervalMs: { min: 1 },
+  flushIntervalMs: { min: 1, max: MAX_TIMER_MS },
   retentionDays: { min: 1 },
   persistMaxRoomBytes: { min: 0 },
   viewerLagBytes: { min: 1 },
   viewerMaxBufferBytes: { min: 1 },
   roomIdleEvictMs: { min: 1 },
   storeIdleEvictMs: { min: 1 },
-  snapshotCacheTtlMs: { min: 1 },
+  snapshotCacheTtlMs: { min: 1, max: MAX_TIMER_MS },
   dedupeTtlMs: { min: 1 },
   maxSessionsListed: { min: 1 },
-  harnessStartTimeoutMs: { min: 1 },
-  resendSnapshotWaitMs: { min: 1 },
-  pairCodeTtlMs: { min: 1 },
+  harnessStartTimeoutMs: { min: 1, max: Math.floor(MAX_TIMER_MS / 2) },
+  resendSnapshotWaitMs: { min: 1, max: MAX_TIMER_MS },
+  pairCodeTtlMs: { min: 1, max: MAX_TIMER_MS - 30000 },
   cryptoOrphanDays: { min: 1 },
 };
 
@@ -173,7 +181,7 @@ const STRING_CONFIG_FIELDS = [
 const BOOLEAN_CONFIG_FIELDS = ["quiet", "persistTranscripts", "allowLegacyLocal", "perMessageDeflate", "exitOnListenError"];
 
 function describeValue(value) {
-  if (typeof value === "number") return String(value);
+  if (typeof value === "number") return "number";
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
   return typeof value === "string" ? "string" : typeof value;
@@ -255,11 +263,11 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
     }
     let fileConfig;
     try {
-      fileConfig = JSON.parse(text);
-    } catch (parseError) {
+      fileConfig = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch {
       // Never start silently on defaults when config.json is corrupted (looks like lost data/settings
       // and keeps writing to the default dataDir; audit relay mid-13). Throw so main logs and exits.
-      throw new Error(`failed to parse config.json (${configPath}): ${parseError.message}`);
+      throw new Error(`failed to parse config.json (${configPath}): invalid JSON. Check syntax and restore a known-good copy if needed.`);
     }
     if (!fileConfig || typeof fileConfig !== "object" || Array.isArray(fileConfig)) {
       throw new Error(`config.json must be a JSON object (${configPath})`);
@@ -312,9 +320,11 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   // Only the three documented values survive; anything else warns and falls
   // back to "allow" (same sanitize pattern as the rest of this loader).
   if (config.cryptoPlaintextRooms !== "allow" && config.cryptoPlaintextRooms !== "readonly" && config.cryptoPlaintextRooms !== "deny") {
-    console.warn(`[config] invalid cryptoPlaintextRooms value (${JSON.stringify(config.cryptoPlaintextRooms)}): falling back to "allow"`);
+    console.warn(`[config] invalid cryptoPlaintextRooms value (expected allow, readonly or deny): falling back to "allow"`);
     config.cryptoPlaintextRooms = "allow";
   }
+  validateAccess(config);
+  if (Object.hasOwn(config, "personalAccess")) config[ACCESS_FILE] = path.resolve(configPath);
   return config;
 }
 

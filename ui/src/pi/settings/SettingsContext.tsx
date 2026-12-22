@@ -11,25 +11,25 @@
  * Multi-tab (MULTI-01): read latest storage before writing and merge only this patch,
  * never clobbering fields just changed in another tab; storage events sync other tabs into state (without echoing back).
  */
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   loadSettingsLocal,
   mergeSettingsPrefs,
   mergeSettingsShortcuts,
   resetSettingsPrefs,
-  saveSettingsLocal,
+  editSettingsLocal,
+  liveSettingsPrefs,
   SETTINGS_PREFS_EVENT,
   SETTINGS_STORAGE_KEY,
-  setSettingsPref,
   settingsPrefsEqual,
 } from "./model.ts"
 import type {
   SettingsContextValue,
   SettingsPrefs,
   SettingsPrefsActions,
-  SettingsShortcutMap,
   SettingsStorage,
 } from "./types.ts"
+import type { PreferenceFailure } from "../model/localPreferences.ts"
 import { t } from "../../i18n/index.ts"
 
 export interface SettingsProviderProps extends SettingsContextValue {
@@ -72,7 +72,7 @@ export interface UseSettingsLocalStateOptions {
   /** Override selected defaults on initial mount (affects first render only). */
   initial?: Partial<SettingsPrefs>
   /** Error callback when browser storage write fails (private mode / quota / disabled). */
-  onPersistError?: (next: SettingsPrefs, prev: SettingsPrefs) => void
+  onPersistError?: (next: SettingsPrefs, prev: SettingsPrefs, reason: PreferenceFailure) => void
 }
 
 /**
@@ -89,30 +89,29 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
   // Event handlers need the value just written (state has not re-rendered on two clicks in the same tick).
   const latestPrefs = useRef(prefs)
   const onPersistErrorRef = useRef(onPersistError)
-  onPersistErrorRef.current = onPersistError
+  useLayoutEffect(() => { onPersistErrorRef.current = onPersistError }, [onPersistError])
 
-  /** Write storage + broadcast within tab; reject update and notify on write failure so prefs never drift from storage/UI language. */
+  /** Update memory and notify same-tab readers only after a successful save. */
   const commit = useCallback(
-    (next: SettingsPrefs) => {
-      const memoryOnly = storage === null
-      if (!memoryOnly && !saveSettingsLocal(target(), next)) {
-        onPersistErrorRef.current?.(next, latestPrefs.current)
-        return
+    (change: (latest: SettingsPrefs) => SettingsPrefs): boolean => {
+      const result = storage === null
+        ? { ok: true as const, prefs: change(latestPrefs.current) }
+        : editSettingsLocal(target(), change)
+      if (!result.ok) {
+        onPersistErrorRef.current?.(change(latestPrefs.current), latestPrefs.current, result.reason)
+        return false
       }
+      const next = result.prefs
       latestPrefs.current = next
       setPrefs(next)
-      if (!memoryOnly && typeof window !== "undefined") window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))
+      if (storage !== null && typeof window !== "undefined") window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))
+      return true
     },
     [storage, target],
   )
 
-  /**
-   * Read latest storage → merge patch → write back. setPref patches a single field; mergePrefs batches explicitly.
-   * shortcuts merges per action so two tabs editing different actions do not revert each other.
-   */
   const applyPatch = useCallback(
-    (patch: Partial<SettingsPrefs>) => {
-      const latest = loadSettingsLocal(target()).prefs
+    (patch: Partial<SettingsPrefs>) => commit(latest => {
       let effective = patch
       if (patch.shortcuts) {
         effective = {
@@ -120,53 +119,37 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
           shortcuts: mergeSettingsShortcuts(latestPrefs.current.shortcuts, latest.shortcuts, patch.shortcuts),
         }
       }
-      commit(mergeSettingsPrefs(latest, effective))
-    },
-    [commit, target],
+      return mergeSettingsPrefs(latest, effective)
+    }),
+    [commit],
   )
 
-  // `initial` overrides only first render; still merge it into latest storage (another tab may have written earlier).
   const initialPatch = useRef(initial)
   useEffect(() => {
     const patch = initialPatch.current
     if (!patch) return
     initialPatch.current = undefined
-    const latest = loadSettingsLocal(target()).prefs
-    const next = mergeSettingsPrefs(latest, patch)
-    if (!settingsPrefsEqual(next, latestPrefs.current)) commit(next)
-  }, [commit, target])
+    applyPatch(patch)
+  }, [applyPatch])
 
   const setPref = useCallback(
     function setPrefValue<K extends keyof SettingsPrefs>(key: K, value: SettingsPrefs[K]) {
-      if (key === "shortcuts") {
-        const latest = loadSettingsLocal(target()).prefs
-        const shortcuts = mergeSettingsShortcuts(
-          latestPrefs.current.shortcuts,
-          latest.shortcuts,
-          value as SettingsShortcutMap,
-        )
-        commit(mergeSettingsPrefs(latest, { shortcuts }))
-        return
-      }
-      const latest = loadSettingsLocal(target()).prefs
-      commit(setSettingsPref(latest, key, value))
+      return applyPatch({ [key]: value } as Partial<SettingsPrefs>)
     },
-    [commit, target],
+    [applyPatch],
   )
 
   const mergePrefs = useCallback((patch: Partial<SettingsPrefs>) => applyPatch(patch), [applyPatch])
-
-  const resetPrefs = useCallback(() => {
-    commit(resetSettingsPrefs())
-  }, [commit])
+  const resetPrefs = useCallback(() => commit(resetSettingsPrefs), [commit])
 
   // Storage event from another tab: sync local state. Read-only, never write back (avoids cross-tab echo loop).
   useEffect(() => {
     if (typeof window === "undefined") return
     const onStorage = (event: StorageEvent) => {
       if (event.key !== SETTINGS_STORAGE_KEY && event.key !== null) return
-      const latest = loadSettingsLocal(target()).prefs
-      if (settingsPrefsEqual(latest, latestPrefs.current)) return
+      let latest: SettingsPrefs | null
+      try { latest = liveSettingsPrefs(target()?.getItem(SETTINGS_STORAGE_KEY)) } catch { return }
+      if (!latest || settingsPrefsEqual(latest, latestPrefs.current)) return
       latestPrefs.current = latest
       setPrefs(latest)
       window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))

@@ -58,6 +58,8 @@ const ROOM_FILE_WARN_RATIO = 0.8;
 // Temp files for checkpoint pointers (<room>.ckpt.json.<pid>.<hex>.tmp) live only during one sync write;
 // a hard kill leaves orphans, so startup removes files older than an hour to avoid touching active writers.
 // Manifest files (<room>.index.json) use the same temp-file naming discipline.
+const FIRST_BATCH_FILE = /^\.append!([\w.-]{1,128})![a-f0-9]{12}\.tmp$/;
+const MIGRATION_ARTIFACT = /^\.migrate!([\w.-]{1,128})!([a-f0-9]{12})!(new|\d{4}\.jsonl|index\.json|ckpt\.json)\.tmp$/;
 const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-f]+\.tmp$/;
 const CKPT_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 
@@ -79,8 +81,8 @@ const CKPT_INTERVAL_BYTES = 4 * 1024 * 1024;  // Write a new checkpoint after th
 const PREWARM_MIN_BYTES = 8 * 1024 * 1024;    // Async prewarm only for large files lacking a valid checkpoint
 const PREWARM_CHUNK = 256 * 1024;             // Prewarm chunk size: yields via setImmediate between chunks
 const CKPT_RECENT_MAX = 64;                   // Max hot-cache items embedded in a checkpoint (for snapshots/tail hashes)
-const CKPT_RECENT_MAX_BYTES = 512 * 1024;     // ...while keeping at least CKPT_RECENT_MIN_MSGS messages
-const CKPT_RECENT_MIN_MSGS = 8;
+const CKPT_RECENT_MAX_BYTES = 512 * 1024;     // Contiguous recent payloads, without a minimum count
+const CKPT_TAIL_HASHES = 8;                   // Independent of recent message sizes
 const CKPT_PAYLOAD_MAX_BYTES = 16 * 1024 * 1024; // Skip checkpointing if pending/superseded grows too large (fall back to full scan)
 const CKPT_REJECT_COOLDOWN_MS = 60 * 1000;    // Cooldown after an oversize rejection to avoid repeated full serialization
 const PREWARM_MAX_ROOMS = 8;                  // Max prewarmed indexes kept in memory (each up to cacheMaxBytes)
@@ -312,6 +314,12 @@ function newRev() {
   return crypto.randomBytes(6).toString("hex");
 }
 
+/** An entry's serialized JSON never changes. Cache the UTF-8 size once for
+ *  cache eviction, snapshots and checkpoints; don't persist derived sizes. */
+function entryBytes(entry) {
+  return entry.bytes ??= Buffer.byteLength(entry.json, "utf8");
+}
+
 function remoteJson(text, at, cid) {
   const message = { role: "user", remote: true, content: [{ type: "text", text }], timestamp: at };
   if (cid) message.cid = cid;
@@ -349,6 +357,8 @@ module.exports = {
   DIR_FSYNC_RETRY_MAX_MS,
   ROOM_FILE_MAX_BYTES,
   ROOM_FILE_WARN_RATIO,
+  FIRST_BATCH_FILE,
+  MIGRATION_ARTIFACT,
   CKPT_TMP_RE,
   CKPT_TMP_MAX_AGE_MS,
   SEGMENT_MAX_BYTES,
@@ -361,7 +371,7 @@ module.exports = {
   PREWARM_CHUNK,
   CKPT_RECENT_MAX,
   CKPT_RECENT_MAX_BYTES,
-  CKPT_RECENT_MIN_MSGS,
+  CKPT_TAIL_HASHES,
   CKPT_PAYLOAD_MAX_BYTES,
   CKPT_REJECT_COOLDOWN_MS,
   PREWARM_MAX_ROOMS,
@@ -396,6 +406,7 @@ module.exports = {
   encMetaOf,
   anchorOf,
   newRev,
+  entryBytes,
   remoteJson,
   remoteEchoMatches,
 };

@@ -378,7 +378,7 @@ test("stop signal (useRelay wiring): turn_stopped / stopped:true match local sto
   const relay = src("../ui/src/relay/useRelay.ts")
   const handleAt = relay.indexOf("const handleEvent = useCallback(")
   const head = relay.slice(handleAt, relay.indexOf('case "message_start": {', handleAt))
-  assert.match(head, /event\.type === "turn_stopped" \|\| event\.stopped === true\) \{\s+stopRequestedRef\.current = true/)
+  assert.match(head, /event\.type === "turn_stopped" \|\| event\.stopped === true \|\| \(event\.type === "agent_settled" && event\.aborted === true\)\) \{\s+setTaskSnapshot\(pauseTaskSnapshot\)\s+stopRequestedRef\.current = true/)
   for (const anchor of ['if (type === "subscribed") {', 'if (type === "room_state") {']) {
     const at = relay.indexOf(anchor)
     const body = relay.slice(at, relay.indexOf("finishTurn()", at))

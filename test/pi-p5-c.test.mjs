@@ -253,7 +253,7 @@ describe("tray and queue panel: lane c fixture", () => {
     assert.equal(sections[0].title, "Pending on this page · waiting to reconnect")
     assert.deepEqual(sections[0].items.map((i) => i.status), ["queued", "failed"])
     const tray = trayItemsOf({ remoteQueue: relay.remoteQueue.items, localQueue: relay.queue, outbox: relay.outbox, linkOk: false, deviceOnline: true })
-    assert.equal(tray.find((t) => t.kind === "queue").label, "Queued 4 · Reconnecting")
+    assert.equal(tray.find((t) => t.kind === "queue").label, "Queued 3 · Review 1 · Reconnecting")
   })
   test("approval-waiting: S3 + blockedBy approval -> Input disabled, Answer the question above first, stop button", async () => {
     const { fx, relay } = await load("approval-waiting")
@@ -537,12 +537,15 @@ describe("host diagnostics (P5-R1-1; Settings > Devices > Diagnostics)", () => {
     ])
     assert.deepEqual(
       s.attach.map(([k]) => k),
-      ["Status", "Expires", "Device ID", "Popup capture"],
+      ["Status", "Device ID", "Popup capture"],
     )
     assert.equal(s.attach[0][1], "Connected")
-    assert.match(s.attach[1][1], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/, "expires uses local timestamp format")
-    assert.equal(s.attach[2][1], "d-mbp")
-    assert.equal(s.attach[3][1], "Normal (popup content visible) · Captured 12 · Open 0")
+    assert.equal(s.attach[1][1], "d-mbp")
+    assert.equal(s.attach[2][1], "Normal (popup content visible) · Captured 12 · Open 0")
+    assert.doesNotMatch(formatHostDiag(view.diag), /expires/i)
+    const legacy = hostDiagSectionsOf({ ...view.diag, attach: { ...view.diag.attach, expiresAt: MOCK_NOW + 60000 } })
+    assert.equal(legacy.attach[1][0], "Expires")
+    assert.match(legacy.attach[1][1], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/, "old hosts still report local timestamps")
     assert.equal(s.errors.length, 1)
     assert.equal(s.errors[0].code, "timeout")
     assert.equal(s.errors[0].iso, new Date(MOCK_NOW - 40 * 60_000).toISOString())

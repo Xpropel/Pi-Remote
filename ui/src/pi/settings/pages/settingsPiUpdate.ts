@@ -5,6 +5,7 @@
  */
 import type { SettingsPiRestartTarget } from "./settingsPiRestart.ts"
 import {
+  restartFailureTextOf,
   operationElapsedTextOf,
   operationPhaseTextOf,
   type OperationStatus,
@@ -95,6 +96,17 @@ export function settingsPiUpdateRowOf({
   }
 
   if (status.state === "failed" && status.kind === "update_pi") {
+    if (status.restart?.failed && (!status.installedVersion || status.installedVersion !== update?.currentVersion || !update?.canUpdate)) {
+      return {
+        title,
+        description: `${t("Pi updated. Restart incomplete.")} ${restartFailureTextOf(status)}`,
+        actionLabel: checking ? t("Checking…") : t("Check again"),
+        actionKind: "recheck",
+        disabled: checking,
+        canUpdate: false,
+        badgeText: null,
+      }
+    }
     const err = status.error || status.detail || t("The last Pi update did not complete. You can retry")
     const canRetryUpdate = Boolean(update?.canUpdate && update.latestVersion)
     return {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
-import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
+import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
@@ -182,6 +182,7 @@ export function MobileListHome({
     const byRecent = (a: PiSidebarSession, b: PiSidebarSession) => (b.eventAt ?? 0) - (a.eventAt ?? 0)
     return [...pinnedRows.sort(byRecent), ...regularRows.sort(byRecent)]
   }, [groups])
+  const inboxCount = data.inboxCount ?? 0
   const activeDeviceName = dev.activeDevice?.name ?? t("Local")
   return (
     <div
@@ -229,6 +230,18 @@ export function MobileListHome({
                 </button>
                 {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
               </div>
+              {data.inboxCount !== undefined && actions.openInbox && (
+                <button
+                  type="button"
+                  className="pm-home-nav-row"
+                  aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : undefined}
+                  onClick={() => { hapticSelection(); actions.openInbox?.() }}
+                >
+                  <IconInbox size={25} className="pm-home-nav-icon" />
+                  <span className="pm-home-nav-label">{t("Pending")}</span>
+                  {inboxCount > 0 && <span aria-hidden className="pm-nav-badge">{inboxCount > 99 ? "99+" : inboxCount}</span>}
+                </button>
+              )}
               <button
                 type="button"
                 className="pm-home-nav-row"

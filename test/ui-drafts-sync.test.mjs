@@ -6,9 +6,21 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import {
   DRAFTS_STORAGE_KEY,
+  TAB_DRAFTS_KEY,
+  clearTabDrafts,
+  readEditorDraft,
+  storedSessionDraftKeys,
+  purgeSessionDrafts,
+  tabDraftStore,
   DRAFT_IMAGES_STORAGE_KEY,
+  createDraftActions,
+  bindLegacyDraft,
+  sessionDraftKey,
+  dropSentDraftImages,
+  withoutSentImages,
   clearDraftImages,
   onDraftPersistFailure,
+  purgeDrafts,
   parseDraftTable,
   readDraftImages,
   readRoomDraft,
@@ -16,10 +28,32 @@ import {
   roomDraftFromRaw,
   saveDraftImages,
   saveRoomDraft,
+  sharedDraftChanged,
   shouldPersistDraft,
 } from "../ui/src/relay/drafts.ts"
 import { MAX_PENDING_IMAGES } from "../ui/src/chat/composerTools.ts"
 import { SEND_IMAGE_MAX_CHARS } from "../ui/src/relay/transcript.ts"
+
+test("async draft actions distinguish edits, competing settings and returning to a former selection", () => {
+  const edits = createDraftActions()
+  const before = edits.capture()
+  assert.ok(before.unchanged())
+  edits.edited()
+  assert.ok(before.active())
+  assert.ok(!before.unchanged())
+  const first = edits.capture("model")
+  const thinking = edits.capture("thinking")
+  const newer = edits.capture("model")
+  assert.ok(!first.active())
+  assert.ok(thinking.unchanged())
+  assert.ok(newer.active())
+  edits.switched()
+  edits.switched()
+  assert.ok(!before.active())
+  assert.ok(!newer.unchanged())
+  assert.ok(!thinking.active())
+  assert.ok(edits.capture().unchanged())
+})
 
 function fakeStore(initial = {}) {
   const data = new Map(Object.entries(initial))
@@ -113,19 +147,19 @@ test("existing draft behavior unchanged: write/read/clear/evict", () => {
 })
 
 test("wiring: useRelay listens to storage and guards writes with shouldPersistDraft", () => {
-  const relay = fs.readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
+  const relay = fs.readFileSync(new URL("../ui/src/relay/useRelayDrafts.ts", import.meta.url), "utf8")
   assert.match(relay, /window\.addEventListener\("storage", onStorage\)/)
   assert.match(relay, /event\.key === DRAFTS_STORAGE_KEY/, "storage listener must handle draft key")
   assert.match(relay, /roomDraftFromRaw\(event\.newValue, key\)/)
   assert.match(relay, /reconcileRemoteDraft\(draftRef\.current, draftBaseRef\.current, remote\)/)
   assert.match(relay, /draftBaseRef\.current = merged\.base/)
-  assert.match(relay, /if \(merged\.adopt\) setDraft\(merged\.draft\)/)
+  assert.match(relay, /if \(merged\.adopt\) \{\s*mode\.current = "shared"\s*setDraft\(merged\.draft\)/)
   // Both save paths check baseline first: persistDraftNow and 300ms debounce
   assert.match(relay, /if \(!shouldPersistDraft\(text, draftBaseRef\.current\)\) return/)
   assert.match(relay, /if \(!shouldPersistDraft\(draft, draftBaseRef\.current\)\) return/)
   // Re-reconcile after owner switch
   assert.match(relay, /owner === draftBaseOwnerRef\.current/)
-  assert.match(relay, /draftBaseRef\.current = owner \? readRoomDraft\(owner\) : ""/)
+  assert.match(relay, /draftBaseRef\.current = owner \? readEditorDraft\(owner\) : ""/)
 })
 
 /* ── UI low-risk 16: draft persistence failures are no longer silent ────── */
@@ -169,10 +203,10 @@ test("low-risk 16: persist failure returns false and reports once per room until
 test("low-risk 16/17 wiring: ComposerContainer subscribes to persist failure and handles pending image restore/backup/cleanup", () => {
   const src = fs.readFileSync(new URL("../ui/src/pi/containers/ComposerContainer.tsx", import.meta.url), "utf8")
   assert.match(src, /onDraftPersistFailure\(/, "failure notice wired in composer")
-  assert.match(src, /readDraftImages\(roomId\)/, "restores pending images on mount/room switch")
+  assert.match(src, /readDraftImages\(draftKey\)/, "restores pending images on mount/room switch")
   assert.match(src, /addPendingImages\(saved\)/, "restore goes through existing relay image entrypoint")
-  assert.match(src, /saveDraftImages\(roomId, pendingImages\)/, "saves session copy when images change")
-  assert.match(src, /clearDraftImages\(\)/, "clears copy when emptied/sent")
+  assert.match(src, /saveDraftImages\(draftKey, pendingImages\)/, "saves session copy when images change")
+  assert.doesNotMatch(src, /clearDraftImages\(\)/, "an empty composer must never clear all other rooms")
 })
 
 /* ── UI low-risk 17: persist pending images alongside text drafts ───────── */
@@ -214,4 +248,159 @@ test("low-risk 17: image backup enforces count and total budget caps; write fail
   const failing = fakeStore()
   failing.set = () => false
   assert.equal(saveDraftImages("room-a", [{ mimeType: "image/png", data: "QUJD" }], failing), false)
+})
+
+test("an unreadable draft table cannot be overwritten and a failed delete stays unsaved", () => {
+  const store = fakeStore()
+  saveRoomDraft("keep", "first", store, 1)
+  const failures = []
+  const stop = onDraftPersistFailure(({ roomKey }) => failures.push(roomKey))
+  try {
+    assert.equal(saveRoomDraft("other", "text", { ...store, get: () => undefined }), false)
+    assert.equal(saveRoomDraft("keep", "", { ...store, remove: () => false }), false)
+    assert.equal(readRoomDraft("keep", store), "first")
+    assert.deepEqual(failures, ["other", "keep"])
+    assert.equal(saveRoomDraft("keep", "", store), true)
+    assert.equal(saveRoomDraft("other", "text", store), true)
+    assert.equal(readRoomDraft("keep", store), "")
+    assert.equal(readRoomDraft("other", store), "text")
+  } finally { stop() }
+})
+
+test("purging a batch preserves unrelated drafts and only clears matching pending images", () => {
+  const text = fakeStore()
+  const images = fakeStore()
+  for (const id of ["x", "y", "keep"]) saveRoomDraft(id, id, text)
+  saveDraftImages("keep", [{ type: "image", mimeType: "image/png", data: "YWJj" }], images)
+  assert.equal(readDraftImages("keep", images).length, 1)
+  assert.equal(purgeDrafts(new Set(["x", "y"]), text, images), true)
+  assert.equal(readRoomDraft("x", text), "")
+  assert.equal(readRoomDraft("y", text), "")
+  assert.equal(readRoomDraft("keep", text), "keep")
+  assert.equal(readDraftImages("keep", images).length, 1)
+  assert.equal(purgeDrafts(new Set(["keep"]), text, images), true)
+  assert.equal(images.data.size + text.data.size, 0)
+})
+
+test("a legacy draft is claimed exactly once and copied sessions then own independent text", () => {
+  const store = fakeStore()
+  const target = {deviceId:"A", accountId:"dev", relayId:"wss://host/"}
+  const a = sessionDraftKey("id",target)
+  const b = sessionDraftKey("id",{...target,deviceId:"B"})
+  assert.equal(sessionDraftKey("id",null),"")
+  saveRoomDraft("id","old",store,1)
+  assert.equal(readRoomDraft(a,store),"old")
+  assert.equal(bindLegacyDraft(a,store),true)
+  assert.equal(readRoomDraft(b,store),"")
+  assert.equal(readRoomDraft("id",store),"")
+  saveRoomDraft(b,"new",store,2)
+  assert.equal(roomDraftFromRaw(store.get(DRAFTS_STORAGE_KEY),a),"old")
+  assert.equal(roomDraftFromRaw(store.get(DRAFTS_STORAGE_KEY),b),"new")
+  assert.equal(readRoomDraft(sessionDraftKey("id",{...target,accountId:"other"}),store),"")
+  assert.equal(readRoomDraft(sessionDraftKey("id",{...target,relayId:"wss://other/"}),store),"")
+  assert(purgeDrafts(new Set([a]),store,fakeStore()))
+  assert.equal(readRoomDraft(b,store),"new")
+  assert.equal(readRoomDraft(a,store),"")
+})
+
+test("image drafts retain per-session copies and an old acknowledgement removes only the sent selection", () => {
+  const store = fakeStore()
+  const a = {mimeType:"image/png", data:"QUJD"}
+  const repeat = {...a}
+  assert.ok(saveDraftImages("a",[a,repeat],store,10))
+  assert.ok(saveDraftImages("b",[a],store,20))
+  assert.ok(saveDraftImages("c",[],store,30))
+  const restored = readDraftImages("a",store)
+  assert.deepEqual(restored,[a,repeat])
+  assert.deepEqual(withoutSentImages(restored,[a]),[repeat])
+  assert.ok(dropSentDraftImages("a",[a],store))
+  assert.deepEqual(readDraftImages("a",store),[repeat])
+  assert.deepEqual(readDraftImages("b",store),[a])
+  assert.ok(purgeDrafts(new Set(["b"]),fakeStore(),store))
+  assert.deepEqual(readDraftImages("b",store),[])
+  assert.deepEqual(readDraftImages("a",store),[repeat])
+  assert.ok(saveDraftImages("a",[],store))
+  assert.equal(store.get(DRAFT_IMAGES_STORAGE_KEY),null)
+})
+
+test("failed image storage reads cannot overwrite an unrelated draft and a full tab preserves every earlier batch", () => {
+  const store = fakeStore()
+  const png = {mimeType:"image/png", data:"QUJD"}
+  for (let i=0; i<10; i++) assert.equal(saveDraftImages("slot"+i,[png],store),true)
+  assert.equal(saveDraftImages("extra",[png],store),false)
+  assert.deepEqual(readDraftImages("slot0",store),[png])
+  const inaccessible = {...store, get:()=>undefined}
+  assert.equal(saveDraftImages("slot0",[],inaccessible),false)
+  assert.equal(dropSentDraftImages("slot0",[png],inaccessible),false)
+  assert.deepEqual(readDraftImages("slot0",store),[png])
+})
+
+test("separate tab edits follow their own project and login cleanup without discarding a sibling project", t => {
+  const browser = () => {
+    const data = new Map()
+    return {
+      getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => data.set(key, value),
+      removeItem: key => data.delete(key),
+    }
+  }
+  const original = globalThis.window
+  const shared = browser(), tab = browser()
+  globalThis.window = { localStorage: shared, sessionStorage: tab }
+  t.after(() => {
+    if (original === undefined) delete globalThis.window
+    else globalThis.window = original
+  })
+  const home = { relayId: "one", accountId: "admin", deviceId: "host" }
+  const other = sessionDraftKey("same", { ...home, deviceId: "other" })
+  const mine = sessionDraftKey("same", home)
+  const recent = sessionDraftKey("same", { ...home, clearedAt: 90 })
+  assert(saveRoomDraft(mine, "common"))
+  assert(saveRoomDraft(other, "different project", tabDraftStore()))
+  assert(saveRoomDraft(mine, "edited here", tabDraftStore()))
+  assert(saveRoomDraft(recent, "restored version", tabDraftStore()))
+  assert.equal(readRoomDraft(mine), "common")
+  assert.equal(readEditorDraft(mine), "edited here")
+  assert.equal(readEditorDraft(other), "different project")
+  assert.ok(storedSessionDraftKeys().includes(other))
+  assert.deepEqual(Object.keys(JSON.parse(shared.getItem(DRAFTS_STORAGE_KEY))), [mine])
+  assert.equal(shared.getItem(TAB_DRAFTS_KEY), null)
+  assert(purgeSessionDrafts(["same"], home, new Set(), new Map([["same", 90]])))
+  assert.equal(readRoomDraft(mine), "")
+  assert.equal(readEditorDraft(mine), "")
+  assert.equal(readEditorDraft(other), "different project")
+  assert.equal(readEditorDraft(recent), "restored version")
+  clearTabDrafts()
+  assert.equal(tab.getItem(TAB_DRAFTS_KEY), null)
+  assert.equal(readEditorDraft(other), "")
+})
+
+test("separate tab edits report unavailable storage and keep the existing pruning rules", () => {
+  const store = fakeStore()
+  const tab = tabDraftStore(store)
+  for (let i = 1; i <= 45; i++) assert(saveRoomDraft("edit" + i, String(i), tab, i))
+  assert.equal(readRoomDraft("edit1", tab), "")
+  assert.equal(readRoomDraft("edit45", tab), "45")
+  const prior = store.get(TAB_DRAFTS_KEY)
+  const notices = []
+  const off = onDraftPersistFailure(({ roomKey }) => notices.push(roomKey))
+  try {
+    const unavailable = tabDraftStore({ ...store, get: () => undefined })
+    assert.equal(saveRoomDraft("late", "edited", unavailable), false)
+    assert.equal(saveRoomDraft("late", "edited twice", unavailable), false)
+    assert.deepEqual(notices, ["late"])
+    assert.equal(store.get(TAB_DRAFTS_KEY), prior)
+    assert(saveRoomDraft("late", "retained", tab))
+    assert.equal(readRoomDraft("late", tab), "retained")
+  } finally { off() }
+})
+
+test("only successful reads establish whether another tab has changed a draft", () => {
+  const shared = fakeStore()
+  assert(saveRoomDraft("before", "saved", shared))
+  assert.equal(sharedDraftChanged("before", "saved", "edited", shared), false)
+  assert.equal(sharedDraftChanged("before", "", "saved", shared), false)
+  assert.equal(sharedDraftChanged("before", "", "local", shared), true)
+  assert.equal(sharedDraftChanged("before", "saved", "edited", { ...shared, get: () => undefined }), false)
+  assert.equal(sharedDraftChanged("absent", "prior", "edited", shared), true)
 })

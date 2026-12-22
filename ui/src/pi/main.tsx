@@ -21,6 +21,7 @@ async function boot() {
       <PiApp />
     </StrictMode>,
   )
+  window.dispatchEvent(new Event("pi-boot-ready"))
 }
 
-void boot()
+void boot().catch(() => window.dispatchEvent(new Event("pi-boot-error")))

@@ -154,3 +154,12 @@ test("count identity: waiting+error+done count == pending ledger count (after se
   assert.equal(counted.length, inbox.length, "sum of the three categories equals pending ledger count")
   assert.deepEqual(counted.map((i) => i.kind).sort(), ["done", "error", "waiting", "waiting"])
 })
+
+test("an active session can have its own unresolved scheduled delivery and a separate turn", () => {
+  const failed = entry({ roomId: "room-a", key: "sched:sch_abcdef00", kind: "error", subkind: "schedule", title: "Failed to deliver scheduled message" })
+  const items = attentionItemsOf(snapshot({ inbox: [failed, failed] }))
+  assert.equal(items.length, 1)
+  assert.equal(items[0].detail, failed.title)
+  assert.equal(items[0].kind, "error")
+  assert.equal(items[0].roomId, "room-a")
+})

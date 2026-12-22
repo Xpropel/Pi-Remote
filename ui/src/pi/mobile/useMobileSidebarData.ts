@@ -1,22 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo } from "react"
 import { sessionStatusLineOf, sidebarDataOf } from "@/pi/model/sidebarSource"
 import { sidebarGroups } from "@/pi/model/sidebarGroups"
 import { sidebarSearchSessionsOf } from "@/pi/model/sidebarSearch"
 import type { VariantAppProps } from "@/pi/variants/types"
-import {
-  clearSidebarScope,
-  emptySidebarLocalState,
-  parseSidebarLocalState,
-  PI_SIDEBAR_LOCAL_STORAGE_KEY,
-  serializeSidebarLocalState,
-  setSidebarFolderCollapsed,
-  sidebarScopeStateOf,
-  sidebarStorageScope,
-  toggleSidebarArchive,
-  toggleSidebarPin,
-  clampSidebarWidth,
-  type PiSidebarLocalState,
-} from "../sidebar/storage.ts"
+import { clampSidebarWidth } from "../sidebar/storage.ts"
 import {
   fullTimeLabel,
   relativeTimeLabel,
@@ -41,7 +28,7 @@ import type { PiSidebarData, PiSidebarDevice } from "../sidebar/types.ts"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { effectiveSidebarArchivesOf, filterSessionsByRetention } from "@/pi/model/settingsHost"
-import { publishSidebarLocal, subscribeSidebarLocal } from "../sidebar/useSidebarLocal.ts"
+import { useSidebarLocalState } from "../sidebar/useSidebarLocal.ts"
 import { translate as __piT } from "../../i18n/index.ts"
 
 export interface MobileSidebarDataInput {
@@ -77,51 +64,17 @@ function markerStatus(marker: string) {
 /**
  * B3 host adapter: relay (VariantAppProps, read-only fields) -> arch PiSidebarData.
  * Rows still flow through existing sidebarSource/sidebarGroups pure functions (no parallel data layer); pin/archive/folder collapse live in arch storage local state.
- * Account key uses the relay server name (not username); scope = server::device (switching devices or clearing storage does not sync; actions show honest notices).
+ * Desktop, mobile and keyboard shortcuts use the same per-connection sidebar store.
  */
 export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDataInput) {
   const { relay } = p
   const now = useNow(30_000)
   const settingsPrefs = usePiSettingsPrefs()
-  const [local, setLocal] = useState<PiSidebarLocalState>(() => {
-    if (typeof window === "undefined") return emptySidebarLocalState()
-    try {
-      return parseSidebarLocalState(window.localStorage.getItem(PI_SIDEBAR_LOCAL_STORAGE_KEY))
-    } catch {
-      return emptySidebarLocalState()
-    }
-  })
-  useEffect(() => {
-    const unsub = subscribeSidebarLocal(setLocal)
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== PI_SIDEBAR_LOCAL_STORAGE_KEY) return
-      try {
-        setLocal(parseSidebarLocalState(event.newValue))
-      } catch {
-        setLocal(emptySidebarLocalState())
-      }
-    }
-    window.addEventListener("storage", onStorage)
-    return () => {
-      unsub()
-      window.removeEventListener("storage", onStorage)
-    }
-  }, [])
-  const account = relay.serverName || "local"
   const deviceId = relay.selectedDeviceId ?? ""
-  const scope = sidebarStorageScope(account, deviceId)
-  const scopeState = useMemo(() => sidebarScopeStateOf(local, scope), [local, scope])
-  const persist = useCallback((next: PiSidebarLocalState) => {
-    setLocal(next)
-    try {
-      window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(next))
-    } catch {
-      // Quota/private-mode write failure: remains usable in-session without pretending it persisted
-    }
-    publishSidebarLocal(next)
-  }, [])
+  const { scopeState, togglePin, toggleArchive, toggleFolder, setGroupsCollapsed, revealFolder, clearScope: clearLocal } =
+    useSidebarLocalState(relay.serverName || "local", deviceId, relay.sidebarOwner)
   const archiveView = input.archiveView === true
-  const { data, archivedCount } = useMemo(() => {
+  const { data, archivedCount, effectiveArchives } = useMemo(() => {
     const base = sidebarDataOf({
       devices: relay.devices,
       rooms: relay.rooms,
@@ -136,6 +89,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
     })
     const sessions = filterSessionsByRetention(base.sessions, settingsPrefs.retention, now, relay.roomId)
     const effectiveArchives = effectiveSidebarArchivesOf({
+      restored: scopeState.restored,
       manualArchives: scopeState.archives,
       autoArchive: settingsPrefs.autoArchive,
       now,
@@ -237,9 +191,9 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       selectedDeviceId: relay.selectedDeviceId ?? null,
       deviceMenuOpen: input.deviceMenuOpen,
       groups: shownGroups,
-      // Pending-answer count (design D section 1): without it the drawer
-      // never renders the inbox row on any phone shell.
-      inboxCount: base.attention.filter((item) => item.kind === "waiting" || item.kind === "error" || item.kind === "done").length,
+      // Count exactly the rows the user can see on the Pending page,
+      // including offline alerts and the current session.
+      inboxCount: relay.inbox.length,
       localPages: input.localPages,
       newSessionLabel: __piT("New session"),
       width: clampSidebarWidth(p.ui.prefs.sidebarWidth),
@@ -248,46 +202,20 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       search: search.open && search.query.trim() ? { ...search, results: sidebarSearchSessionsOf(shownGroups, search.query, (session) => sessionOf.get(session.id)?.firstMessage) } : search,
       now,
     } satisfies PiSidebarData
-    return { data, archivedCount }
+    return { data, archivedCount, effectiveArchives }
   }, [relay, p.ui.prefs, p.ui.expanded, input, scopeState, settingsPrefs.autoArchive, settingsPrefs.retention, now, archiveView, deviceId])
-  const togglePin = useCallback((key: string) => persist(toggleSidebarPin(local, scope, key)), [local, persist, scope])
-  const toggleArchive = useCallback((key: string) => persist(toggleSidebarArchive(local, scope, key)), [local, persist, scope])
   const toggleGroup = useCallback((groupId: string) => {
-    const current = sidebarScopeStateOf(local, scope)
-    // Toggle against displayed collapse state (attention-expanded groups have no stored value); archive view keeps all groups expanded so toggle stored state
-    const shown = archiveView ? undefined : data.groups.find((group) => group.id === groupId && group.kind === "workspace")
-    const next = setSidebarFolderCollapsed(local, scope, groupId, shown ? !shown.collapsed : !(current.folders[groupId] ?? true))
-    persist(next)
-  }, [archiveView, data.groups, local, persist, scope])
-  /** Update multiple groups atomically (separate writes would overwrite each other, keeping only the last) */
-  const setGroupsCollapsed = useCallback((groupIds: readonly string[], collapsed: boolean) => {
-    persist(groupIds.reduce((state, groupId) => setSidebarFolderCollapsed(state, scope, groupId, collapsed), local))
-  }, [local, persist, scope])
-  // New sessions often land in collapsed groups: auto-expand if never manually toggled (matches useSidebarLocalState.revealFolder)
-  const revealFolder = useCallback((groupId: string) => {
-    if (sidebarScopeStateOf(local, scope).folders[groupId] !== undefined) return
-    persist(setSidebarFolderCollapsed(local, scope, groupId, false))
-  }, [local, persist, scope])
+    const shown = archiveView ? undefined : data.groups.find(group => group.id === groupId && group.kind === "workspace")
+    toggleFolder(groupId, shown?.collapsed)
+  }, [archiveView, data.groups, toggleFolder])
   // Group row-cap expansion lives in the shared UI state (same key space as
   // the desktop shells: sidebarGroups group key), not in this local store.
   const toggleExpanded = useCallback((groupId: string) => p.act.toggleExpanded(groupId), [p.act])
-  const clearLocal = useCallback(() => persist(clearSidebarScope(local, scope)), [local, persist, scope])
-  useEffect(() => {
-    // Ensure storage key exists on first visit (parse already drops corrupt legacy data)
-    if (typeof window === "undefined") return
-    try {
-      if (window.localStorage.getItem(PI_SIDEBAR_LOCAL_STORAGE_KEY) == null) {
-        window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(emptySidebarLocalState()))
-      }
-    } catch {
-      // Ignore
-    }
-  }, [])
   return {
     data,
     archivedCount,
     pins: scopeState.pins,
-    archives: scopeState.archives,
+    archives: effectiveArchives,
     togglePin,
     toggleArchive,
     toggleGroup,

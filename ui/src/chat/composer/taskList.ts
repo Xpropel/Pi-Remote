@@ -3,7 +3,7 @@
  * P7 B2g: moved verbatim from chat/composer/TaskListCard.tsx (unchanged logic and types); relay/useRelay.ts imports from here.
  * TaskListCard.tsx only re-exports it so removing it in B3c does not affect useRelay or tests. Pure functions, directly loadable via node --test.
  */
-import { t } from "../../i18n/index.ts"
+import { t, tpl } from "../../i18n/index.ts"
 export type TaskStatus = "pending" | "in_progress" | "completed"
 
 export type TaskListItem = {
@@ -43,6 +43,11 @@ export function parseTaskListEvent(event: unknown): TaskListItem[] | null {
     const status = row.status
     if (!id || !content || !isTaskStatus(status) || seen.has(id)) continue
     seen.add(id)
+    if ((event as { redacted?: boolean }).redacted === true) {
+      const ordinal = /^[0-9]{1,10}$/.test(id) ? id : String(tasks.length + 1)
+      tasks.push({ id: ordinal, content: tpl`Task ${ordinal}`, status })
+      continue
+    }
     const activeForm = typeof row.activeForm === "string" ? row.activeForm.trim() : ""
     tasks.push(activeForm ? { id, content, status, activeForm } : { id, content, status })
   }
@@ -53,6 +58,35 @@ export function parseTaskListEvent(event: unknown): TaskListItem[] | null {
 /** Event reducer: valid frame replaces, invalid frame preserves current state, empty array clears. */
 export function taskListAfterEvent(current: TaskListItem[], event: unknown): TaskListItem[] {
   return parseTaskListEvent(event) ?? current
+}
+
+export type TaskProgress = { total: number; completed: number }
+export type TaskSnapshot = { tasks: TaskListItem[]; progress?: TaskProgress; unavailable?: boolean }
+export const EMPTY_TASK_SNAPSHOT: TaskSnapshot = { tasks: [] }
+
+/** Tasks, counts and availability move together, including on session
+ * switches and reconnect. Invalid frames preserve the last usable view. */
+export function taskSnapshotAfterEvent(current: TaskSnapshot, event: unknown): TaskSnapshot {
+  const tasks = taskListAfterEvent(current.tasks, event)
+  if (tasks === current.tasks) return current
+  const raw = event as { progress?: Partial<TaskProgress>; unavailable?: unknown }
+  if (raw.unavailable === true && !tasks.length) return { tasks, unavailable: true }
+  if (raw.progress && tasks.length) {
+    const { total, completed } = raw.progress
+    const visibleDone = tasks.filter(task => task.status === "completed").length
+    if (typeof total === "number" && Number.isSafeInteger(total) && total > tasks.length &&
+        typeof completed === "number" && Number.isSafeInteger(completed) &&
+        completed >= visibleDone && completed <= visibleDone + (total - tasks.length)) {
+      return { tasks, progress: { total, completed } }
+    }
+  }
+  return { tasks }
+}
+
+/** A stop suspends an active step without claiming it was completed. */
+export function pauseTaskSnapshot(current: TaskSnapshot): TaskSnapshot {
+  if (!current.tasks.some(task => task.status === "in_progress")) return current
+  return { ...current, tasks: current.tasks.map(task => task.status === "in_progress" ? { ...task, status: "pending" } : task) }
 }
 
 export type TaskSummary = {

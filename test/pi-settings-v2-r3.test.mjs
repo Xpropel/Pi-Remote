@@ -89,8 +89,8 @@ test("P3-2 settings write broadcasts in same tab: host rereads immediately inste
   assert.equal(settings.SETTINGS_PREFS_EVENT, "pi-remote:settings-prefs")
   const context = read("ui/src/pi/settings/SettingsContext.tsx")
   // Since R5 writes run synchronously in actions (read latest -> merge patch -> save -> broadcast).
-  assert.match(context, /const commit = useCallback\([\s\S]*?saveSettingsLocal\(target\(\), next\)[\s\S]*?window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/)
-  assert.doesNotMatch(context, /useLayoutEffect\(\(\) => \{[\s\S]*?saveSettingsLocal/, "save + broadcast must not wait for layout effect")
+  assert.match(context, /const commit = useCallback\([\s\S]*?editSettingsLocal\(target\(\), change\)[\s\S]*?if \(!result\.ok\)[\s\S]*?setPrefs\(next\)[\s\S]*?window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/)
+  assert.doesNotMatch(context, /useLayoutEffect\(\(\) => \{[^}]*?\b(?:editSettingsLocal|commit|applyPatch)\(/, "save + broadcast must not wait for layout effect")
   assert.match(context, /window\.addEventListener\("storage", onStorage\)/, "missing cross-tab storage sync")
 
   const prefsHook = read("ui/src/pi/hooks/usePiSettingsPrefs.ts")

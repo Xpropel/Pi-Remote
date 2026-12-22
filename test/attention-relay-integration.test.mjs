@@ -127,7 +127,7 @@ async function viewer(relay) {
 /** Same order as useRelay roster reducer: track edges first, then seed summaries from raw roster. */
 function applyRoster(tracker, rawRooms, currentRoomId) {
   return seedRoomTurnEnds(
-    trackRoomListEdges(tracker, parseRooms(rawRooms), currentRoomId),
+    trackRoomListEdges(tracker, parseRooms(rawRooms), currentRoomId, Date.now(), true),
     roomTurnSeedsOf(rawRooms),
     currentRoomId,
   )
@@ -196,11 +196,18 @@ test("real relay frames -> UI seed merge chain: live frame / snapshot / dual-pat
   assert.equal(itemsB[0].kind, "done")
   assert.equal(itemsB[0].at, liveFrame.lastTurnEnd.at)
 
-  // Clear chain: another viewer subscribes -> relay clears summary & broadcasts null -> UI forgets -> disappears
-  const { v: v2 } = await viewer(relay)
+  // Modern clients can subscribe on a background page. Reading the
+  // exact turn in the foreground clears it for both trackers.
+  const { v: v2, auth: fresh } = await viewer(relay)
   t.after(() => v2.close())
   v2.send({ type: "subscribe", room: ROOM })
   await v2.type("subscribed")
+  assert.ok(fresh.caps.includes("inbox.read"))
+  const unread = fresh.inbox.find(entry => entry.roomId === ROOM && entry.subkind === "turn")
+  assert.equal(unread.at, liveFrame.lastTurnEnd.at)
+  assert.equal(relay.rooms.peek(ROOM).lastTurnEnd.at, unread.at, "subscribe alone must preserve the unread summary")
+  v2.send({ type: "inbox_dismiss", key: unread.key, seenIn: ROOM, expectedAt: unread.at, id: "visible" })
+  assert.equal((await v2.type("ack", f => f.id === "visible")).ok, true)
   const clearFrame = await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null)
   const parsedClear = roomAttentionSeedOf(clearFrame.room, clearFrame.lastTurnEnd)
   assert.ok(parsedClear && parsedClear.seed === null, "null frame signals cleared state")
@@ -211,7 +218,7 @@ test("real relay frames -> UI seed merge chain: live frame / snapshot / dual-pat
 
   // No resurrection: subsequent roster snapshot has null summary and empty seeds
   v.send({ type: "list_rooms" })
-  const list2 = await v.type("room_list")
+  const list2 = await v.type("room_list", f => f.rooms.some(r => r.id === ROOM && r.lastTurnEnd === null))
   assert.equal(roomTurnSeedsOf(list2.rooms).length, 0, "cleared snapshot yields no seeds")
   trackerA = applyRoster(trackerA, list2.rooms, CURRENT)
   trackerB = applyRoster(trackerB, list2.rooms, CURRENT)

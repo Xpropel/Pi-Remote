@@ -64,6 +64,13 @@ nvm_latest_bin() {
   done | tail -n 1
 }
 
+# The parent has already selected the profile and made paths absolute.
+# Do not inherit stale device credentials from an existing tmux server.
+launch_values=${PI_REMOTE_LAUNCH_VALUES:-}
+unset PI_REMOTE_LAUNCH_VALUES
+if [ "${PI_REMOTE_PROFILE_BOUND:-}" = 1 ]; then
+  unset PI_REMOTE_TOKEN PI_REMOTE_DEVICE_TOKEN
+fi
 if [ -f "$env_file" ]; then
   first=1
   while IFS= read -r line || [ -n "$line" ]; do
@@ -85,22 +92,51 @@ if [ -f "$env_file" ]; then
       fi
     fi
     [ -n "$val" ] || continue
+    case "$key" in
+      PI_REMOTE_LAUNCH_VALUES|PI_REMOTE_PROFILE_BOUND|PI_REMOTE_LAUNCH_ID|PI_REMOTE_PID_FILE|PI_REMOTE_EXIT_FILE|PI_REMOTE_PI_ENV_FILE|PI_REMOTE_HIDDEN_SESSION)
+        continue ;;
+      PI_CODING_AGENT_DIR|PI_CODING_AGENT_SESSION_DIR|PI_REMOTE_PROJECTS|PI_REMOTE_DEVICE_KEY_FILE|PI_REMOTE_ATTACH_FILE|PI_REMOTE_LAUNCHER|PI_REMOTE_IDLE_TIMEOUT_MINUTES|PI_REMOTE_PI_BIN)
+        if [ "${PI_REMOTE_PROFILE_BOUND:-}" = 1 ]; then continue; fi ;;
+    esac
+    if [ "$key" = PI_REMOTE_PI_BIN ]; then
+      case "$val" in
+        /*|pi|'~'|'~/'*) ;;
+        *) val=$(dirname "$env_file")/$val ;;
+      esac
+    fi
     export "$key=$val"
   done < "$env_file"
 else
   echo "[warn] $env_file not found, run: node deploy/setup.cjs" >&2
 fi
 
+if [ -n "$launch_values" ] || [ -n "$exit_file" ]; then
+  . "$script_dir/lib/launch-values.sh" || exit 1
+fi
+if [ -n "$launch_values" ]; then
+  read_pi_launch_values "$launch_values" pi || exit 1
+fi
+unset launch_values
+unset PI_REMOTE_PROFILE_BOUND
+
 if [ -z "${PI_REMOTE_RELAY:-}" ]; then
   echo "[warn] PI_REMOTE_RELAY is empty: the extension will not connect to a relay, pi still works locally" >&2
 else
-  echo "[pi-remote] relay=$PI_REMOTE_RELAY label=${PI_REMOTE_LABEL:-}"
+  case "$PI_REMOTE_RELAY" in
+    *[\?@#]*) echo "[pi-remote] private relay configured" ;;
+    *) echo "[pi-remote] relay=$PI_REMOTE_RELAY" ;;
+  esac
 fi
 
 # When launched from Terminal / tmux, PATH may omit Homebrew or global npm dirs: check PI_REMOTE_PI_BIN, then PATH, then common locations.
 pi_bin=${PI_REMOTE_PI_BIN:-}
+case "$pi_bin" in
+  pi) pi_bin= ;;
+  '~') pi_bin=$HOME ;;
+  '~/'*) pi_bin=$HOME/${pi_bin:2} ;;
+esac
 if [ -n "$pi_bin" ]; then
-  if [ ! -x "$pi_bin" ]; then
+  if [ ! -f "$pi_bin" ] || [ ! -x "$pi_bin" ]; then
     echo "[error] pi not found: PI_REMOTE_PI_BIN=$pi_bin is not executable" >&2
     exit 127
   fi
@@ -181,7 +217,7 @@ fi
 
 # Do not pass -e: the extension in ~/.pi/agent/extensions/ loads automatically, and passing -e opens a second connection that kicks the first offline.
 if [ -n "$exit_file" ]; then
-  "$pi_bin" "$@"
+  run_pi_with_signals "$pi_bin" "$@"
   exit $?
 fi
 exec "$pi_bin" "$@"

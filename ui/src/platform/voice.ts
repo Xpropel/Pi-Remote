@@ -103,15 +103,14 @@ function getSpeechCtor(): SpeechRecognitionCtor | null {
 
 /** Map app / browser short lang tag to BCP-47 speech recognition locale. */
 export function resolveSpeechLocale(lang?: string): string {
-  const raw = String(lang || (typeof document !== "undefined" ? document.documentElement.lang : "") || "zh-CN")
-    .trim()
-    .toLowerCase()
-  if (raw.startsWith("en")) return "en-US"
+  const selected = lang?.trim() || (typeof document !== "undefined" ? document.documentElement.lang : "")
+  const raw = selected.toLowerCase()
+  if (raw.startsWith("zh")) return "zh-CN"
   if (raw.startsWith("ja")) return "ja-JP"
   if (raw.startsWith("ko")) return "ko-KR"
   if (raw.startsWith("fr")) return "fr-FR"
   if (raw.startsWith("es")) return "es-ES"
-  return "zh-CN"
+  return "en-US"
 }
 
 export function isVoiceInputSupported(): boolean {

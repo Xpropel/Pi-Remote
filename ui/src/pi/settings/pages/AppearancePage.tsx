@@ -129,7 +129,7 @@ export function AppearancePage() {
 
   const themePref = p.ui.prefs.theme
   const selectTheme = (next: SettingsThemePref) => {
-    act.setPref("appearanceTheme", next)
+    if (!act.setPref("appearanceTheme", next)) return
     p.act.setPref("theme", next)
     const root = document.querySelector<HTMLElement>("[data-pi-settings]")
     if (root) root.dataset.piTheme = resolvedTheme(next)

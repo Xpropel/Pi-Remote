@@ -131,7 +131,8 @@ test("buildSpawnSpec builds detached headless runner spec across win32, darwin, 
     assert.equal(spec.args[0], path.join(ROOT, "deploy", "run-pi-hidden.cjs"));
     assert.ok(spec.args.includes("--cwd") && spec.args.includes(cwd));
     assert.ok(spec.args.includes("--session") && spec.args.includes(sessionPath));
-    assert.ok(spec.args.includes("--env-file") && spec.args.includes(path.join(home, ".env")));
+    assert.ok(!spec.args.includes("--env-file"), "Node must not re-parse the environment file");
+    assert.equal(spec.options.env.PI_REMOTE_PI_ENV_FILE, path.join(home, ".env"));
     assert.ok(spec.args.includes("--log-file") && spec.args.includes(spec.logFile));
   }
   assert.match(path.basename(attachLaunch.hiddenLogPath("../evil/name", home)), /^[^/\\]+\.log$/);
@@ -222,7 +223,7 @@ test("AttachController hidden claim liveness, spawn error surfacing, and piRemot
   await ctl.onGetSettings({ id: "gs1", command: "get_settings" });
   const gs1 = frames.find((f) => f.id === "gs1");
   assert.equal(gs1.ok, true);
-  assert.deepEqual(gs1.data.settings.piRemote, { idleTimeoutMinutes: 30, launcher: "hidden" });
+  assert.deepEqual(gs1.data.settings.piRemote, { idleTimeoutMinutes: 0, launcher: "hidden" });
 
   // piRemote-only settings_set returns restartRequired:false and updates this.launcher live
   await ctl.onSettingsSet({
@@ -292,12 +293,19 @@ test("extension idle auto-kill: scoping, scheduling, blockers, cancellation, set
   assert.equal(bridgeSync.bridgeScheduleIdleKill(interactive, { env: { PI_CODING_AGENT_DIR: agentDir }, home: dir }), null);
   assert.equal(interactive.idleKillAt, null);
 
-  // Managed session arms after reply using default 30 minutes
+  // No default timer, including for managed hidden processes.
   const bridge = makeFakeBridge({ lastReplyAt: 1_000_000 });
   assert.equal(bridgeSync.isIdleKillManaged(bridge, env), true);
   assert.equal(bridgeSync.isIdleKillManaged(makeFakeBridge({ pidFilePath: "/tmp/p.pid" }), {}), true);
   assert.equal(bridgeSync.isIdleKillManaged(makeFakeBridge(), { PI_REMOTE_IDLE_AUTO_KILL: "1" }), true);
 
+  assert.equal(bridgeSync.effectivePiRemoteSettings(env, dir).idleTimeoutMinutes, 0);
+  assert.equal(bridgeSync.bridgeScheduleIdleKill(bridge, { env, home: dir, now: 1_000_000 }), null);
+  assert.equal(bridge.idleKillTimer == null, true);
+  assert.equal(bridge.idleKillAt, null);
+
+  // Preserve an explicit choice in an existing profile.
+  writeSettings(agentDir, { piRemote: { idleTimeoutMinutes: 30 } });
   const target = bridgeSync.bridgeScheduleIdleKill(bridge, { env, home: dir, now: 1_000_000 });
   assert.equal(target, 1_000_000 + 30 * 60_000);
   assert.equal(bridge.idleKillAt, target);
@@ -349,14 +357,18 @@ test("extension idle auto-kill: scoping, scheduling, blockers, cancellation, set
     stop() { events.push("stop"); bridgeSync.bridgeCancelIdleKill(this); },
     ctx: { shutdown() { events.push("shutdown"); } },
   });
+  const exited = Promise.withResolvers();
   bridgeSync.bridgeScheduleIdleKill(dueBridge, {
     env,
     home: dir,
     minDelayMs: 20,
-    exit: (code) => events.push(`exit:${code}`),
+    exit(code) { events.push(`exit:${code}`); exited.resolve(); },
     exitDelayMs: 10,
   });
-  await new Promise((r) => setTimeout(r, 100));
+  // Shutdown schedules exit in a second timer. Asserting after a fixed
+  // sleep can run between those two callbacks on a busy machine.
+  const guard = setTimeout(() => exited.reject(new Error("Idle shutdown did not exit")), 2000);
+  try { await exited.promise; } finally { clearTimeout(guard); }
   assert.equal(dueBridge.pidStopping, true);
   assert.deepEqual(events, ["stop", "shutdown", "exit:0"]);
 
@@ -453,4 +465,125 @@ test("extension index wiring: agent_settled clears busy before scheduling idle k
   emit("input", { text: "hello" });
   assert.equal(capturedBridge.idleKillAt, null, "input must cancel pending idle kill timer");
   assert.equal(capturedBridge.idleKillTimer, null);
+});
+
+test("explicit profile binds launched Pi and settings even if the caller inherited another profile", (t) => {
+  const home = mkTmp(t);
+  const old = path.join(home, "other");
+  const active = path.join(home, "current");
+  writeSettings(active, { piRemote: { launcher: "tmux" } });
+  const controller = new attach.AttachController({
+    agentDir: active,
+    env: { PI_CODING_AGENT_DIR: old },
+    childEnv: { PI_CODING_AGENT_DIR: old, PI_REMOTE_DEVICE_ID: "kept" },
+    platform: "linux", status: false,
+  });
+  assert.equal(controller.configAgentDir(), active);
+  assert.equal(controller.launcher, "tmux");
+  assert.equal(controller.childEnv.PI_CODING_AGENT_DIR, active);
+  assert.equal(controller.childEnv.PI_REMOTE_DEVICE_ID, "kept");
+});
+
+test("implicit process environment selects the launcher at startup and on refresh", (t) => {
+  const home = mkTmp(t);
+  const prior = process.env.PI_REMOTE_LAUNCHER;
+  process.env.PI_REMOTE_LAUNCHER = "hidden";
+  t.after(() => {
+    if (prior == null) delete process.env.PI_REMOTE_LAUNCHER;
+    else process.env.PI_REMOTE_LAUNCHER = prior;
+  });
+  writeSettings(home, { piRemote: { launcher: "tmux" } });
+  const controller = new attach.AttachController({ agentDir: home, platform: "linux", status: false });
+  assert.equal(controller.launcher, "hidden");
+  controller.refreshLauncher({ launcher: "tmux" });
+  assert.equal(controller.launcher, "hidden");
+});
+
+test("a slow hidden start stays owned across the reply deadline and roster churn", async (t) => {
+  const dir = mkTmp(t);
+  const frames = [];
+  const children = [];
+  const ctl = new attach.AttachController({
+    deviceId: "local", platform: "linux", projects: [dir], agentDir: dir,
+    exitHome: dir, env: { HOME: dir }, launcher: "hidden", launchWaitMs: 15000,
+    status: false, writeOut: () => {},
+    spawnImpl: (_file, _args, options) => {
+      const child = Object.assign(new EventEmitter(), { pid: process.pid, options, unref() {} });
+      children.push(child);
+      return child;
+    },
+  });
+  ctl.ws = { readyState: 1, send: payload => frames.push(JSON.parse(payload)) };
+  ctl.trackLaunch = true;
+  const begin = ctl.onHarness({ id: "first", args: { cwd: dir }, timeoutMs: 100 });
+  await new Promise(resolve => setImmediate(resolve));
+  const launchId = children[0].options.env.PI_REMOTE_LAUNCH_ID;
+  assert.match(launchId, /^[a-f0-9]{32}$/);
+  const sibling = { cwd: dir, id: "other", online: true, deviceId: "local" };
+  ctl.observeRooms([sibling]);
+  await begin;
+  assert.equal(frames[0].ok, true);
+  assert.equal(frames[0].data.launchId, launchId);
+  assert.equal(frames[0].roomId, undefined);
+  const claim = [...ctl.spawnedByCwd.values()][0];
+  assert.equal(claim.roomId, null);
+  ctl.observeRooms([sibling, { ...sibling, id: "mine", launchId }]);
+  assert.equal(claim.roomId, "mine");
+  ctl.observeRooms([]);
+  claim.at -= 4 * 3600000;
+  await ctl.onHarness({ id: "again", args: { cwd: dir } });
+  assert.equal(frames.at(-1).data.status, "already_running");
+  assert.equal(children.length, 1);
+  children[0].emit("exit", 0);
+  assert.deepEqual([ctl.launchWaiters.size, ctl.claimGraces.size, ctl.spawnedByCwd.size], [0, 0, 0]);
+});
+
+test("synchronous spawn failures, early exits and replaced claims are isolated", async (t) => {
+  const dir = mkTmp(t);
+  const children = [];
+  const ctl = new attach.AttachController({
+    deviceId: "local", projects: [dir], agentDir: dir, env: {}, platform: "linux",
+    status: false, writeOut: () => {}, launcher: "hidden",
+    spawnImpl: () => { throw new Error("process limit"); },
+  });
+  const launch = () => ctl.launch({ cwd: dir, source: "remote" });
+  assert.equal((await launch()).code, "spawn_failed");
+  assert.equal(ctl.launchWaiters.size, 0);
+  ctl.spawnImpl = () => {
+    const child = new EventEmitter();
+    children.push(child);
+    return child;
+  };
+  const first = launch();
+  await new Promise(resolve => setImmediate(resolve));
+  children[0].emit("exit", 0);
+  assert.equal((await first).code, "spawn_failed");
+  const second = launch();
+  await new Promise(resolve => setImmediate(resolve));
+  ctl.observeRooms([{ id: "fresh", cwd: dir, online: true, deviceId: "local" }]);
+  await second;
+  ctl.observeRooms([]);
+  const third = launch();
+  await new Promise(resolve => setImmediate(resolve));
+  children[1].emit("exit", 1);
+  assert.equal(ctl.spawnedByCwd.size, 1);
+  children[2].emit("exit", null, "SIGTERM");
+  assert.equal((await third).code, "spawn_failed");
+  assert.equal(ctl.spawnedByCwd.size, 0);
+});
+
+test("hidden launch failure replies never quote Pi output", async (t) => {
+  const dir = mkTmp(t);
+  const child = new EventEmitter();
+  const ctl = new attach.AttachController({ platform: "linux", env: {}, agentDir: dir, projects: [dir],
+    exitHome: dir, launcher: "hidden", spawnImpl: () => child, status: false, writeOut: () => {} });
+  const ready = ctl.launch({ cwd: dir, source: "remote" });
+  await new Promise(resolve => setImmediate(resolve));
+  const { logFile } = [...ctl.spawnedByCwd.values()][0];
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, "private example from terminal output");
+  child.emit("exit", 1);
+  const result = await ready;
+  assert.equal(result.code, "spawn_failed");
+  assert.doesNotMatch(result.error, /private example/);
 });

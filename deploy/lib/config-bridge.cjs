@@ -9,10 +9,9 @@
 "use strict";
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
-const crypto = require("node:crypto");
-const { fileURLToPath, pathToFileURL } = require("node:url");
+const { editProfileFiles, readProfileDocument, saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList, profileRuntimeOverrides, checkRuntimePatch } = require("./config-io.cjs");
+const { pathToFileURL } = require("node:url");
 
 /* ---------------- Device-level config & settings fallback helpers ---------------- */
 const ATTACH_SETTINGS_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -53,83 +52,16 @@ function attachIsObject(v) {
 
 function resolveConfigAgentDir(env = process.env, fallbackDir = "", preferFallback = false) {
   if (preferFallback && fallbackDir) return fallbackDir;
-  const raw = String((env && env.PI_CODING_AGENT_DIR) || "").trim();
-  const home = os.homedir();
-  if (!raw) return fallbackDir || path.join(home, ".pi", "agent");
-  try {
-    if (raw === "~") return home;
-    if (/^~[\\/]/.test(raw)) return path.join(home, raw.slice(2));
-    if (/^file:\/\//i.test(raw)) return fileURLToPath(raw);
-    return path.resolve(raw);
-  } catch {
-    return fallbackDir || path.join(home, ".pi", "agent");
-  }
+  if (!String(env?.PI_CODING_AGENT_DIR || "").trim() && fallbackDir) return fallbackDir;
+  return require("./attach-env.cjs").agentDirectory(env);
 }
 
 function attachReadJsonObjectFile(filePath, fileLabel) {
-  let st;
-  try {
-    st = fs.lstatSync(filePath);
-  } catch (e) {
-    if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    throw new AttachCommandError("internal", `Failed to read ${fileLabel}`);
-  }
-  if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new AttachCommandError("internal", `${fileLabel} is a symlink; skipped writing to avoid replacing the link`);
-  }
-  if (!st.isFile()) {
-    throw new AttachCommandError("internal", `${fileLabel} is not a regular file; skipped writing`);
-  }
-  if (Number(st.size) > 1024 * 1024) {
-    throw new AttachCommandError("internal", `${fileLabel} is too large; skipped writing`);
-  }
-  let text;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    throw new AttachCommandError("internal", `Failed to read ${fileLabel}`);
-  }
-  const body = String(text || "").replace(/^\uFEFF/, "");
-  if (!body.trim()) return { data: {}, existed: true };
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    throw new AttachCommandError("internal", `Existing ${fileLabel} is not valid JSON; skipped writing to avoid corrupting the original file`);
-  }
-  if (!attachIsObject(parsed)) {
-    throw new AttachCommandError("internal", `Top-level value of existing ${fileLabel} is not an object; skipped writing`);
-  }
-  return { data: parsed, existed: true };
+  return readProfileDocument(filePath, fileLabel, fs, AttachCommandError);
 }
 
 function attachAtomicWrite0600(filePath, obj) {
-  const dir = path.dirname(filePath);
-  const json = JSON.stringify(obj, null, 2) + "\n";
-  try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch {
-    throw new AttachCommandError("internal", "Failed to create configuration directory");
-  }
-  const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
-  let fd = null;
-  try {
-    fd = fs.openSync(tmp, "wx", 0o600);
-    fs.writeFileSync(fd, json, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = null;
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, filePath);
-  } catch {
-    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
-    try { fs.unlinkSync(tmp); } catch {}
-    throw new AttachCommandError("internal", "Failed to write configuration; original file was not modified");
-  }
-  try {
-    const dfd = fs.openSync(dir, "r");
-    try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
-  } catch {}
+  editProfileFiles([filePath], fs, AttachCommandError, tx => tx.write(filePath, obj));
 }
 
 function attachRedactDeep(v) {
@@ -312,7 +244,7 @@ function attachSettingsPatchFromArgs(args) {
   return args;
 }
 
-function attachWriteSettingsPatch(agentDir, args) {
+function attachWriteSettingsPatch(agentDir, args, env = process.env) {
   const rawPatch = attachSettingsPatchFromArgs(args);
   const keys = Object.keys(rawPatch);
   if (!keys.length) throw new AttachCommandError("bad_args", "settings_set requires at least one setting");
@@ -349,28 +281,31 @@ function attachWriteSettingsPatch(agentDir, args) {
   if (Object.prototype.hasOwnProperty.call(flat, "defaultModel") !== Object.prototype.hasOwnProperty.call(flat, "defaultProvider")) {
     throw new AttachCommandError("bad_args", "defaultModel and defaultProvider must be provided together");
   }
+  checkRuntimePatch(flat, env, AttachCommandError);
   const filePath = path.join(agentDir, "settings.json");
-  const cur = attachReadJsonObjectFile(filePath, "settings.json").data;
-  const next = { ...cur };
-  for (const field of Object.keys(flat)) {
-    const val = flat[field];
-    const dot = field.indexOf(".");
-    if (dot < 0) {
-      if (val === null && ATTACH_SETTINGS_NULLABLE_FIELDS.has(field)) delete next[field];
-      else next[field] = val;
-    } else {
-      const parent = field.slice(0, dot);
-      const child = field.slice(dot + 1);
-      const currParent = next[parent];
-      if (currParent === undefined) next[parent] = { [child]: val };
-      else if (attachIsObject(currParent)) next[parent] = { ...currParent, [child]: val };
-      else throw new AttachCommandError("internal", `Existing settings.json field ${parent} is not an object; skipped writing`);
+  return editProfileFiles([filePath], fs, AttachCommandError, tx => {
+    const cur = tx.read(filePath, "settings.json").data;
+    const next = { ...cur };
+    for (const field of Object.keys(flat)) {
+      const val = flat[field];
+      const dot = field.indexOf(".");
+      if (dot < 0) {
+        if (val === null && ATTACH_SETTINGS_NULLABLE_FIELDS.has(field)) delete next[field];
+        else next[field] = val;
+      } else {
+        const parent = field.slice(0, dot);
+        const child = field.slice(dot + 1);
+        const currParent = next[parent];
+        if (currParent === undefined) next[parent] = { [child]: val };
+        else if (attachIsObject(currParent)) next[parent] = { ...currParent, [child]: val };
+        else throw new AttachCommandError("internal", `Existing settings.json field ${parent} is not an object; skipped writing`);
+      }
     }
-  }
-  attachAtomicWrite0600(filePath, next);
-  const applied = {};
-  for (const k of Object.keys(flat)) applied[k] = flat[k];
-  return { applied };
+    tx.write(filePath, next);
+    const applied = {};
+    for (const k of Object.keys(flat)) applied[k] = flat[k];
+    return { applied };
+  });
 }
 
 function attachMaskApiKey(raw, source) {
@@ -392,13 +327,7 @@ function attachModelsReadConfig(agentDir) {
     if (ATTACH_FORBIDDEN_KEYS.has(id)) continue;
     const cfg = attachIsObject(rawProviders[id]) ? rawProviders[id] : {};
     const authEntry = attachIsObject(authData[id]) ? authData[id] : null;
-    const keyInfo = typeof cfg.apiKey === "string" && cfg.apiKey.trim()
-      ? attachMaskApiKey(cfg.apiKey, "models.json")
-      : authEntry && authEntry.type === "api_key" && typeof authEntry.key === "string"
-        ? attachMaskApiKey(authEntry.key, "auth.json")
-        : authEntry && authEntry.type === "oauth"
-          ? { hasApiKey: true, apiKeyHint: "OAuth", apiKeySource: "auth.json" }
-          : { hasApiKey: false, apiKeySource: "none" };
+    const keyInfo = profileKeyInfo(cfg, authEntry, attachMaskApiKey);
     const row = {
       id,
       inModelsJson: Object.prototype.hasOwnProperty.call(rawProviders, id),
@@ -410,7 +339,7 @@ function attachModelsReadConfig(agentDir) {
         const entry = { id: String(m.id) };
         if (typeof m.name === "string" && m.name) entry.name = m.name;
         if (typeof m.api === "string" && m.api) entry.api = m.api;
-        if (typeof m.baseUrl === "string" && m.baseUrl) entry.baseUrl = m.baseUrl;
+        if (typeof m.baseUrl === "string" && m.baseUrl && !/[?#@]/.test(m.baseUrl)) entry.baseUrl = m.baseUrl;
         if (typeof m.reasoning === "boolean") entry.reasoning = m.reasoning;
         if (Array.isArray(m.input)) entry.input = m.input.filter((x) => typeof x === "string");
         if (typeof m.contextWindow === "number") entry.contextWindow = m.contextWindow;
@@ -420,7 +349,7 @@ function attachModelsReadConfig(agentDir) {
       }) : [],
     };
     if (typeof cfg.name === "string" && cfg.name) row.name = cfg.name;
-    if (typeof cfg.baseUrl === "string" && cfg.baseUrl) row.baseUrl = cfg.baseUrl;
+    if (typeof cfg.baseUrl === "string" && cfg.baseUrl && !/[?#@]/.test(cfg.baseUrl)) row.baseUrl = cfg.baseUrl;
     if (typeof cfg.api === "string" && cfg.api) row.api = cfg.api;
     if (typeof cfg.authHeader === "boolean") row.authHeader = cfg.authHeader;
     if (attachIsObject(cfg.headers)) row.headerKeys = Object.keys(cfg.headers);
@@ -453,7 +382,7 @@ function attachProjectRegistryModel(m) {
     name: m.name || m.id,
     api: m.api,
     provider: m.provider,
-    baseUrl: m.baseUrl,
+    baseUrl: typeof m.baseUrl === "string" && !/[?#@]/.test(m.baseUrl) ? m.baseUrl : undefined,
     reasoning: m.reasoning,
     input: Array.isArray(m.input) ? m.input : ["text"],
     contextWindow: m.contextWindow,
@@ -561,48 +490,10 @@ function attachUpsertModelProvider(agentDir, args) {
   const id = attachSafeId(args.id, "Provider ID", 120);
   const modelsPath = path.join(agentDir, "models.json");
   const authPath = path.join(agentDir, "auth.json");
-  const modelsData = { ...attachReadJsonObjectFile(modelsPath, "models.json").data };
-  const authData = attachReadJsonObjectFile(authPath, "auth.json").data;
-  const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existing = attachIsObject(providers[id]) ? { ...providers[id] } : null;
-
-  const hasName = Object.prototype.hasOwnProperty.call(args, "name");
-  const hasBaseUrl = Object.prototype.hasOwnProperty.call(args, "baseUrl");
-  const hasApi = Object.prototype.hasOwnProperty.call(args, "api");
-  const hasAuthHeader = Object.prototype.hasOwnProperty.call(args, "authHeader");
-  const clearApiKey = args.clearApiKey === true;
-  const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
-  if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new AttachCommandError("bad_args", "Invalid API Key format");
-  }
-  const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? attachSafeUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? attachSafeId(args.api, "API protocol", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? attachSafeId(args.name, "Provider name", 120) : "") : undefined;
-  const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
-
-  if (writeToModelsJson) {
-    const entry = existing ? { ...existing } : {};
-    if (hasName) { if (nextName) entry.name = nextName; else delete entry.name; }
-    if (hasBaseUrl) { if (nextBaseUrl) entry.baseUrl = nextBaseUrl; else delete entry.baseUrl; }
-    if (hasApi) { if (nextApi) entry.api = nextApi; else delete entry.api; }
-    if (hasAuthHeader) { if (typeof args.authHeader === "boolean") entry.authHeader = args.authHeader; else delete entry.authHeader; }
-    if (clearApiKey) delete entry.apiKey;
-    else if (rawApiKey) entry.apiKey = rawApiKey;
-    providers[id] = entry;
-    modelsData.providers = providers;
-    attachAtomicWrite0600(modelsPath, modelsData);
-    if (clearApiKey && attachIsObject(authData[id])) {
-      const nextAuth = { ...authData };
-      delete nextAuth[id];
-      attachAtomicWrite0600(authPath, nextAuth);
-    }
-  } else {
-    const nextAuth = { ...authData };
-    if (clearApiKey) { delete nextAuth[id]; attachAtomicWrite0600(authPath, nextAuth); }
-    else if (rawApiKey) { nextAuth[id] = { type: "api_key", key: rawApiKey }; attachAtomicWrite0600(authPath, nextAuth); }
-    else throw new AttachCommandError("bad_args", "Please provide a Base URL or API Key");
-  }
-  return { ok: true, id };
+  return editProfileFiles([modelsPath, authPath], fs, AttachCommandError, tx => saveProfileProvider({
+    tx, id, args, modelsPath, authPath, validateUrl: attachSafeUrl, validateId: attachSafeId,
+    builtin: ATTACH_BUILTIN_PROVIDER_DEFAULTS[id.toLowerCase()], ErrorType: AttachCommandError,
+  }));
 }
 
 function attachDeleteModelProvider(agentDir, args) {
@@ -610,22 +501,24 @@ function attachDeleteModelProvider(agentDir, args) {
   const id = attachSafeId(args.id, "Provider ID", 120);
   const modelsPath = path.join(agentDir, "models.json");
   const authPath = path.join(agentDir, "auth.json");
-  const modelsData = attachReadJsonObjectFile(modelsPath, "models.json").data;
-  const authData = attachReadJsonObjectFile(authPath, "auth.json").data;
-  let deleted = false;
-  if (attachIsObject(modelsData.providers) && Object.prototype.hasOwnProperty.call(modelsData.providers, id)) {
-    const nextProviders = { ...modelsData.providers };
-    delete nextProviders[id];
-    attachAtomicWrite0600(modelsPath, { ...modelsData, providers: nextProviders });
-    deleted = true;
-  }
-  if (Object.prototype.hasOwnProperty.call(authData, id)) {
-    const nextAuth = { ...authData };
-    delete nextAuth[id];
-    attachAtomicWrite0600(authPath, nextAuth);
-    deleted = true;
-  }
-  return { ok: true, id, deleted };
+  return editProfileFiles([modelsPath, authPath], fs, AttachCommandError, tx => {
+    const modelsData = tx.read(modelsPath, "models.json").data;
+    const authData = tx.read(authPath, "auth.json").data;
+    let deleted = false;
+    if (attachIsObject(modelsData.providers) && Object.prototype.hasOwnProperty.call(modelsData.providers, id)) {
+      const nextProviders = { ...modelsData.providers };
+      delete nextProviders[id];
+      tx.write(modelsPath, { ...modelsData, providers: nextProviders });
+      deleted = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(authData, id)) {
+      const nextAuth = { ...authData };
+      delete nextAuth[id];
+      tx.write(authPath, nextAuth);
+      deleted = true;
+    }
+    return { ok: true, id, deleted };
+  });
 }
 
 function attachValidateModelDefinition(rawM) {
@@ -659,29 +552,34 @@ function attachUpsertProviderModel(agentDir, args) {
   const model = attachValidateModelDefinition(rawM);
   const originalId = typeof args.originalId === "string" && args.originalId.trim() ? attachSafeId(args.originalId, "Original model ID", 160) : model.id;
   const modelsPath = path.join(agentDir, "models.json");
-  const modelsData = { ...attachReadJsonObjectFile(modelsPath, "models.json").data };
-  const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = attachIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list = Array.isArray(existingProvider.models) ? existingProvider.models.map((m) => ({ ...m })) : [];
-  const idx = list.findIndex((m) => m && m.id === originalId);
-  if (idx >= 0) {
-    const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
-    const merged = { ...list[idx], ...model };
-    if (hasOwn(rawM, "name") && !model.name) delete merged.name;
-    if (hasOwn(rawM, "api") && !model.api) delete merged.api;
-    if (hasOwn(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
-    if (hasOwn(rawM, "input") && !model.input) delete merged.input;
-    if (hasOwn(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) delete merged.contextWindow;
-    if (hasOwn(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) delete merged.maxTokens;
-    list[idx] = merged;
-  } else {
-    list.push(model);
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  attachAtomicWrite0600(modelsPath, modelsData);
-  return { ok: true, provider, modelId: model.id };
+  return editProfileFiles([modelsPath], fs, AttachCommandError, tx => {
+    const modelsData = { ...tx.read(modelsPath, "models.json").data };
+    const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = attachIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list = Array.isArray(existingProvider.models) ? existingProvider.models.map((m) => ({ ...m })) : [];
+    const idx = list.findIndex((m) => m && m.id === originalId);
+    if (originalId !== model.id) {
+      checkProfileRename(idx >= 0, list.some(m => m.id === model.id), AttachCommandError);
+    }
+    if (idx >= 0) {
+      const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+      const merged = { ...list[idx], ...model };
+      if (hasOwn(rawM, "name") && !model.name) delete merged.name;
+      if (hasOwn(rawM, "api") && !model.api) delete merged.api;
+      if (hasOwn(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
+      if (hasOwn(rawM, "input") && !model.input) delete merged.input;
+      if (hasOwn(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) delete merged.contextWindow;
+      if (hasOwn(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) delete merged.maxTokens;
+      list[idx] = merged;
+    } else {
+      list.push(model);
+    }
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, modelId: model.id };
+  });
 }
 
 function attachUpsertProviderModels(agentDir, args) {
@@ -699,38 +597,40 @@ function attachUpsertProviderModels(agentDir, args) {
     incoming.push(validated);
   }
   const modelsPath = path.join(agentDir, "models.json");
-  const modelsData = { ...attachReadJsonObjectFile(modelsPath, "models.json").data };
-  const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = attachIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list = Array.isArray(existingProvider.models) ? existingProvider.models.map((m) => ({ ...m })) : [];
-  const indexById = new Map();
-  for (let i = 0; i < list.length; i += 1) {
-    if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
-  }
-  let added = 0;
-  let existing = 0;
-  for (const model of incoming) {
-    const idx = indexById.get(model.id);
-    if (idx !== undefined) {
-      existing += 1;
-      const cur = { ...list[idx] };
-      if (!cur.name && model.name) cur.name = model.name;
-      if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
-      if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
-      if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
-      if (!cur.input && model.input) cur.input = model.input;
-      list[idx] = cur;
-    } else {
-      indexById.set(model.id, list.length);
-      list.push(model);
-      added += 1;
+  return editProfileFiles([modelsPath], fs, AttachCommandError, tx => {
+    const modelsData = { ...tx.read(modelsPath, "models.json").data };
+    const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = attachIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list = Array.isArray(existingProvider.models) ? existingProvider.models.map((m) => ({ ...m })) : [];
+    const indexById = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
     }
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  attachAtomicWrite0600(modelsPath, modelsData);
-  return { ok: true, provider, added, existing, total: list.length };
+    let added = 0;
+    let existing = 0;
+    for (const model of incoming) {
+      const idx = indexById.get(model.id);
+      if (idx !== undefined) {
+        existing += 1;
+        const cur = { ...list[idx] };
+        if (!cur.name && model.name) cur.name = model.name;
+        if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
+        if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
+        if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
+        if (!cur.input && model.input) cur.input = model.input;
+        list[idx] = cur;
+      } else {
+        indexById.set(model.id, list.length);
+        list.push(model);
+        added += 1;
+      }
+    }
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, added, existing, total: list.length };
+  });
 }
 
 const ATTACH_BUILTIN_PROVIDER_DEFAULTS = {
@@ -752,17 +652,6 @@ const ATTACH_BUILTIN_PROVIDER_DEFAULTS = {
 const FETCH_PROVIDER_MODELS_MAX_BYTES = 4 * 1024 * 1024;
 const FETCH_PROVIDER_MODELS_MAX_ITEMS = 500;
 const FETCH_PROVIDER_MODELS_TIMEOUT_MS = 12000;
-
-function attachResolveSecretValue(raw, env) {
-  if (typeof raw !== "string") return "";
-  const text = raw.trim();
-  if (!text || text.startsWith("!")) return "";
-  if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
-    const val = env && env[text.slice(1)];
-    return typeof val === "string" ? val.trim() : "";
-  }
-  return text;
-}
 
 function attachPositiveInt(value, max) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > max) return undefined;
@@ -900,40 +789,15 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
       ? "anthropic-messages"
       : "openai-compatible";
 
-  let apiKey = "";
-  if (typeof args.apiKey === "string" && args.apiKey.trim()) {
-    apiKey = attachResolveSecretValue(args.apiKey, env);
-  }
-  if (!apiKey && typeof cfg.apiKey === "string" && cfg.apiKey.trim()) {
-    apiKey = attachResolveSecretValue(cfg.apiKey, env);
-  }
-  if (!apiKey && authEntry) {
-    if (authEntry.type === "api_key" && typeof authEntry.key === "string") apiKey = attachResolveSecretValue(authEntry.key, env);
-    else if (authEntry.type === "oauth" && typeof authEntry.access === "string") apiKey = attachResolveSecretValue(authEntry.access, env);
-  }
-  if (!apiKey && builtin && Array.isArray(builtin.envVars)) {
-    for (const envName of builtin.envVars) {
-      if (env && typeof env[envName] === "string" && env[envName].trim()) {
-        apiKey = env[envName].trim();
-        break;
-      }
-    }
-  }
+  const { apiKey, customHeaders } = profileDiscoveryAccess({
+    cfg, authEntry, args, builtin, baseUrl, env, ErrorType: AttachCommandError,
+  });
 
   const useAuthHeader = typeof args.authHeader === "boolean"
     ? args.authHeader
     : typeof cfg.authHeader === "boolean"
       ? cfg.authHeader
       : true;
-
-  const customHeaders = {};
-  if (attachIsObject(cfg.headers)) {
-    for (const [k, v] of Object.entries(cfg.headers)) {
-      if (ATTACH_FORBIDDEN_KEYS.has(k) || typeof v !== "string") continue;
-      const resolved = attachResolveSecretValue(v, env);
-      if (resolved) customHeaders[k] = resolved;
-    }
-  }
 
   const candidates = [];
   if (protocol === "google-generative-ai") {
@@ -988,9 +852,10 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs || FETCH_PROVIDER_MODELS_TIMEOUT_MS);
     let res;
     try {
-      res = await fetchImpl(cand.url, { method: "GET", headers: cand.headers, signal: ac.signal });
+      res = await fetchProfileList(fetchImpl, cand, ac.signal, AttachCommandError);
     } catch (e) {
       clearTimeout(timer);
+      if (e instanceof AttachCommandError) throw e;
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
         ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
@@ -1040,6 +905,9 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
       };
     } finally {
       clearTimeout(timer);
+      if (res?.body && !res.bodyUsed) {
+        try { await res.body.cancel(); } catch { /* response was already closed */ }
+      }
     }
   }
   if (lastStatus === 401 || lastStatus === 403) {
@@ -1056,15 +924,17 @@ function attachDeleteProviderModel(agentDir, args) {
   const provider = attachSafeId(args.provider, "Provider ID", 120);
   const modelId = attachSafeId(args.modelId, "Model ID", 160);
   const modelsPath = path.join(agentDir, "models.json");
-  const modelsData = attachReadJsonObjectFile(modelsPath, "models.json").data;
-  const providers = attachIsObject(modelsData.providers) ? modelsData.providers : null;
-  if (!providers || !attachIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
-    return { ok: true, provider, modelId, deleted: false };
-  }
-  const after = providers[provider].models.filter((m) => !m || m.id !== modelId);
-  if (after.length === providers[provider].models.length) return { ok: true, provider, modelId, deleted: false };
-  attachAtomicWrite0600(modelsPath, { ...modelsData, providers: { ...providers, [provider]: { ...providers[provider], models: after } } });
-  return { ok: true, provider, modelId, deleted: true };
+  return editProfileFiles([modelsPath], fs, AttachCommandError, tx => {
+    const modelsData = tx.read(modelsPath, "models.json").data;
+    const providers = attachIsObject(modelsData.providers) ? modelsData.providers : null;
+    if (!providers || !attachIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
+      return { ok: true, provider, modelId, deleted: false };
+    }
+    const after = providers[provider].models.filter((m) => !m || m.id !== modelId);
+    if (after.length === providers[provider].models.length) return { ok: true, provider, modelId, deleted: false };
+    tx.write(modelsPath, { ...modelsData, providers: { ...providers, [provider]: { ...providers[provider], models: after } } });
+    return { ok: true, provider, modelId, deleted: true };
+  });
 }
 
 function attachMcpReadConfigList(agentDir) {
@@ -1126,68 +996,73 @@ function attachUpsertMcpServer(agentDir, args) {
   const name = attachSafeId(args.name, "MCP name", 120);
   const originalName = typeof args.originalName === "string" && args.originalName.trim() ? attachSafeId(args.originalName, "Original MCP name", 120) : name;
   const mcpPath = path.join(agentDir, "mcp.json");
-  const root = { ...attachReadJsonObjectFile(mcpPath, "mcp.json").data };
-  const servers = attachIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
-  const existing = attachIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
-  let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
-  if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!ATTACH_MCP_TRANSPORTS.has(transport)) throw new AttachCommandError("bad_args", "MCP transport must be stdio, http, or sse");
-  const nextEntry = { ...existing, transport };
-  if (transport === "stdio") {
-    const cmd = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
-    if (typeof cmd !== "string" || !cmd.trim() || cmd.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmd)) {
-      throw new AttachCommandError("bad_args", "stdio MCP servers require a valid command");
+  return editProfileFiles([mcpPath], fs, AttachCommandError, tx => {
+    const root = { ...tx.read(mcpPath, "mcp.json").data };
+    const servers = attachIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
+    if (originalName !== name) {
+      checkProfileRename(Object.hasOwn(servers, originalName), Object.hasOwn(servers, name), AttachCommandError);
     }
-    nextEntry.command = cmd.trim();
-    if (Object.prototype.hasOwnProperty.call(args, "args")) {
-      if (Array.isArray(args.args)) {
-        nextEntry.args = args.args.slice(0, 64).map((a) => {
-          if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) throw new AttachCommandError("bad_args", "Invalid MCP args");
-          return a;
-        });
-      } else if (args.args == null) delete nextEntry.args;
-      else throw new AttachCommandError("bad_args", "MCP args must be an array of strings");
+    const existing = attachIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
+    let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
+    if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
+    if (!ATTACH_MCP_TRANSPORTS.has(transport)) throw new AttachCommandError("bad_args", "MCP transport must be stdio, http, or sse");
+    const nextEntry = { ...existing, transport };
+    if (transport === "stdio") {
+      const cmd = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
+      if (typeof cmd !== "string" || !cmd.trim() || cmd.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmd)) {
+        throw new AttachCommandError("bad_args", "stdio MCP servers require a valid command");
+      }
+      nextEntry.command = cmd.trim();
+      if (Object.prototype.hasOwnProperty.call(args, "args")) {
+        if (Array.isArray(args.args)) {
+          nextEntry.args = args.args.slice(0, 64).map((a) => {
+            if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) throw new AttachCommandError("bad_args", "Invalid MCP args");
+            return a;
+          });
+        } else if (args.args == null) delete nextEntry.args;
+        else throw new AttachCommandError("bad_args", "MCP args must be an array of strings");
+      }
+      delete nextEntry.url;
+    } else {
+      const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
+      nextEntry.url = attachSafeUrl(urlRaw, "MCP URL");
+      delete nextEntry.command;
+      delete nextEntry.args;
     }
-    delete nextEntry.url;
-  } else {
-    const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
-    nextEntry.url = attachSafeUrl(urlRaw, "MCP URL");
-    delete nextEntry.command;
-    delete nextEntry.args;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled must be a boolean");
-    nextEntry.enabled = args.enabled;
-  } else if (nextEntry.enabled === undefined) nextEntry.enabled = true;
-  if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
-    const exp = String(args.exposure || "").trim();
-    if (exp) {
-      if (!ATTACH_MCP_EXPOSURES.has(exp)) throw new AttachCommandError("bad_args", "Invalid exposure");
-      nextEntry.exposure = exp;
-    } else delete nextEntry.exposure;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "description")) {
-    const desc = typeof args.description === "string" ? args.description.trim() : "";
-    if (desc) nextEntry.description = desc.slice(0, 500);
-    else delete nextEntry.description;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
-    if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
-    else {
-      const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new AttachCommandError("bad_args", "timeout must be an integer between 100 and 600000");
-      nextEntry.timeout = t;
+    if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
+      if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled must be a boolean");
+      nextEntry.enabled = args.enabled;
+    } else if (nextEntry.enabled === undefined) nextEntry.enabled = true;
+    if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
+      const exp = String(args.exposure || "").trim();
+      if (exp) {
+        if (!ATTACH_MCP_EXPOSURES.has(exp)) throw new AttachCommandError("bad_args", "Invalid exposure");
+        nextEntry.exposure = exp;
+      } else delete nextEntry.exposure;
     }
-  }
-  if (args.clearEnv === true) delete nextEntry.env;
-  else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) nextEntry.env = attachValidateStringMap(args.env, "MCP env");
-  if (args.clearHeaders === true) delete nextEntry.headers;
-  else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) nextEntry.headers = attachValidateStringMap(args.headers, "MCP headers");
-  if (originalName !== name) delete servers[originalName];
-  servers[name] = nextEntry;
-  root.mcpServers = servers;
-  attachAtomicWrite0600(mcpPath, root);
-  return { ok: true, name };
+    if (Object.prototype.hasOwnProperty.call(args, "description")) {
+      const desc = typeof args.description === "string" ? args.description.trim() : "";
+      if (desc) nextEntry.description = desc.slice(0, 500);
+      else delete nextEntry.description;
+    }
+    if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
+      if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
+      else {
+        const t = Number(args.timeout);
+        if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new AttachCommandError("bad_args", "timeout must be an integer between 100 and 600000");
+        nextEntry.timeout = t;
+      }
+    }
+    if (args.clearEnv === true) delete nextEntry.env;
+    else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) nextEntry.env = attachValidateStringMap(args.env, "MCP env");
+    if (args.clearHeaders === true) delete nextEntry.headers;
+    else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) nextEntry.headers = attachValidateStringMap(args.headers, "MCP headers");
+    if (originalName !== name) delete servers[originalName];
+    servers[name] = nextEntry;
+    root.mcpServers = servers;
+    tx.write(mcpPath, root);
+    return { ok: true, name };
+  });
 }
 
 function attachToggleMcpServer(agentDir, args) {
@@ -1195,26 +1070,30 @@ function attachToggleMcpServer(agentDir, args) {
   const name = attachSafeId(args.name, "MCP name", 120);
   if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled must be a boolean");
   const mcpPath = path.join(agentDir, "mcp.json");
-  const data = attachReadJsonObjectFile(mcpPath, "mcp.json").data;
-  const servers = attachIsObject(data.mcpServers) ? { ...data.mcpServers } : {};
-  if (!attachIsObject(servers[name])) throw new AttachCommandError("not_found", "This MCP server does not exist in mcp.json");
-  servers[name] = { ...servers[name], enabled: args.enabled };
-  attachAtomicWrite0600(mcpPath, { ...data, mcpServers: servers });
-  return { ok: true, name, enabled: args.enabled };
+  return editProfileFiles([mcpPath], fs, AttachCommandError, tx => {
+    const data = tx.read(mcpPath, "mcp.json").data;
+    const servers = attachIsObject(data.mcpServers) ? { ...data.mcpServers } : {};
+    if (!attachIsObject(servers[name])) throw new AttachCommandError("not_found", "This MCP server does not exist in mcp.json");
+    servers[name] = { ...servers[name], enabled: args.enabled };
+    tx.write(mcpPath, { ...data, mcpServers: servers });
+    return { ok: true, name, enabled: args.enabled };
+  });
 }
 
 function attachDeleteMcpServer(agentDir, args) {
   if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_mcp_server requires an object argument");
   const name = attachSafeId(args.name, "MCP name", 120);
   const mcpPath = path.join(agentDir, "mcp.json");
-  const data = attachReadJsonObjectFile(mcpPath, "mcp.json").data;
-  if (!attachIsObject(data.mcpServers) || !Object.prototype.hasOwnProperty.call(data.mcpServers, name)) {
-    return { ok: true, name, deleted: false };
-  }
-  const servers = { ...data.mcpServers };
-  delete servers[name];
-  attachAtomicWrite0600(mcpPath, { ...data, mcpServers: servers });
-  return { ok: true, name, deleted: true };
+  return editProfileFiles([mcpPath], fs, AttachCommandError, tx => {
+    const data = tx.read(mcpPath, "mcp.json").data;
+    if (!attachIsObject(data.mcpServers) || !Object.prototype.hasOwnProperty.call(data.mcpServers, name)) {
+      return { ok: true, name, deleted: false };
+    }
+    const servers = { ...data.mcpServers };
+    delete servers[name];
+    tx.write(mcpPath, { ...data, mcpServers: servers });
+    return { ok: true, name, deleted: true };
+  });
 }
 
 function readPreventSleepPref(agentDir) {
@@ -1235,6 +1114,7 @@ function writePreventSleepPref(agentDir, enabled) {
 }
 
 module.exports = {
+  profileRuntimeOverrides,
   ATTACH_SETTINGS_THINKING_LEVELS,
   ATTACH_SETTINGS_TRUST,
   ATTACH_SETTINGS_DELIVERY,

@@ -314,3 +314,15 @@ describe("interactive PTY shell contracts across UI, relay, and extension", () =
     assert.match(ext, /e\.message\.role === "user"/)
   })
 })
+
+test("fork entry selection never guesses a different turn when the transcript shifted", () => {
+  const tree = ["same", "same", "other"].flatMap((preview,index) => [
+    {entry:{id:"u"+index, type:"message", role:"user", preview}, onPath:true},
+    {entry:{id:"a"+index, type:"message", role:"assistant"}, onPath:true},
+  ])
+  const target = {fromEnd:0,isLatest:false,userText:"missing"}
+  assert.equal(forkEntryIdForTurn({tree},target),null)
+  assert.equal(forkEntryIdForTurn({tree},{...target,userText:"same"}),null)
+  assert.equal(forkEntryIdForTurn({tree},{...target,fromEnd:1,userText:"same"}),"a1")
+  assert.equal(forkEntryIdForTurn({tree},{...target,fromEnd:1,userText:"other"}),"a2")
+})

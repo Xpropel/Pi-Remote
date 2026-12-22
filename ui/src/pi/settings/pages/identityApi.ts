@@ -31,7 +31,7 @@ export interface IdentityBridge {
   /** Raw identity state as reported by the core; shape it with identityLogic. */
   getState: () => Promise<unknown>
   /** Generate this browser's identity keys and register them with the relay. */
-  enable: () => Promise<unknown>
+  enable: (registrationToken?: string) => Promise<unknown>
   /**
    * Forget the local identity entirely (keys and ACK copies wiped), or null
    * when neither the relay object nor the core exposes a forget operation.
@@ -154,7 +154,7 @@ export async function loadIdentityBridge(relayLike?: unknown): Promise<IdentityB
       const record = recordOf(raw)
       return record ? { webCryptoSupported, ...record } : { webCryptoSupported }
     },
-    enable: async () => enable(),
+    enable: async (token) => token ? enable(token as never) : enable(),
     forget: forgetFn
       ? async () => {
           await forgetFn()

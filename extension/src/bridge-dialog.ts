@@ -889,11 +889,15 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
   }
+  // Validate the entire change before publishing either field. A rejected
+  // combined update must not relax a previously active restriction.
+  let scope = bridge.approvalScope;
+  let allowlist = bridge.approvalCommandAllowlist;
   if (args.scope !== undefined) {
     if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
       throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
     }
-    bridge.approvalScope = args.scope as ApprovalPolicyScope;
+    scope = args.scope as ApprovalPolicyScope;
   }
   if (args.allowlist !== undefined) {
     if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
@@ -911,8 +915,10 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
         out.push(text);
       }
     }
-    bridge.approvalCommandAllowlist = out;
+    allowlist = out;
   }
+  bridge.approvalScope = scope;
+  bridge.approvalCommandAllowlist = allowlist;
   log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
   return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }

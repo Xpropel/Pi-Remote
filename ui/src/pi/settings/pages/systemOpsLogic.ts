@@ -13,8 +13,10 @@
  * device did not send stays unknown (null) and is rendered as "not provided"
  * or as the stated reason an operation is unavailable -- never guessed.
  */
+import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
 import { deviceErrorText, errorCode } from "../../../relay/devices.ts"
 import { lastOnlineTextOf, platformLabelOf, type DeviceLike } from "./devicesLogic.ts"
+import { elapsedText } from "../../../i18n/relative.ts"
 import { t, tpl } from "../../../i18n/index.ts"
 
 /* ------------------------------ contract types ------------------------------ */
@@ -26,6 +28,9 @@ export const OPERATION_KINDS: readonly OperationKind[] = ["update_pi", "harness_
 export type OperationState = "idle" | "running" | "succeeded" | "failed"
 
 export interface OperationStatus {
+  restart?: { restarted: number; failed: number; reason: string }
+  installedVersion?: string
+  operationId?: string
   state: OperationState
   kind: OperationKind | null
   phase: string | null
@@ -110,12 +115,56 @@ function operationKindField(value: unknown): OperationKind | null {
 
 /* ------------------------------ normalizers ------------------------------ */
 
+function operationIdOf(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9_.-]{1,100}$/.test(value) ? value : undefined
+}
+
+/** Early devices sent an ID at acceptance without supporting lookups. */
+export function trackedOperationId(reply: unknown): string | undefined {
+  if (!isRecord(reply) || reply.operationStatusById !== true) return undefined
+  return operationIdOf(reply.operationId)
+}
+
+export function requestedStatusOf(value: unknown, kind: OperationKind, operationId?: string): OperationStatus | null {
+  if (operationId && isRecord(value) && value.operationUnavailable === true) {
+    return {
+      ...IDLE_OPERATION_STATUS,
+      kind, operationId, state: "failed",
+      error: t("The operation result is unavailable. Check this computer before trying again."),
+    }
+  }
+  const status = operationStatusReplyOf(value)
+  if (!status || status.kind !== kind || (operationId && status.operationId !== operationId)) return null
+  return status
+}
+
+/** Keep only counts and the first explanation. Room IDs are private. */
+function restartOutcomeOf(result: unknown): OperationStatus["restart"] {
+  if (!isRecord(result) || !Array.isArray(result.failed) || typeof result.restarted !== "number" ||
+      !Number.isSafeInteger(result.restarted) || result.restarted < 0 || !Number.isSafeInteger(result.restarted + result.failed.length)) return undefined
+  const failure = result.failed[0]
+  return { restarted: result.restarted, failed: result.failed.length, reason: isRecord(failure) ? textField(failure.error) : "" }
+}
+
+export function restartFailureTextOf(status: OperationStatus): string {
+  if (!status.restart?.failed) return ""
+  const { restarted, failed, reason } = status.restart
+  const text = tpl`Restarted ${restarted} of ${restarted + failed} Pi processes.`
+  const message = reason || status.error
+  return message ? `${text} ${localizeServerMessage(message)}` : text
+}
+
 export function normalizeOperationStatus(value: unknown): OperationStatus {
   if (!isRecord(value)) return IDLE_OPERATION_STATUS
   const state = value.state
   if (state !== "running" && state !== "succeeded" && state !== "failed") return IDLE_OPERATION_STATUS
+  const restart = state === "running" ? undefined : restartOutcomeOf(value.result)
+  const installedVersion = value.kind === "update_pi" ? versionField(value.installedVersion) : ""
   return {
     state,
+    ...(restart ? { restart } : {}),
+    ...(installedVersion ? { installedVersion } : {}),
+    ...(operationIdOf(value.operationId) ? { operationId: String(value.operationId) } : {}),
     kind: operationKindField(value.kind),
     phase: textField(value.phase) || null,
     startedAt: timestampField(value.startedAt),
@@ -213,9 +262,9 @@ export function systemOpsDiagOf(value: unknown): SystemOpsDiag | null {
 }
 
 /** Optimistic status right after a mutating command is accepted, until the first diag poll lands. */
-export function operationStartedStatusOf(kind: OperationKind, now: number): OperationStatus {
+export function operationStartedStatusOf(kind: OperationKind, now: number, operationId?: string): OperationStatus {
   const phase = kind === "update_pi" ? "checking" : kind === "update_components" ? "downloading" : "restarting"
-  return { state: "running", kind, phase, startedAt: now, finishedAt: null, detail: null, error: null }
+  return { ...(operationId ? { operationId } : {}), state: "running", kind, phase, startedAt: now, finishedAt: null, detail: null, error: null }
 }
 
 /* ------------------------------ capability gate ------------------------------ */
@@ -543,12 +592,25 @@ export function operationRowsOf(facts: SystemOpsFacts, status: OperationStatus, 
       row.buttonAction = null
       row.buttonEnabled = false
       row.buttonPrimary = false
+    } else if (status.kind === kind && status.restart?.failed && (kind === "update_pi" || kind === "update_components")) {
+      // Installation finished. Retrying the installation cannot fix a
+      // failed restart. Keep the separate Restart Pi action available.
+      row.failed = true
+      row.title = kind === "update_pi" ? t("Pi updated. Restart incomplete.") : t("Components updated. Restart incomplete.")
+      row.description = row.errorText = restartFailureTextOf(status)
+      row.warningText = null
+      row.buttonPrimary = false
+      if (kind === "update_pi" && (!status.installedVersion || status.installedVersion !== facts.update?.currentVersion)) {
+        row.buttonAction = "recheck"
+        row.buttonLabel = t("Check again")
+        row.buttonEnabled = true
+      }
     } else if (status.state === "failed" && status.kind === kind) {
       row.failed = true
       row.title = tpl`${OPERATION_TITLES[kind]} — Failed`
       row.warningText = null
       row.description = t("Operation did not complete. Original error:")
-      row.errorText = status.error || t("The device did not provide an error message")
+      row.errorText = restartFailureTextOf(status) || (status.error ? localizeServerMessage(status.error) : t("The device did not provide an error message"))
       row.buttonLabel = t("Retry")
       row.buttonEnabled = true
       row.buttonAction = "retry"
@@ -576,7 +638,7 @@ function finishedTextOf(finishedAt: number | null, now: number): string {
   if (finishedAt == null) return t("Completed")
   const diff = now - finishedAt
   if (diff >= 0 && diff < 60_000) return t("Just completed")
-  if (diff >= 0 && diff < 3_600_000) return tpl`Completed ${Math.floor(diff / 60_000)} minutes ago`
+  if (diff >= 0 && diff < 3_600_000) return tpl`Completed ${elapsedText(diff)}`
   const when = lastOnlineTextOf(finishedAt, now)
   return when ? tpl`${when} completed` : t("Completed")
 }
@@ -584,6 +646,12 @@ function finishedTextOf(finishedAt: number | null, now: number): string {
 /** The persisted success line; stays until the next operation starts. Null unless the last operation succeeded. */
 export function operationResultOf(status: OperationStatus, now: number): OperationResult | null {
   if (status.state !== "succeeded" || !status.kind) return null
+  if (status.restart?.failed && status.kind === "update_components") {
+    return { title: t("Components updated. Restart incomplete."), text: restartFailureTextOf(status) }
+  }
+  if (status.kind === "update_pi" && status.restart?.restarted === 0 && !status.restart.failed) {
+    return { title: t("Pi updated"), text: t("No managed Pi processes needed a restart.") }
+  }
   const finished = finishedTextOf(status.finishedAt, now)
   return {
     title: RESULT_TITLES[status.kind],
@@ -671,9 +739,17 @@ const OPERATION_ERROR_COPY: Record<string, string> = {
   timeout: t("No response from the device: please try again"),
 }
 
+/** Older attach versions used the registry-error code for both refusals. */
+export function updateVersionChanged(error: unknown): boolean {
+  const code = errorCode(error)
+  return code === "update_version_changed" || (code === "update_check_failed" && error instanceof Error &&
+    localizeServerMessage(error.message) === t("The available Pi version changed. Check again before updating."))
+}
+
 /** Acceptance-rejection copy for the four operations; unknown codes fall back to the shared device error text. */
 export function operationErrorTextOf(error: unknown): string {
   const code = errorCode(error)
+  if (updateVersionChanged(error)) return t("The available Pi version changed. Check again before updating.")
   if (code && OPERATION_ERROR_COPY[code]) return OPERATION_ERROR_COPY[code]
   return deviceErrorText(error)
 }

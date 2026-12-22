@@ -12,7 +12,7 @@ import { deliveryPlan, type DeliveryPlan } from "../composerTools.ts"
 import { t } from "../../i18n/index.ts"
 
 /** Explicit notice when clicking Send while offline/disconnected: do not pretend sent or clear input. */
-export const OFFLINE_SEND_COPY = t("Offline. Message kept in input; it will send when reconnected.")
+export const OFFLINE_SEND_COPY = t("Message not queued. Check the connection and browser storage, then send it again from the input box.")
 
 /** Which command to dispatch when Send is pressed. Busy only affects S4; S1 always uses prompt. */
 export function planForSend(busy: boolean): DeliveryPlan {

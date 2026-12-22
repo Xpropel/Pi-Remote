@@ -1,0 +1,901 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { configure, readyNode, webReady, prepareWeb } = require("../deploy/personal.cjs");
+const { parseEnv } = require("../deploy/lib/attach-env.cjs");
+const { prepareRuntime, probePi, runtimeReady } = require("../deploy/lib/personal-runtime.cjs");
+const inspectPi = () => "1.10.0";
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi personal 一-"));
+  const agent = path.join(root, "profile");
+  const env = { PI_REMOTE_PI_BIN: process.execPath, PI_CODING_AGENT_DIR: agent };
+  const logs = [], commands = [];
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  for (const dir of ["deploy", "relay", "extension", "ui"]) fs.mkdirSync(path.join(root, dir));
+  fs.copyFileSync(path.resolve(__dirname, "../.env.example"), path.join(root, ".env.example"));
+  fs.writeFileSync(path.join(root, "extension/pi-remote-sync.ts"), "export default function sample() {}");
+  fs.writeFileSync(path.join(root, "deploy/attach.cjs"), "module.exports = { AttachController: class {} }");
+  fs.writeFileSync(path.join(root, "relay/server.js"), "module.exports = { startRelay() {} }");
+  const spec = { dependencies: { ws: "^8.18.0" } };
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(spec));
+  fs.writeFileSync(path.join(root, "package-lock.json"), JSON.stringify({ packages: {
+    "": spec, "node_modules/ws": { version: "8.22.0" },
+  } }));
+  const ui = path.join(root, "ui");
+  fs.writeFileSync(path.join(ui, "index.html"), "<html>Pi-Remote</html>");
+  fs.writeFileSync(path.join(ui, "package.json"), "{}");
+  fs.writeFileSync(path.join(ui, "package-lock.json"), '{"packages":{}}');
+  const run = (dir, args) => {
+    commands.push(args.slice(0, 2).join(" "));
+    if (args[0] === "run") {
+      const dest = args[args.indexOf("--outDir") + 1];
+      fs.mkdirSync(path.join(dest, "assets"), { recursive: true });
+      fs.writeFileSync(path.join(dest, "assets/app.js"), "ready");
+      fs.writeFileSync(path.join(dest, "index.html"), '<script type="module" src="/assets/app.js"></script>');
+      return;
+    }
+    if (path.basename(dir) === "ui") {
+      for (const name of ["vite/bin/vite.js", "typescript/bin/tsc", "react/index.js"]) {
+        const f = path.join(dir, "node_modules", name);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, "example");
+      }
+    }
+    for (const name of path.basename(dir) !== "ui" ? ["ws"] : ["typescript", "react", "vite"]) {
+      const at = path.join(dir, "node_modules", name);
+      fs.mkdirSync(at, { recursive: true });
+      fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ name, version: "8.22.0" }));
+      if (name === "ws") fs.writeFileSync(path.join(at, "index.js"), "module.exports = { WebSocket: class {}, WebSocketServer: class {} }");
+    }
+  };
+  return { root, env, agent, commands, logs, run, setup: (args = []) => configure({ root, env, args, run, inspectPi, write: line => logs.push(line) }) };
+}
+
+test("personal bootstrap pairs the right files without exposing the three tokens or rebuilding on a second run", t => {
+  const { root, env, agent, commands, logs, setup } = fixture(t);
+  assert.throws(() => setup(["--check"]), /Incomplete/);
+  assert.equal(commands.length, 0);
+  setup();
+  const count = commands.length;
+  const configFile = path.join(root, "relay/config.json");
+  const config = JSON.parse(fs.readFileSync(configFile));
+  const vars = parseEnv(fs.readFileSync(path.join(root, ".env"), "utf8"));
+  assert.ok(vars.PI_REMOTE_DEVICE_ID);
+  assert.ok(config.localToken === vars.PI_REMOTE_TOKEN);
+  assert.equal(config.localHost, "127.0.0.1");
+  assert.equal(config.viewerHost, "127.0.0.1");
+  assert.equal(vars.PI_REMOTE_PROJECTS, root);
+  const profile = JSON.parse(fs.readFileSync(path.join(agent, "pi-remote.json")));
+  assert.equal(profile.envFile, path.join(root, ".env"));
+  assert.ok(fs.existsSync(path.join(agent, "extensions/pi-remote-sync.ts")));
+  assert.ok(webReady(path.join(root, "web")));
+  for (const token of [config.localToken, config.viewerToken, config.adminToken]) assert.ok(!logs.join(" ").includes(token));
+  setup(["--check"]);
+  setup();
+  assert.deepEqual(JSON.parse(fs.readFileSync(configFile)), config);
+  assert.equal(commands.length, count);
+  assert.equal(env.PI_REMOTE_TOKEN, undefined);
+});
+
+test("a failed build does not mutate credentials or displace the working app", t => {
+  const { root, env, setup, run } = fixture(t);
+  const fail = (dir, args) => { if (args.includes("--outDir")) throw new Error("compile failed"); run(dir, args); };
+  assert.throws(() => configure({ root, env, run: fail, inspectPi, write() {} }), /compile failed/);
+  for (const p of [".env", "relay/config.json", "profile/pi-remote.json"]) assert.equal(fs.existsSync(path.join(root, p)), false);
+  setup();
+  assert.throws(() => prepareWeb(root, true, fail), /compile failed/);
+  assert.ok(webReady(path.join(root, "web")));
+  fs.unlinkSync(path.join(root, "web/assets/app.js"));
+  assert.equal(webReady(path.join(root, "web")), false);
+  setup();
+  assert.ok(webReady(path.join(root, "web")));
+  assert.equal(fs.readdirSync(root).some(n => n.startsWith(".personal-build-")), false);
+});
+
+test("personal setup validates its CLI before side effects", t => {
+  const { root, setup, commands } = fixture(t);
+  assert.equal(readyNode("22.17.0"), false);
+  assert.equal(readyNode("22.18.0"), true);
+  assert.equal(readyNode("24.0.0"), true);
+  assert.throws(() => setup(["--force"]), /Unknown/);
+  assert.throws(() => setup(["--check", "--rebuild"]), /incompatible/);
+  assert.equal(commands.length, 0);
+  assert.equal(fs.existsSync(path.join(root, ".env")), false);
+});
+
+const { setupLocal } = require("../deploy/setup.cjs");
+const noOutput = { writeOut() {}, writeErr() {} };
+
+test("local setup validates the full template before writing either file", t => {
+  const { root } = fixture(t);
+  const example = path.join(root, ".env.example");
+  for (const missing of ["PI_REMOTE_TOKEN", "PI_REMOTE_RELAY", "PI_REMOTE_PROJECTS", null]) {
+    if (missing) {
+      const text = fs.readFileSync(path.resolve(__dirname, "../.env.example"), "utf8");
+      fs.writeFileSync(example, text.replace(new RegExp("^" + missing + "=.*$", "m"), ""));
+    } else fs.unlinkSync(example);
+    assert.throws(() => setupLocal({ root, ...noOutput }));
+    assert.equal(fs.existsSync(path.join(root, "relay/config.json")), false);
+    assert.equal(fs.existsSync(path.join(root, ".env")), false);
+  }
+});
+
+test("a rejected device write leaves the entire prior configuration intact, even with explicit replacement", t => {
+  const { root } = fixture(t);
+  const file = path.join(root, ".env");
+  const config = path.join(root, "relay", "config.json");
+  const fail = name => {
+    const orig = fs[name];
+    return t.mock.method(fs, name, function(...args) {
+      if (args[name === "writeFileSync" ? 0 : 1] === file) throw Object.assign(new Error("unavailable"), {code:"EACCES"});
+      return orig.apply(fs, args);
+    });
+  };
+  for (const force of [false, true]) {
+    if (force) setupLocal({ root, ...noOutput });
+    const read = () => [file, config].map(f => fs.existsSync(f) ? fs.readFileSync(f) : null);
+    const saved = read();
+    const mocks = ["writeFileSync", "renameSync", "linkSync"].map(fail);
+    try { assert.throws(() => setupLocal({ root, force, ...noOutput })); }
+    finally { for (const mock of mocks) mock.mock.restore(); }
+    assert.ok(read().every((b, i) => saved[i] ? saved[i].equals(b) : !b), "both original files must survive");
+  }
+});
+
+test("malformed templates and linked files are not overwritten during recovery", t => {
+  const { root } = fixture(t);
+  const original = fs.readFileSync(path.join(root, ".env.example"), "utf8");
+  for (const bad of [original + "\n PI_REMOTE_TOKEN =wrong\n", original.replace("PI_REMOTE_RELAY=", "PI_REMOTE_RELAY =")]) {
+    fs.writeFileSync(path.join(root, ".env.example"), bad);
+    assert.throws(() => setupLocal({root,...noOutput}), /template|example/);
+    assert.equal(fs.existsSync(path.join(root, "relay/config.json")), false);
+  }
+  fs.writeFileSync(path.join(root, ".env.example"), original);
+  if (process.platform !== "win32") {
+    const target = path.join(root, "user-file");
+    fs.writeFileSync(target, "user content");
+    fs.symlinkSync(target, path.join(root, ".env"));
+    assert.throws(() => setupLocal({root,force:true,...noOutput}), /regular file/);
+    assert.equal(fs.readFileSync(target, "utf8"), "user content");
+    assert.equal(fs.existsSync(path.join(root, "relay/config.json")), false);
+  }
+});
+
+test("setup preview and read-only inspection do not change launchers, configs or installed dependencies", t => {
+  const { root, agent, commands, logs, setup } = fixture(t);
+  const snapshot = () => fs.readdirSync(root, { recursive: true }).map(name => [name, fs.statSync(path.join(root, name)).mtimeMs]);
+  const before = snapshot();
+  setup(["--plan"]);
+  assert.deepEqual(snapshot(), before);
+  assert.match(logs.join(" "), /Create local credentials/);
+  assert.equal(commands.length, 0);
+  setup();
+  const profile = path.join(agent, "pi-remote.json");
+  const settings = { ...JSON.parse(fs.readFileSync(profile)), autoAttach: false, keepFutureSettings: { a: true } };
+  fs.writeFileSync(profile, JSON.stringify(settings));
+  const after = snapshot();
+  logs.length = 0;
+  setup(["--check"]);
+  setup();
+  assert.deepEqual(snapshot(), after);
+  assert.match(logs.join(" "), /Manual mode/);
+  assert.equal(fs.readFileSync(profile, "utf8"), JSON.stringify(settings));
+  const text = fs.readFileSync(path.join(root, ".env"), "utf8");
+  assert.equal(text.match(/^PI_REMOTE_DEVICE_ID=/gm).length, 1);
+});
+
+test("a damaged runtime is repaired independently of developer packages and user credentials", t => {
+  const { root, agent, run, setup } = fixture(t);
+  setup();
+  const file = path.join(root, "node_modules/ws/index.js");
+  const env = path.join(root, ".env");
+  const server = path.join(root, "relay/config.json");
+  const local = path.join(root, "node_modules/local-work");
+  fs.writeFileSync(local, "do not remove");
+  const files = [env, server, local, path.join(agent, "pi-remote.json")];
+  const prior = files.map(f => fs.readFileSync(f));
+  const keep = () => files.forEach((file, i) => assert.ok(fs.readFileSync(file).equals(prior[i])));
+  fs.writeFileSync(file, "module.exports = {}");
+  assert.equal(runtimeReady(root, "8.22.0"), false);
+  assert.throws(() => setup(["--check"]), /dependency/);
+  assert.throws(() => prepareRuntime(root, () => { throw new Error("network unavailable"); }, () => {}), /network unavailable/);
+  assert.throws(() => prepareRuntime(root, () => {}, () => {}), /load check/);
+  assert.equal(fs.readFileSync(file, "utf8"), "module.exports = {}");
+  keep();
+  const rename = fs.renameSync;
+  const stub = t.mock.method(fs, "renameSync", function (from, to) {
+    if (from.endsWith(path.join("node_modules", "ws")) && to === path.dirname(file)) throw new Error("rename failed");
+    return rename.apply(fs, arguments);
+  });
+  try { assert.throws(() => prepareRuntime(root, run, () => {}), /rename failed/); }
+  finally { stub.mock.restore(); }
+  assert.equal(fs.readFileSync(file, "utf8"), "module.exports = {}");
+  keep();
+  setup();
+  setup(["--check"]);
+  keep();
+  const backup = fs.readdirSync(root).find(f => f.startsWith(".personal-deps-"));
+  assert.ok(backup);
+  assert.equal(fs.readFileSync(path.join(root, backup, "previous-ws/index.js"), "utf8"), "module.exports = {}");
+});
+
+test("Pi probe verifies version and required commands without echoing failing CLI output", () => {
+  const env = { PI_REMOTE_PI_BIN: process.execPath };
+  const pi = (_, args) => ({ status: 0, stdout: args.includes("--help") ? "--mode --extension --model" : "1.10.0" });
+  assert.equal(probePi(env, pi, "linux"), "1.10.0");
+  for (const result of [
+    { status: 1, stderr: "private-configuration" }, { status: 0, stdout: "private-configuration" },
+    { status: 0, stdout: "9.9.9" }, { status: null, error: new Error("private-configuration") },
+  ]) {
+    assert.throws(() => probePi(env, () => result, "linux"), e => /Pi with extensions/.test(e.message) && !/private-configuration/.test(e.message));
+  }
+});
+
+test("ambiguous identities, unusable ports and other profiles never cause an implicit reset", t => {
+  const { root, agent, setup } = fixture(t);
+  setup();
+  const device = path.join(root, ".env");
+  const server = path.join(root, "relay/config.json");
+  const profile = path.join(agent, "pi-remote.json");
+  const vars = fs.readFileSync(device, "utf8");
+  const cfg = JSON.parse(fs.readFileSync(server));
+  const original = JSON.parse(fs.readFileSync(profile));
+  for (const [file, value] of [
+    [device, vars + "PI_REMOTE_DEVICE_ID=other\n"], [device, vars + "PI_REMOTE_TOKEN=private-configuration\n"],
+    [server, JSON.stringify({ ...cfg, localPort: 0 })], [server, JSON.stringify({ ...cfg, viewerPort: cfg.localPort })],
+    [server, JSON.stringify({ ...cfg, viewerToken: "" })], [server, JSON.stringify({ ...cfg, localToken: "bad" })],
+    [profile, JSON.stringify({ ...original, envFile: path.join(root, "other") })],
+    [profile, JSON.stringify({ ...original, rootDir: path.dirname(root) })], [profile, "broken-private-configuration"],
+  ]) {
+    const before = fs.readFileSync(file);
+    fs.writeFileSync(file, value);
+    for (const args of [[], ["--check"], ["--plan"]]) {
+      assert.throws(() => setup(args), e => !e.message.includes(cfg.localToken) && !/private-configuration/.test(e.message));
+      assert.equal(fs.readFileSync(file, "utf8"), value);
+    }
+    fs.writeFileSync(file, before);
+  }
+  setup(["--check"]);
+});
+
+test("setup rejects incomplete source before issuing credentials or overwriting a Pi extension", t => {
+  const { root, agent, setup } = fixture(t);
+  const dest = path.join(agent, "extensions/pi-remote-sync.ts");
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, "known prior build");
+  for (const [target, source] of [
+    ["extension/pi-remote-sync.ts", "export default )"],
+    ["deploy/attach.cjs", "module.exports = {}"],
+    ["relay/server.js", 'throw new Error("fixture private marker")'],
+  ]) {
+    const file = path.join(root, target);
+    const previous = fs.readFileSync(file);
+    fs.writeFileSync(file, source);
+    assert.throws(() => setup(), error => /does not parse|Cannot load/.test(error.message) && !error.message.includes("private marker"));
+    assert.equal(fs.readFileSync(dest, "utf8"), "known prior build");
+    assert.equal(fs.existsSync(path.join(root, ".env")), false);
+    assert.equal(fs.existsSync(path.join(agent, "pi-remote.json")), false);
+    fs.writeFileSync(file, previous);
+  }
+});
+
+function releaseFixture(t) {
+  const group = fixture(t);
+  const { root, run, env } = group;
+  const web = path.join(root, "web");
+  const ui = path.join(root, "ui");
+  const index = path.join(web, "index.html");
+  const version = name => fs.writeFileSync(path.join(ui, "index.html"), name);
+  const builds = [];
+  const build = (cwd, args) => {
+    if (args[0] !== "run") return run(cwd, args);
+    const name = fs.readFileSync(path.join(cwd, "index.html"), "utf8");
+    builds.push({ name, cwd });
+    const dest = args.at(-1);
+    fs.mkdirSync(path.join(dest, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(dest, "assets/entry-" + name + ".js"), "entry-" + name);
+    fs.writeFileSync(path.join(dest, "assets/late-" + name + ".js"), "late-" + name);
+    fs.writeFileSync(path.join(dest, "favicon.svg"), name);
+    fs.writeFileSync(path.join(dest, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-' + name + '.js"></script>');
+  };
+  const install = (args = [], runner = build) => configure({ root, env, args, write() {}, run: runner, inspectPi });
+  version("first123");
+  install();
+  return { ...group, ui, web, index, version, builds, build, install, read: file => fs.readFileSync(file, "utf8") };
+}
+
+test("web lifecycle: preserve the previous build for an open tab, recover missing chunks offline and bound retained versions", t => {
+  const { root, web, index, read, builds, install, version } = releaseFixture(t);
+  const local = path.join(web, "mine.txt"), asset = name => path.join(web, "assets/late-" + name + ".js");
+  fs.writeFileSync(local, "private customization");
+  for (const action of ["deleted", "same-size edit"]) {
+    if (action === "deleted") fs.unlinkSync(asset("first123"));
+    else fs.writeFileSync(asset("first123"), "Xate-first123");
+    assert.throws(() => install(["--check"]), /web/i);
+    install([], () => assert.fail("local recovery must work offline"));
+    assert.equal(read(asset("first123")), "late-first123");
+  }
+  version("next2222");
+  assert.throws(() => install(["--check"]), /web/i);
+  install();
+  assert.match(read(index), /next2222/);
+  assert.equal(read(asset("first123")), "late-first123");
+  install(["--rollback-web"]);
+  install();
+  assert.match(read(index), /first123/);
+  assert.equal(builds.length, 2);
+  assert.equal(read(asset("next2222")), "late-next2222");
+  install(["--rebuild"]);
+  version("third333");
+  install();
+  assert.equal(fs.existsSync(asset("first123")), false, "retired asset is no longer served");
+  assert.equal(read(asset("next2222")), "late-next2222");
+  fs.writeFileSync(asset("next2222"), "user modified this");
+  version("four4444");
+  install();
+  assert.equal(read(asset("next2222")), "user modified this");
+  assert.equal(read(local), "private customization");
+  assert.equal(fs.readdirSync(path.join(root, ".personal-web")).filter(n => /^[0-9a-f]{64}$/.test(n)).length, 2);
+});
+
+test("web lifecycle: reject source changes during compilation and roll back a failed index rename", t => {
+  const { web, root, index, read, build, install, version } = releaseFixture(t);
+  const config = read(path.join(root, ".env"));
+  const old = read(index);
+  version("next2222");
+  assert.throws(() => install([], (cwd, args) => {
+    build(cwd, args);
+    if (args[0] === "run") version("third333");
+  }), /sources changed/);
+  assert.equal(read(index), old);
+  const original = fs.renameSync;
+  const stub = t.mock.method(fs, "renameSync", function (from, to) {
+    if (to === index) throw new Error("cannot switch entry");
+    return original.apply(fs, arguments);
+  });
+  try { assert.throws(() => install(), /cannot switch/); }
+  finally { stub.mock.restore(); }
+  assert.equal(read(index), old);
+  assert.equal(read(path.join(web, "favicon.svg")), "first123");
+  assert.equal(read(path.join(root, ".env")), config);
+  assert.equal(fs.existsSync(path.join(web, "assets/entry-third333.js")), false, "do not leak unpublished assets");
+  install();
+  assert.match(read(index), /third333/);
+});
+
+test("web lifecycle: failed UI dependency replacement cannot erase a developer's local modules", t => {
+  const { root, ui, read, index, install, build, builds, version } = releaseFixture(t);
+  const custom = path.join(ui, "node_modules/custom-package");
+  fs.writeFileSync(custom, "local changes");
+  fs.unlinkSync(path.join(ui, "node_modules/vite/bin/vite.js"));
+  version("next2222");
+  assert.throws(() => install([], (cwd, args) => {
+    assert.notEqual(cwd, ui);
+    assert.equal(args[0], "ci");
+    throw new Error("offline");
+  }), /offline/);
+  assert.match(read(index), /first123/);
+  install([], build);
+  assert.notEqual(builds.at(-1).cwd, ui);
+  assert.equal(read(custom), "local changes");
+  assert.equal(fs.readdirSync(root).some(name => name.startsWith(".personal-build-")), false);
+});
+
+test("web lifecycle: previous version can be restored after a checkout loses required UI inputs", t => {
+  const { ui, read, index, install, version } = releaseFixture(t);
+  version("next2222");
+  install();
+  fs.unlinkSync(path.join(ui, "package-lock.json"));
+  install(["--rollback-web"]);
+  assert.match(read(index), /first123/);
+  assert.throws(() => install(), /incomplete/);
+});
+
+test("web lifecycle: never displace an unrelated index or publish via linked asset trees", t => {
+  const { root, setup } = fixture(t);
+  const web = path.join(root, "web");
+  const other = path.join(root, "unrelated");
+  fs.mkdirSync(web);
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(web, "index.html"), "personal homepage");
+  assert.throws(() => setup(), /Unrecognized/);
+  assert.equal(fs.readFileSync(path.join(web, "index.html"), "utf8"), "personal homepage");
+  fs.unlinkSync(path.join(web, "index.html"));
+  fs.symlinkSync(other, path.join(web, "assets"), process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => setup(), /link|asset/);
+  assert.deepEqual(fs.readdirSync(other), []);
+});
+
+test("web lifecycle: restore one damaged copy from the other, rebuild only when both are untrustworthy", t => {
+  const { root, web, read, install, builds } = releaseFixture(t);
+  const state = JSON.parse(read(path.join(root, ".personal-web/state.json")));
+  const cache = path.join(root, ".personal-web", state.current.id);
+  const name = "assets/late-first123.js";
+  const archive = path.join(cache, "web", name);
+  fs.writeFileSync(archive, "broken");
+  assert.throws(() => install(["--check"]), /web/i);
+  install([], () => assert.fail("can recover from the intact web folder"));
+  assert.equal(read(archive), "late-first123");
+  fs.writeFileSync(archive, "broken");
+  fs.writeFileSync(path.join(web, name), "also broken");
+  install();
+  assert.equal(read(archive), "late-first123");
+  assert.equal(read(path.join(web, name)), "late-first123");
+  assert.equal(builds.length, 2);
+  fs.writeFileSync(path.join(cache, "files.json"), "damaged");
+  assert.throws(() => install(["--check"]), /web/i);
+  install(["--rebuild"]);
+  install(["--check"]);
+  assert.equal(builds.length, 3);
+});
+
+test("setup, preview and inspection agree on which profile Pi and the relay will load", t => {
+  const { root, env, agent, setup, commands } = fixture(t);
+  const alternate = path.join(root, "alternative.env");
+  fs.writeFileSync(alternate, "PI_REMOTE_TOKEN=private-value");
+  const override = path.join(agent, "pi-remote.env");
+  fs.mkdirSync(agent);
+  fs.copyFileSync(alternate, override);
+  assert.throws(() => setup(), /pi-remote.env/);
+  assert.equal(commands.length, 0);
+  assert.ok(!fs.existsSync(path.join(root, ".env")));
+  fs.unlinkSync(override);
+  setup();
+  const current = path.join(root, ".env");
+  const bytes = fs.readFileSync(current);
+  const paired = parseEnv(bytes.toString());
+  for (const [key, value] of [
+    ["PI_REMOTE_NO_AUTO_ENV", "1"], ["PI_REMOTE_ATTACH_FILE", alternate],
+    ["PI_REMOTE_PI_ENV_FILE", alternate], ["PI_REMOTE_ENV", alternate], ["PI_REMOTE_ACCOUNT", "different"],
+    ["PI_REMOTE_RELAY", "ws://127.0.0.1:8767"], ["PI_REMOTE_TOKEN", "private-value"], ["PI_REMOTE_DEVICE_ID", "other"],
+    ["PI_REMOTE_VIEWER_PORT", "18761"], ["PI_REMOTE_VIEWER_HOST", "127.0.0.5"], ["PI_REMOTE_DATA_DIR", root],
+  ]) {
+    env[key] = value;
+    for (const args of [["--check"], ["--plan"], []]) {
+      assert.throws(() => setup(args), e => e.message.includes(key) && !e.message.includes("private-value"));
+      assert.ok(fs.readFileSync(current).equals(bytes));
+    }
+    delete env[key];
+  }
+  fs.appendFileSync(current, "\nPI_CODING_AGENT_DIR=./other-profile\n");
+  assert.throws(() => setup(), /PI_CODING_AGENT_DIR/);
+  fs.writeFileSync(current, bytes);
+  env.PI_REMOTE_TOKEN = paired.PI_REMOTE_TOKEN;
+  env.PI_REMOTE_PI_ENV_FILE = current;
+  fs.copyFileSync(alternate, override);
+  setup(["--check"]);
+});
+
+test("a whole-install move preserves local identity, opt-outs, external paths and comments", t => {
+  const { root, setup, agent, env, run } = fixture(t);
+  setup();
+  const file = path.join(root, ".env");
+  const profile = path.join(agent, "pi-remote.json");
+  const cfg = path.join(root, "relay", "config.json");
+  const prior = JSON.parse(fs.readFileSync(cfg));
+  prior.accountsDir = root + "-external";
+  prior.webRoot = path.join(root, "web");
+  fs.writeFileSync(cfg, "\uFEFF" + JSON.stringify(prior, null, 2).replace(/\n/g, "\r\n"));
+  fs.writeFileSync(profile, JSON.stringify({ ...JSON.parse(fs.readFileSync(profile)), autoAttach: false, prefs: { b: 1 } }));
+  fs.appendFileSync(file, "\n# " + root + "\n PI_REMOTE_BROWSE_ROOTS = '" + root + " ; " + root + "-other'  \nPI_REMOTE_LOG=./local.log\n");
+  const orig = "\uFEFF" + fs.readFileSync(file, "utf8").replace(/\r?\n/g, "\r\n");
+  fs.writeFileSync(file, orig);
+  const dest = root + " new $&";
+  fs.renameSync(root, dest);
+  t.after(() => fs.rmSync(dest, { force: true, recursive: true }));
+  env.PI_CODING_AGENT_DIR = path.join(dest, "profile");
+  const at = name => path.join(dest, name);
+  const action = (...args) => configure({ root: dest, args, env, run, inspectPi, write() {} });
+  const snapshot = () => ["relay/config.json", ".env", "profile/pi-remote.json"].map(f => fs.readFileSync(at(f), "utf8"));
+  const before = snapshot();
+  for (const arg of [[], ["--check"], ["--plan"]]) assert.throws(() => action(...arg), /--relocate/);
+  fs.mkdirSync(root);
+  assert.throws(() => action("--relocate"), /still exists/);
+  fs.rmdirSync(root);
+  fs.writeFileSync(at("profile/remote-attach.json"), JSON.stringify({ pid: process.pid }));
+  assert.throws(() => action("--relocate"), /Stop the active/);
+  fs.unlinkSync(at("profile/remote-attach.json"));
+  const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock.js");
+  const locks = acquireDataDirLock(at("data/rooms"));
+  try { assert.throws(() => action("--relocate"), /already in use|relay is running/); }
+  finally { releaseDataDirLock(locks); }
+  assert.ok(snapshot().every((text, i) => text === before[i]));
+  const original = fs.renameSync;
+  let fault = true;
+  fs.renameSync = function(from, to) {
+    if (to === at(".env") && fault) { fault = false; throw new Error("injected write failure"); }
+    return original.apply(this, arguments);
+  };
+  try { assert.throws(() => action("--relocate"), /injected write failure/); }
+  finally { fs.renameSync = original; }
+  assert.ok(snapshot().every((text, i) => text === before[i]));
+  action("--relocate");
+  const fixed = snapshot();
+  const server = JSON.parse(fixed[0].slice(1)), installed = JSON.parse(fixed[2]);
+  assert.equal(server.dataDir, at("data/rooms"));
+  assert.equal(server.accountsDir, prior.accountsDir);
+  assert.equal(server.webRoot, at("web"));
+  for (const key of ["localToken", "viewerToken", "adminToken"]) assert.ok(prior[key] === server[key]);
+  assert.ok(fixed[1] === orig.replace("PI_REMOTE_PROJECTS=" + root, () => "PI_REMOTE_PROJECTS=" + dest)
+    .replace("'" + root + " ;", () => "'" + dest + " ;"));
+  assert.equal(installed.autoAttach, false);
+  assert.deepEqual(installed.prefs, { b: 1 });
+  assert.equal(installed.attachScript, at("deploy/attach.cjs"));
+  assert.equal(installed.envFile, at(".env"));
+  action("--check");
+  action("--relocate");
+  action();
+  assert.ok(snapshot().every((text, i) => text === fixed[i]));
+  assert.ok(!fs.existsSync(root));
+});
+
+test("extension sync validates the previous profile before replacing any extension", t => {
+  const { root, env, agent, setup } = fixture(t);
+  const { syncProfile } = require("../deploy/lib/sync-profile.cjs");
+  setup();
+  const file = path.join(agent, "pi-remote.json");
+  const dst = path.join(agent, "extensions/pi-remote-sync.ts");
+  fs.writeFileSync(dst, "installed");
+  const valid = JSON.parse(fs.readFileSync(file));
+  for (const invalid of ["bad-private-value", "null", JSON.stringify({ ...valid, version: 2 }),
+    JSON.stringify({ ...valid, rootDir: path.dirname(root) }), JSON.stringify({ ...valid, envFile: path.join(root, "another.env") })]) {
+    fs.writeFileSync(file, invalid);
+    assert.throws(() => syncProfile({ root, env, write() {} }), e => !e.message.includes("bad-private-value"));
+    assert.equal(fs.readFileSync(dst, "utf8"), "installed");
+    assert.equal(fs.readFileSync(file, "utf8"), invalid);
+  }
+  const manual = "\uFEFF" + JSON.stringify({ ...valid, autoAttach: false, metadata: [1, 2, 3] });
+  fs.writeFileSync(file, manual);
+  syncProfile({ root, env, write() {} });
+  assert.equal(fs.readFileSync(file, "utf8"), manual);
+  setup(["--check"]);
+});
+
+test("personal LAN access uses a single explicit private viewer address and never widens the device listener", t => {
+  const { root, env, agent, setup, commands } = fixture(t);
+  setup();
+  const file = path.join(root, "relay/config.json");
+  const saved = fs.readFileSync(file);
+  const original = JSON.parse(saved);
+  assert.equal(original.personalAccess, "local");
+  const beforeCommands = commands.length;
+  const interfaces = {
+    en0: [{ address: "192.168.12.3", family: 4 }],
+    tunnel: [{ address: "10.16.0.8", family: "IPv4" }],
+    nic: [{ address: "203.0.113.7", family: "IPv4" }, { address: "192.168.12.9", family: "IPv4", internal: true }],
+    en1: [{ address: "172.24.0.15", family: "IPv4" }],
+  };
+  const logs = [];
+  const change = arg => configure({ root, env, args: [arg], getInterfaces: () => interfaces, write: line => logs.push(line) });
+  for (const address of ["", "127.0.0.1", "0.0.0.0", "10.192.5.1", "192.168.12.9", "172.32.0.7", "203.0.113.7", "::", "1.2.3.4"]) {
+    assert.throws(() => change("--lan=" + address), /private|trusted/);
+    assert.ok(fs.readFileSync(file).equals(saved));
+  }
+  assert.throws(() => change("--lan"), /Choose your trusted network/);
+  assert.ok(fs.readFileSync(file).equals(saved));
+  const marker = path.join(agent, "remote-attach.json");
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
+  assert.throws(() => change("--lan=172.24.0.15"), /Stop the active/);
+  fs.unlinkSync(marker);
+  delete interfaces.en1;
+  change("--lan");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...original, personalAccess: "192.168.12.3" });
+  change("--lan=10.16.0.8");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...original, personalAccess: "10.16.0.8" });
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
+  assert.throws(() => change("--ports=8101,8102"), /Stop the active/);
+  change("--local-only");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), original);
+  assert(logs.join().includes("withdrawn"));
+  assert(!logs.join().includes(original.viewerToken));
+  assert.equal(beforeCommands, commands.length);
+});
+
+test("port change updates the device URL and viewer hint atomically without changing paths or secrets", t => {
+  const { root, setup } = fixture(t);
+  setup();
+  const cfg = path.join(root, "relay/config.json");
+  const env = path.join(root, ".env");
+  const initial = JSON.parse(fs.readFileSync(cfg));
+  const text = "\uFEFF" + (fs.readFileSync(env, "utf8").replace(/^PI_REMOTE_RELAY=.*$/m, '  PI_REMOTE_RELAY = "ws://127.0.0.1:7001"  ') +
+    "\n# Keep 7002\nPI_REMOTE_LOCAL_PORT=7001\nPI_REMOTE_VIEWER_PORT=7002\n").replace(/\r?\n/g, "\r\n");
+  fs.writeFileSync(env, text);
+  for (const option of ["--ports=1,1", "--ports=0,88", "--ports=1,65536", "--ports=-1,123", "--ports=example", "--ports=1,02"]) {
+    assert.throws(() => setup([option]), /two different ports/);
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(cfg)), initial);
+  const rename = fs.renameSync;
+  fs.renameSync = function(from, to) {
+    if (to === env) throw new Error("test interruption");
+    return rename.apply(this, arguments);
+  };
+  try { assert.throws(() => setup(["--ports=8701,8702"]), /test interruption/); }
+  finally { fs.renameSync = rename; }
+  assert.deepEqual(JSON.parse(fs.readFileSync(cfg)), initial);
+  assert.ok(fs.readFileSync(env, "utf8") === text);
+  setup(["--ports=8701,8702"]);
+  setup(["--check"]);
+  assert.ok(fs.readFileSync(env, "utf8") === text.replace("127.0.0.1:7001", "127.0.0.1:8701")
+    .replace("LOCAL_PORT=7001", "LOCAL_PORT=8701").replace("VIEWER_PORT=7002", "VIEWER_PORT=8702"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(cfg)), { ...initial, localPort: 8701, viewerPort: 8702 });
+});
+
+test("personal diagnostics collect separate failures without copying user values, writing files or running an installer", async t => {
+  const { root, env, agent, run, commands, setup } = fixture(t);
+  setup();
+  const secret = "private-invalid-value-123";
+  fs.writeFileSync(path.join(agent, "settings.json"), secret);
+  const ext = path.join(agent, "extensions/pi-remote-sync.ts");
+  fs.writeFileSync(ext, "// " + secret);
+  fs.writeFileSync(path.join(root, ".env"), "PI_REMOTE_TOKEN=" + secret);
+  const snapshot = () => fs.readdirSync(root, { recursive: true }).map(name => {
+    const st = fs.statSync(path.join(root, name));
+    return [name, st.size, st.mode, st.mtimeMs];
+  });
+  const before = snapshot();
+  const count = commands.length;
+  const json = [];
+  const report = await configure({
+    root, env, run, args: ["--json", "--diagnose"], write: line => json.push(line),
+    inspectPi() { throw new Error(secret); },
+  });
+  assert.deepEqual(JSON.parse(json[0]), report);
+  assert.equal(json.length, 1);
+  assert.equal(report.ok, false);
+  assert.equal(report.format, "pi-remote-personal.v1");
+  const failures = new Set(report.checks.filter(c => c.status === "fail").map(c => c.id));
+  for (const id of ["pi", "configuration", "settings", "extension"]) assert.ok(failures.has(id), id);
+  assert.equal(report.checks.find(c => c.id === "ports").status, "skip");
+  assert.equal(report.failures, failures.size);
+  assert.ok(!json[0].includes(secret) && !json[0].includes(root) && !json[0].includes("pi personal"));
+  assert.equal(commands.length, count);
+  assert.deepEqual(snapshot(), before);
+  assert.throws(() => setup(["--diagnose", "--lan"]), /Use --diagnose alone/);
+  assert.throws(() => setup(["--json"]), /incompatible options/);
+});
+
+test("Pi probes cannot initialize the user's auth or model store, including after a failed probe", t => {
+  const { agent, env } = fixture(t);
+  Object.assign(env, { PI_REMOTE_TOKEN: "personal", EXAMPLE_API_KEY: "key", PI_CODING_AGENT_SESSION_DIR: agent });
+  const probes = new Set();
+  const inspect = fail => (_cmd, args, options) => {
+    for (const key of ["PI_REMOTE_TOKEN", "EXAMPLE_API_KEY", "PI_CODING_AGENT_SESSION_DIR"]) assert.equal(options.env[key], undefined);
+    const temp = options.env.PI_CODING_AGENT_DIR;
+    assert.notEqual(temp, agent);
+    assert.equal(path.dirname(temp), options.cwd);
+    probes.add(options.cwd);
+    if (!args.includes("--help")) return { status: 0, stdout: "pi v1.10.0-private" };
+    fs.mkdirSync(temp, { recursive: true });
+    fs.writeFileSync(path.join(temp, "auth.json"), "{}");
+    return { status: fail ? 1 : 0, stdout: "--extension --model --mode" };
+  };
+  assert.equal(probePi(env, inspect(false), "linux"), "1.10.0");
+  assert.throws(() => probePi(env, inspect(true), "linux"), /cannot run Pi/);
+  assert.equal(probes.size, 2);
+  for (const dir of probes) assert.equal(fs.existsSync(dir), false);
+  assert.equal(env.PI_CODING_AGENT_DIR, agent);
+  assert.equal(fs.existsSync(agent), false);
+});
+
+test("diagnostics still print shareable JSON when a required local module is missing", t => {
+  const { root, env } = fixture(t);
+  const file = path.join(root, "deploy/personal.cjs");
+  fs.copyFileSync(path.resolve(__dirname, "../deploy/personal.cjs"), file);
+  const res = require("node:child_process").spawnSync(process.execPath, [file, "--diagnose", "--json"], {
+    env: { ...process.env, ...env }, cwd: root, encoding: "utf8",
+  });
+  assert.equal(res.status, 1);
+  assert.equal(res.stderr, "");
+  assert.equal(JSON.parse(res.stdout).checks[0].code, "incomplete");
+  assert.equal(res.stdout.includes("pi personal"), false);
+});
+
+test("personal workspace selection validates before install, preserves credentials and supports exact folders", async t => {
+  const { root, setup, commands, logs } = fixture(t);
+  const first = path.join(root, "Folder 一"), second = path.join(root, "Folder two");
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  const args = ["--workspace=Folder 一", "--workspace", "Folder two", "--workspace=" + first];
+  const envFile = path.join(root, ".env");
+  const relayFile = path.join(root, "relay/config.json");
+  setup(["--plan", ...args]);
+  assert.equal(commands.length, 0);
+  assert.equal(fs.existsSync(envFile), false);
+  assert.equal(fs.existsSync(relayFile), false);
+  assert.ok(logs.some(line => line.includes("Browse roots 2")));
+  for (const bad of [["--workspace=missing"], ["--workspace="], ["--workspace=a;b"], ["--workspace", "--projects-only"], ["--check", ...args]]) {
+    assert.throws(() => setup(bad));
+  }
+  assert.equal(commands.length, 0);
+  setup(args);
+  const expected = [first, second].map(f => fs.realpathSync.native(f)).join(";");
+  const current = () => parseEnv(fs.readFileSync(envFile, "utf8"));
+  assert.equal(current().PI_REMOTE_PROJECTS, expected);
+  assert.equal(current().PI_REMOTE_BROWSE_ROOTS, expected);
+  const previous = fs.readFileSync(relayFile);
+  const token = current().PI_REMOTE_TOKEN;
+  const device = current().PI_REMOTE_DEVICE_ID;
+  const n = commands.length;
+  const before = "\uFEFF# keep me\r\n" + fs.readFileSync(envFile, "utf8").replace(/\r?\n/g,"\r\n");
+  fs.writeFileSync(envFile, before);
+  setup(["--projects-only"]);
+  assert.equal(commands.length,n);
+  assert.equal(current().PI_REMOTE_BROWSE_ROOTS,"off");
+  assert.equal(current().PI_REMOTE_PROJECTS, expected);
+  assert.equal(token, current().PI_REMOTE_TOKEN);
+  assert.equal(device, current().PI_REMOTE_DEVICE_ID);
+  assert.ok(fs.readFileSync(envFile, "utf8").startsWith("\uFEFF# keep me\r\n"));
+  setup(args);
+  assert.ok(fs.readFileSync(relayFile).equals(previous));
+  assert.equal(fs.readFileSync(envFile,"utf8"),before);
+  assert.ok(!logs.join("\n").includes(token));
+  if (process.platform !== "win32") assert.equal(fs.statSync(envFile).mode & 0o777, 0o600);
+  fs.rmdirSync(first);
+  const report = await setup(["--diagnose", "--json"]);
+  assert.equal(report.checks.find(c => c.id === "folders").code, "unavailable");
+  assert.ok(!JSON.stringify(report).includes("Folder 一"));
+  assert.equal(fs.readFileSync(envFile,"utf8"),before);
+});
+
+test("all checks use the same file-selected Pi, without forwarding project secrets to the probe", async t => {
+  const { root, env, run, setup } = fixture(t);
+  setup();
+  const file = path.join(root, ".env");
+  fs.appendFileSync(file, '\nPI_REMOTE_PI_BIN="../private copy/pi"\n');
+  const selected = path.resolve(root, "../private copy/pi");
+  const { loadConfig, piChildEnv, resolvePiBinary } = require("../deploy/lib/attach-env.cjs");
+  assert.equal(loadConfig(file, env).piBin, selected);
+  assert.equal(piChildEnv(file, env).PI_REMOTE_PI_BIN, selected);
+  assert.equal(resolvePiBinary(file, { PI_REMOTE_PI_BIN: "./other" }), path.resolve("./other"));
+  assert.equal(resolvePiBinary(file, { HOME: root }, { PI_REMOTE_PI_BIN: "~/bin/pi" }), path.join(root, "bin/pi"));
+  let count = 0;
+  const inspect = actual => {
+    ++count;
+    assert.equal(actual.PI_REMOTE_PI_BIN, selected);
+    assert.equal(actual.PI_REMOTE_TOKEN, undefined);
+    return "1.9.1";
+  };
+  for (const args of [["--plan"], ["--check"], ["--diagnose", "--json"]]) {
+    const result = await configure({ root, env, run, inspectPi: inspect, args, write: () => {} });
+    if (result) assert.equal(result.checks.find(c => c.id === "pi").status, "ok");
+  }
+  assert.equal(count, 3);
+  assert.equal(env.PI_REMOTE_PI_BIN, process.execPath);
+  fs.writeFileSync(path.join(root, ".pi-remote-device.pending"), "{}");
+  const report = await setup(["--diagnose", "--json"]);
+  assert.equal(report.checks.find(c => c.id === "setup").code, "interrupted");
+  assert.equal(fs.readFileSync(path.join(root, ".pi-remote-device.pending"), "utf8"), "{}");
+});
+
+test("setup warns only about a matching Pi package's declared minimum Node.js version", t => {
+  const { inspectRuntime } = require("../deploy/lib/personal-runtime.cjs");
+  const { root } = fixture(t);
+  const bin = path.join(root, "pi");
+  const entry = path.join(bin, "pi");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(entry, "", { mode: 0o700 });
+  const env = { PATH: bin, PI_REMOTE_PI_BIN: entry };
+  const invoke = (_, args) => ({ status: 0, stdout: args.includes("--help") ? "--extension --model --mode" : "1.10.0" });
+  const write = (node, version = "1.10.0") => {
+    fs.writeFileSync(path.join(bin, "package.json"), JSON.stringify({
+      name: "@earendil-works/pi-coding-agent", version, engines: { node },
+    }));
+  };
+  const probe = () => inspectRuntime(env, invoke, "linux").warning;
+  assert.equal(probe(), null);
+  write(">=99.9.9");
+  assert.ok(probe()?.includes("Node.js 99.9.9"));
+  assert.equal(probePi(env, invoke, "linux"), "1.10.0");
+  delete env.PI_REMOTE_PI_BIN;
+  assert.ok(probe()?.includes("Node.js 99.9.9"));
+  write(">=99.9.9", "0.1.1");
+  assert.equal(probe(), null);
+  write(">=" + process.versions.node);
+  assert.equal(probe(), null);
+  for (const constraint of [">=18.0.0", ">=99.9.9 || >=22", ">=99.9.9\nprivate data", { value: ">=99.9.9" }]) {
+    write(constraint);
+    assert.equal(probe(), null);
+  }
+});
+
+test("personal web builds recover from missing compiler links and native loaders without changing a developer install", t => {
+  const { root, env, run } = fixture(t);
+  const ui = path.join(root, "ui");
+  const modules = path.join(ui, "node_modules");
+  const npmrc = path.join(ui, ".npmrc");
+  const marker = path.join(root, "imported");
+  const version = "8.22.0";
+  const spec = { devDependencies: { typescript: version, vite: version } };
+  const packages = { "": spec, "node_modules/vite": { version }, "node_modules/typescript": { version } };
+  fs.writeFileSync(path.join(ui, "package.json"), JSON.stringify(spec));
+  fs.writeFileSync(path.join(ui, "package-lock.json"), JSON.stringify({ packages }));
+  fs.writeFileSync(npmrc, "omit=optional\nbin-links=false\n");
+  const installed = [];
+  let broken = false;
+  const link = name => name + (process.platform === "win32" ? ".cmd" : "");
+  const runner = (cwd, args) => {
+    run(cwd, args);
+    if (args[0] !== "ci" || path.basename(cwd) !== "ui") return;
+    assert.ok(args.includes("--include=dev") && args.includes("--include=optional"));
+    assert.ok(args.includes("--bin-links=true"));
+    installed.push(cwd);
+    const deps = path.join(cwd, "node_modules");
+    fs.mkdirSync(path.join(deps, ".bin"), { recursive: true });
+    for (const name of ["tsc", "vite"]) fs.writeFileSync(path.join(deps, ".bin", link(name)), "tool", { mode: 0o700 });
+    fs.writeFileSync(path.join(deps, "vite", "index.js"), broken ? 'throw new Error("no native binding")' : "module.exports = {}");
+  };
+  const setup = (...args) => configure({ root, env, args, run: runner, inspectPi, write() {} });
+  setup();
+  assert.deepEqual(installed, [ui]);
+  setup("--rebuild");
+  assert.deepEqual(installed, [ui], "reuse a working locked install");
+  const entry = path.join(modules, "vite/index.js");
+  const bad = 'require("node:fs").writeFileSync(' + JSON.stringify(marker) + ', "checked"); throw new Error("incompatible binding")';
+  fs.writeFileSync(entry, bad);
+  const original = fs.readFileSync(path.join(root, "web/index.html"));
+  setup("--plan");
+  setup("--check");
+  setup();
+  assert(!fs.existsSync(marker), "read-only and unchanged installs never execute the web toolchain");
+  broken = true;
+  assert.throws(() => setup("--rebuild"), /Web build tools did not load/);
+  assert(fs.existsSync(marker));
+  assert.deepEqual(fs.readFileSync(path.join(root, "web/index.html")), original);
+  broken = false;
+  setup("--rebuild");
+  assert.equal(fs.readFileSync(entry, "utf8"), bad);
+  fs.writeFileSync(entry, "module.exports = {}");
+  fs.unlinkSync(path.join(modules, ".bin", link("tsc")));
+  setup("--rebuild");
+  assert.equal(installed.length, 4);
+  assert(installed.slice(1).every(dir => dir !== ui && !fs.existsSync(dir)));
+  assert.equal(fs.readFileSync(npmrc, "utf8"), "omit=optional\nbin-links=false\n");
+  assert(!fs.existsSync(path.join(modules, ".bin", link("tsc"))));
+});
+
+test("web compilation retries one installed tool failure with a separate output, but never retries interrupted or changing sources", t => {
+  const { ui, web, read, index, version, build, install } = releaseFixture(t);
+  const broken = () => Object.assign(new Error("compiler failed"), { code: "WEB_BUILD_FAILED" });
+  version("retry222");
+  const calls = [];
+  install([], (cwd, args) => {
+    calls.push([cwd, args[0]]);
+    if (args[0] === "run" && cwd === ui) {
+      const out = args.at(-1);
+      fs.mkdirSync(out);
+      fs.writeFileSync(path.join(out, "partial.js"), "partial");
+      throw broken();
+    }
+    build(cwd, args);
+  });
+  assert.deepEqual(calls.map(([, cmd]) => cmd), ["run", "ci", "run"]);
+  assert.notEqual(calls[1][0], ui);
+  assert.equal(calls[1][0], calls[2][0]);
+  assert(!fs.existsSync(path.join(web, "partial.js")));
+  assert.match(read(index), /retry222/);
+
+  version("retry333");
+  const published = read(index);
+  const tries = [];
+  assert.throws(() => install([], (_cwd, args) => {
+    tries.push(args[0]);
+    throw new Error("interrupted");
+  }), /interrupted/);
+  assert.deepEqual(tries, ["run"]);
+  assert.throws(() => install([], (_cwd, args) => {
+    tries.push(args[0]);
+    version("retry444");
+    throw broken();
+  }), /sources changed/);
+  assert.deepEqual(tries, ["run", "run"]);
+  assert.throws(() => install([], (cwd, args) => {
+    tries.push(args[0]);
+    if (args[0] === "run") throw broken();
+    build(cwd, args);
+  }), /compiler failed/);
+  assert.deepEqual(tries, ["run", "run", "run", "ci", "run"]);
+  assert.equal(read(index), published);
+});

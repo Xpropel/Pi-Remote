@@ -566,7 +566,8 @@ export function MobileSelect<T extends string>({
   status?: SettingsItemStatus
 }) {
   const inert = settingsItemInert(status, disabled)
-  const [open, setOpen] = useState(false)
+  const [portalTarget, setPortalTarget] = useState<Element | null>(null)
+  const open = portalTarget !== null
   const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -598,19 +599,24 @@ export function MobileSelect<T extends string>({
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return
-      setOpen(false)
+      setPortalTarget(null)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation()
-        setOpen(false)
+        setPortalTarget(null)
         triggerRef.current?.focus()
       }
     }
+    const anchor = triggerRef.current?.getBoundingClientRect()
     const onScroll = (event: Event) => {
       const target = event.target as Node | null
       if (menuRef.current?.contains(target)) return
-      setOpen(false)
+      // Scrolling the trigger into view can dispatch a queued scroll after
+      // the tap. Dismiss only if the menu has actually moved off its anchor.
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (rect && anchor && rect.top === anchor.top && rect.left === anchor.left) return
+      setPortalTarget(null)
     }
     document.addEventListener("pointerdown", onPointerDown, true)
     document.addEventListener("keydown", onKeyDown, true)
@@ -622,13 +628,10 @@ export function MobileSelect<T extends string>({
     }
   }, [open])
 
-  const portalTarget =
-    (typeof document !== "undefined" ? (triggerRef.current?.closest("[data-pi-settings-mobile]") ?? document.body) : null)
-
   const pick = (option: MobileDropdownOption<T>) => {
     if (option.disabled) return
     hapticSelection()
-    setOpen(false)
+    setPortalTarget(null)
     if (option.value !== value) onChange?.(option.value)
   }
 
@@ -643,10 +646,10 @@ export function MobileSelect<T extends string>({
       data-settings-status={status}
       data-settings-inert={inert ? "true" : undefined}
       disabled={inert}
-      onClick={() => {
+      onClick={event => {
         if (inert) return
         hapticSelection()
-        setOpen((prev) => !prev)
+        setPortalTarget(open ? null : event.currentTarget.closest("[data-pi-settings-mobile]") ?? document.body)
       }}
     >
       <RowCopy title={label} description={description} status={status} tooltip={tooltip} />

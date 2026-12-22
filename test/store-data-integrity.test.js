@@ -269,7 +269,9 @@ test("Med-5 reset truncation failure returns false and aborts seed; retry rotate
   const origOpen = fs.openSync;
   const arm = () => {
     fs.openSync = function (p, flags, ...rest) {
-      if (p === file && flags === "w") throw new Error("EACCES (simulated truncate failure)");
+      if ((p === file && flags === "w") || (typeof p === "string" && p.endsWith("!new.tmp") && flags === "wx")) {
+        throw new Error("EACCES (simulated generation replacement failure)");
+      }
       return origOpen.call(fs, p, flags, ...rest);
     };
   };
@@ -304,4 +306,429 @@ test("Med-5 reset truncation failure returns false and aborts seed; retry rotate
     ["user:new-1", "assistant:new-2"],
     "old branch must never resurrect",
   );
+});
+
+/* ---------------- Encrypted generation publication ---------------- */
+
+function migrate(store, messages) {
+  const trailer = { msgCount: messages.length, lastHash: messages.at(-1).h };
+  return store.migrateRoom("r1", messages, trailer, { ackFp: "f".repeat(16), rckWrap: "test-wrap" });
+}
+
+function envelopes(count, size) {
+  return Array.from({ length: count }, (_, i) => ({
+    enc: 1, role: "assistant", h: i.toString(16).padStart(64, "0"), ct: "x".repeat(size),
+  }));
+}
+
+test("migration: cap rejection leaves the old generation intact; successful retry survives async reopen", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, maxRoomFileBytes: 1024 * 1024 });
+  const original = Array.from({ length: 150 }, (_, i) => ({ role: "assistant", timestamp: i + 1, content: "a".repeat(6000) }));
+  store.seedOrMerge("r1", original);
+  const oldInfo = store.info("r1");
+  const file = path.join(dir, "r1.jsonl");
+  const before = fs.readFileSync(file);
+  const incoming = envelopes(150, 8000);
+  assert.deepEqual(migrate(store, incoming), { ok: false, reason: "file_cap" });
+  assert.deepEqual(store.info("r1"), oldInfo);
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  const retry = new RoomStore(dir, FAST);
+  assert.deepEqual(retry.recent("r1").messages, original);
+  assert.equal(migrate(retry, incoming).ok, true);
+  const reopened = new RoomStore(dir, FAST);
+  assert.equal(reopened.info("r1").indexing, true);
+  await reopened.whenIndexed("r1");
+  assert.equal(reopened.info("r1").rev, retry.info("r1").rev);
+  assert.deepEqual(reopened.recent("r1").messages, incoming);
+});
+
+test("migration: partial write, fsync and rename failures preserve sealed history, checkpoint and unsaved tail", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, segmentMaxBytes: 300, ckptMinBytes: 1, ckptIntervalBytes: 1 });
+  store.setLocator(() => ({ deviceId: "dev1", cwd: "/projects/app" }));
+  for (let i = 1; i <= 3; i++) {
+    store.record("r1", end(user("old-" + i, i)));
+    store.flushAll();
+  }
+  store.record("r1", end(user("buffered", 4)));
+  const room = store.rooms.get("r1");
+  assert.ok(room.segs.length && room.ckpt && room.buf.length);
+  const contents = () => fs.readdirSync(room.dir).sort().map(name => [name, fs.readFileSync(path.join(room.dir, name))]);
+  const before = contents();
+  const incoming = envelopes(210, 30); // Must not hit the 200-line auto-flush while preparing the migration.
+  const attempt = () => migrate(store, incoming);
+  const checkFailure = result => {
+    assert.deepEqual(result, { ok: false, reason: "write_failed" });
+    assert.deepEqual(contents(), before);
+    assert.equal(store.rooms.get("r1"), room);
+    assert.ok(room.buf.length);
+    assert.equal(store.info("r1").enc, 0);
+  };
+  checkFailure(withPartialWrite("half-line", attempt));
+  const realSync = store._fsyncFile;
+  store._fsyncFile = () => false;
+  try { checkFailure(attempt()); } finally { store._fsyncFile = realSync; }
+  const readdir = fs.readdirSync;
+  fs.readdirSync = function (dir, ...args) {
+    if (dir === room.dir) throw new Error("simulated directory listing failure");
+    return readdir(dir, ...args);
+  };
+  let failed;
+  try { failed = attempt(); } finally { fs.readdirSync = readdir; }
+  checkFailure(failed);
+  const dirSync = store._fsyncDir;
+  let strictSyncs = 0;
+  store._fsyncDir = function (dir, opts) {
+    if (opts?.strict && ++strictSyncs === 2) throw new Error("simulated directory sync failure");
+    return dirSync.call(this, dir, opts);
+  };
+  try { checkFailure(attempt()); } finally { store._fsyncDir = dirSync; }
+  const rename = fs.renameSync;
+  fs.renameSync = function (src, dst) {
+    if (dst === room.file) throw new Error("simulated failure at publish");
+    return rename(src, dst);
+  };
+  try { checkFailure(attempt()); } finally { fs.renameSync = rename; }
+  store.flushAll();
+  assert.deepEqual(texts(new RoomStore(dir, FAST).snapshot("r1")), ["user:old-1", "user:old-2", "user:old-3", "user:buffered"]);
+  assert.equal(attempt().ok, true);
+  assert.deepEqual(fs.readdirSync(room.dir), ["r1.jsonl"]);
+  const more = envelopes(211, 30).at(-1);
+  store.record("r1", end(more));
+  store.flushAll();
+  assert.ok(store.rooms.get("r1").segs.length, "next append seals migrated batch");
+  const reopened = new RoomStore(dir, FAST);
+  assert.equal(reopened.encInfo("r1").rckWrap, "test-wrap");
+  assert.deepEqual(reopened.recent("r1").messages, [...incoming, more]);
+});
+
+test("migration: a failed rollback blocks only that room's appends until its segments are restored", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const opts = { ...FAST, segmentMaxBytes: 512, ckptMinBytes: 1, ckptIntervalBytes: 1 };
+  const store = new RoomStore(dir, opts);
+  const original = Array.from({ length: 8 }, (_, i) => user("old-" + i + "x".repeat(210), i + 1));
+  for (const message of original) {
+    store.record("r1", end(message));
+    store.flushAll();
+  }
+  const tail = user("not yet written", 9);
+  store.record("r1", end(tail));
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = function (src, dst) {
+      if (path.basename(src).startsWith(".migrate!")) throw new Error("simulated unavailable volume");
+      return rename(src, dst);
+    };
+    assert.equal(migrate(store, envelopes(20, 20)).reason, "write_failed");
+    assert.ok(fs.readdirSync(dir).some(name => name.startsWith(".migrate!")));
+    store.record("another", end(user("other")));
+    store.flushAll();
+    assert.ok(store.rooms.get("r1").buf.length, "keep tail buffered until rollback succeeds");
+    assert.equal(store.rooms.get("another").buf.length, 0);
+  } finally { fs.renameSync = rename; }
+  store.flushAll();
+  const reopened = new RoomStore(dir, opts);
+  assert.deepEqual(reopened.recent("r1").messages, [...original, tail]);
+  assert.deepEqual(reopened.recent("another").messages, [user("other")]);
+  assert.ok(!fs.readdirSync(dir).some(name => name.startsWith(".migrate!")));
+  assert.equal(migrate(reopened, envelopes(20, 20)).ok, true);
+});
+
+test("migration: cold open rolls back or completes interrupted sidecar retirement at the active-file rename", (t) => {
+  const dir = tmpDir(), before = tmpDir(), after = tmpDir();
+  t.after(() => { for (const d of [dir, before, after]) fs.rmSync(d, { recursive: true, force: true }); });
+  const store = new RoomStore(dir, { ...FAST, segmentMaxBytes: 128 });
+  store.seedOrMerge("r1", [user("old-1")]);
+  store.record("r1", end(asst("old-2")));
+  store.flushAll();
+  const room = store.rooms.get("r1");
+  assert.ok(room.segs.length);
+  const incoming = envelopes(3, 50);
+  const copy = dst => {
+    for (const name of fs.readdirSync(dir)) fs.copyFileSync(path.join(dir, name), path.join(dst, name));
+  };
+  const rename = fs.renameSync;
+  fs.renameSync = function (src, dst) {
+    if (dst === room.file) copy(before);
+    rename(src, dst);
+    if (dst === room.file) copy(after);
+  };
+  try { assert.equal(migrate(store, incoming).ok, true); } finally { fs.renameSync = rename; }
+  const oldStore = new RoomStore(before, FAST);
+  oldStore.setLocator(() => ({ deviceId: "dev", cwd: "/app" }));
+  assert.deepEqual(texts(oldStore.snapshot("r1")), ["user:old-1", "assistant:old-2"]);
+  assert.deepEqual(new RoomStore(after, FAST).recent("r1").messages, incoming);
+  for (const d of [before, after]) assert.ok(!fs.readdirSync(d).some(name => name.startsWith(".migrate!")));
+});
+
+/* ---------------- UTF-8 budgets ---------------- */
+
+test("UTF-8: cache and full/delta snapshots count message bytes and commas exactly, including disk backfill", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const content of ["ab", "中文", "🙂"]) { // All three use two UTF-16 code units.
+    const messages = [user(content, 1), asst(content, 2)];
+    const json = messages.map(m => JSON.stringify(m));
+    const lengths = json.map(s => Buffer.byteLength(s));
+    const cacheTotal = lengths[0] + lengths[1];
+    const maxBytes = cacheTotal + 1;
+    const memory = new RoomStore(dir, { cacheMaxBytes: cacheTotal });
+    memory.seedOrMerge("r1", messages);
+    assert.equal(memory.rooms.get("r1").recentBytes, cacheTotal);
+    const tight = new RoomStore(dir, { cacheMaxBytes: cacheTotal - 1 });
+    tight.seedOrMerge("r1", messages);
+    assert.equal(tight.rooms.get("r1").recentBytes, lengths[1]);
+    assert.deepEqual(tight.snapshot("r1").items, json.slice(1));
+
+    const disk = new RoomStore(path.join(dir, String(cacheTotal)), { ...FAST, cacheSize: 1 });
+    disk.seedOrMerge("r1", messages);
+    assert.equal(disk.rooms.get("r1").recent.length, 1);
+    for (const store of [memory, disk]) {
+      const full = store.snapshot("r1", { maxBytes });
+      assert.deepEqual(full.items, json);
+      assert.equal(full.truncated, false);
+      const shorter = store.snapshot("r1", { maxBytes: maxBytes - 1 });
+      assert.deepEqual(shorter.items, json.slice(1));
+      assert.equal(shorter.truncated, true);
+      const since = { rev: full.rev, seq: 1 };
+      const delta = store.snapshot("r1", { maxBytes: lengths[1], since });
+      assert.equal(delta.delta, true);
+      assert.deepEqual(delta.items, json.slice(1));
+      const over = store.snapshot("r1", { maxBytes: lengths[1] - 1, since });
+      assert.equal(over.truncated, true);
+      assert.deepEqual(over.items, []);
+    }
+  }
+});
+
+test("UTF-8: checkpoint cache slice and restored byte count use serialized message bytes", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, ckptMinBytes: 1 });
+  for (const [room, text, retained] of [["english", "ab", 10], ["chinese", "中文", 8]]) {
+    const messages = Array.from({ length: 10 }, (_, n) => user(text.repeat(10000), n + 1));
+    store.seedOrMerge(room, messages);
+    const reopened = new RoomStore(dir, FAST);
+    assert.equal(reopened.info(room).msgCount, messages.length);
+    const restored = reopened.rooms.get(room);
+    assert.equal(restored.recent.length, retained);
+    assert.equal(restored.recentBytes, messages.slice(-retained).reduce((sum, m) => sum + Buffer.byteLength(JSON.stringify(m)), 0));
+    assert.deepEqual(reopened.recent(room).messages, messages);
+  }
+});
+
+test("UTF-8: failed append trim reserves the pinned metadata line and all JSONL newlines", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  const metaLine = '{"k":"meta","seq":0,"rev":"original"}';
+  const lines = [metaLine, JSON.stringify(user("中文")), JSON.stringify(asst("🙂"))];
+  const room = { id: "r1", buf: [...lines], metaLine };
+  const bytes = Buffer.byteLength(lines.join("\n") + "\n");
+  store._trimBuffer(room, bytes);
+  assert.deepEqual(room.buf, lines);
+  store._trimBuffer(room, bytes - 1);
+  assert.deepEqual(room.buf, [metaLine, lines[2]]);
+  assert.equal(room.dropped, 1);
+});
+
+test("storage outage: an fsync retry runs without another message and never appends the batch twice", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  let syncs = 0;
+  const original = store._fsyncFile.bind(store);
+  store._fsyncFile = file => ++syncs > 1 && original(file);
+  store.record("r1", end(user("only once")));
+  store.flushAll();
+  const room = store.rooms.get("r1");
+  const before = store.capInfo("r1");
+  room.lastActivity = 0;
+  const evicted = store.evictIdle(10);
+  for (let i = 0; i < 80 && syncs < 2; i++) await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(evicted, 0);
+  assert.equal(before?.writePending, true);
+  assert.equal(syncs, 2);
+  assert.equal(store.capInfo("r1"), null);
+  assertCleanJsonl(room.file, [1]);
+  await store.close();
+});
+
+test("storage outage: reads and new writes obey backoff, explicit flush and reset cancel it", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, maxRoomFileBytes: 0 });
+  const append = store._appendBatch;
+  let attempts = 0;
+  store._appendBatch = () => { attempts++; return { ok: false, writtenLines: 0, error: new Error("full") }; };
+  store.record("r1", end(user("first")));
+  store.flushAll();
+  for (let i = 0; i < 40; i++) {
+    store.record("r1", end(asst("later", i)));
+    store.record("r1", { type: "tool_execution_end", toolCallId: "t" + i, isError: true });
+    store.snapshot("r1");
+  }
+  const room = store.rooms.get("r1");
+  assert.equal(attempts, 1);
+  assert.equal(store.capInfo("r1").writePending, true);
+  assert.equal(store.snapshot("r1").writePending, true);
+  assert.equal(store.evictIdle(-5), 0);
+  store._appendBatch = append;
+  store.flushAll();
+  assert.equal(store.capInfo("r1"), null);
+  assert.equal(room.timer, null);
+  assertCleanJsonl(room.file, Array.from({ length: 41 }, (_, i) => i + 1));
+  assert.equal(parseLines(room.file).filter(r => r.k === "toolmeta").length, 40);
+  store._appendBatch = () => ({ ok: false, writtenLines: 0 });
+  store.record("r1", end(user("discard on reset")));
+  store.flushAll();
+  assert.equal(store.reset("r1"), true);
+  assert.equal(room.timer, null);
+  assert.equal(store.capInfo("r1"), null);
+  assert.equal(store._retryBytes, 0);
+  await store.close();
+});
+
+test("storage outage: bound failed batches across rooms, preserve generation and expose gaps", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, retryMaxBytes: 4096 });
+  const append = store._appendBatch;
+  store._appendBatch = () => ({ ok: false, writtenLines: 0 });
+  const revs = new Map();
+  for (const id of ["a", "b", "c", "d"]) {
+    store.record(id, end(user("a")));
+    store._flush(store.rooms.get(id));
+    revs.set(id, store.info(id).rev);
+  }
+  for (let i = 0; i < 120; i++) {
+    for (const id of revs.keys()) store.record(id, end(user("🙂 中文" + i)));
+  }
+  const buffered = [...store.rooms.values()].reduce((sum, room) => sum + Buffer.byteLength(room.buf.join("\n") + "\n"), 0);
+  assert.ok(buffered <= 4096);
+  assert.equal(store._retryBytes, buffered);
+  for (const id of revs.keys()) {
+    assert.ok(store.info(id).dropped > 0);
+    assert.ok(store.snapshot(id).dropped > 0);
+  }
+  store._appendBatch = append;
+  store.flushAll();
+  assert.equal(store._retryBytes, 0);
+  await store.close();
+  const reopened = new RoomStore(dir, FAST);
+  for (const [id, rev] of revs) {
+    assert.equal(reopened.info(id).rev, rev);
+    assert.equal(reopened.snapshot(id).truncated, true);
+  }
+  await reopened.close();
+});
+
+test("storage outage: large individual messages force a byte-bounded batch before the record threshold", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, { ...FAST, flushIntervalMs: 10000 });
+  const payload = "大".repeat(180000);
+  for (let i = 1; i <= 18; i++) store.record("big", end(user(payload, i)));
+  const room = store.rooms.get("big");
+  const flushed = fs.existsSync(room.file) && fs.statSync(room.file).size > 0;
+  await store.close();
+  assert.ok(flushed, "multi-megabyte batches must flush before 200 lines or a timer");
+  const files = [...room.segs.map(segment => segment.file), room.file];
+  const rows = files.flatMap(file => assertCleanJsonl(file)).filter(record => record.k === "msg");
+  assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 18 }, (_, n) => n + 1));
+  const reopened = new RoomStore(dir, { ...FAST, syncScanMaxBytes: 0 });
+  reopened.info("big");
+  await reopened.whenIndexed("big");
+  const snapshot = reopened.snapshot("big", LIMITS);
+  assert.equal(snapshot.truncated, false);
+  assert.equal(snapshot.items.length, 18);
+  assert.ok(snapshot.items.every(item => JSON.parse(item).content[0].text === payload));
+  await reopened.close();
+});
+
+test("aggregate cache: compress the only copy without changing anchors, Unicode bytes or incremental reads", async t => {
+  const dir = tmpDir();
+  const store = new RoomStore(dir, { cacheTotalMaxBytes: 8192 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const text = "hello-音-🙂".repeat(1550);
+  const messages = [user(text), asst(text)];
+  store.seedOrMerge("r", messages);
+  const { rev, seq, lastHash } = store.info("r");
+  await store.settleCache();
+  assert.equal(store.cacheStats().compressed, 2);
+  assert.equal(store.cacheStats().evicted, 0);
+  assert.equal(store.cachePressure(), false);
+  assert.equal(store.info("r").lastHash, lastHash);
+  assert.equal(store.appendMessages("r", { count: 2, hash: lastHash }, [user("follow up", 3)]).merged, 1);
+  assert.deepEqual(texts(store.snapshot("r", { since: { rev, seq } })), ["user:follow up"]);
+  assert.deepEqual(store.recent("r").messages, [...messages, user("follow up", 3)]);
+  assert.equal(fs.readdirSync(dir).length, 0);
+  store.reset("r");
+  assert.equal(store.cacheStats().residentBytes, 0);
+  store.seedOrMerge("r", messages);
+  await new Promise(resolve => setImmediate(resolve));
+  store.drop("r");
+  await store.settleCache();
+  assert.equal(store.cacheStats().residentBytes, 0);
+});
+
+test("aggregate cache: never evict a dirty or changed durable copy and retry fsync without a duplicate", async t => {
+  const dir = tmpDir();
+  const store = new RoomStore(dir, { ...FAST, cacheTotalMaxBytes: 1 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const sync = store._fsyncFile;
+  store._fsyncFile = () => false;
+  store.seedOrMerge("job", [user("saved")]);
+  await store.settleCache();
+  assert.equal(store.rooms.get("job")._syncPending, true);
+  assert.equal(store.cachePressure(), true);
+  store._fsyncFile = sync;
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.rooms.size, 0);
+  assert.equal(store.cacheStats().evicted, 1);
+  assertCleanJsonl(store._file("job"), [1]);
+  for (const id of ["absent", "truncated", "replaced"]) {
+    store.seedOrMerge(id, [user("complete")]);
+    const file = store._file(id);
+    fs.renameSync(file, file + ".original");
+    if (id === "truncated") fs.writeFileSync(file, "{}\n");
+    if (id === "replaced") fs.copyFileSync(file + ".original", file);
+    await store.settleCache();
+    assert.ok(store.rooms.has(id), id);
+    assert.deepEqual(texts(store.snapshot(id)), ["user:complete"]);
+    assert.equal(store.evictIdle(-1), 0);
+    fs.rmSync(file, { force: true });
+    fs.renameSync(file + ".original", file);
+    store.drop(id);
+  }
+});
+
+test("aggregate cache: opening a room takes priority over a prewarmed copy, disabled budget leaves both intact", async t => {
+  for (const enabled of [true, false]) {
+    const dir = tmpDir();
+    const source = new RoomStore(dir, FAST);
+    source.seedOrMerge("cold", [user("c".repeat(1600))]);
+    await source.close();
+    const store = new RoomStore(dir, { ...FAST, prewarm: true, prewarmMinBytes: 1,
+      prewarmTtlMs: 60000, cacheTotalMaxBytes: enabled ? 2400 : 0 });
+    t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    await store.prewarmReady();
+    assert.ok(store.cacheStats().warmBytes >= 1600);
+    const old = store._prewarmed.get("cold");
+    store.seedOrMerge("active", [user("h".repeat(1600))]);
+    await store.settleCache();
+    assert.equal(store._prewarmed.has("cold"), !enabled);
+    assert.equal(store.cacheStats().warmBytes, enabled ? 0 : old.room.recentBytes);
+    assert.equal(store.cacheStats().evicted, 0);
+    assert.equal(store.recent("cold").messages[0].content[0].text.length, 1600);
+    assert.equal(store.cacheStats().warmBytes, 0);
+    await store.close();
+    assert.equal(store.cacheStats().residentBytes, 0);
+  }
 });

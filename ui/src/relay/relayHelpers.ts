@@ -12,7 +12,7 @@ import {
   imageCharsTotal,
 } from "../chat/composerTools.ts"
 import type { StorageLike } from "../pi/model/outbox.ts"
-import { withoutDeletedSessions, type DeletedSessionsStorage } from "./deletedSessions.ts"
+import { hiddenFor, withoutDeletedSessions, type DeletedSessionsStorage, type SessionOwner } from "./deletedSessions.ts"
 import { resolveRelayWsUrl } from "./relayEndpoint.ts"
 import {
   COPY,
@@ -87,11 +87,13 @@ export function capGrowingSet(set: Set<string>, max: number): void {
 }
 
 /** Relay URL: custom multi-server config > build-time VITE_RELAY_URL > same-origin > local fallback. Ignores URL query overrides to avoid leaking viewer tokens. */
-export function wsUrl(): string {
+export function wsUrl(active?: string): string {
   const env = (import.meta as { env?: { VITE_RELAY_URL?: unknown } }).env?.VITE_RELAY_URL
   const envStr = env ? String(env) : ""
   const loc = typeof location !== "undefined" ? { host: location.host, protocol: location.protocol } : null
-  return resolveRelayWsUrl(envStr, loc)
+  // A different tab can change the saved server. A reconnect must stay
+  // on the endpoint chosen by this tab, with its own credentials and drafts.
+  return active === undefined ? resolveRelayWsUrl(envStr, loc) : active || resolveRelayWsUrl(envStr, loc, null)
 }
 
 export function cwdLabel(cwd: string): string {
@@ -123,6 +125,11 @@ export function clearNoticeCode(prev: Notice, code: NoticeCode): Notice {
  *  Match stable code only instead of guessing with text regexes. */
 export function clearConnectivity(prev: Notice): Notice {
   return hasNoticeCode(prev, "connectivity") ? null : prev
+}
+
+/** The host can still finish after the relay stops waiting. */
+export function deliveryUnknown(code: string): boolean {
+  return code === "result_unknown" || code === "closed" || code === "timeout"
 }
 
 /** Copy shown when a command times out without a result: side-effecting commands warn that execution may already have occurred */
@@ -268,7 +275,7 @@ export function buildListedSession(row: ListedSession | SessionRecordInput, know
 export function upsertSortedSessionRow(list: readonly SessionEntry[] | undefined, row: SessionEntry): SessionEntry[] {
   const base = list || []
   const next = base.some((item) => item.id === row.id)
-    ? base.map((item) => (item.id === row.id ? row : item))
+    ? base.map((item) => (item.id === row.id ? { ...item, ...row } : item))
     : [...base, row]
   next.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
   return next
@@ -279,17 +286,19 @@ export function filterSessionsMapByDeleted(
   prev: Record<string, SessionEntry[]>,
   deleted: ReadonlyMap<string, number>,
   deviceId?: string,
+  owner?: SessionOwner,
 ): Record<string, SessionEntry[]> {
+  const scoped = (key: string) => owner ? hiddenFor(deleted, { ...owner, deviceId: key }) : deleted
   if (deviceId) {
     const list = prev[deviceId]
     if (!list) return prev
-    const kept = withoutDeletedSessions(list, deleted)
+    const kept = withoutDeletedSessions(list, scoped(deviceId))
     return kept === list ? prev : { ...prev, [deviceId]: kept }
   }
   let changed = false
   const next: Record<string, SessionEntry[]> = {}
   for (const [key, list] of Object.entries(prev)) {
-    const kept = list ? withoutDeletedSessions(list, deleted) : list
+    const kept = list ? withoutDeletedSessions(list, scoped(key)) : list
     if (kept !== list) changed = true
     next[key] = kept
   }

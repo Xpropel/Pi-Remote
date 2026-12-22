@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
+import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { Check, ImageOff, Smartphone } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
@@ -210,7 +211,9 @@ export function PiUserTurn({
       </span>
     ) : null
   let status: ReactNode = null
-  if (item.failed) {
+  if (item.failed && item.deliveryUnknown) {
+    status = <PiDeliveryReview key={item.cid ?? item.key} onSend={retry ? () => retry(item) : undefined} />
+  } else if (item.failed) {
     status = (
       <span className={T_ERROR} title={actions ? item.failed : undefined}>
         Failed to send ·{" "}

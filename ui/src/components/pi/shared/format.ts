@@ -1,3 +1,4 @@
+import { sessionTime } from "../../../i18n/relative.ts"
 /**
  * Display formatting helpers (design §6.3 format.ts). Pure functions shared by screens and mocks; all relative times use the supplied `now` instead of the system clock.
  */
@@ -24,15 +25,7 @@ export function piRelativeTime(ts: number, now: number): string {
  * Also used for full timestamp text in session row accessible names (v1.3 §12.3-3), using the same buckets as piRelativeTime.
  */
 export function piAgo(ts: number | null | undefined, now: number): string {
-  const at = Number(ts) || 0
-  if (!at) return ""
-  const diff = now - at
-  if (diff < MIN) return t("Just now")
-  if (diff < HOUR) return tpl`${Math.floor(diff / MIN)} minutes ago`
-  if (diff < DAY) return tpl`${Math.floor(diff / HOUR)} hours ago`
-  if (diff < 7 * DAY) return tpl`${Math.floor(diff / DAY)} days ago`
-  const d = new Date(at)
-  return tpl`${d.getMonth() + 1}/${d.getDate()}`
+  return sessionTime(ts, now)
 }
 
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]

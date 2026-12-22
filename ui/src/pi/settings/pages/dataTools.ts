@@ -16,7 +16,7 @@ import { t, tpl } from "../../../i18n/index.ts"
 export const LOCAL_CACHE_KEYS = ["pi_remote_drafts_v1", "pi_remote_slash_usage_v1"] as const
 
 /** Clearable cache keys in sessionStorage. */
-export const SESSION_CACHE_KEYS = ["pi_remote_draft_images_v1"] as const
+export const SESSION_CACHE_KEYS = ["pi_remote_draft_images_v1", "pi_remote_tab_drafts_v1"] as const
 
 /** Import file size cap: settings JSON is normally < 100KB, so 1MB is already abnormal. */
 export const SETTINGS_IMPORT_MAX_CHARS = 1_000_000

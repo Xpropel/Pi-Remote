@@ -121,3 +121,10 @@ describe("piRemoteSettings pure helpers", () => {
     assert.match(section, /document\.reload\(\)/)
   })
 })
+
+test("idle stop defaults off and explicit environment overrides are visible", () => {
+  assert.equal(PI_REMOTE_IDLE_DEFAULT_MINUTES,0)
+  assert.equal(parsePiRemoteSettings({settings:{piRemote:{launcher:"hidden"}}}).idleTimeoutMinutes,0)
+  const row = { launcher:"tmux", idleTimeoutMinutes:35, launcherLocked:true, idleTimeoutLocked:true }
+  assert.deepEqual(parsePiRemoteSettings({settings:{piRemote:row}}),{...row,managed:null,idleKillAt:null})
+})

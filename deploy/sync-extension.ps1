@@ -5,6 +5,14 @@
 # before renaming so failures never leave a partial file; verifies MD5 after syncing.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+# Full installations use the same transaction as the shell and setup command.
+# The remaining copy path also works in a standalone extension-only bundle.
+$syncModule = Join-Path $PSScriptRoot "lib/sync-profile.cjs"
+if (Test-Path -LiteralPath $syncModule -PathType Leaf) {
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw "Install Node.js to sync the extension." }
+  & node $syncModule
+  exit $LASTEXITCODE
+}
 $src = Join-Path $root "extension\pi-remote-sync.ts"
 # Honor PI_CODING_AGENT_DIR just like pi itself and sync-extension.sh, otherwise pi will not read the synced directory.
 $agentDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE ".pi\agent" }
@@ -13,6 +21,9 @@ $dst = Join-Path $dstDir "pi-remote-sync.ts"
 
 if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Extension source not found: $src" }
 
+if (Test-Path -LiteralPath (Join-Path $agentDir "pi-remote.json")) {
+  throw "Existing Pi profile detected. Use the full checkout to sync the extension."
+}
 # Same file (during development the extension is often symlinked to source): copying would replace the link with a stale copy.
 $srcFull = [System.IO.Path]::GetFullPath($src)
 $dstFull = [System.IO.Path]::GetFullPath($dst)
@@ -57,13 +68,7 @@ if ($same) {
   $tmp = "$dst.tmp.$PID"
   try {
     Copy-Item -LiteralPath $src -Destination $tmp -Force
-    try {
-      Move-Item -LiteralPath $tmp -Destination $dst -Force
-    } catch {
-      # Move-Item -Force in Windows PowerShell 5.1 may refuse to overwrite a symlink target: remove the link first, then rename.
-      if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
-      Move-Item -LiteralPath $tmp -Destination $dst -Force
-    }
+    Move-Item -LiteralPath $tmp -Destination $dst -Force
   } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }
@@ -87,33 +92,4 @@ if ($same) {
   Write-Host "  md5 = $h1"
 }
 
-# Write/update the auto-attach config pointer (~/.pi/agent/pi-remote.json) so running pi directly loads .env and attaches in the background.
-$profilePath = Join-Path $agentDir "pi-remote.json"
-$autoAttach = $true
-if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
-  try {
-    $prev = Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($null -ne $prev -and $prev.PSObject.Properties.Name -contains "autoAttach" -and $prev.autoAttach -is [bool]) {
-      $autoAttach = [bool]$prev.autoAttach
-    }
-  } catch { }
-}
-$profileObj = [ordered]@{
-  version      = 1
-  rootDir      = [System.IO.Path]::GetFullPath($root)
-  envFile      = [System.IO.Path]::GetFullPath((Join-Path $root ".env"))
-  attachScript = [System.IO.Path]::GetFullPath((Join-Path $root "deploy\attach.cjs"))
-  autoAttach   = $autoAttach
-}
-New-Item -ItemType Directory -Path $agentDir -Force | Out-Null
-$profileTmp = "$profilePath.tmp.$PID"
-try {
-  $jsonText = ($profileObj | ConvertTo-Json -Depth 4) + "`n"
-  [System.IO.File]::WriteAllText($profileTmp, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
-  Move-Item -LiteralPath $profileTmp -Destination $profilePath -Force
-} finally {
-  if (Test-Path -LiteralPath $profileTmp) { Remove-Item -LiteralPath $profileTmp -Force -ErrorAction SilentlyContinue }
-}
-Write-Host "OK auto-attach config updated -> $profilePath" -ForegroundColor Green
-Write-Host "  You can now run pi in any terminal to attach automatically (no need to run start-pi.cmd / attach.cmd manually)."
-Write-Host "  Check or stop the background window: deploy\attach.cmd --status / deploy\attach.cmd --stop"
+Write-Host "Standalone copy only. Restart Pi to load it. Run npm run personal in the full checkout for auto-attach."

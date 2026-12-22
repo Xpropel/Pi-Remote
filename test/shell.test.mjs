@@ -5,6 +5,7 @@
 import test from "node:test"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
+import { watchDisplayClock } from "../ui/src/pi/hooks/displayClock.ts"
 import { BREAKPOINTS, PI_LAYOUT_BREAKPOINT, bpOf, isDesktop, isDesktopBreakpoint } from "../ui/src/shell/breakpoints.ts"
 import {
   LINK_DEGRADE_MS,
@@ -402,10 +403,90 @@ test("connectionChip 30s degradation: transitions to disconnected on timeout, ne
   assert.equal(connectionChip({ ...base, trying: true, downFor: 30_000 }).state, "offline")
 })
 
-test("U-5/U-6: useLinkState ticks every 1s; useRelay exposes real retryCount / trying", () => {
-  assert.match(useLinkStateTs, /window\.setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/, "1s tick while disconnected")
+test("one display timer per interval, no hidden ticks, immediate resume and no retained listeners", (t) => {
+  const timers = new Map()
+  let id = 0
+  const view = Object.assign(new EventTarget(), {
+    setInterval(fn, ms) {
+      timers.set(++id, { fn, ms })
+      return id
+    },
+    clearInterval(handle) { timers.delete(handle) },
+  })
+  const doc = Object.assign(new EventTarget(), { hidden: false })
+  const saved = { window: globalThis.window, document: globalThis.document }
+  globalThis.window = view
+  globalThis.document = doc
+  const cleanup = []
+  t.after(() => {
+    for (const off of cleanup) off()
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete globalThis[key]
+      else globalThis[key] = value
+    }
+  })
+  const register = (ms, callback) => {
+    const off = watchDisplayClock(ms, callback)
+    cleanup.push(off)
+    return off
+  }
+  const active = () => [...timers.values()].map(({ ms }) => ms).sort((a, b) => a - b)
+  const change = hidden => {
+    doc.hidden = hidden
+    doc.dispatchEvent(new Event("visibilitychange"))
+  }
+  const seen = []
+  const listener = now => seen.push(now)
+  register(0, () => assert.fail("zero interval should stay inactive"))
+  const a = register(1000, listener)
+  const b = register(1000, listener)
+  const c = register(60_000, listener)
+  assert.deepEqual(active(), [1000, 60_000])
+  const tick = [...timers.values()][0].fn
+  tick()
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0], seen[1])
+  a()
+  a()
+  tick()
+  assert.equal(seen.length, 3)
+  change(true)
+  assert.deepEqual(active(), [])
+  const d = register(1000, listener)
+  assert.deepEqual(active(), [])
+  view.dispatchEvent(new Event("pageshow"))
+  assert.equal(seen.length, 3)
+  change(false)
+  assert.deepEqual(active(), [1000, 60_000])
+  assert.equal(seen.length, 6, "all three listeners refreshed without waiting a full period")
+  view.dispatchEvent(new Event("pagehide"))
+  assert.deepEqual(active(), [])
+  view.dispatchEvent(new Event("pageshow"))
+  assert.deepEqual(active(), [1000, 60_000])
+  assert.equal(seen.length, 9)
+  b()
+  d()
+  assert.deepEqual(active(), [60_000])
+  c()
+  assert.deepEqual(active(), [])
+  change(false)
+  assert.equal(seen.length, 9)
+  const next = register(1000, listener)
+  b()
+  assert.deepEqual(active(), [1000])
+  next()
+  assert.deepEqual(active(), [])
+})
+
+test("U-5/U-6: retry and link status share a 1s display tick; useRelay exposes real retryCount / trying", () => {
+  const container = source("../ui/src/pi/containers/LinkStatusContainer.tsx")
+  assert.match(container, /const now = useNow\(1000\)[\s\S]*?useLinkState\(relay, now\)/)
+  assert.doesNotMatch(useLinkStateTs, /setInterval\(/, "no duplicate reconnect clock")
   assert.match(useRelayTs, /const \[retryCount, setRetryCount\] = useState\(0\)/)
-  assert.match(useRelayTs, /setRetryCount\(\(count\) => count \+ 1\)/, "increments real retry count on unexpected disconnect")
+  const ops = source("../ui/src/relay/useRelayConnectionOps.ts")
+  assert.match(useRelayTs, /useRelayConnectionOps\(\{[^}]*\bsetRetryCount\b/, "pass the retry count setter to the connection module")
+  assert.match(ops, /if \(suspended\) \{\s*setRetryAt\(null\)\s*return\s*\}/, "wait for a new link before scheduling retries")
+  assert.match(ops, /setRetryCount\(\(count\) => count \+ 1\)/, "increments real retry count on unexpected disconnect")
   assert.match(useRelayTs, /const \[trying, setTrying\] = useState\(false\)/)
   assert.match(useRelayTs, /setTrying\(true\)/, "trying=true while dialing/authenticating")
   assert.match(useRelayTs, /setRetryCount\(0\)[\s\S]{0,40}setTrying\(false\)/, "resets on auth success")

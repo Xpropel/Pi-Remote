@@ -1,4 +1,5 @@
 "use strict";
+const { entryJson, fileStamp, sameVersion, recoverable } = require("./pressure");
 /**
  * relay/store/writes.js — Live event recording, tool-end metadata, remote
  * echo supersede/failure, write batching & fsync durability, segment sealing,
@@ -6,6 +7,10 @@
  *
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
+const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRetry } = require("./active-file");
+const removal = require("./removal");
+const { visitReverse, snapshotReadLimit } = require("./reverse");
+const { noteHash } = require("./recovery");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
@@ -36,9 +41,13 @@ const {
   encMetaOf,
   anchorOf,
   newRev,
+  entryBytes,
   remoteJson,
   remoteEchoMatches,
 } = require("./codec");
+
+// Do not wait for 200 records when a batch contains large messages.
+const FLUSH_BATCH_BYTES = 8 * 1024 * 1024;
 
 const writeMethods = {
   // ---------- Tool-end metadata ----------
@@ -161,7 +170,7 @@ const writeMethods = {
    *  such as toolmeta) instead of waiting for the 200ms timer. Once fileCapped is latched, drop new records instead
    *  of buffering writes that can never succeed. */
   _writeLine(room, line, { flush = false } = {}) {
-    if (!this.persist) return;
+    if (!this.persist || room._indexFailed) return;
     if (room.fileCapped) {
       room.dropped = (room.dropped || 0) + 1;
       return;
@@ -175,8 +184,14 @@ const writeMethods = {
       const metaLine = JSON.stringify(metadataRecord);
       room.metaLine = metaLine;
       room.buf.push(metaLine);
+      room.bufBytes += Buffer.byteLength(metaLine) + 1;
     }
     room.buf.push(line);
+    room.bufBytes += Buffer.byteLength(line) + 1;
+    // A migration writes one complete generation to a private file. Never
+    // let a timer or the normal 200-line flush touch the current generation.
+    if (room._staging) return;
+    if (room._writeFailures) return this._budgetRetry(room);
     if (flush) this._flush(room, { sync: true });
     else this._scheduleFlush(room);
   },
@@ -189,8 +204,7 @@ const writeMethods = {
     room.seq += 1;
     const entry = { k: "msg", seq: room.seq, h: envelope.h, json: envelopeFrameJson(envelope) };
     this._cachePush(room, entry);
-    room.lastMsgHash = envelope.h;
-    if (!room.firstMsgHash) room.firstMsgHash = envelope.h;
+    noteHash(room, envelope.h);
     room.msgCount += 1;
     const echoH = cleanEchoH(envelope.echoH);
     const record = { k: "msg", seq: room.seq, enc: 1, role: envelope.role, h: envelope.h, ct: envelope.ct };
@@ -211,9 +225,7 @@ const writeMethods = {
     const serializedJson = json || JSON.stringify(message);
     const entry = { k: "msg", seq: room.seq, json: serializedJson };
     this._cachePush(room, entry);
-    const messageHash = hashOf(message);
-    room.lastMsgHash = messageHash;
-    if (!room.firstMsgHash) room.firstMsgHash = messageHash;
+    noteHash(room, hashOf(message));
     room.msgCount += 1;
     this._writeLine(room, `{"k":"msg","seq":${room.seq},"m":${serializedJson}}`);
     // User messages appended from snapshots must also supersede remote echoes when message_end was lost
@@ -222,8 +234,9 @@ const writeMethods = {
   },
 
   _scheduleFlush(room) {
+    if (this._closing) return;
     // Flush immediately with fsync at 200 buffered lines, otherwise schedule a 200ms batch flush (never per delta).
-    if (room.buf.length >= FLUSH_BATCH) this._flush(room, { sync: true });
+    if (room.buf.length >= FLUSH_BATCH || room.bufBytes >= FLUSH_BATCH_BYTES) this._flush(room, { sync: true });
     else if (!room.timer) {
       room.timer = setTimeout(() => {
         room.timer = null;
@@ -235,12 +248,13 @@ const writeMethods = {
 
   /** fsync a written room file. Warn only on failure: data is already in the page cache (survives process crash);
    *  never treat an fsync error as unwritten and rewrite the batch, or records would duplicate. */
-  _fsyncFile(file) {
+  _fsyncFile(file, expected) {
     let fd;
     try {
       fd = fs.openSync(file, "r+");
+      if (expected && !sameVersion(expected, fileStamp(fd))) return false;
       fs.fsyncSync(fd);
-      return true;
+      return !expected || sameVersion(expected, fileStamp(file));
     } catch (fsyncError) {
       console.warn("[store] fsync failed (written to page cache; survives crash, may be lost on power loss):", file, fsyncError.message);
       return false;
@@ -252,21 +266,29 @@ const writeMethods = {
   /** fsync the data directory for entry durability: file fsync covers data blocks only, not new/renamed/deleted entries.
    *  Best effort: Windows and some filesystems disallow directory fsync, so warn once and degrade without blocking writes
    *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost). */
-  _fsyncDir(dir = this.dir) {
+  _fsyncDir(dir = this.dir, { strict = false } = {}) {
     let fd;
     try {
       fd = fs.openSync(dir, "r");
       fs.fsyncSync(fd);
       return true;
     } catch (dirFsyncError) {
-      if (!this._dirFsyncWarned) {
-        this._dirFsyncWarned = true;
-        console.warn("[store] directory fsync failed (degrading directory durability to best-effort):", dir, dirFsyncError.message);
-      }
+      // Until a migration commits, a real directory I/O failure must abort
+      // publication. Preserve the usual fallback on unsupported filesystems.
+      const unsupported = ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(dirFsyncError.code)
+        || (process.platform === "win32" && ["EPERM", "EACCES"].includes(dirFsyncError.code));
+      if (strict && !unsupported) throw dirFsyncError;
+      this._warnDirSync(dir, dirFsyncError);
       return false;
     } finally {
       if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
     }
+  },
+
+  _warnDirSync(dir, error) {
+    if (this._dirFsyncWarned) return;
+    this._dirFsyncWarned = true;
+    console.warn("[store] directory fsync failed (degrading directory durability to best-effort):", dir, error.message);
   },
 
   /** Retry entry for directory entry durability: marks dirSynced on success and backs off on failure (never gives up permanently).
@@ -275,7 +297,11 @@ const writeMethods = {
     const now = this._now();
     if (!force && room.dirSynced) return true;
     if (!force && room._dirSyncRetryAt && now < room._dirSyncRetryAt) return false;
-    if (this._fsyncDir(room.dir || path.dirname(room.file))) {
+    return this._noteDirSync(room, this._fsyncDir(room.dir || path.dirname(room.file)));
+  },
+
+  _noteDirSync(room, success) {
+    if (success) {
       room.dirSynced = true;
       room._dirSyncRetryAt = 0;
       room._dirSyncTries = 0;
@@ -287,7 +313,7 @@ const writeMethods = {
       DIR_FSYNC_RETRY_MAX_MS,
       DIR_FSYNC_RETRY_MIN_MS * 2 ** Math.min(room._dirSyncTries - 1, 6),
     );
-    room._dirSyncRetryAt = now + delay;
+    room._dirSyncRetryAt = this._now() + delay;
     return false;
   },
 
@@ -310,7 +336,7 @@ const writeMethods = {
   _captureDiskState(room) {
     // Never capture state from partially indexed rooms (missing tail would masquerade as complete disk state on seal).
     if (!this.persist || this.segmentMaxBytes <= 0 || room.fileCapped || room._indexFailed || room.indexPartial) return;
-    room._diskState = this._statePayload(room);
+    room._diskState = this._statePayload(room, true);
     room._diskStateStale = false;
   },
 
@@ -352,7 +378,16 @@ const writeMethods = {
   _sealSegment(room) {
     let size = 0;
     try { size = fs.statSync(room.file).size; } catch { return false; }
-    if (size <= 0) return false;
+    if (size <= 0 || !this._fsyncFile(room.file, room._fileStamp)) return false;
+    if (!this._moveSegment(room, size)) return false;
+    this._fsyncDir(room.dir);
+    this._writeManifest(room);
+    return true;
+  },
+
+  // Both paths sync the original before renaming and the directory
+  // afterwards. Keep the rename and all in-memory changes in one turn.
+  _moveSegment(room, size) {
     const prevSeg = room.segs[room.segs.length - 1];
     const prevNum = prevSeg ? (typeof prevSeg.segmentNumber === "number" ? prevSeg.segmentNumber : prevSeg.n) : 0;
     const nextSegmentNumber = (Number.isInteger(prevNum) && prevNum >= 0 ? prevNum : room.segs.length) + 1;
@@ -367,16 +402,17 @@ const writeMethods = {
       lastSeq: room._segLastSeq || state.maxSeq || 0,
       state,
     };
-    this._fsyncFile(room.file);
+    if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return false;
     fs.renameSync(room.file, dest);
-    this._fsyncDir(room.dir);
-    room.segs.push({ segmentNumber: nextSegmentNumber, n: nextSegmentNumber, name, file: dest, bytes: size });
+    room.segs.push({ segmentNumber: nextSegmentNumber, n: nextSegmentNumber, name, file: dest, bytes: size, stamp: fileStamp(dest) });
+    room._observed = null;
+    room._fileStamp = null;
+    room.dirSynced = false;
     room.sealedBytes += size;
     room._manifestEntries[room.segs.length - 1] = entry;
     room._segLines = 0;
     room._segFirstSeq = 0;
     room._segLastSeq = 0;
-    this._writeManifest(room);
     return true;
   },
 
@@ -390,16 +426,19 @@ const writeMethods = {
    *    returned off/size are local to the active segment (callers add room.sealedBytes for virtual offset).
    */
   _appendBatch(room, data, lineCount) {
-    if (fs.existsSync(room.file) && !this._repairTail(room)) {
-      return { ok: false, off: 0, error: new Error("File tail lacks a trailing newline; refusing append to avoid line gluing"), writtenLines: 0, partial: false };
+    if (room._rollbackPending) {
+      try { this._restoreMigration(room); } catch (error) {
+        return { ok: false, off: 0, error, writtenLines: 0, partial: false };
+      }
     }
     let fd;
     let off = 0;
     let haveOff = false;
+    let staged;
     let written = 0;
     try {
-      fd = fs.openSync(room.file, "a+");
-      off = fs.fstatSync(fd).size;
+      prepareAppend(room);
+      ({ fd, off } = openForAppend(room));
       haveOff = true;
       if (this.maxRoomFileBytes > 0 && room.sealedBytes + off + data.length > this.maxRoomFileBytes) {
         return {
@@ -417,20 +456,35 @@ const writeMethods = {
         try { fs.closeSync(fd); } catch {}
         fd = undefined;
         haveOff = false;
-        let sealed = false;
-        try { sealed = this._sealSegment(room); } catch {}
-        // If sealing fails (e.g. rename error), prioritize durability by continuing on the active segment.
-        fd = fs.openSync(room.file, "a+");
-        off = sealed ? 0 : fs.fstatSync(fd).size;
+        try { this._sealSegment(room); } catch {}
+        // If renaming failed, the same original is still eligible for appends.
+        ({ fd, off } = openForAppend(room));
         haveOff = true;
+      }
+      // Full replacements already target their own private staging file.
+      if (!off && room.file.endsWith(".jsonl")) {
+        haveOff = false;
+        const empty = fd;
+        fd = undefined;
+        const expected = fileStamp(empty);
+        fs.closeSync(empty);
+        staged = stageFirstBatch(room, expected);
+        fd = staged.fd;
       }
       while (written < data.length) {
         const bytesWritten = fs.writeSync(fd, data, written, data.length - written);
         if (!(bytesWritten > 0)) throw new Error("writeSync wrote 0 bytes");
         written += bytesWritten;
       }
+      if (staged) staged.publish(data.length);
+      rememberBytes(room, off, data);
+      room._fileStamp = fileStamp(fd);
+      if (room._fileStamp?.size !== off + data.length) room._backingChanged = true;
       return { ok: true, off, size: off + data.length, writtenLines: lineCount, partial: false };
     } catch (writeError) {
+      // A rejected replacement wrote only to its private file. Retry the
+      // whole batch, even if every staged line reached the page cache.
+      if (staged) return { ok: false, off, error: writeError, writtenLines: 0, partial: false };
       // Keep complete lines written (caller drops them from buffer to prevent duplicates); truncate partial tail.
       let complete = 0;
       for (let byteIndex = 0; byteIndex < written; byteIndex++) if (data[byteIndex] === 0x0a) complete++;
@@ -449,11 +503,14 @@ const writeMethods = {
             } catch {
               // On Windows, libuv may reject ftruncate on an O_APPEND ("a+") handle; retry via a writable "r+" handle.
               const curFd = fd;
+              const before = fileStamp(fd);
               fd = undefined;
               try { fs.closeSync(curFd); } catch {}
               const rfd = fs.openSync(room.file, "r+");
               try {
+                if (!sameVersion(before, fileStamp(rfd))) throw new Error("Transcript replaced before rollback");
                 fs.ftruncateSync(rfd, cut);
+                room._fileStamp = fileStamp(rfd);
               } finally {
                 fs.closeSync(rfd);
               }
@@ -462,26 +519,80 @@ const writeMethods = {
         } catch {
           partial = true;
         }
+        if (fd !== undefined) {
+          if (cut > off) rememberBytes(room, off, data.subarray(0, cut - off));
+          const saved = fileStamp(fd);
+          if (saved?.size === cut) room._fileStamp = saved;
+          else if (saved && partial && saved.size > cut) room._fileStamp = { ...saved, size: cut };
+        }
       }
       return { ok: false, off, error: writeError, writtenLines: complete, partial };
     } finally {
       if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+      staged?.discard();
     }
   },
 
   /** Enforce buffer hard cap after write failures: drop oldest entries while never dropping the pinned meta line
    *  (losing meta leaves metaWritten=true and mismatches rev on restart). */
-  _trimBuffer(room, drop) {
-    let removed = 0;
-    while (removed < drop && room.buf.length > 1) {
-      const dropIndex = room.buf[0] === room.metaLine ? 1 : 0;
-      if (dropIndex >= room.buf.length) break;
-      room.buf.splice(dropIndex, 1);
-      removed++;
+  _trimBuffer(room, maxBytes = FLUSH_BUF_MAX_BYTES) {
+    const pinned = room.metaLine && room.buf[0] === room.metaLine ? 1 : 0;
+    let bytes = room.bufBytes ?? room.buf.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    let skip = pinned;
+    while (skip < room.buf.length && (bytes > maxBytes || room.buf.length - skip + pinned > FLUSH_BUF_MAX_COUNT)) {
+      bytes -= Buffer.byteLength(room.buf[skip++]) + 1;
     }
-    if (removed) {
-      room.dropped = (room.dropped || 0) + removed;
-      console.error(`[store] room ${room.id} persistence keeps failing; dropped ${removed} oldest buffered entries (total ${room.dropped})`);
+    room.bufBytes = bytes;
+    const removed = skip - pinned;
+    if (!removed) return;
+    room.buf.splice(pinned, removed);
+    const previous = room.dropped || 0;
+    room.dropped = previous + removed;
+    if (!previous) {
+      console.error("[store] retry buffer full, oldest records no longer persisted:", room.id);
+      this._notifyCapState(room);
+    }
+  },
+
+  _budgetRetry(room) {
+    this._retryBytes -= room._retryCharge;
+    const available = Math.min(FLUSH_BUF_MAX_BYTES, this._retryMaxBytes - this._retryBytes);
+    if (room._pendingPublish && (room.bufBytes > available || room.buf.length > FLUSH_BUF_MAX_COUNT ||
+        (this.maxRoomFileBytes > 0 && room.bufBytes > this.maxRoomFileBytes))) {
+      // Never publish a truncated replacement over a complete older copy.
+      room._retryCharge = 0;
+      room._pendingPublish = false;
+      this._markFileCapped(room);
+      return false;
+    }
+    if (room.bufBytes > available || room.buf.length > FLUSH_BUF_MAX_COUNT) this._trimBuffer(room, available);
+    room._retryCharge = room.bufBytes;
+    this._retryBytes += room._retryCharge;
+  },
+
+  // One timer per room. Neither a tool completion nor a snapshot read
+  // may restart the full write loop while a failed batch is waiting.
+  _retryLater(room, conflict = false) {
+    if (this._budgetRetry(room) === false) return;
+    const changed = !!room._writeConflict !== conflict;
+    room._writeConflict = conflict;
+    room._writeFailures++;
+    if (room._writeFailures === 1 || changed) this._notifyCapState(room);
+    if (this._closing) return;
+    const delay = Math.min(30000, 1000 * (2 ** Math.min(5, room._writeFailures - 1)));
+    scheduleRetry(this, room, delay);
+  },
+
+  _clearRetry(room) {
+    this._retryBytes -= room._retryCharge;
+    room._retryCharge = 0;
+    room._syncPending = false;
+    clearTimeout(room.timer);
+    room.timer = null;
+    if (room._writeFailures) {
+      room._writeFailures = 0;
+      room._writeConflict = false;
+      this._notifyCapState(room);
     }
   },
 
@@ -517,8 +628,10 @@ const writeMethods = {
   _markFileCapped(room) {
     const dropped = room.buf.length;
     room.buf = [];
+    room.bufBytes = 0;
     room.metaLine = null;
     room.fileCapped = true;
+    this._clearRetry(room);
     if (dropped) room.dropped = (room.dropped || 0) + dropped;
     if (!room._capWarned) {
       room._capWarned = true;
@@ -534,26 +647,54 @@ const writeMethods = {
    * Batch append and flush. sync defaults to true: every flush (200ms timer, 200-line batch, seed/tail catch-up,
    * eviction, snapshot, flushAll) fsyncs after append. Stores only record non-streaming events (message_end,
    * remote_message), never deltas. Hard power loss can lose at most one un-flushed tail (<=200ms / <=200 lines);
-   * process crashes do not lose flushed batches (already in kernel page cache). sync=false is for tests/debug only.
+   * process crashes do not lose flushed batches (already in kernel page cache). sync=false leaves durability to the caller.
    */
-  _flush(room, { sync = true, allowCheckpoint = true } = {}) {
-    if (!room.buf.length) return;
+  _flush(room, { sync = true, allowCheckpoint = true, force = false } = {}) {
+    if (this._closed || (room._writeFailures && !force)) return;
+    clearTimeout(room.timer);
+    room.timer = null;
+    if (room._pendingPublish) {
+      try { this._commitBranch(room); }
+      catch (error) { return this._retryLater(room, error.code === "TRANSCRIPT_CHANGED"); }
+      this._clearRetry(room);
+      this._noteCapWarn(room);
+      this._budget.update(room);
+      return;
+    }
+    // Retrying fsync must never append a second copy of page-cached data.
+    if (room._syncPending || (sync && room._unsynced)) {
+      try { prepareAppend(room, false); }
+      catch (error) { return this._retryLater(room, error.code === "TRANSCRIPT_CHANGED"); }
+      if (!this._fsyncFile(room.file, room._fileStamp)) return this._retryLater(room);
+      room._syncPending = false;
+      room._unsynced = false;
+      this._budget.update(room);
+      if (!room.dirSynced) this._syncRoomDir(room);
+    }
+    if (!room.buf.length) return this._clearRetry(room);
     const batchLines = room.buf;
     const data = Buffer.from(batchLines.join("\n") + "\n", "utf8");
     const appendResult = this._appendBatch(room, data, batchLines.length);
     if (appendResult.ok) {
       room.buf = [];
+      room.bufBytes = 0;
       room.metaLine = null;
       // Record manifest counts and capture disk state (memory now matches disk verbatim).
       this._noteAppended(room, batchLines);
       this._captureDiskState(room);
       // 80% soft warning: check the new on-disk total against the cap.
       this._noteCapWarn(room);
-      const fsyncSucceeded = !sync || this._fsyncFile(room.file);
+      room._unsynced = !sync;
+      if (sync && !this._fsyncFile(room.file, room._fileStamp)) {
+        room._syncPending = true;
+        return this._retryLater(room);
+      }
+      this._clearRetry(room);
       // Sync directory entry after first successful write to a new file so filename survives power loss.
       // _syncRoomDir keeps dirSynced=false on failure and retries with backoff on later flushes.
-      if (fsyncSucceeded && sync && !room.dirSynced) this._syncRoomDir(room);
-      if (allowCheckpoint && fsyncSucceeded) this._maybeCheckpoint(room);
+      if (sync && !room.dirSynced) this._syncRoomDir(room);
+      if (allowCheckpoint) this._maybeCheckpoint(room);
+      if (sync) this._budget.update(room);
       return;
     }
     if (appendResult.tooLarge) {
@@ -566,75 +707,72 @@ const writeMethods = {
     // Partial write or leftover buffer: memory no longer matches disk, so disallow _diskState reuse on seal.
     room._diskStateStale = true;
     if (appendResult.writtenLines) {
+      room._syncPending = sync;
       const done = room.buf.splice(0, appendResult.writtenLines);
       this._noteAppended(room, done);
+      for (const line of done) room.bufBytes -= Buffer.byteLength(line) + 1;
       if (room.metaLine && done.includes(room.metaLine)) room.metaLine = null;
     }
-    // Enforce buffer hard caps (count + bytes) so sustained disk failures cannot OOM the relay.
-    let keep = room.buf.length;
-    if (keep > FLUSH_BUF_MAX_COUNT) keep = FLUSH_BUF_MAX_COUNT;
-    let bytes = 0;
-    for (let bufferIndex = room.buf.length - 1, keptFromTail = 0; bufferIndex >= 0; bufferIndex--, keptFromTail++) {
-      bytes += room.buf[bufferIndex].length + 1;
-      if (bytes > FLUSH_BUF_MAX_BYTES || keptFromTail + 1 > FLUSH_BUF_MAX_COUNT) { keep = Math.min(keep, keptFromTail); break; }
-    }
-    if (keep < room.buf.length) this._trimBuffer(room, room.buf.length - keep);
-    if (!room.timer) {
-      room.timer = setTimeout(() => {
-        room.timer = null;
-        this._flush(room);
-      }, 1000);
-      if (room.timer.unref) room.timer.unref();
-    }
+    this._retryLater(room, appendResult.error?.code === "TRANSCRIPT_CHANGED");
   },
 
   // ---------- Generation reset / writes / enc declaration / migration ----------
 
+  // Never overwrite a generation that could only be read in part. A full
+  // replay from Pi can still replace the live view in memory. No reverse
+  // reads or writes may mix the two generations until the next clean open.
+  _isolateHistory(room) {
+    const extra = room.metaExtra;
+    this._resetRoomData(room);
+    room.metaExtra = extra;
+    room.rev = newRev();
+    room._isolated = true;
+    room._indexFailed = true;
+    room.indexPartial = true;
+    return true;
+  },
+
   /** Reset room storage (called on session switch / branch jump): clear memory and disk, mint new rev, await seed.
    *  Returns false without mutating memory if truncating the old file fails so callers refuse to mix two generations. */
   reset(roomId) {
-    // Discard any unopened prewarmed index and cancel in-flight async indexing so stale history cannot return.
-    this._dropPrewarmed(roomId);
-    this._cancelIndexJob(roomId);
+    if (this._closed) return false;
     const room = this.rooms.get(roomId);
-    // Remove checkpoint pointer first so an old pointer cannot resurrect this generation even if truncate fails.
-    this._removeCheckpointPointer(roomId);
+    if (room?._indexFailed) return this._isolateHistory(room);
     const dir = this._roomDir(roomId);
     const layout = this._layoutIn(roomId, dir);
     const file = layout.active.file;
-    // Clear disk before clearing memory so failures leave both on the same old generation.
     try {
-      if (this.persist) {
-        // Remove all sealed segments and manifest, and truncate (do not unlink) the active file so a failed removal
-        // never lets new seed lines append onto an old branch.
-        for (const segment of layout.sealed) fs.unlinkSync(segment.file);
-        try { fs.unlinkSync(this._manifestFile(roomId, dir)); } catch {}
-        fs.closeSync(fs.openSync(file, "w"));
-        // fsync the generation change so power loss cannot restore the previous branch.
-        this._fsyncFile(file);
-        this._fsyncDir(dir);
-      } else if (fs.existsSync(file)) {
-        // Non-persistent mode: do not create empty files, but truncate/clean any leftover files on disk.
-        fs.truncateSync(file, 0);
-        for (const segment of layout.sealed) { try { fs.unlinkSync(segment.file); } catch {} }
-        try { fs.unlinkSync(this._manifestFile(roomId, dir)); } catch {}
+      // Clearing a generation also has one commit point. Until then all
+      // existing segments and pointers can be restored together.
+      if (this.persist || layout.exists || layout.hasMeta) {
+        const next = this._newRoom(roomId, file);
+        next.dir = dir;
+        next.rev = newRev();
+        this._publishMigration(next, Buffer.alloc(0));
       }
     } catch (resetError) {
       console.error("[store] room reset failed (old file may remain; refusing seed):", roomId, resetError.message);
       if (room) room.resetFailed = true;
       return false;
     }
+    // Only cancel after commit. A rejected reset cannot orphan an index job.
+    this._dropPrewarmed(roomId);
+    this._cancelIndexJob(roomId);
     if (room) {
-      if (room.timer) { clearTimeout(room.timer); room.timer = null; }
+      this._clearRetry(room);
       room.buf = [];
+      room.bufBytes = 0;
       room.metaLine = null;
       room.dropped = 0;
       room.seq = 0;
       room.recent = [];
       room.recentBytes = 0;
+      room._cacheSaved = 0;
+      this._budget.update(room);
       room.superseded = new Set();
       room.pendingRemotes = [];
       room.toolMetas = new Map();
+      room._hashTail = [];
       room.lastMsgHash = null;
       room.firstMsgHash = null;
       room.msgCount = 0;
@@ -645,6 +783,9 @@ const writeMethods = {
       room._ckptWriting = false;
       room._ckptReject = null;
       room._ckptRejectWarnAt = 0;
+      room._isolated = false;
+      room._replaceTarget = null;
+      room._pendingPublish = false;
       room.resetFailed = false;
       // New (or freshly truncated) file: re-sync directory entry (retries with backoff on failure).
       room.dirSynced = false;
@@ -657,6 +798,7 @@ const writeMethods = {
       room._indexFailed = false;
       room._indexing = false;
       room._indexJob = null;
+      room._replaySync = null;
       room._journal = null; // Queued operations belong to the previous generation; discard on reset
       // Clear segmentation state: sealed segments were removed, so the new generation grows fresh.
       room.segs = [];
@@ -665,6 +807,11 @@ const writeMethods = {
       room._segLines = 0;
       room._segFirstSeq = 0;
       room._segLastSeq = 0;
+      room._backingChanged = false;
+      room._observed = null;
+      room._away = null;
+      room._fileStamp = null;
+      room._unsynced = false;
       room._diskState = null;
       room._diskStateStale = false;
       room._captureNeed = null;
@@ -782,17 +929,13 @@ const writeMethods = {
   },
 
   /** Encrypted-generation migration (design section 5). The candidate history
-   *  is verified BEFORE anything on disk changes: it is counted and anchored in
-   *  memory and compared with the declared trailer {msgCount, lastHash} (the
-   *  last record's h). Only on a match — and only with no other live writer —
-   *  is the plaintext generation destroyed (reset: active file truncated,
-   *  sealed segments, manifest and checkpoint removed) and replaced by the
-   *  encrypted generation carrying the enc meta. On any mismatch both
-   *  generations survive untouched and the device may retry. */
+   *  is verified against the trailer before staging. Keep the live room
+   *  (including any buffered writes) intact until the replacement commits. */
   migrateRoom(roomId, messages, trailer, meta, { hasLiveWriter = false } = {}) {
     const fail = (reason, extra) => ({ ok: false, reason, ...(extra || {}) });
     const room = this._room(roomId, { create: true });
     if (!room) return fail("bad_room");
+    if (room._indexFailed) return fail("history_incomplete");
     if (room._indexing) return fail("indexing");
     if (hasLiveWriter) return fail("live_writer");
     const cleaned = cleanEncMeta(meta);
@@ -808,13 +951,37 @@ const writeMethods = {
     if (candidates.length !== trailer.msgCount || lastHash !== trailer.lastHash) {
       return fail("trailer_mismatch", { landed: { msgCount: candidates.length, lastHash } });
     }
-    if (!this.reset(roomId)) return fail("reset_failed");
-    // reset() deliberately keeps metaExtra (the enc inheritance rule); replace
-    // it wholesale with the migration's declared meta before seeding, so the
-    // new generation's meta line carries exactly this declaration.
-    room.metaExtra = { ...cleaned };
+    const next = this._newRoom(roomId, room.file);
+    next.dir = room.dir;
+    next.rev = newRev();
+    next.metaExtra = cleaned;
+    next._staging = true;
+    try {
+      for (const message of candidates) this._pushEnvelope(next, message);
+      if (this.persist) {
+        const data = Buffer.from(next.buf.join("\n") + "\n", "utf8");
+        if (this.maxRoomFileBytes > 0 && data.length > this.maxRoomFileBytes) return fail("file_cap");
+        this._noteAppended(next, next.buf);
+        this._captureDiskState(next);
+        this._publishMigration(next, data);
+        rememberBytes(next, 0, data);
+        next._fileStamp = fileStamp(next.file);
+      } else if (!this.reset(roomId)) {
+        return fail("reset_failed");
+      }
+    } catch (error) {
+      console.warn("[store] migration failed:", roomId, error.message);
+      return fail("write_failed");
+    }
+    next._staging = false;
+    next.buf = [];
+    next.bufBytes = 0;
+    next.metaLine = null;
+    this._clearRetry(room);
+    this.rooms.set(roomId, next);
     this._encProbeCache.delete(roomId);
-    this._seedAll(room, candidates, false);
+    this._capProbeCache.delete(roomId);
+    this._noteCapWarn(next);
     return { ok: true, msgCount: candidates.length, lastHash };
   },
 
@@ -835,10 +1002,13 @@ const writeMethods = {
       firstHash: room.firstMsgHash,
       lastHash: room.lastMsgHash,
       enc: encMetaOf(room.metaExtra) ? 1 : 0,
+      ...(room._writeFailures && room._writeConflict ? { writeConflict: true } : {}),
+      ...(room._writeFailures ? { writePending: true } : {}),
       dropped: room.dropped || 0,
       // Cap state (persist + cap enabled only; both latches live on the room).
       fileCapped: !!room.fileCapped,
       fileWarned: !!room.capWarned,
+      ...(room._indexFailed && !room._isolated ? { historyIncomplete: true } : {}),
       indexFailed: !!(room._indexFailed || room.indexPartial),
       // Async indexing in flight (R-4): anchor fields are placeholders until indexing settles.
       indexing: !!room._indexing,
@@ -849,6 +1019,8 @@ const writeMethods = {
    *  Falls back to reverse disk scan when checkpoint hot cache holds fewer than max items. */
   _tailHashes(room, max = 8) {
     const wanted = Math.max(0, max);
+    if (!wanted || !room.msgCount) return [];
+    if (room._hashTail.length >= Math.min(wanted, room.msgCount)) return room._hashTail.slice(-wanted);
     const newestFirst = [];
     for (let entryIndex = room.recent.length - 1; entryIndex >= 0 && newestFirst.length < wanted; entryIndex--) {
       const cacheEntry = room.recent[entryIndex];
@@ -858,12 +1030,12 @@ const writeMethods = {
         continue;
       }
       try {
-        newestFirst.push(hashOf(JSON.parse(cacheEntry.json)));
+        newestFirst.push(hashOf(JSON.parse(entryJson(cacheEntry))));
       } catch {
         return [];
       }
     }
-    if (newestFirst.length < wanted && this.persist) {
+    if (newestFirst.length < wanted && this.persist && !room._isolated) {
       let before = room.recent.length ? room.recent[0].seq : Number.MAX_SAFE_INTEGER;
       let budget = 8 * 1024 * 1024; // Cap fallback reverse reads at 8MB even if appendMessages asks for a large tail
       while (newestFirst.length < wanted && budget > 0) {
@@ -896,7 +1068,7 @@ const writeMethods = {
     room.headTruncated = !!headTruncated;
     if (!encMetaOf(room.metaExtra) && incoming.some((message) => isEnvelope(message))) this._markEncUnknown(room);
     for (const message of incoming) this._pushItem(room, message);
-    this._flush(room, { sync: true });
+    if (!room._staging) this._flush(room, { sync: true });
   },
 
   /** Synchronize the mirror with an extension snapshot (full mirror of local current branch):
@@ -906,16 +1078,17 @@ const writeMethods = {
    *     if full tail misses, accept memory-suffix == snapshot-prefix (subject to minimum overlap + timestamp anchor)
    *   - Otherwise (branch jump / switched session) -> reset and reseed (never merge!)
    *  Returns {seeded, merged, reset, baseSeq, items} where items are appended JSON strings for incremental broadcast. */
-  seedOrMerge(roomId, messages, { truncated = false } = {}) {
+  seedOrMerge(roomId, messages, { truncated = false, keepLive = false } = {}) {
     const none = { seeded: 0, merged: 0, reset: false, baseSeq: 0, items: [] };
     if (!Array.isArray(messages) || !messages.length) return none;
     const room = this._room(roomId, { create: true });
     if (!room) return none;
     // Indexing in flight: anchors do not exist yet, so queue the full seed for replay once indexing completes.
-    if (this._journalIfIndexing(room, { op: "seed", messages, truncated })) return none;
+    if (this._journalIfIndexing(room, { op: "seed", messages, truncated, keepLive })) return none;
     const incoming = messages.filter((message) => message && typeof message.role === "string" && message.role !== "system");
     if (!incoming.length) return none;
 
+    if (room._indexFailed && !room._isolated) this._isolateHistory(room);
     if (room.msgCount === 0 && room.seq === 0) {
       // Previous reset failed to truncate disk file: retry reset before seeding to avoid mixing generations.
       if (room.resetFailed && !this.reset(roomId)) {
@@ -930,14 +1103,15 @@ const writeMethods = {
     const M = incoming.length;
     let appendFrom = -1;
     if (truncated) {
-      // Snapshot is head-truncated, so positions shifted; align via hot-cache msg tail window (skip remote entries).
+      // Align only messages. The saved tail survives large records that could not fit in the checkpoint.
       // Never match on the last hash alone because custom/summary hashes omit timestamps and collide easily.
       const tail = [];
       for (const cacheEntry of room.recent) {
         if (cacheEntry.k !== "msg") continue;
         if (typeof cacheEntry.h === "string") { tail.push(cacheEntry.h); continue; }
-        try { tail.push(hashOf(JSON.parse(cacheEntry.json))); } catch { tail.length = 0; break; }
+        try { tail.push(anchorOf(JSON.parse(entryJson(cacheEntry)))); } catch { tail.length = 0; break; }
       }
+      if (room._hashTail.length > tail.length) tail.splice(0, tail.length, ...room._hashTail);
       if (tail.length) {
         const incomingHash = incoming.map((message) => anchorOf(message));
         const tailLength = tail.length;
@@ -982,6 +1156,7 @@ const writeMethods = {
 
     if (appendFrom < 0) {
       if (truncated) console.warn(`[store] room ${roomId} truncated snapshot could not align tail anchor: resetting and reseeding`);
+      if (this.persist && !room._indexFailed) return this._replaceBranch(room, incoming, truncated, keepLive);
       if (!this.reset(roomId)) {
         // Old file truncation failed: never append a new generation onto the old file.
         console.error(`[store] room ${roomId} reset failed; aborting seed`);
@@ -991,6 +1166,64 @@ const writeMethods = {
       return { seeded: incoming.length, merged: 0, reset: true, baseSeq: 0, items: [] };
     }
     return this._appendFrom(room, incoming, appendFrom);
+  },
+
+  /** A mirror replacement is one generation, not a sequence of appends.
+   * Finish writing it before retiring the old branch. A connected host can
+   * continue serving the in-memory branch during a temporary I/O failure.
+   * Direct callers receive a failure and retain the previous view. */
+  _replaceBranch(room, messages, truncated, keepLive) {
+    const next = this._newRoom(room.id, room.file);
+    next.dir = room.dir;
+    next.rev = newRev();
+    next.metaExtra = room.metaExtra;
+    next._staging = true;
+    this._seedAll(next, messages, truncated);
+    next._staging = false;
+    const tooLarge = this.maxRoomFileBytes > 0 && next.bufBytes > this.maxRoomFileBytes;
+    let conflict = false;
+    let saved = false;
+    if (!tooLarge) {
+      try {
+        this._commitBranch(next);
+        saved = true;
+      } catch (error) {
+        conflict = error.code === "TRANSCRIPT_CHANGED";
+        console.warn("[store] could not save replacement, keeping previous files:", room.id, error.message);
+      }
+    }
+    if (!saved && !keepLive) {
+      room.resetFailed = true;
+      return { seeded: 0, merged: 0, reset: false, resetFailed: true, baseSeq: 0, items: [] };
+    }
+    this._clearRetry(room);
+    next._isolated = !saved;
+    this.rooms.set(room.id, next);
+    this._encProbeCache.delete(room.id);
+    this._capProbeCache.delete(room.id);
+    if (tooLarge) this._markFileCapped(next);
+    else if (!saved) {
+      next._pendingPublish = true;
+      this._retryLater(next, conflict);
+    } else {
+      this._noteCapWarn(next);
+      if (room.fileCapped || room.capWarned || room.dropped) this._notifyCapState(next);
+    }
+    return { seeded: messages.length, merged: 0, reset: true, baseSeq: 0, items: [] };
+  },
+
+  _commitBranch(room) {
+    const data = Buffer.from(room.buf.join("\n") + "\n", "utf8");
+    this._publishMigration(room, data);
+    rememberBytes(room, 0, data);
+    room._pendingPublish = false;
+    room._isolated = false;
+    room._fileStamp = fileStamp(room.file);
+    this._noteAppended(room, room.buf);
+    room.buf = [];
+    room.bufBytes = 0;
+    room.metaLine = null;
+    this._captureDiskState(room);
   },
 
   _appendFrom(room, incoming, from) {
@@ -1009,6 +1242,7 @@ const writeMethods = {
   appendMessages(roomId, base, messages) {
     const room = this._room(roomId, { create: true });
     if (!room) return { ok: false, reason: "bad_room" };
+    if (room._indexFailed && !room._isolated) return { ok: false, reason: "history_incomplete" };
     // Refuse appends after a failed reset so the extension switches to a full seed (which retries reset first).
     if (room.resetFailed) return { ok: false, reason: "reset_failed" };
     // Indexing in flight: queue for replay against real anchors without triggering a spurious full snapshot.
@@ -1098,40 +1332,27 @@ const writeMethods = {
 
   // ---------- Cleanup / eviction / shutdown flush ----------
 
-  drop(roomId) {
-    const room = this.rooms.get(roomId);
-    if (room) {
-      if (room.timer) { clearTimeout(room.timer); room.timer = null; }
-      this.rooms.delete(roomId);
-    }
-    this._dropPrewarmed(roomId);
-    this._cancelIndexJob(roomId); // Cancel in-flight indexing so completion never re-registers a dropped room in _prewarmed
-    this._removeCheckpointPointer(roomId);
-    // Delete the entire room: active segment + all sealed segments + manifest (for purge / retention sweep).
-    const dir = this._roomDir(roomId);
-    const layout = this._layoutIn(roomId, dir);
-    let removed = false;
-    try { fs.unlinkSync(layout.active.file); removed = true; } catch {}
-    for (const segment of layout.sealed) {
-      try { fs.unlinkSync(segment.file); removed = true; } catch {}
-    }
-    try { fs.unlinkSync(this._manifestFile(roomId, dir)); removed = true; } catch {}
-    this._roomDirs.delete(roomId);
-    this._encProbeCache.delete(roomId);
-    this._capProbeCache.delete(roomId);
-    // Sync directory entry after deletion so dropped files do not resurrect on power loss.
-    if (removed) this._fsyncDir(dir);
+  drop(roomId, options) {
+    return this.dropMany([roomId], options).has(roomId);
   },
 
-  /** Whether any room file (segment or manifest) still exists on disk (used by purge to verify drop()). */
-  roomFileExists(roomId) {
+  dropMany(roomIds, options) {
+    return removal.dropMany(this, roomIds, options);
+  },
+
+  /** Any data, checkpoint, manifest or unfinished replacement in scope. */
+  roomFileExists(roomId, { deviceId } = {}) {
     if (!safeRoomId(roomId)) return false;
-    const layout = this._layoutIn(roomId, this._roomDir(roomId));
-    return layout.exists || layout.hasMeta;
+    return removal.discover(this, new Set([roomId]), deviceId).has(roomId);
+  },
+
+  hasPendingWrites(roomId) {
+    const room = this.rooms.get(roomId);
+    return !!(room && (room.buf.length || room._syncPending || room._indexing || room._journal?.length || room._writeFailures));
   },
 
   flushAll({ sync = true } = {}) {
-    for (const room of this.rooms.values()) this._flush(room, { sync });
+    for (const room of this.rooms.values()) this._flush(room, { sync, force: true });
   },
 
   /** Memory eviction: flush and drop rooms idle beyond maxIdleMs when keep(id) is false (files remain on disk). */
@@ -1142,9 +1363,13 @@ const writeMethods = {
       if (room.lastActivity > cutoff || keep(roomId)) continue;
       if (room._indexing) continue; // Keep placeholder alive while async indexing is in flight
       this._flush(room, { sync: true });
-      if (room.buf.length) continue; // Never evict rooms with unflushed buffers (sole remaining copy)
+      if (room.buf.length || room._writeFailures) continue; // Never evict rooms with unflushed buffers (sole remaining copy)
+      if (this.persist && room.recentBytes && (room._syncPending || room._unsynced || !recoverable(room))) continue;
       if (room.timer) { clearTimeout(room.timer); room.timer = null; }
       this.rooms.delete(roomId);
+      this._roomDirs.delete(roomId);
+      this._capProbeCache.delete(roomId);
+      this._encProbeCache.delete(roomId);
       evicted++;
     }
     return evicted;
@@ -1193,6 +1418,7 @@ const writeMethods = {
   _snapshot(roomId, { limit = 10000, maxBytes = 24 * 1024 * 1024, since = null } = {}) {
     const room = this._room(roomId);
     if (!room) return null;
+    this._budget.touch(room);
     this._flush(room);
     // Never trust incremental baseSeq while indexing is partial or in flight (R-4); always deliver full + truncated.
     const indexPartial = !!(room._indexFailed || room.indexPartial);
@@ -1218,8 +1444,10 @@ const writeMethods = {
    *  can tell "history stops being saved at the cap" apart from a generic
    *  truncated snapshot. */
   _snapCapFields(room) {
-    if (!this.persist || this.maxRoomFileBytes <= 0) return null;
+    if (!this.persist) return null;
     const out = {};
+    if (room._indexFailed) out.historyIncomplete = true;
+    if (room._writeFailures) out.writePending = true;
     if (room.fileCapped) out.fileCapped = true;
     if (room.capWarned) out.fileWarned = true;
     if (room.dropped > 0) out.dropped = room.dropped;
@@ -1230,6 +1458,14 @@ const writeMethods = {
   _collect(room, { after, limit, maxBytes }) {
     const picked = []; // newest -> oldest
     let bytes = 0;
+    const pick = (entry) => {
+      if (picked.length >= limit) return false;
+      const total = bytes + entryBytes(entry) + (picked.length ? 1 : 0); // comma between message JSONs
+      if (total > maxBytes) return false;
+      picked.push(entryJson(entry));
+      bytes = total;
+      return true;
+    };
     let truncated = false;
     // Track distinct seq numbers for gap detection so duplicate records never mask a missing seq.
     const covered = new Set();
@@ -1240,25 +1476,31 @@ const writeMethods = {
       if (cacheEntry.seq <= after) break;
       covered.add(cacheEntry.seq);
       if (!this._deliverable(room, cacheEntry)) continue;
-      if (picked.length >= limit || bytes + cacheEntry.json.length > maxBytes) { truncated = true; break; }
-      picked.push(cacheEntry.json);
-      bytes += cacheEntry.json.length + 1;
+      if (!pick(cacheEntry)) { truncated = true; break; }
     }
-    const needDisk = this.persist && !truncated && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
+    const needDisk = this.persist && !room._isolated && !truncated && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
     if (needDisk) {
       const before = cache.length ? cache[0].seq : Number.MAX_SAFE_INTEGER;
-      const disk = this._scanBackSegs(room, before, Math.max(limit - picked.length, 0), Math.max(maxBytes - bytes, 0), after);
-      for (const record of disk.records) {
-        covered.add(record.seq);
-        if (record.k === "remote" && room.superseded.has(record.seq)) continue;
-        if (record.k !== "msg" && record.k !== "remote") continue;
-        if (record.k === "msg" && record.m && record.m.role === "system") continue;
-        const json = this._entryFromRecord(record, record._line).json;
-        if (picked.length >= limit || bytes + json.length > maxBytes) { truncated = true; break; }
-        picked.push(json);
-        bytes += json.length + 1;
+      // Only deliverable messages consume the item and byte budgets.
+      // Stop before reading older segments once every seq is accounted for.
+      const cached = picked.length;
+      const budget = snapshotReadLimit(maxBytes, room.recentBytes);
+      try {
+        visitReverse(this._segRanges(room), before, after, budget, record => {
+          if (covered.has(record.seq)) return true;
+          covered.add(record.seq);
+          const ignored = record.k === "remote" ? room.superseded.has(record.seq) : record.m?.role === "system";
+          if (!ignored && !pick(this._entryFromRecord(record, record._line))) {
+            truncated = true;
+            return false;
+          }
+          return covered.size < room.seq - after;
+        });
+      } catch (error) {
+        truncated = true;
+        picked.length = cached;
+        console.warn("[store] could not read earlier history, preserving recent messages:", room.id, error.message);
       }
-      if (disk.hasMore || disk.more) truncated = true;
     }
     // Fallback: fewer distinct seqs than the span length indicates a gap; report truncated so the UI knows.
     if (!truncated && covered.size < room.seq - after) truncated = true;

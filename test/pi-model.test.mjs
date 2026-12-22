@@ -203,6 +203,23 @@ test("trayItemsOf: outbox-only pill across the three link states", () => {
   assert.equal(queuePill(trayItemsOf({ linkOk: true, deviceOnline: false, outbox: OUTBOX })).label, "Queued 1 · Reconnecting")
 })
 
+test("queue counts show a pending host cid only once and separate uncertain sends from waiting", () => {
+  const remote = [{ id: "host", status: "pending", cid: "same", text: "edited" }]
+  const outbox = [
+    { text: "same text", cid: "same", status: "awaiting" },
+    { text: "same text", cid: "other", status: "queued" },
+    { text: "same text", cid: "failed", status: "failed", unknown: true },
+  ]
+  const input = { ...base, remoteQueue: remote, outbox }
+  assert.equal(queueCountOf(input), 3)
+  assert.equal(queuePill(trayItemsOf(input)).label, "Queued 2 · Review 1")
+  const sections = queueSectionsOf(remote, null, outbox, true, true)
+  assert.deepEqual(sections[0].items.map(entry => entry.cid), ["other", "failed"])
+  assert.equal(sections[1].items[0].text, "edited")
+  assert.equal(outbox.length, 3)
+  assert.equal(queuePill(trayItemsOf({ ...base, outbox: [outbox[2]] })).label, "Review 1")
+})
+
 test("trayItemsOf: combined count excludes injected remote items; no suffix without outbox", () => {
   const input = {
     ...base,

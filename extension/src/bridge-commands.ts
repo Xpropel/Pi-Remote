@@ -1,11 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_ALIAS, RPC_UNSUPPORTED, RemoteError, platformId, remoteErrorCode } from "./constants";
-import { attachDiagState, caseInsensitivePaths, currentPiVersion, deleteLikePi, diagRecentErrors, log, readFileInRoot, readLogTail, realDir, recordDiagError, samePath } from "./diag";
+import { attachDiagState, caseInsensitivePaths, currentPiVersion, deleteLikePi, diagRecentErrors, log, readFileInRoot, readLogTail, realDir, redactDiagText, recordDiagError, samePath } from "./diag";
 import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, redactDeep, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
-import { manifestProjectDirs, sessionIdFromFile } from "./session-files";
-import { deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsFilePath, settingsPatchFromArgs, settingsReadFile, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
+import { manifestProjectDirs, readSessionHeaderLine } from "./session-files";
+import { safeReadJsonObjectFile, deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsAgentDir, settingsFilePath, settingsPatchFromArgs, settingsReadFile, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
 import { bridgeApplyIdleTimeout, effectivePiRemoteSettings, isIdleKillManaged } from "./bridge-sync";
 
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
@@ -109,7 +108,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "get_messages": return bridge.cmdGetMessages(args);
     case "get_entries": return bridge.cmdGetEntries(args);
     case "get_all_tools": return bridge.cmdGetAllTools();
-    case "get_available_models": return bridge.cmdGetModels();
+    case "get_available_models": return bridge.cmdGetModels(args);
     case "set_model":
       if (!args.provider || !args.modelId) throw new RemoteError("bad_args", "set_model requires provider and modelId");
       return await bridge.cmdSetModel(args);
@@ -123,10 +122,16 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "upsert_provider_models": return await bridge.cmdUpsertProviderModels(args);
     case "delete_provider_model": return await bridge.cmdDeleteProviderModel(args);
     case "fetch_provider_models": return await bridge.cmdFetchProviderModels(args);
-    case "set_thinking_level":
+    case "set_thinking_level": {
       if (!args.level) throw new RemoteError("bad_args", "set_thinking_level requires level");
+      if (!availableThinkingLevels(bridge.ctx?.model).includes(args.level)) {
+        throw new RemoteError("bad_args", "This model does not support the selected reasoning level.");
+      }
       await bridge.pi.setThinkingLevel(args.level);
-      return { ok: true, level: bridge.pi.getThinkingLevel ? bridge.pi.getThinkingLevel() : args.level };
+      const level = bridge.pi.getThinkingLevel?.();
+      if (level !== args.level) throw new RemoteError("not_ready", "Pi did not confirm the selected reasoning level.");
+      return { ok: true, level };
+    }
     case "set_session_name":
       if (args.name === undefined || args.name === null || args.name === "") throw new RemoteError("bad_args", "set_session_name requires name");
       await bridge.pi.setSessionName(String(args.name));
@@ -397,52 +402,41 @@ function readThinkingSettings(bridge: any): { defaultThinkingLevel?: string; mod
   return out;
 }
 
-export function bridgeCmdGetModels(bridge: any) {
+export function bridgeCmdGetModels(bridge: any, args: any = {}) {
   // Official entry point: ctx.modelRegistry (extensions.md: model runtime is owned by host).
   // Verified via probe7: modelRegistry exposes getAll/getAvailable rather than getAvailableModels.
   // Match RPC get_available_models semantics: try getAll first, then getAvailable; fall back to reading models.json.
   const defaultModel = bridge._defaultModelSetting();
   const thinkingPrefs = readThinkingSettings(bridge);
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
-  for (const fn of ["getAll", "getAvailable", "getAvailableModels"]) {
-    if (mr && typeof mr[fn] === "function") {
-      try {
-        const list = mr[fn]();
-        if (Array.isArray(list) && list.length) {
-          return {
-            ...(defaultModel ? { defaultModel } : {}),
-            ...thinkingPrefs,
-            models: list.map(toModel),
-          // available = authenticated models (getAvailable) — tells the frontend which models can actually be switched
-          // (probe12: setModel returns false for unauthenticated models and pi's /model hides them too)
-          available: (() => {
-            try {
-              if (mr && typeof mr.getAvailable === "function") {
-                // Model picker addition: attach per-model thinkingLevels,
-                // computed from the RAW registry model. toModel() does not
-                // forward thinkingLevelMap/thinkingLevels, so computing
-                // after projection would silently degrade every entry to
-                // the map-less fallback. The full `models` list above stays
-                // untouched (frame size).
-                return (mr.getAvailable() || []).map((rawModel: any) => {
-                  const projected = toModel(rawModel);
-                  if (projected) projected.thinkingLevels = availableThinkingLevels(rawModel);
-                  return projected;
-                });
-              }
-            } catch {}
-            return [];
-          })(),
-          };
-        }
-      } catch {}
-    }
+  // Most browser requests only need selectable models. Avoid projecting
+  // thousands of unrelated built-ins for each tab, room and menu opening.
+  const compact = args?.availableOnly === true;
+  const base = { ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
+  let available: any[] | undefined;
+  for (const name of ["getAvailable", "getAvailableModels"]) {
+    if (typeof mr?.[name] !== "function") continue;
+    try {
+      const list = mr[name]();
+      if (Array.isArray(list)) {
+        available = list.filter(Boolean).map(raw => ({ ...toModel(raw), thinkingLevels: availableThinkingLevels(raw) }));
+        break;
+      }
+    } catch {}
   }
+  if (compact && available) return { ...base, models: [], available };
+  if (typeof mr?.getAll === "function") {
+    try {
+      const list = mr.getAll();
+      if (Array.isArray(list) && list.length) return { ...base, models: list.map(toModel), available: available ?? [] };
+    } catch {}
+  }
+  if (available?.length) return { ...base, models: available, available };
   try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+    const agentDir = settingsAgentDir();
     const modelsPath = path.join(agentDir, "models.json");
     if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-    const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8"));
+    const raw = safeReadJsonObjectFile(modelsPath, "models.json").data;
     const out = [];
     const providers = (raw && raw.providers) || {};
     for (const [provider, cfg] of Object.entries(providers)) {
@@ -451,7 +445,7 @@ export function bridgeCmdGetModels(bridge: any) {
     }
     return { models: out, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   } catch (e) {
-    return { models: [], error: e.message, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
+    return { models: [], error: "Cannot read models.json. Check its format and permissions.", ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   }
 }
 
@@ -590,11 +584,15 @@ export async function bridge_RefreshModelRegistry(bridge: any): Promise<{ refres
   } catch {}
   if (typeof mr.refresh === "function") {
     try {
-      const res = await mr.refresh();
-      const err = res && typeof res === "object" && (res as any).error ? String((res as any).error) : undefined;
-      return { refreshed: true, restartRequired: false, ...(err ? { refreshError: err } : {}) };
-    } catch (e: any) {
-      return { refreshed: false, restartRequired: true, refreshError: e?.message || String(e) };
+      // Editing a local profile does not authorize refreshing remote catalogs.
+      const res = await mr.refresh({ allowNetwork: false });
+      if (res?.error || res?.aborted || res?.errors?.size || mr.getError?.()) {
+        return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
+      }
+      return { refreshed: true, restartRequired: false };
+    } catch {
+      // Pi may include paths or configured values in a validation error.
+      return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
     }
   }
   return { refreshed: false, restartRequired: true };
@@ -830,12 +828,15 @@ export function bridgeCmdDeleteSession(bridge: any, args: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const cur = bridge.safeRead(() => (sm && sm.getSessionFile ? String(sm.getSessionFile()).replace(/\\/g, "/") : null), null);
   if (samePath(p, cur, bridge.platform)) throw new RemoteError("bad_args", "Cannot delete the current session (switch away first)");
-  const removedId = sessionIdFromFile(p);
-  const res = deleteLikePi(p, bridge.platform);
+  const removedId = readSessionHeaderLine(p, "Delete").id;
+  const active = bridge.safeRead(() => sm?.getSessionId?.(), null);
+  if (removedId === active) throw new RemoteError("session_running", "Session is running and can’t be deleted");
+  if (args.sessionId && args.sessionId !== removedId) throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  const res = deleteLikePi(p, bridge.platform, process.env, args.requireTrash === true);
   if (!res.ok) throw new RemoteError("internal", res.error || "Delete failed");
   log("Deleted session file:", p, "method:", res.method);
   if (removedId) bridge.enqueueManifest({ removed: [removedId] });
-  return { ok: true, deleted: p.replace(/\\/g, "/"), method: res.method };
+  return { ok: true, deleted: p.replace(/\\/g, "/"), sessionId: removedId, method: res.method };
 }
 
 export function bridgeCmdGetSettings(bridge: any) {
@@ -1195,9 +1196,9 @@ export function bridgeCmdGetHostDiag(bridge: any) {
     seal: {
       dialogKey: bridge.sealKeyFileInvalid() ? "invalid" : "ok",
       invalid: bridge.sealKeyFileInvalid() ? bridge.deviceKey.invalidContentKeys : [],
-      fault: bridge.sealKeyFault,
+      fault: bridge.sealKeyFault ? redactDiagText(bridge.sealKeyFault).slice(0, 500) : null,
       failures: bridge.sealFailures,
-      lastError: bridge.sealLastError,
+      lastError: bridge.sealLastError ? redactDiagText(bridge.sealLastError).slice(0, 500) : null,
     },
     recentErrors: diagRecentErrors.map((e) => (e.code ? { at: e.at, message: e.message, code: e.code } : { at: e.at, message: e.message })),
     logTail: readLogTail(),

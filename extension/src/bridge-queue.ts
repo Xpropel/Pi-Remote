@@ -1,14 +1,78 @@
+import * as crypto from "node:crypto";
 import { RemoteError, remoteErrorCode, validCid } from "./constants";
-import { log } from "./diag";
-import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUEUE_FULL_TEXT_MAX_BYTES, REMOTE_QUEUE_PENDING_MAX, REMOTE_QUEUE_SOURCE, REMOTE_QUEUE_TERMINAL_MAX, clipQueueBody, contentHasImage, deliveryKey, deliveryMatches, msgText, newRemoteQueueId, normalizeImages, projectRemoteQueueItem, queueBody, remoteQueueTextHash, toModel } from "./event-projection";
+import { deviceIdentity, log } from "./diag";
+import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUEUE_FULL_TEXT_MAX_BYTES, REMOTE_QUEUE_PENDING_MAX, REMOTE_QUEUE_SOURCE, REMOTE_QUEUE_TERMINAL_MAX, clipQueueBody, contentHasImage, msgText, newRemoteQueueId, normalizeImages, projectRemoteQueueItem, queueBody, remoteQueueTextHash, toModel } from "./event-projection";
 import type { RemoteQueueItem, RemoteQueueSegment } from "./event-projection";
 import { encryptTextCt, remoteEchoMatchesText, remoteHashOf } from "./crypto";
 import { formatBytes } from "./session-files";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
 /* ---------- Remote message injection ---------- */
+const STOP_IN_PROGRESS = "A stop request is in progress. Wait for the host before sending another message.";
+const ACCEPTED_CID_TTL_MS = 10 * 60 * 1000;
+const ACCEPTED_CID_LIMIT = 256;
+
+function rememberAcceptedCid(bridge: any, cid?: string | null) {
+  if (!cid || !bridge.roomId) return;
+  const seen: Map<string, number> = bridge.acceptedMessageCids;
+  const key = bridge.roomId + "\0" + cid;
+  seen.delete(key);
+  seen.set(key, performance.now());
+  if (seen.size > ACCEPTED_CID_LIMIT) seen.delete(seen.keys().next().value!);
+}
+
+const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
+const MESSAGE_FINAL_LIMIT = 200;
+
+function receiptScope(bridge: any) {
+  const { accountId, deviceId } = deviceIdentity();
+  return JSON.stringify([accountId, deviceId, bridge.roomId, bridge.gen]);
+}
+
+/** Only terminal metadata is recoverable. In particular, never cache a failure's
+ * free-form error, body text, attachment data or the original event object. */
+export function rememberMessageReceipt(bridge: any, event: any): string | undefined {
+  if (!MESSAGE_FINAL_TYPES.has(event?.type)) return;
+  const cid = validCid(event.cid);
+  if (!cid) return;
+  const pending = bridge.pendingMessageReceipts;
+  pending.delete(cid);
+  // Elapsed time in this process is independent of wall-clock corrections.
+  // Keep the calendar timestamp only for the outgoing event.
+  pending.set(cid, { type: event.type, scope: receiptScope(bridge), at: Date.now(), observed: performance.now() });
+  if (pending.size > MESSAGE_FINAL_LIMIT) pending.delete(pending.keys().next().value);
+  return cid;
+}
+
+export function replayMessageReceipts(bridge: any) {
+  const pending = bridge.pendingMessageReceipts;
+  if (!bridge.authed || !pending.size) return;
+  const scope = receiptScope(bridge);
+  const now = performance.now();
+  for (const [cid, receipt] of pending) {
+    if (receipt.scope !== scope || now - receipt.observed >= ACCEPTED_CID_TTL_MS) {
+      pending.delete(cid);
+      continue;
+    }
+    const event = { type: receipt.type, cid, at: receipt.at };
+    const sent = bridge.send({ type: "event", room: bridge.roomId, receiptReplay: true, event }, { essential: true });
+    if (!sent) break;
+    if (!bridge.relayCaps?.has("msg.receipts")) pending.delete(cid);
+  }
+}
+
+function alreadyAcceptedCid(bridge: any, cid?: string) {
+  if (!cid || !bridge.roomId) return false;
+  // Both lists belong to the current session. A long turn can outlive the recent-ID window.
+  if (bridge.remoteQueue.some((item) => item.cid === cid && item.status === "pending")) return true;
+  if (bridge.pendingDeliveries.some((entry) => entry.room === bridge.roomId && entry.cid === cid)) return true;
+  const at = bridge.acceptedMessageCids.get(bridge.roomId + "\0" + cid);
+  return at !== undefined && performance.now() - at < ACCEPTED_CID_TTL_MS;
+}
+
 /** Catch cases pi cannot reject synchronously and only surfaces later (compacting and missing model always throw) */
 export function bridgeCannotPrompt(bridge: any): RemoteError | null {
+  if (bridge.pendingStop) return new RemoteError("busy", STOP_IN_PROGRESS);
   if (!bridge.pi) return new RemoteError("not_ready", "Extension is not ready");
   if (bridge.compacting) return new RemoteError("compacting", "pi is compacting context; message was not injected (resend after compaction finishes)");
   try {
@@ -46,7 +110,7 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
  * - deliverAs only takes effect when pi is busy and is ignored when idle (starts a new turn) -> **always pass steer**,
  *   avoiding "check busy -> state flips -> already processing" races.
  * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
- *   So delivery must be observed: watchDelivery waits for the user message to actually appear (message_start/before_agent_start).
+ *   So delivery must be observed: watchDelivery waits for the user message to actually appear (user message_start or an end-only fallback).
  * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
  *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
  *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
@@ -64,7 +128,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
   // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
-  // Image-only messages have no text fingerprint (deliveryMatches returns false for empty keys), so skip watch
+  // Image-only messages lack a text identity, so skip watch
   // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
   const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
   // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
@@ -73,6 +137,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   if (expand) sendOptions.expandPromptTemplates = true;
   try {
     const r = bridge.pi.sendUserMessage(content, sendOptions);
+    rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
@@ -104,8 +169,7 @@ export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
 }
 
 export function bridgeDropDelivery(bridge: any, text: string): boolean {
-  const k = deliveryKey(text);
-  const i = bridge.pendingDeliveries.findIndex((p) => p.key === k);
+  const i = bridge.pendingDeliveries.findIndex((p) => p.text === text);
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
   bridge.pendingDeliveries.splice(i, 1);
@@ -113,7 +177,7 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
 }
 
 export async function bridgeInject(bridge: any, text: string, cid?: string) {
-  if (!text) return;
+  if (!text || alreadyAcceptedCid(bridge, cid)) return;
   try {
     // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
     if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
@@ -130,7 +194,7 @@ export async function bridgeInject(bridge: any, text: string, cid?: string) {
 }
 
 export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): any {
-  const entry: any = { text, key: deliveryKey(text), at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
+  const entry: any = { text, at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
     // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
@@ -171,17 +235,36 @@ export function bridgeAbandonDeliveries(bridge: any, error: string) {
   }
 }
 
-/** Confirm delivery once the user message enters pi (turn start / queue consume).
- *  pi user messages carry no cid, so match by text; FIFO when identical messages are pending. */
+/** Use the full body, including significant internal whitespace. The relay
+ * uses the same exact-match / appended-image rule when retiring an echo. */
+function matchesDeliveryText(expected: string, seen: string) {
+  return !!expected && !!seen && remoteEchoMatchesText(expected.trim(), seen.trim());
+}
+
+/** Only a user message confirms delivery. before_agent_start can still be aborted.
+ * Pi emits a start and end for one user entry. Remember bounded start identities
+ * so the end cannot acknowledge the next copy, even if another send intervenes. */
 export function bridgeTrackDelivery(bridge: any, event: any) {
-  if (!bridge.pendingDeliveries.length) return;
-  const t = event.type;
-  let seen: string | null = null;
-  if ((t === "message_start" || t === "message_end") && event.message && event.message.role === "user") seen = msgText(event.message);
-  else if (t === "before_agent_start" && typeof event.prompt === "string") seen = event.prompt;
-  if (seen === null) return;
-  const k = deliveryKey(seen);
-  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && deliveryMatches(p.key, k));
+  const { type, message } = event;
+  if ((type !== "message_start" && type !== "message_end") || message?.role !== "user") return;
+  const seen = msgText(message);
+  if (!seen) return;
+  const now = Date.now();
+  const starts = bridge.startedUserMessages;
+  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
+  const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
+  const digest = crypto.createHash("sha256").update(seen).digest("hex");
+  if (type === "message_start") {
+    starts.push({ stamp, digest, at: now });
+    if (starts.length > 50) starts.shift();
+  } else {
+    const index = starts.findIndex(start => start.digest === digest && (stamp == null || start.stamp == null || start.stamp === stamp));
+    if (index >= 0) {
+      starts.splice(index, 1);
+      return;
+    }
+  }
+  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, seen));
   if (i < 0) return;
   const hit = bridge.pendingDeliveries[i];
   clearTimeout(hit.timer);
@@ -219,7 +302,7 @@ export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages match the head with deliveryKey/deliveryMatches.
+/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages compare against the full head.
  *  If the head is IMAGE_QUEUE_BODY, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   const seen = msgText(message);
@@ -228,9 +311,8 @@ export function bridgeConsumeQueuedUser(bridge: any, message: any) {
     bridge.shiftPlaceholderHead(bridge.followUpQueue);
     return;
   }
-  const seenKey = deliveryKey(seen);
-  if (bridge.shiftDeliveredText(bridge.steeringQueue, seenKey)) return;
-  bridge.shiftDeliveredText(bridge.followUpQueue, seenKey);
+  if (bridge.shiftDeliveredText(bridge.steeringQueue, seen)) return;
+  bridge.shiftDeliveredText(bridge.followUpQueue, seen);
 }
 
 /** Pop one IMAGE_QUEUE_BODY placeholder from the head; leave text heads for text matching. */
@@ -243,7 +325,7 @@ export function bridgeShiftPlaceholderHead(bridge: any, queue: string[]): boolea
 /** Text items normally match only the head. If the head is IMAGE_QUEUE_BODY and doesn't match, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: string): boolean {
   if (!seenKey || !queue.length) return false;
-  if (deliveryMatches(deliveryKey(queue[0]), seenKey)) {
+  if (matchesDeliveryText(queue[0], seenKey)) {
     queue.shift();
     return true;
   }
@@ -251,7 +333,7 @@ export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: 
   let i = 1;
   while (i < queue.length && queue[i] === IMAGE_QUEUE_BODY) i++;
   if (i >= queue.length) return false;
-  if (!deliveryMatches(deliveryKey(queue[i]), seenKey)) return false;
+  if (!matchesDeliveryText(queue[i], seenKey)) return false;
   queue.splice(i, 1);
   return true;
 }
@@ -320,8 +402,46 @@ export function bridgeTouchRemoteQueue(bridge: any) {
   bridge.publishRemoteQueue();
 }
 
+const ASK_ONLY_TOOLS = new Set(["read", "grep", "ls", "find", "tool_search"]);
+
+/** The host is the final decision point, including for a message that
+ * another client edited or that waited while a different model was selected. */
+function promptSelectionError(bridge: any, expected: any, images: any[]): RemoteError | null {
+  const model = bridge.ctx?.model;
+  if (expected != null) {
+    if (typeof expected !== "object" || Array.isArray(expected)) return new RemoteError("bad_args");
+    const requested = expected.model;
+    if (requested && (!requested.provider || !requested.modelId || model?.provider !== requested.provider ||
+        (model.modelId || model.id) !== requested.modelId)) {
+      return new RemoteError("not_ready", "Pi did not confirm the selected model.");
+    }
+    if (expected.thinkingLevel && expected.thinkingLevel !== bridge.pi?.getThinkingLevel?.()) {
+      return new RemoteError("not_ready", "Pi did not confirm the selected reasoning level.");
+    }
+    if (expected.askOnly) {
+      const tools = bridge.pi?.getActiveTools?.();
+      if (!Array.isArray(tools) || !tools.every((name: string) => ASK_ONLY_TOOLS.has(name))) {
+        return new RemoteError("not_ready", "Pi could not confirm Ask only mode. Review the tools before sending.");
+      }
+    }
+  }
+  if (images?.length) {
+    if (Array.isArray(model?.input) && !model.input.includes("image")) {
+      return new RemoteError("unsupported", "The current model does not accept images. Choose a different model or remove the images.");
+    }
+    try {
+      if (settingsReadFile(settingsFilePath()).settings?.images?.blockImages === true) {
+        return new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
+      }
+    } catch {
+      return new RemoteError("not_ready", "Could not verify image settings. Check settings.json before sending images.");
+    }
+  }
+  return null;
+}
+
 /** Buffer a remote message while busy; returns the full item so command_result can include queueId. */
-export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem {
+export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null, expectedSelection?: unknown): RemoteQueueItem {
   const pending = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 1 : 0), 0);
   if (pending >= REMOTE_QUEUE_PENDING_MAX) {
     throw new RemoteError("busy", `There are already ${pending} remote pending messages; wait for earlier ones to be injected before retrying`);
@@ -333,10 +453,12 @@ export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegm
     text,
     images: Array.isArray(images) ? images.slice() : [],
     status: "pending",
+    ...(expectedSelection ? { expectedSelection } : {}),
     cid: cid || null,
     at: Date.now(),
   };
   bridge.remoteQueue.push(item);
+  rememberAcceptedCid(bridge, cid);
   bridge.touchRemoteQueue();
   return item;
 }
@@ -428,6 +550,10 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   item.error = "This pending message has been canceled";
   item.code = "aborted";
   item.updatedAt = Date.now();
+  // Consuming the queue entry is terminal for the outbox and the
+  // corresponding scheduled run. A queue snapshot alone cannot say why
+  // an item disappeared, especially to a viewer that is not subscribed.
+  if (item.cid) bridge.sendEvent({ type: "remote_message_canceled", cid: item.cid, at: item.updatedAt }, true);
   bridge.remoteQueue.splice(index, 1);
   bridge.touchRemoteQueue();
   return { ok: true, rev: bridge.remoteQueueRev, id };
@@ -439,7 +565,7 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
   // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
   // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
-  const blocked = bridge.cannotPrompt();
+  const blocked = bridge.cannotPrompt() || promptSelectionError(bridge, item.expectedSelection, item.images);
   if (blocked) {
     bridge.markRemoteQueueFailed(item.id, blocked.message, blocked.code);
     // B-3: also emit the cid failure frame (same discipline as
@@ -465,11 +591,15 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
  *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
  *  truly immediate sending must abort and wait until idle. */
 export async function bridgeCmdQueueSend(bridge: any, args: any) {
+  if (bridge.pendingStop || bridge.remoteQueueInterrupting) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const id = typeof args?.id === "string" ? args.id : "";
   if (!id) throw new RemoteError("bad_args", "queue_send requires id");
   const item = bridge.findRemoteQueueItem(id);
   if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
+  // Do not abort a running turn for an item we already know cannot run.
+  const mismatch = promptSelectionError(bridge, item.expectedSelection, item.images);
+  if (mismatch) throw mismatch;
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
@@ -510,7 +640,7 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
 /** Flush at turn boundary: turn_end releases only steer; agent_settled/idle releases all in FIFO order.
  *  Stop at the first item whose segment isn't eligible yet so ordering is strictly preserved. */
 export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled" | "idle" = "idle") {
-  if (bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
+  if (bridge.pendingStop || bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
   const allowFollowUp = kind !== "turn_end";
   const batch: RemoteQueueItem[] = [];
   for (const item of bridge.remoteQueue) {
@@ -532,6 +662,7 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
 
 /** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
+  bridge.pendingStop = null;
   bridge.failAllPendingRemoteQueue(error, code, room);
   if (bridge.remoteQueue.length) {
     bridge.remoteQueue = [];
@@ -632,18 +763,33 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
   const ok = await bridge.pi.setModel(target);
   if (ok === false) throw new RemoteError("internal", "Model switch was rejected (pi.setModel returned false)");
   // Official set_model returns the full Model object (rpc-commands.md §set_model)
-  return { ok: true, switched: true, model: toModel(bridge.ctx ? bridge.ctx.model : null) };
+  const model = toModel(bridge.ctx?.model);
+  if (!model || model.provider !== args.provider || model.modelId !== args.modelId) {
+    throw new RemoteError("not_ready", "Pi did not confirm the selected model.");
+  }
+  return { ok: true, switched: true, model, thinkingLevel: bridge.pi.getThinkingLevel?.() };
 }
 
 /** Official pi RPC prompt / steer / follow_up (rpc-commands.md §Prompting):
  *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
  *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
+  if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const text = String((args && (args.message ?? args.text)) ?? "").trim();
   // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
   const images = normalizeImages(args && args.images);
   // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
   if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
+  // An outbox retry can carry a different command or dedupeKey after a reconnect.
+  // Reuse a still-pending item, but never infer successful delivery from an old cid.
+  const cid = validCid(args && args.cid);
+  if (alreadyAcceptedCid(bridge, cid)) {
+    const pending = bridge.remoteQueue.find((item) => item.cid === cid && item.status === "pending");
+    if (pending) return { disposition: "queued", queueId: pending.id, queue: bridge.remoteQueueSnapshot() };
+    throw new RemoteError("result_unknown");
+  }
+  const selectionError = promptSelectionError(bridge, args?.expectedSelection, images);
+  if (selectionError) throw selectionError;
   let behavior = String((args && args.streamingBehavior) || "").trim();
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
@@ -663,29 +809,17 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   if (!idle && behavior !== "steer" && behavior !== "followUp") {
     throw new RemoteError("busy", "Session is busy: specify streamingBehavior (steer = insert after current turn / followUp = wait until finished)");
   }
-  const cid = validCid(args && args.cid);
   const hasPending = bridge.remoteQueue.some((item) => item.status === "pending");
   // Remote steer / follow_up while busy goes into the extension-managed buffer (editable, cancelable, replayable) instead of pi's native queue.
   // expandPromptTemplates dispatches commands/templates and skips the buffer.
   if (!idle && !expandPromptTemplates && (behavior === "steer" || behavior === "followUp")) {
     const blocked = bridge.cannotPrompt();
     if (blocked) throw blocked;
-    const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid);
+    const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid, args?.expectedSelection);
     return { disposition: "queued", queueId: item.id, queue: bridge.remoteQueueSnapshot() };
   }
   // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
-  let imagesBlocked = false;
-  if (images && images.length > 0) {
-    try {
-      imagesBlocked = settingsReadFile(settingsFilePath()).settings?.images?.blockImages === true;
-    } catch {
-      imagesBlocked = false;
-    }
-  }
-  if (imagesBlocked) {
-    throw new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
-  }
   bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
@@ -748,8 +882,7 @@ export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[]
   const used = new Set<any>();
   const hits: any[] = [];
   for (const body of queued) {
-    const seenKey = deliveryKey(body);
-    const hit = bridge.pendingDeliveries.find((p) => !used.has(p) && (p.room == null || p.room === bridge.roomId) && deliveryMatches(p.key, seenKey));
+    const hit = bridge.pendingDeliveries.find((p) => !used.has(p) && (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, body));
     if (!hit) return null;
     used.add(hit);
     hits.push(hit);
@@ -793,19 +926,34 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
  *  TUI abort restores queued items into the editor; remote queued items must be handed back after abort returns. */
 export async function bridgeCmdAbort(bridge: any) {
   if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "abort is not supported in the current context");
-  bridge.noteTurnStopped("remote");
-  const snap = bridge.captureAbortQueue();
-  const r = bridge.ctx.abort();
-  if (r && typeof r.then === "function") await r;
-  bridge.handBackAbortedQueue(snap);
-  // User hit stop: cancel pending buffer so agent_settled doesn't immediately inject them.
-  bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
-  const t0 = Date.now();
-  while (Date.now() - t0 < 10000) {
-    let idle = true;
-    try { idle = typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : true; } catch { idle = true; }
-    if (idle) break;
-    await new Promise((res) => setTimeout(res, 150));
+  if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
+  const room = bridge.roomId;
+  const stop = Symbol();
+  const deadline = Date.now() + 10000;
+  const current = () => bridge.pendingStop === stop && bridge.roomId === room;
+  bridge.pendingStop = stop;
+  try {
+    const snap = bridge.captureAbortQueue();
+    // abort() can emit turn_end / agent_settled synchronously. Cancel the
+    // extension-owned buffer first so neither boundary can start a new turn.
+    // Messages from another session must never be touched by a late result.
+    bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
+    bridge.noteTurnStopped("remote");
+    const r = bridge.ctx.abort();
+    if (r && typeof r.then === "function") await bridge.withTimeout(r, 10000, "abort");
+    if (!current()) throw new RemoteError("session_switched");
+    bridge.handBackAbortedQueue(snap);
+    while (current()) {
+      if (typeof bridge.ctx?.isIdle !== "function" || bridge.isIdleNow()) return { ok: true };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new RemoteError("timeout", "The host did not stop in time. Check the session before trying again.");
+      await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
+    }
+    throw new RemoteError("session_switched");
+  } catch (error) {
+    if (current() && !bridge.isIdleNow()) bridge.turnStopped = false;
+    throw error;
+  } finally {
+    if (bridge.pendingStop === stop) bridge.pendingStop = null;
   }
-  return { ok: true };
 }

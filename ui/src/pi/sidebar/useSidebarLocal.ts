@@ -4,8 +4,13 @@
  * Isolation guard forbids variant code from touching localStorage directly -- adapters call this hook;
  * storage / tolerance / scoping stay in storage.ts (pure functions), while this file wires React state.
  */
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react"
 import {
+  adoptSidebarScope,
+  clearSidebarSessions,
+  clearSidebarScope,
+  ownedSidebarScope,
+  type SidebarOwner,
   PI_SIDEBAR_LOCAL_STORAGE_KEY,
   emptySidebarLocalState,
   parseSidebarLocalState,
@@ -39,13 +44,53 @@ export function publishSidebarLocal(next: PiSidebarLocalState): void {
   for (const listener of [...localListeners]) listener(next)
 }
 
-function readSidebarLocal(): PiSidebarLocalState {
-  if (typeof window === "undefined") return emptySidebarLocalState()
+let snapshot = emptySidebarLocalState()
+let lastRaw: string | null | undefined
+
+export function readSidebarLocal(): PiSidebarLocalState {
+  if (typeof window === "undefined") return snapshot
   try {
-    return parseSidebarLocalState(window.localStorage.getItem(PI_SIDEBAR_LOCAL_STORAGE_KEY))
-  } catch {
-    return emptySidebarLocalState()
+    const raw = window.localStorage.getItem(PI_SIDEBAR_LOCAL_STORAGE_KEY)
+    if (raw !== lastRaw) {
+      snapshot = parseSidebarLocalState(raw)
+      lastRaw = raw
+    }
+  } catch { /* Private browsers can still use this tab's local state. */ }
+  return snapshot
+}
+
+function subscribe(listener: () => void): () => void {
+  const stop = subscribeSidebarLocal(listener)
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === PI_SIDEBAR_LOCAL_STORAGE_KEY || event.key === null) listener()
   }
+  window.addEventListener("storage", onStorage)
+  return () => {
+    stop()
+    window.removeEventListener("storage", onStorage)
+  }
+}
+
+// Read the latest revision at the point of mutation. Sidebar, shortcuts
+// and mobile actions may all have rendered before the last storage event.
+function change(mutate: (state: PiSidebarLocalState) => PiSidebarLocalState): boolean {
+  const current = readSidebarLocal()
+  const next = mutate(current)
+  if (current === next) return true
+  let saved = false
+  try {
+    const raw = serializeSidebarLocalState(next)
+    window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, raw)
+    lastRaw = raw
+    saved = true
+  } catch { /* Keep this tab usable and signal the failure to the caller. */ }
+  snapshot = next
+  publishSidebarLocal(next)
+  return saved
+}
+
+export function purgeSidebar(owner: SidebarOwner, deviceId: string, ids: readonly string[]) {
+  return change(state => clearSidebarSessions(state, owner, deviceId, ids))
 }
 
 export interface SidebarLocalState {
@@ -54,57 +99,46 @@ export interface SidebarLocalState {
   pins: readonly string[]
   archives: readonly string[]
   togglePin: (sessionKey: string) => void
-  toggleArchive: (sessionKey: string) => void
+  toggleArchive: (sessionKey: string, displayedArchived?: boolean) => void
   /** collapsedNow = currently displayed collapse state (fixes attention-expanded groups); uses stored value if omitted */
   toggleFolder: (groupId: string, collapsedNow?: boolean) => void
   /** Expand the group if never manually toggled (used for the active session's group); leaves manual toggles alone */
   revealFolder: (groupId: string) => void
   workspaceName: (groupKey: string) => string | undefined
   renameWorkspace: (groupKey: string, name: string) => void
+  setGroupsCollapsed: (groupIds: readonly string[], collapsed: boolean) => void
   clearScope: () => void
 }
 
-export function useSidebarLocalState(accountId: string | undefined | null, deviceId: string | undefined | null): SidebarLocalState {
-  const scope = useMemo(() => sidebarStorageScope(accountId, deviceId), [accountId, deviceId])
-  const [state, setState] = useState<PiSidebarLocalState>(readSidebarLocal)
+export function useSidebarLocalState(
+  displayName: string, deviceId: string, owner?: SidebarOwner,
+): SidebarLocalState {
+  const legacy = sidebarStorageScope(displayName, deviceId)
+  const scope = owner && deviceId ? ownedSidebarScope(owner, deviceId) : legacy
+  const state = useSyncExternalStore(subscribe, readSidebarLocal, readSidebarLocal)
   useEffect(() => {
-    const onLocal = (next: PiSidebarLocalState) => setState(next)
-    localListeners.add(onLocal)
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === PI_SIDEBAR_LOCAL_STORAGE_KEY) setState(readSidebarLocal())
-    }
-    window.addEventListener("storage", onStorage)
-    return () => {
-      localListeners.delete(onLocal)
-      window.removeEventListener("storage", onStorage)
-    }
-  }, [])
+    if (scope !== legacy) change(current => adoptSidebarScope(current, legacy, scope))
+  }, [legacy, scope])
+
   const scopeState = useMemo(() => sidebarScopeStateOf(state, scope), [state, scope])
-  const persist = useCallback((next: PiSidebarLocalState) => {
-    setState(next)
-    try {
-      window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(next))
-    } catch {
-      // Private mode / quota exceeded: stays usable in-session without pretending it persisted
-    }
-    publishSidebarLocal(next)
-  }, [])
-  const togglePin = useCallback((key: string) => persist(toggleSidebarPin(state, scope, key)), [persist, state, scope])
-  const toggleArchive = useCallback((key: string) => persist(toggleSidebarArchive(state, scope, key)), [persist, state, scope])
-  const toggleFolder = useCallback((groupId: string, collapsedNow?: boolean) => {
-    const cur = sidebarScopeStateOf(state, scope)
-    persist(setSidebarFolderCollapsed(state, scope, groupId, collapsedNow === undefined ? !(cur.folders[groupId] ?? true) : !collapsedNow))
-  }, [persist, state, scope])
-  const revealFolder = useCallback((groupId: string) => {
-    if (sidebarScopeStateOf(state, scope).folders[groupId] !== undefined) return
-    persist(setSidebarFolderCollapsed(state, scope, groupId, false))
-  }, [persist, state, scope])
+  const togglePin = useCallback((key: string) => change(s => toggleSidebarPin(s, scope, key)), [scope])
+  const toggleArchive = useCallback((key: string, displayedArchived?: boolean) =>
+    change(s => toggleSidebarArchive(s, scope, key, Date.now(), displayedArchived)), [scope])
+  const toggleFolder = useCallback((groupId: string, collapsedNow?: boolean) => change(s => {
+    const cur = sidebarScopeStateOf(s, scope)
+    return setSidebarFolderCollapsed(s, scope, groupId, collapsedNow === undefined ? !(cur.folders[groupId] ?? true) : !collapsedNow)
+  }), [scope])
+  const setGroupsCollapsed = useCallback((groupIds: readonly string[], collapsed: boolean) => change(s =>
+    groupIds.reduce((next, group) => setSidebarFolderCollapsed(next, scope, group, collapsed), s),
+  ), [scope])
+  const revealFolder = useCallback((groupId: string) => change(s =>
+    s.scopes[scope]?.folders[groupId] === undefined ? setSidebarFolderCollapsed(s, scope, groupId, false) : s,
+  ), [scope])
   const workspaceName = useCallback((groupKey: string) => workspaceCustomName(state, scope, groupKey), [state, scope])
-  const renameWorkspace = useCallback((groupKey: string, name: string) => persist(setWorkspaceCustomName(state, scope, groupKey, name)), [persist, state, scope])
-  const clearScope = useCallback(() => {
-    const next = parseSidebarLocalState(state)
-    delete next.scopes[scope]
-    persist(next)
-  }, [persist, state, scope])
-  return { scope, scopeState, pins: scopeState.pins, archives: scopeState.archives, togglePin, toggleArchive, toggleFolder, revealFolder, workspaceName, renameWorkspace, clearScope }
+  const renameWorkspace = useCallback((groupKey: string, name: string) => change(s => setWorkspaceCustomName(s, scope, groupKey, name)), [scope])
+  const clearScope = useCallback(() => change(s => clearSidebarScope(s, scope)), [scope])
+  return {
+    scope, scopeState, pins: scopeState.pins, archives: scopeState.archives,
+    togglePin, toggleArchive, toggleFolder, setGroupsCollapsed, revealFolder, workspaceName, renameWorkspace, clearScope,
+  }
 }

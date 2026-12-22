@@ -1,3 +1,4 @@
+import { settingsEditorKey } from "../settings/pages/settingsWrite.ts"
 import { lazy, Suspense } from "react"
 import { PiSpinner } from "@/components/pi/shared"
 import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
@@ -14,7 +15,9 @@ const MobileSettingsPage = lazy(() => loadMobileSettings().then((m) => ({ defaul
 
 /** Preload the lazy settings chunk ahead of navigation (e.g. from Device Hub) to eliminate cold-start blank frames. */
 export function preloadSettingsPage(variant: "desktop" | "phone") {
-  void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings())
+  // A suspended tab may lose the speculative fetch. Actual navigation
+  // still uses Suspense and the normal error boundary.
+  void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings()).catch(() => {})
 }
 
 function SettingsLoadingFallback() {
@@ -40,7 +43,7 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
     return (
       <>
         <Suspense fallback={<SettingsLoadingFallback />}>
-          <MobileSettingsPage p={p} />
+          <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} />
         </Suspense>
         <PairingContainer {...p} />
         <HostDiagContainer {...p} />
@@ -49,7 +52,7 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
   }
   return (
     <Suspense fallback={<SettingsLoadingFallback />}>
-      <SettingsPage p={p} theme={theme ?? themeFromDocument()} />
+      <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} />
     </Suspense>
   )
 }

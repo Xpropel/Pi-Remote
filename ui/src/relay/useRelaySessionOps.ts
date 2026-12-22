@@ -9,7 +9,9 @@ import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, t
 import type { CommandChannel } from "./commands.ts"
 import {
   DELETED_SESSIONS_KEY,
-  HIDDEN_SESSION_TTL_MS,
+  hiddenKey,
+  rememberHidden,
+  clearHidden,
   readDeletedSessions,
   rememberDeletedSession,
   withoutDeletedRooms,
@@ -17,6 +19,7 @@ import {
 import {
   COPY,
   RelayError,
+  pendingStartHint,
   SESSION_ONLINE_WATCH_MS,
   devicePlatformOf,
   roomDeviceId,
@@ -32,6 +35,9 @@ import type { Notice } from "./relayTypes.ts"
 import { t } from "../i18n/index.ts"
 
 export interface UseRelaySessionOpsArgs {
+  socket: MutableRefObject<WebSocket | null>
+  relayId: string
+  accountId: string
   channel: CommandChannel
   authedRef: MutableRefObject<boolean>
   roomRef: MutableRefObject<string>
@@ -51,6 +57,7 @@ export interface UseRelaySessionOpsArgs {
 
 export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
   const {
+    socket, relayId, accountId,
     channel,
     authedRef,
     roomRef,
@@ -83,7 +90,9 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
         if (!list) return prev
         return { ...prev, [deviceId]: list.filter((item) => !samePath(item.path, target, platform)) }
       })
-      const rest = withoutDeletedRooms(roomsRef.current, rememberDeletedSession(deletedStorage(), sessionId, Date.now()), roomRef.current || null)
+      const owner = { deviceId, accountId: room.accountId || accountId, relayId }
+      const legacy = rememberDeletedSession(deletedStorage(), hiddenKey(sessionId, owner), Date.now())
+      const rest = withoutDeletedRooms(roomsRef.current, legacy, roomRef.current || null, owner)
       if (rest !== roomsRef.current) {
         roomsRef.current = rest
         setRooms(rest)
@@ -91,42 +100,63 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
       window.setTimeout(() => loadSessionsRef.current(deviceId), 800)
       return data
     },
-    [authedRef, channel, devicesRef, loadSessionsRef, roomRef, roomsRef, setRooms, setSessionsByDevice],
+    [authedRef, channel, devicesRef, loadSessionsRef, roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
   )
 
   const hideSession = useCallback(
     async ({ deviceId, sessionId }: { deviceId?: string; sessionId: string }) => {
       const id = typeof sessionId === "string" ? sessionId.trim() : ""
       if (!id) throw new RelayError("bad_args", t("Missing session ID"))
-      const hidden = rememberDeletedSession(deletedStorage(), id, Date.now(), HIDDEN_SESSION_TTL_MS)
-      const rest = withoutDeletedRooms(roomsRef.current, hidden, roomRef.current || null)
+      if (!deviceId || !relayId) throw new RelayError("bad_args", t("Missing device ID"))
+      const target = { deviceId, accountId, relayId }
+      const hidden = rememberHidden(deletedStorage(), id, target)
+      if (!hidden) throw new RelayError("storage", t("Could not save hidden sessions. Check browser storage."))
+      const rest = withoutDeletedRooms(roomsRef.current, hidden, roomRef.current || null, target)
       if (rest !== roomsRef.current) {
         roomsRef.current = rest
         setRooms(rest)
       }
-      setSessionsByDevice((prev) => filterSessionsMapByDeleted(prev, hidden, deviceId))
+      setSessionsByDevice(prev => filterSessionsMapByDeleted(prev, hidden, deviceId, target))
       return { status: "hidden" as const }
     },
-    [roomRef, roomsRef, setRooms, setSessionsByDevice],
+    [roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
   )
+
+  const refresh = useCallback((deviceId: string) => {
+    if (!authedRef.current || socket.current?.readyState !== WebSocket.OPEN) return
+    loadSessionsRef.current(deviceId)
+    try { socket.current.send(JSON.stringify({ type: "list_rooms" })) } catch { /* Reconnect refreshes the roster. */ }
+  }, [socket, authedRef, loadSessionsRef])
+  const showHiddenSessions = useCallback((deviceId: string): number | null => {
+    if (!deviceId || !relayId) return null
+    const restored = clearHidden(deletedStorage(), { deviceId, accountId, relayId })
+    if (restored) refresh(deviceId)
+    return restored
+  }, [accountId, relayId, refresh])
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== DELETED_SESSIONS_KEY && event.key !== null) return
       const deleted = readDeletedSessions(deletedStorage(), Date.now())
-      const rest = withoutDeletedRooms(roomsRef.current, deleted, roomRef.current || null)
+      const owner = { accountId, relayId }
+      const rest = withoutDeletedRooms(roomsRef.current, deleted, roomRef.current || null, owner)
       if (rest !== roomsRef.current) {
         roomsRef.current = rest
         setRooms(rest)
       }
-      setSessionsByDevice((prev) => filterSessionsMapByDeleted(prev, deleted))
+      setSessionsByDevice(prev => filterSessionsMapByDeleted(prev, deleted, undefined, owner))
+      if (event.oldValue && (!event.newValue || event.newValue.length < event.oldValue.length)) {
+        for (const device of devicesRef.current) {
+          if (!device.roomOnly && device.online) refresh(device.id)
+        }
+      }
     }
     window.addEventListener("storage", onStorage)
     return () => window.removeEventListener("storage", onStorage)
-  }, [roomRef, roomsRef, setRooms, setSessionsByDevice])
+  }, [roomRef, roomsRef, setRooms, setSessionsByDevice, devicesRef, accountId, relayId, refresh])
 
   const onPendingTimeoutRef = useRef(onPendingTimeout)
-  onPendingTimeoutRef.current = onPendingTimeout
+  useEffect(() => { onPendingTimeoutRef.current = onPendingTimeout }, [onPendingTimeout])
 
   useEffect(() => {
     const entries = Object.entries(pendingStarts)
@@ -141,9 +171,9 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
         setPendingStarts((prev) => omitRecordKeyWhen(prev, deviceId, (entry) => entry?.at === pending.at))
         const queued = lazySendRef.current
         if (queued && queued.deviceId === deviceId && queued.sessionId === pending.key) {
-          failLazySendRef.current(COPY.watchTimeout, true)
+          failLazySendRef.current(pendingStartHint(pending.tmuxSession), true)
         } else {
-          setNotice({ text: COPY.watchTimeout, tone: "bad" })
+          setNotice({ text: pendingStartHint(pending.tmuxSession), tone: "bad" })
         }
       }, Math.max(0, left))
     })
@@ -152,5 +182,5 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
     }
   }, [failLazySendRef, lazySendRef, pendingStarts, pendingWatchRef, setNotice, setPendingStarts])
 
-  return { deleteSessionFile, hideSession }
+  return { deleteSessionFile, hideSession, showHiddenSessions }
 }

@@ -126,6 +126,10 @@ function useDialogShell(props: PiContainerProps) {
   }
 }
 
+function selectionChanged(data: unknown) {
+  return !!(data && typeof data === "object" && "selectionChanged" in data && data.selectionChanged === true)
+}
+
 /** Confirmation dialogs (Regenerate G03 / Clone G09): confirm -> command -> toast & close; keep open with red error on failure */
 function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clone" }) {
   const { relay, kind } = props
@@ -138,7 +142,8 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
     setWorking(true)
     setError(null)
     relay.runCommand(kind).then(
-      () => {
+      (data) => {
+        if (selectionChanged(data)) { setWorking(false); return }
         noteSlashCommandUsed(`/${kind}`)
         relay.notify(kind === "regenerate" ? t("Answering again") : t("Current branch copied. A new session will appear in the list"))
         shell.close()
@@ -223,6 +228,7 @@ function ForkContainer(props: PiContainerProps) {
     setError(null)
     relay.runCommand("fork", { entryId, position: "before" }).then(
       (data) => {
+        if (selectionChanged(data)) { setPending(null); return }
         noteSlashCommandUsed("/fork")
         const text = data && typeof data === "object" && typeof (data as { text?: unknown }).text === "string" ? String((data as { text: string }).text) : ""
         const targetRoomId =
@@ -250,10 +256,12 @@ function ForkContainer(props: PiContainerProps) {
   const coldFork = () => {
     const path = shell.target.path
     if (!path || pending) return
+    const selection = relay.captureDraft()
     setPending("cold")
     setError(null)
     relay.forkSessionFile(path).then(
       (data) => {
+        if (!selection.active()) { setPending(null); return }
         noteSlashCommandUsed("/fork")
         const forked = forkedSessionRow(data)
         if (forked) relay.selectListedSession(forked)

@@ -271,7 +271,7 @@ export function normalizeOriginUrl(raw: string): string {
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return ""
-    if (!parsed.host) return ""
+    if (!parsed.host || parsed.username || parsed.password || ["0.0.0.0", "[::]"].includes(parsed.hostname)) return ""
     const cleanPath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") + "/" : "/"
     return `${parsed.protocol}//${parsed.host}${cleanPath}`
   } catch {
@@ -350,7 +350,7 @@ export function buildControllerJoinPayload(
   options: { mode: ControllerQrMode; viewerToken?: string; serverName?: string },
 ): string {
   const clean = normalizeOriginUrl(rawOrigin)
-  if (!clean) return ""
+  if (!clean || isLoopbackOrigin(clean)) return ""
   const token = String(options.viewerToken || "").trim()
   if (options.mode === "url") return clean
   if (options.mode === "app") {

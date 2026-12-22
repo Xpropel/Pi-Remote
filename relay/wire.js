@@ -14,7 +14,7 @@ const RELAY_VERSION = "4.0.0";
  * Note: session.files / fs.browse are declared by attach and merely forwarded by the relay, so they are excluded here
  * (the relay forwards device-side features to viewers via room_list.devices[].features).
  */
-const RELAY_CAPS = ["crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "msg.cid", "prefs.sync", "room.activity", "room.attention", "room.dialogs", "room.inbox", "room.label", "room.schedule", "session.purge", "sync.v3", "usage.activity.v1", "viewer.controllers"];
+const RELAY_CAPS = ["command.lookup", "crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.pair-status", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "inbox.dismiss", "inbox.read", "msg.cid", "msg.receipts", "prefs.confirm", "prefs.sync", "room.activity", "room.attention", "room.dialogs", "room.inbox", "room.label", "room.schedule", "room.storage", "schedule.createKey", "schedule.stop", "session.cleanup", "session.launch", "session.preview", "session.purge", "session.resync", "sync.v3", "usage.activity.v1", "viewer.controllers", "viewer.live-replay"];
 const CODE_RE = /^[a-z][a-z0-9_]*$/;
 
 /** Whether the peer declared this capability during handshake (new frames/fields are sent only to declaring peers) */
@@ -112,6 +112,7 @@ function send(ws, frame, config, sendOptions) {
   }
   if (typeof data !== "string") return false;
   const bytes = Buffer.byteLength(data, "utf8");
+  if (ws._viewerFlow) return ws._viewerFlow.deliver(data, bytes, !!sendOptions?.droppable, sendOptions?.stream);
   const buffered = Number(ws.bufferedAmount) || 0;
   if (buffered > max) {
     log("send buffer exceeded hard cap; terminating slow connection:", buffered);
@@ -185,6 +186,7 @@ function snapshotBodyFrom(snapshot) {
   // Cap state (sparse; only store-produced snapshots carry these): the UI
   // shows a dedicated "stopped saving at the storage cap" notice instead of
   // folding the cap into the generic truncated meaning.
+  if (snapshot.historyIncomplete) body += `,"historyIncomplete":true`;
   if (snapshot.fileCapped) body += `,"fileCapped":true`;
   if (snapshot.fileWarned) body += `,"fileWarned":true`;
   if (typeof snapshot.dropped === "number" && snapshot.dropped > 0) body += `,"dropped":${snapshot.dropped}`;

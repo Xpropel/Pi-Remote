@@ -226,6 +226,16 @@ export function PrivacyPage() {
             onClick={openImport}
           />
           <SettingsActionButton
+            title={t("Show hidden sessions")}
+            hint={t("Restore sessions hidden in this browser for the selected device. Archived sessions stay archived.")}
+            disabled={!relay.selectedDeviceId}
+            onClick={() => {
+              const result = relay.showHiddenSessions(relay.selectedDeviceId || "")
+              if (result === null) act.notify(t("Could not save hidden sessions. Check browser storage."), "bad")
+              else act.notify(result ? t("Hidden sessions restored to the list.") : t("This device has no hidden sessions."))
+            }}
+          />
+          <SettingsActionButton
             title={t("Clear local cache and index")}
             label={clearing ? t("Clearing…") : t("Clear cache")}
             hint={t("Does not delete original session history on the device")}

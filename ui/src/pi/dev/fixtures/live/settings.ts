@@ -16,7 +16,7 @@ const HOST_DIAG = {
   attach: { active: true, expiresAt: MBP.windowExpiresAt, deviceId: MBP.id },
   tap: { state: "ok", captures: 12, missed: 0, open: 0 },
   recentErrors: [{ at: MOCK_NOW - 40 * M, code: "timeout", message: "get_git_branch did not return within 5 seconds" }],
-  logTail: ["[attach] connection window opened, expires in 5h 12m", "[relay] connected to wss://relay.local", "[relay] token=fixture-local-token verified", "[pi] session r-s1 loaded"].join("\n"),
+  logTail: ["[attach] connection window opened", "[relay] connected to wss://relay.local", "[relay] token=fixture-local-token verified", "[pi] session r-s1 loaded"].join("\n"),
 }
 const coded = (code: string, message: string) => Object.assign(new Error(message), { code })
 const fixture: PiLiveFixture = {

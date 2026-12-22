@@ -37,6 +37,7 @@ import {
 import {
   CUSTOM_TOKEN_SENTINEL,
   catalogModelSpecsOf,
+  tokenPresetField,
   formatTokenPresetLabel,
   normalizeModelIdForMatch,
   resolveModelContextOptions,
@@ -76,6 +77,8 @@ test("platform/haptics.ts and platform/voice.ts degrade gracefully outside mobil
     hapticError();
   });
 
+  assert.equal(resolveSpeechLocale(), "en-US");
+  assert.equal(resolveSpeechLocale("unknown"), "en-US");
   assert.equal(resolveSpeechLocale("zh"), "zh-CN");
   assert.equal(resolveSpeechLocale("zh-CN"), "zh-CN");
   assert.equal(resolveSpeechLocale("en"), "en-US");
@@ -378,4 +381,26 @@ test("modelContextOptions prioritizes Pi official catalog, caps at official max,
   const configModals = read("ui/src/pi/settings/ConfigModals.tsx");
   assert.ok(configModals.includes("data-settings-model-context-select"));
   assert.ok(configModals.includes("data-settings-model-output-select"));
+});
+
+test("a delayed model catalog must preserve both manual limits and never advertise arbitrary saved values as maxima", () => {
+  const catalogModels = [{ id: "private-1214", provider: "openai", contextWindow: 128000, maxTokens: 16384 }];
+  const settings = { modelId: "private-1214", providerId: "proxy", catalogModels };
+  const context = resolveModelContextOptions({ ...settings, currentValue: 129000 });
+  assert.equal(context.officialMax, 128000);
+  assert(context.options.some(row => row.tokens === 129000 && row.label.includes("current")));
+  const output = resolveModelOutputOptions(settings);
+  for (const [plan, current] of [[context, "96000"], [output, "12000"]]) {
+    const original = plan.options.slice();
+    const field = tokenPresetField(plan, current, true);
+    assert.equal(field.value, CUSTOM_TOKEN_SENTINEL);
+    assert.equal(field.options.filter(o => o.value === CUSTOM_TOKEN_SENTINEL).length, 1);
+    assert.equal(field.aboveReference, false);
+    assert.deepEqual(plan.options, original);
+    assert.equal(tokenPresetField(plan, String(plan.officialMax), false).value, String(plan.officialMax));
+    assert.equal(tokenPresetField(plan, "", false).value, "");
+    assert.equal(tokenPresetField(plan, "400000", false).aboveReference, true);
+  }
+  assert.equal(formatTokenPresetLabel(393216), "384K");
+  assert.equal(tokenPresetField(output, "8192", true).value, CUSTOM_TOKEN_SENTINEL);
 });

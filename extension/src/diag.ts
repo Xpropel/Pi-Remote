@@ -1,18 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { spawnSync } from "node:child_process";
+import { LOCAL_LOG_FLAGS, appendPrivateLog, regularPrivateLog } from "./diagnostic-log";
+import { redactDiagnosticText } from "./diagnostic-text";
+import { settingsAgentDir } from "./config-bridge";
 import { FIRST_MESSAGE_MAX, PROTOCOL, RemoteError, platformId } from "./constants";
 
 /** Write logs to a file instead of stdout: console.log corrupts the TUI, and stdout is the protocol channel in rpc/json mode
  *  where a stray log line breaks client parsing. Also mirrors to stderr when PI_REMOTE_DEBUG=1. */
-export const LOG_FILE = process.env.PI_REMOTE_LOG || path.join(os.homedir(), ".pi", "agent", "pi-remote-sync.log");
+export const LOG_FILE = process.env.PI_REMOTE_LOG || path.join(settingsAgentDir(), "pi-remote-sync.log");
 
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 
 export const LOG_CHECK_EVERY = 200;
 
-let logCalls = 0;
+const LOG_TAIL_JSON_BYTES = 48 * 1024;
+const LOG_LINE_BYTES = 8 * 1024;
 
 /* ---------------- Diagnostics (get_host_diag): recent error ring + redacted log tail ---------------- */
 /** Maximum recent errors returned by get_host_diag; kept in memory only, never written to disk. */
@@ -32,25 +35,11 @@ export const diagRecentErrors: Array<{ at: number; message: string; code?: strin
  * also masks key=value pairs and Bearer/JWT/sk- patterns. Prefer over-redacting over leaking secrets.
  */
 export function redactDiagText(input: any): string {
-  let s = String(input == null ? "" : input);
-  // Replace live secret env values first (longest first so shorter prefixes do not leave tails behind).
-  const secrets = [process.env.PI_REMOTE_TOKEN, process.env.PI_REMOTE_DEVICE_TOKEN, process.env.PI_REMOTE_ADMIN_TOKEN]
-    .map((v) => String(v || ""))
-    .filter((v) => v.length >= 4)
-    .sort((a, b) => b.length - a.length);
-  for (const secret of secrets) s = s.split(secret).join("***");
-  // key=value / key: value / JSON fields: token/secret/password/apiKey/authorization, etc.
-  s = s.replace(
-    /\b(token|secret|password|passwd|api[_-]?key|api[_-]?secret|authorization|auth[_-]?token|device[_-]?token|local[_-]?token|admin[_-]?token|relay[_-]?token|viewer[_-]?token|refresh[_-]?token|access[_-]?token)\b(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]+)/gi,
-    "$1$2***",
-  );
-  // Tokens in URL query strings.
-  s = s.replace(/([?&](?:token|access[_-]?token|device[_-]?token)=)[^&\s#]+/gi, "$1***");
-  // HTTP Authorization headers and common provider API keys.
-  s = s.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***");
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "***");
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "***");
-  return s;
+  const values = [
+    process.env.PI_REMOTE_TOKEN, process.env.PI_REMOTE_DEVICE_TOKEN, process.env.PI_REMOTE_ADMIN_TOKEN,
+    process.env.PI_REMOTE_VIEWER_TOKEN, process.env.PI_REMOTE_LOCAL_TOKEN,
+  ].map(v => String(v || "")).filter(v => v.length >= 4).sort((a, b) => b.length - a.length);
+  return redactDiagnosticText(String(input ?? ""), "***", values);
 }
 
 /** Record a diagnostic error (redacted, then truncated); code is optional (protocol code for command failures). */
@@ -59,7 +48,7 @@ export function recordDiagError(message: any, code?: string): void {
     const text = redactDiagText(message).slice(0, 500);
     if (!text) return;
     const entry: { at: number; message: string; code?: string } = { at: Date.now(), message: text };
-    if (code) entry.code = String(code);
+    if (code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code)) entry.code = String(code);
     diagRecentErrors.push(entry);
     if (diagRecentErrors.length > DIAG_ERROR_MAX) diagRecentErrors.splice(0, diagRecentErrors.length - DIAG_ERROR_MAX);
   } catch {}
@@ -71,7 +60,9 @@ const DIAG_ERROR_RE = /(?:error|fail(?:ed|ure)?|exception|timeout|timed?\s*out|d
 
 export function log(...args: any[]) {
   try {
-    const text = args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(" ");
+    const raw = args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(" ");
+    const safe = redactDiagText(raw);
+    const text = Buffer.byteLength(safe) > LOG_LINE_BYTES ? "[oversized diagnostic entry omitted]" : safe;
     // Record into the diagnostic ring before appending so disk/permission write errors are still observable.
     if (DIAG_ERROR_RE.test(text)) {
       let code: string | undefined;
@@ -85,26 +76,22 @@ export function log(...args: any[]) {
     }
     const line = `${new Date().toISOString()} [pi-remote] ${text}\n`;
     if (process.env.PI_REMOTE_DEBUG === "1") process.stderr.write(line);
-    // Check file size every 200 lines and rotate to .old past 5 MB to prevent unbounded growth.
-    if (++logCalls % LOG_CHECK_EVERY === 0) {
-      try {
-        if (fs.statSync(LOG_FILE).size > LOG_ROTATE_BYTES) fs.renameSync(LOG_FILE, LOG_FILE + ".old");
-      } catch {}
-    }
-    fs.appendFileSync(LOG_FILE, line);
+    appendPrivateLog(LOG_FILE, line, LOG_ROTATE_BYTES);
   } catch {}
 }
 
 /** Read only this extension's own log (defaults to LOG_FILE; callers may pass .old). Returns [] on any error. */
 function tailLogFile(file: string, limit: number): string[] {
   try {
-    const st = fs.statSync(file);
-    if (!st.isFile() || st.size <= 0) return [];
-    const len = Math.min(st.size, LOG_TAIL_MAX_BYTES);
-    const start = st.size - len;
-    const fd = fs.openSync(file, "r");
+    if (!regularPrivateLog(file)) return [];
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | LOCAL_LOG_FLAGS);
     let buf: Buffer;
+    let start = 0;
     try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1 || st.size <= 0) return [];
+      const len = Math.min(st.size, LOG_TAIL_MAX_BYTES);
+      start = st.size - len;
       let off = 0;
       const raw = Buffer.alloc(len);
       while (off < len) {
@@ -135,9 +122,17 @@ export function readLogTail(file: string = LOG_FILE, limit: number = LOG_TAIL_LI
   const cap = Math.max(0, Math.min(1000, Number(limit) || 0));
   if (!cap) return [];
   const current = tailLogFile(file, cap);
-  if (current.length >= cap) return current;
-  const older = tailLogFile(file + ".old", cap - current.length);
-  return older.concat(current).slice(-cap);
+  const lines = current.length >= cap ? current : tailLogFile(file + ".old", cap - current.length).concat(current);
+  // Budget serialized bytes, including escapes and multibyte characters.
+  let used = 2;
+  let index = lines.length;
+  while (index > 0) {
+    const bytes = Buffer.byteLength(JSON.stringify(lines[index - 1])) + 1;
+    if (used + bytes > LOG_TAIL_JSON_BYTES) break;
+    used += bytes;
+    index--;
+  }
+  return lines.slice(index);
 }
 
 /** Windows and macOS (default APFS) paths are case-insensitive; Linux is case-sensitive. */
@@ -159,7 +154,7 @@ function pathApiFor(platform: string = process.platform): any {
 /** Resolve absolute path; on local POSIX also resolve symlinks (pi gets cwd from getcwd(), and /tmp on macOS is /private/tmp). */
 export function realDir(p: any, platform: string = process.platform): string {
   let resolved = pathApiFor(platform).resolve(String(p));
-  if (platform === process.platform && platform !== "win32") {
+  if (platform === process.platform) {
     try { resolved = fs.realpathSync.native(resolved); } catch {}
   }
   return resolved;
@@ -226,24 +221,32 @@ function runTrash(trash: string, target: string, platform: string, environ: any)
 
 /**
  * Delete a session file the same way pi does (P9 §4.2; mirrored in deploy/attach.cjs):
- * try `trash` first (prefixing `--` when the filename starts with `-`), then fall back to unlink.
+ * Do not fall back to a permanent deletion after a failed Trash move.
  */
 export function deleteLikePi(
   file: string,
   platform: string = process.platform,
   environ: any = process.env,
+  requireTrash = false,
 ): { ok: boolean; method?: "trash" | "unlink"; error?: string } {
   const target = String(file || "");
   const trash = findTrashCommand(platform, environ);
   if (trash) {
-    let r: any = null;
+    let moved = false;
     try {
-      r = runTrash(trash, target, platform, environ);
-    } catch (e: any) {
-      r = { error: e };
+      const result = runTrash(trash, target, platform, environ);
+      moved = result?.status === 0 && !result.error;
+    } catch {}
+    // Some command shims report success even when the move failed.
+    // Only ENOENT confirms absence. A permission error does not.
+    try { fs.lstatSync(target); }
+    catch (error: any) {
+      if (error.code === "ENOENT" && moved) return { ok: true, method: "trash" };
     }
-    if (r && !r.error && (r.status === 0 || !fs.existsSync(target))) return { ok: true, method: "trash" };
   }
+  if (trash || requireTrash) return {
+    ok: false, error: "Could not confirm the move to Trash. Check the file on the device.",
+  };
   try {
     fs.unlinkSync(target);
     return { ok: true, method: "unlink" };
@@ -268,7 +271,7 @@ export function deviceIdentity(env: any = process.env, platform: string = proces
 export function attachStatePath(env: any = process.env) {
   const override = env && env.PI_REMOTE_ATTACH_FILE;
   if (override && String(override).trim()) return path.resolve(String(override).trim());
-  return path.join(os.homedir(), ".pi", "agent", "remote-attach.json");
+  return path.join(settingsAgentDir(env), "remote-attach.json");
 }
 
 /**
@@ -276,18 +279,25 @@ export function attachStatePath(env: any = process.env) {
  * Always allowed when PI_REMOTE_ALWAYS_ONLINE=1. Valid indefinitely if expiresAt is absent;
  * denied if expiresAt is expired, JSON is invalid, or deviceId does not match .env.
  */
-/** Whether a process is alive: signal 0 probes without sending a signal; EPERM means it exists without permission. */
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+/** Linux process start ticks distinguish a reused PID and a zombie. */
+export function piProcessIdentity(pid: number) {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return !!(e && e.code === "EPERM");
-  }
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/);
+    return { stopped: /^[ZX]$/.test(fields[0]), birth: /^\d+$/.test(fields[19]) ? fields[19] : "" };
+  } catch { return null; }
 }
 
-export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pid: number) => boolean = pidAlive) {
+export function pidAlive(pid: number, birth?: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); }
+  catch (e: any) { if (e?.code !== "EPERM") return false; }
+  const info = piProcessIdentity(pid);
+  return !info?.stopped && !(birth && info?.birth && info.birth !== birth);
+}
+
+export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pid: number, birth?: string) => boolean = pidAlive) {
   const environ = env || process.env;
   if (String(environ.PI_REMOTE_ALWAYS_ONLINE || "") === "1") return { ok: true, reason: "always" };
   if (raw == null || raw === "") return { ok: false, reason: "missing" };
@@ -306,9 +316,11 @@ export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pi
   const want = String(environ.PI_REMOTE_DEVICE_ID || "").trim();
   const got = String(state.deviceId || "").trim();
   if (!want || got !== want) return { ok: false, reason: "device" };
+  if (state.windowId && (environ.PI_REMOTE_RELAY && environ.PI_REMOTE_RELAY !== state.relay ||
+      environ.PI_REMOTE_ACCOUNT && environ.PI_REMOTE_ACCOUNT !== state.accountId)) return { ok: false, reason: "profile" };
   // If the attach window process was force-killed (Task Manager / power loss) without deleting the state file,
   // treat the window as closed once pid is gone instead of staying open until expiresAt. Legacy files without pid keep old behavior.
-  if (state.pid != null && state.pid !== "" && !alive(Number(state.pid))) return { ok: false, reason: "dead" };
+  if (state.pid != null && state.pid !== "" && !alive(Number(state.pid), state.birth)) return { ok: false, reason: "dead" };
   return { ok: true, reason: "open", state };
 }
 
@@ -316,7 +328,27 @@ export function clipFirstMessage(value: any) {
   if (value == null || value === "") return null;
   const text = String(value);
   if (!text) return null;
-  return text.length > FIRST_MESSAGE_MAX ? text.slice(0, FIRST_MESSAGE_MAX) : text;
+  if (text.length <= FIRST_MESSAGE_MAX) return text;
+  // A substring can retain the original prompt in the local index for
+  // the lifetime of the Pi process. Copy only a complete Unicode prefix.
+  let end = FIRST_MESSAGE_MAX;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+  return Buffer.from(text.slice(0, end), "utf8").toString("utf8");
+}
+
+// Same record as deploy/lib/window-control.cjs, available in the standalone
+// extension without importing code from a user-configured checkout.
+export function readWindowControl(file: string, env: any, fsImpl: any = fs) {
+  try {
+    const record = JSON.parse(fsImpl.readFileSync(file + ".control.json", "utf8"));
+    if (record?.v !== 1 || !["closed", "paused", "open"].includes(record.mode) || !Number.isSafeInteger(record.at)) {
+      return { mode: "invalid" };
+    }
+    if (record.deviceId && record.deviceId !== env.PI_REMOTE_DEVICE_ID) return null;
+    return record;
+  } catch (error: any) {
+    return error?.code === "ENOENT" ? null : { mode: "invalid" };
+  }
 }
 
 export function readAttachWindow(file: string, env: any, now: number) {
@@ -326,7 +358,13 @@ export function readAttachWindow(file: string, env: any, now: number) {
   } catch {
     raw = null;
   }
-  return evaluateAttachWindow(raw, env, now);
+  const verdict = evaluateAttachWindow(raw, env, now);
+  if (!verdict.ok || !verdict.state?.windowId) return verdict;
+  const intent = readWindowControl(file, env || process.env);
+  if (intent && intent.mode !== "open") {
+    return { ok: false, reason: "paused", state: verdict.state };
+  }
+  return verdict;
 }
 
 export function attachWindowOpen(file: string, env: any, now: number) {

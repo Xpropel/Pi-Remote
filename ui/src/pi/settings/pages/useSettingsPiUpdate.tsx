@@ -5,7 +5,8 @@
  * keeping a module-level per-device store so General / About / left nav share live version and update progress,
  * and ensuring at most one check or poll runs per device at a time.
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { sameSettingsSession, settingsSessionKey, useSettingsOperationTarget } from "./useSettingsOperationTarget.ts"
+import { useCallback, useEffect, useRef, useLayoutEffect, useSyncExternalStore } from "react"
 import { settingsPiRestartTargetOf, type SettingsPiRestartRelay, type SettingsPiRestartTarget } from "./settingsPiRestart.ts"
 import { SETTINGS_PI_UPDATE_TIMEOUT_TEXT, settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
 import { notifySettingsPiRestarted } from "./settingsWriteHooks.ts"
@@ -14,8 +15,12 @@ import {
   IDLE_OPERATION_STATUS,
   isFreshTerminalOperationStatus,
   normalizePiUpdateInfo,
+  restartFailureTextOf,
+  updateVersionChanged,
   operationErrorTextOf,
   operationStartedStatusOf,
+  trackedOperationId,
+  requestedStatusOf,
   operationStatusReplyOf,
   systemOpsDiagOf,
   type OperationStatus,
@@ -97,7 +102,9 @@ function startPoller({
   roomId,
   initialSeenRunning,
   baseline,
+  operationId,
 }: {
+  operationId?: string
   deviceId: string
   roomId: string | null | undefined
   initialSeenRunning: boolean
@@ -106,6 +113,8 @@ function startPoller({
   if (activePollers.has(deviceId)) return
   let cancelled = false
   let inFlight = false
+  const session = latestRelay
+  const canPoll = () => sameSettingsSession(session, latestRelay) && latestRelay?.authed !== false
   const startedAt = Date.now()
   let seenRunning = initialSeenRunning
 
@@ -116,11 +125,20 @@ function startPoller({
     window.clearInterval(timer)
     patchEntry(deviceId, { status: nextStatus })
     if (nextStatus.state === "succeeded") {
-      notifySettingsPiRestarted(deviceId, roomId)
-      const targetVer = entryFor(deviceId).update?.latestVersion
-      latestNotify?.(targetVer ? tpl`Pi updated to ${targetVer} and restarted` : t("Pi update and restart complete"))
+      if (nextStatus.restart?.restarted === 0) {
+        latestNotify?.(`${t("Pi updated")} · ${t("No managed Pi processes needed a restart.")}`)
+      } else {
+        notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner)
+        const targetVer = nextStatus.installedVersion || entryFor(deviceId).update?.latestVersion
+        latestNotify?.(targetVer ? tpl`Pi updated to ${targetVer} and restarted` : t("Pi update and restart complete"))
+      }
       void checkDevicePiUpdate(deviceId, latestRelay, { silent: true })
     } else if (nextStatus.state === "failed") {
+      if (nextStatus.restart?.failed) {
+        latestNotify?.(`${t("Pi updated. Restart incomplete.")} ${restartFailureTextOf(nextStatus)}`, "warn")
+        void checkDevicePiUpdate(deviceId, latestRelay, { silent: true })
+        return
+      }
       const errMsg = nextStatus.error || nextStatus.detail || t("Failed to update Pi")
       latestNotify?.(errMsg, "bad")
     }
@@ -128,7 +146,7 @@ function startPoller({
 
   const tick = async () => {
     if (cancelled || inFlight) return
-    if (latestRelay?.authed === false) {
+    if (!sameSettingsSession(session, latestRelay)) {
       stopPoller(deviceId)
       return
     }
@@ -145,6 +163,7 @@ function startPoller({
       return
     }
 
+    if (!canPoll()) return
     const runDevice = latestRelay?.runDeviceCommand
     if (typeof runDevice !== "function") return
 
@@ -152,11 +171,13 @@ function startPoller({
     try {
       let nextStatus: OperationStatus | null = null
       try {
-        nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
+        const reply = await runDevice(deviceId, "get_operation_status", operationId ? { operationId } : undefined)
+        nextStatus = requestedStatusOf(reply, "update_pi", operationId)
       } catch {
         // Allow timeout/failure during Pi restart or brief disconnect window; retry next tick
       }
-      if (!nextStatus && !cancelled) {
+      if (!canPoll()) return
+      if (!nextStatus && !cancelled && !operationId) {
         try {
           const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
           if (diag) nextStatus = diag.operationStatus
@@ -164,14 +185,14 @@ function startPoller({
           // Expected restart window
         }
       }
-      if (cancelled || !nextStatus || nextStatus.kind !== "update_pi") return
+      if (cancelled || !canPoll() || !nextStatus || nextStatus.kind !== "update_pi") return
 
       if (nextStatus.state === "running") {
         seenRunning = true
         patchEntry(deviceId, { status: nextStatus })
         return
       }
-      if (!isFreshTerminalOperationStatus(nextStatus, "update_pi", seenRunning, baseline)) return
+      if (!operationId && !isFreshTerminalOperationStatus(nextStatus, "update_pi", seenRunning, baseline)) return
       lastHostStatuses.set(deviceId, {
         kind: nextStatus.kind,
         startedAt: nextStatus.startedAt,
@@ -218,6 +239,7 @@ async function checkDevicePiUpdate(
       runDevice(deviceId, "get_operation_status"),
     ])
 
+    if (!sameSettingsSession(relay, latestRelay)) return
     let nextUpdate: PiUpdateInfo | null = null
     let nextError: string | null = null
     if (infoRes.status === "fulfilled") {
@@ -227,7 +249,10 @@ async function checkDevicePiUpdate(
       nextError = operationErrorTextOf(infoRes.reason)
     }
 
-    const opStatus = statusRes.status === "fulfilled" ? operationStatusReplyOf(statusRes.value) : null
+    // A version check can finish after a new update has been accepted.
+    // Only its own poller may finish that run.
+    const opStatus = !activePollers.has(deviceId) && statusRes.status === "fulfilled"
+      ? operationStatusReplyOf(statusRes.value) : null
     if (opStatus && opStatus.kind === "update_pi" && opStatus.state !== "idle") {
       lastHostStatuses.set(deviceId, {
         kind: opStatus.kind,
@@ -250,6 +275,7 @@ async function checkDevicePiUpdate(
       startPoller({
         deviceId,
         roomId: latestRelay?.roomId,
+        operationId: opStatus.operationId,
         initialSeenRunning: true,
         baseline: null,
       })
@@ -274,7 +300,7 @@ async function checkDevicePiUpdate(
   try {
     await promise
   } finally {
-    activeChecks.delete(deviceId)
+    if (activeChecks.get(deviceId) === promise) activeChecks.delete(deviceId)
   }
 }
 
@@ -300,17 +326,29 @@ export function useSettingsPiUpdate(
 ): UseSettingsPiUpdateResult {
   useSyncExternalStore(subscribeStore, epochSnapshot, epochSnapshot)
   const relayRef = useRef(relay)
-  relayRef.current = relay
-  latestRelay = relay
-  if (notify) latestNotify = notify
-
-  useEffect(() => {
-    if (relay?.authed === false) stopAllPollers()
-  }, [relay?.authed])
+  useLayoutEffect(() => {
+    relayRef.current = relay
+    const changed = settingsSessionKey(relay) !== settingsSessionKey(latestRelay)
+    latestRelay = relay
+    // Session-aware clients keep observing a restart through temporary
+    // disconnects. Older hosts expose only the authentication bit.
+    if (!relay?.settingsSession?.current()) {
+      if (relay?.authed === false) stopAllPollers()
+    }
+    if (changed) {
+      stopAllPollers()
+      entries.clear()
+      lastHostStatuses.clear()
+      activeChecks.clear()
+      latestNotify = undefined
+      emitStore()
+    }
+    if (notify) latestNotify = notify
+  }, [relay, notify])
 
   const target = settingsPiRestartTargetOf(relay)
   const entry = entryFor(target.deviceId)
-  const [confirmOpen, setConfirmOpen] = useState(false)
+  const { confirmOpen, setConfirmOpen, checkTarget } = useSettingsOperationTarget(relay, target.deviceId)
   const autoCheck = options?.autoCheck !== false
 
   useEffect(() => {
@@ -337,15 +375,17 @@ export function useSettingsPiUpdate(
     const current = entryFor(currentTarget.deviceId)
     if (!currentTarget.canRestart || current.status.state === "running") return
     setConfirmOpen(true)
-  }, [])
+  }, [setConfirmOpen])
 
   const confirmUpdate = useCallback(async () => {
+    checkTarget()
     const currentRelay = relayRef.current
     const currentTarget = settingsPiRestartTargetOf(currentRelay)
     const deviceId = currentTarget.deviceId
     if (!deviceId || !currentTarget.canRestart || typeof currentRelay?.runDeviceCommand !== "function") {
       throw new Error(currentTarget.reason || t("Pi cannot be updated right now"))
     }
+    const expectedVersion = entryFor(deviceId).update?.latestVersion
     const existingStatus = entryFor(deviceId).status
     let baseline: OperationStatusBaseline | null =
       lastHostStatuses.get(deviceId) ??
@@ -354,6 +394,7 @@ export function useSettingsPiUpdate(
         : null)
     try {
       const prev = operationStatusReplyOf(await currentRelay.runDeviceCommand(deviceId, "get_operation_status"))
+      checkTarget()
       if (prev && prev.kind === "update_pi" && prev.state !== "idle") {
         baseline = { kind: prev.kind, startedAt: prev.startedAt, finishedAt: prev.finishedAt }
         lastHostStatuses.set(deviceId, baseline)
@@ -361,20 +402,31 @@ export function useSettingsPiUpdate(
     } catch {
       // Best-effort baseline capture; proceed with update if unavailable.
     }
+    checkTarget()
+    if (!sameSettingsSession(currentRelay, latestRelay) || settingsPiRestartTargetOf(relayRef.current).deviceId !== deviceId) {
+      throw new Error(t("The selected computer changed. Review the target before continuing."))
+    }
+    let operationId: string | undefined
     try {
-      await currentRelay.runDeviceCommand(deviceId, "update_pi")
+      const accepted = await currentRelay.runDeviceCommand(deviceId, "update_pi", expectedVersion ? { expectedVersion } : undefined)
+      operationId = trackedOperationId(accepted)
+      if (!sameSettingsSession(currentRelay, latestRelay)) return
     } catch (error: unknown) {
+      if (sameSettingsSession(currentRelay, latestRelay) && updateVersionChanged(error)) {
+        void checkDevicePiUpdate(deviceId, currentRelay, { silent: true })
+      }
       throw new Error(operationErrorTextOf(error))
     }
     stopPoller(deviceId)
-    patchEntry(deviceId, { status: operationStartedStatusOf("update_pi", Date.now()) })
+    patchEntry(deviceId, { status: operationStartedStatusOf("update_pi", Date.now(), operationId) })
     startPoller({
       deviceId,
       roomId: currentRelay.roomId,
       initialSeenRunning: false,
       baseline,
+      operationId,
     })
-  }, [])
+  }, [checkTarget])
 
   const triggerPrimaryAction = useCallback(
     (otherRunning = false) => {

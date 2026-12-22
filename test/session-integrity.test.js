@@ -1,0 +1,249 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { SessionCleanup } = require("../relay/sessionCleanup.js");
+const { AccountIndex } = require("../relay/index.js");
+const { RoomStore } = require("../relay/store.js");
+const { purgeSessions } = require("../relay/purge.js");
+const { requestPreview, acceptPreview, refreshPreviews, sanitizeArchive, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
+const { locateForRemoval, deleteLikePi, archiveWireBody } = require("../deploy/lib/attach-launch.cjs");
+const library = require("../deploy/session-library.cjs");
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-integrity-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const entry = (id, title) => ({ id, name: title, cwd: "/demo", path: "/sessions/d/100_" + id + ".jsonl" });
+
+test("pending removal is account-scoped, validated as a whole and survives a new instance", t => {
+  const root = fixture(t);
+  const pending = new SessionCleanup(root, "personal");
+  assert.equal(pending.begin("other", "pc", ["x"]), false);
+  assert.equal(pending.begin("personal", "pc", ["x", ""]), false);
+  assert.equal(pending.pending.size, 0);
+  assert.ok(pending.begin("personal", "pc", ["x", "my_notes"]));
+  const saved = new SessionCleanup(root, "personal");
+  assert.deepEqual(Object.keys(saved.pending.values().next().value).sort(), ["at", "deviceId", "id"]);
+  assert.ok(saved.has("personal", "pc", "my_notes"));
+  assert.ok(!saved.has("personal", "secondary", "my_notes"));
+  assert.ok(!saved.has("other", "pc", "my_notes"));
+  assert.ok(saved.finish("pc", ["my_notes"]));
+  assert.ok(saved.completedSince("pc", "my_notes", 0));
+  const work = [];
+  new SessionCleanup(root, "personal").retry((...args) => work.push(args));
+  assert.deepEqual(work, [["personal", "pc", ["x"]]]);
+  assert.ok(saved.finish("pc", ["x"]));
+  assert.ok(!fs.existsSync(saved.file));
+});
+
+test("a malformed cleanup file is preserved until it can be read safely", t => {
+  const root = fixture(t);
+  const file = new SessionCleanup(root, "admin").file;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const raw = '{"v":1,"accountId":"other","entries":[]}';
+  fs.writeFileSync(file, raw);
+  const cleanup = new SessionCleanup(root, "admin");
+  assert.ok(cleanup.unavailable);
+  assert.equal(cleanup.begin("admin", "pc", ["x"]), false);
+  cleanup.retry(() => assert.fail());
+  assert.equal(fs.readFileSync(file, "utf8"), raw);
+  fs.writeFileSync(file, JSON.stringify({ v: 1, accountId: "admin", entries: [{ id: "notes", deviceId: "pc", at: 100 }] }));
+  const resumed = [];
+  cleanup.retry((...args) => resumed.push(args));
+  assert.deepEqual(resumed, [["admin", "pc", ["notes"]]]);
+});
+
+test("failed unlink withholds confirmation, clears timers and invalidates old copies only on the target device", async t => {
+  const dir = fixture(t);
+  const accountId = "admin", deviceId = "main", id = "report";
+  const cfg = path.join(dir, "accounts");
+  const root = path.join(dir, "sessions");
+  const index = new AccountIndex(cfg);
+  const store = new RoomStore(root, { prewarm: false });
+  const files = [];
+  for (const d of [deviceId, "another"]) {
+    const p = path.join(root, d, "--project--", id + ".jsonl");
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "example");
+    files.push(p);
+  }
+  index.applyManifest(accountId, deviceId, { full: true, updatedAt: 1, sessions: [entry(id, "Old report")] });
+  const archives = new Map([[id, { id }]]);
+  const devices = new Map([[deviceId, { archives }]]);
+  const frames = [];
+  const socket = { readyState: 1, bufferedAmount: 0, send: raw => frames.push(JSON.parse(raw)), _state: { caps: new Set(["session.purge"]), accountId } };
+  let stopped = 0;
+  const rooms = {
+    peek: () => null, cleanup: new SessionCleanup(cfg, accountId), viewers: new Set([socket]), broadcastRoomList() {},
+    purgeSessionState() { stopped++; return true; },
+  };
+  const original = fs.unlinkSync;
+  const fail = t.mock.method(fs, "unlinkSync", function (file) {
+    if (file === files[0]) throw Object.assign(new Error("test failure"), { code: "EIO" });
+    return original.apply(this, arguments);
+  });
+  const purge = { accountId, deviceId, ids: [id], store, index, rooms, devices, config: {} };
+  assert.deepEqual(purgeSessions(purge), []);
+  assert.equal(stopped, 1);
+  assert.equal(frames.length, 0);
+  assert.ok(!archives.has(id));
+  fail.mock.restore();
+  rooms.cleanup = new SessionCleanup(cfg, accountId);
+  assert.ok(rooms.cleanup.holdsRoom(id));
+  rooms.cleanup.retry(() => purgeSessions({ ...purge, recovering: true }));
+  assert.ok(!rooms.cleanup.holdsRoom(id));
+  assert.ok(!fs.existsSync(files[0]));
+  assert.ok(fs.existsSync(files[1]));
+  assert.deepEqual(frames, [{ type: "session_removed", deviceId, ids: [id] }]);
+  const row = index.getSession(accountId, deviceId, id);
+  assert.ok(row.deleted);
+  assert.equal(fs.readFileSync(index._sessionsFile(accountId, deviceId), "utf8").includes("Old report"), false);
+  await store.close();
+});
+
+test("verified restore persists its origin across scans and a new account index", t => {
+  const root = fixture(t);
+  const idx = new AccountIndex(root);
+  const account = "admin", device = "pc";
+  const now = Date.now();
+  const original = { ...entry("x", "Original"), updatedAt: 10 };
+  const report = (meta, when) => idx.applyManifest(account, device, {
+    full: true, sessions: [original], updatedAt: when, allowRestore: (_row, discovered) => discovered, ...meta,
+  }, now, { root: "/sessions", platform: "linux" });
+  report({}, now - 5);
+  report({ sessions: [] }, now - 4);
+  report({ truncated: true }, now - 3);
+  report({ full: false, sessions: [{ ...original, updatedAt: now }] }, now - 2);
+  assert.equal(idx.getSession(account, device, "x").deleted, true);
+  assert.deepEqual(report({}, now - 1).restored, ["x"]);
+  report({ sessions: [{ ...original, updatedAt: now, clearedAt: 1 }] }, now);
+  assert.equal(new AccountIndex(root).getSession(account, device, "x").clearedAt, now - 4);
+});
+
+test("one host read serves multiple active selections and ignores invalidated completions", () => {
+  const frames = [];
+  const conn = {
+    readyState: 1, bufferedAmount: 0, _state: { caps: new Set(["session.preview"]) },
+    send(raw) { frames.push(JSON.parse(raw)); },
+  };
+  const index = { getSession: () => entry("x", "Old report") };
+  const viewers = [0, 1].map(() => ({ _state: { caps: new Set(["session.preview"]), accountId: "admin" } }));
+  const device = { id: "pc", conn, online: true, accountId: "admin" };
+  const devices = new Map([[device.id, device]]);
+  const rooms = { viewers: new Set(viewers) };
+  const input = { deviceId: "pc", sessionId: "x" };
+  for (const v of viewers) requestPreview(v, input, { devices, rooms, index, accountId: "admin", config: {} });
+  assert.equal(frames.length, 1);
+  refreshPreviews(device, rooms, [{ id: "x" }], {});
+  assert.equal(frames.length, 2);
+  assert.equal(acceptPreview(conn, "x", frames[0]), false);
+  assert.equal(acceptPreview(conn, "x", frames[1]), true);
+  assert.equal(acceptPreview(conn, "x", frames[1]), false);
+  for (const v of viewers) requestPreview(v, {}, { devices, rooms, index, accountId: "admin", config: {} });
+  refreshPreviews(device, rooms, [{ id: "x" }], {});
+  assert.equal(frames.length, 2);
+});
+
+function piFile(root, name = "a", id = "project_notes") {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "2026-11-09T18-09-07-701Z_" + id + ".jsonl");
+  const raw = [
+    { type: "session", version: 3, id, cwd: "/example" },
+    { type: "message", id: "a", parentId: null, message: { role: "user", content: "First" } },
+    { type: "message", id: "b", parentId: "a", message: { role: "assistant", content: "Reply" } },
+  ];
+  fs.writeFileSync(file, raw.map(row => JSON.stringify(row)).join("\n"), { mode: 0o600 });
+  return file;
+}
+
+test("underscored ids, duplicate files, wrong headers and unavailable folders are never false absences", t => {
+  const dir = fixture(t);
+  const file = piFile(dir);
+  assert.equal(library.sessionIdFromFileName(file), "project_notes");
+  assert.equal(library.sessionIdFromFileName("notes_and_links.jsonl"), "notes_and_links");
+  assert.equal(locateForRemoval(dir, "project_notes", file).file, fs.realpathSync.native(file));
+  assert.equal(locateForRemoval(dir, "notes", "").ok, false);
+  assert.equal(locateForRemoval(path.join(dir, "missing"), "notes", "").ok, false);
+  assert.deepEqual(locateForRemoval(dir, "absent", ""), { ok: true, file: null });
+  const twin = piFile(dir, "b");
+  assert.equal(locateForRemoval(dir, "project_notes", file).ok, false);
+  fs.unlinkSync(twin);
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "elsewhere" }) + "\n");
+  assert.equal(locateForRemoval(dir, "project_notes", file).ok, false);
+  assert.ok(fs.existsSync(file));
+});
+
+test("a required Trash that vanished cannot become an unlink", t => {
+  const dir = fixture(t);
+  const file = piFile(dir);
+  const before = fs.readFileSync(file);
+  assert.equal(deleteLikePi(file, process.platform, { PATH: path.join(dir, "no-bin") }, true).ok, false);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test("short rename and failed fork sync preserve the original file and do not publish partial results", async t => {
+  const dir = fixture(t);
+  const file = piFile(dir);
+  const before = fs.readFileSync(file);
+  const original = fs.writeSync;
+  const short = t.mock.method(fs, "writeSync", function (fd, bytes, offset) {
+    return original.call(this, fd, bytes, offset, 5);
+  });
+  assert.throws(() => library.renameSessionFileOnDisk(file, "New title"));
+  short.mock.restore();
+  assert.deepEqual(fs.readFileSync(file), before);
+  const sync = t.mock.method(fs, "fsyncSync", () => { throw new Error("no space"); });
+  await assert.rejects(library.forkSessionFileAsync(file), /no space/);
+  sync.mock.restore();
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+  assert.deepEqual(fs.readFileSync(file), before);
+  const renamed = await library.renameSessionFileAsync(file, "Renamed 🧭");
+  assert.equal(renamed.archive.name, "Renamed 🧭");
+  assert.equal(renamed.archive.messageCount, 2);
+});
+
+test("large tree scan, rename and branch copy use offsets and preserve only the chosen branch", async t => {
+  const file = piFile(fixture(t));
+  const rows = [];
+  for (let i = 0; i < 32; i++) {
+    rows.push({
+      type: "message", parentId: i ? "block" + (i - 1) : "a", id: "block" + i,
+      message: { role: "toolResult", content: "x".repeat(70000) },
+    });
+  }
+  rows.push({ type: "message", id: "last", parentId: "block31", message: { role: "assistant", content: "New reply" } });
+  fs.appendFileSync(file, "\r\n" + rows.map(row => JSON.stringify(row)).join("\r\n"));
+  const read = fs.readFileSync;
+  const watch = t.mock.method(fs, "readFileSync", function (target) {
+    if (target === file) throw Error("Unexpected whole-file read");
+    return read.apply(this, arguments);
+  });
+  const archive = await library.readLibraryPreview(file);
+  assert.deepEqual(archive.messages.map(row => row.text), ["First", "New reply"]);
+  assert.equal((await library.renameSessionFileAsync(file, "Large")).name, "Large");
+  const fork = await library.forkSessionFileAsync(file);
+  watch.mock.restore();
+  assert.equal(fork.name, "Large");
+  assert.equal(fork.archive.parentSession, file);
+  assert.deepEqual(fork.archive.messages.map(row => row.text), ["First", "New reply"]);
+});
+
+test("UTF-8 and quoted previews stay within the relay budget in both wire formats", () => {
+  const messages = Array.from({ length: 28 }, (_, i) => ({
+    id: "m" + i, role: "assistant", text: '记录 "📦"\n'.repeat(780),
+  }));
+  for (const key of [undefined, Buffer.alloc(32, 23)]) {
+    const wire = archiveWireBody({ id: "x", messageCount: messages.length, messages }, key);
+    assert.ok(sanitizeArchive(wire));
+    assert.ok(Buffer.byteLength(JSON.stringify(wire)) <= ARCHIVE_MAX_BYTES);
+    assert.ok(wire.truncated && wire.omitted > 0 && wire.omitted < messages.length);
+    if (key) assert.deepEqual(wire.messages, []);
+    else assert.equal(wire.messages.at(-1).id, "m27");
+  }
+});

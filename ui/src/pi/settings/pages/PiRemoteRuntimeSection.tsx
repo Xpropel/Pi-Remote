@@ -8,6 +8,7 @@
 import { useState } from "react"
 import { useNow } from "@/pi/hooks/useNow"
 import {
+  PI_REMOTE_IDLE_DEFAULT_MINUTES,
   idleKillStatusText,
   idleTimeoutOptionsFor,
   parsePiRemoteSettings,
@@ -18,6 +19,7 @@ import {
   type PiRemoteSettings,
 } from "./piRemoteSettings.ts"
 import {
+  settingsEditorKey,
   settingsCommandsReady,
   settingsFailureOf,
   settingsRunCommand,
@@ -43,7 +45,7 @@ function usePiRemoteRuntimeController(
   notify: (text: string, tone?: "warn" | "bad") => void,
 ) {
   const parsed = document.phase === "ready" ? parsePiRemoteSettings(document.data) : null
-  const targetKey = `${relay.selectedDeviceId || ""}|${relay.roomId || ""}`
+  const targetKey = settingsEditorKey(relay)
   const [optimistic, setOptimistic] = useState<{
     targetKey: string
     dataRef: unknown
@@ -110,13 +112,21 @@ function usePiRemoteRuntimeController(
   const idleOptions = idleTimeoutOptionsFor(current?.idleTimeoutMinutes ?? null)
   const statusText = current ? idleKillStatusText(current, now) : null
   const legacyUnavailable = document.phase === "ready" && parsed === null
-  const description = activeFeedback?.tone === "bad"
+  const message = activeFeedback?.tone === "bad"
     ? activeFeedback.text
     : legacyUnavailable
       ? LEGACY_DESC
       : activeFeedback?.tone === "ok"
         ? activeFeedback.text
         : GROUP_DESC
+
+  const settings = [
+    current?.launcherLocked ? "PI_REMOTE_LAUNCHER" : "",
+    current?.idleTimeoutLocked ? "PI_REMOTE_IDLE_TIMEOUT_MINUTES" : "",
+  ].filter(Boolean)
+  const description = settings.length
+    ? [message === GROUP_DESC ? "" : message, t("Controlled on this computer by {0}.", [settings.join(", ")])].filter(Boolean).join(" ")
+    : message
 
   return {
     current,
@@ -150,15 +160,15 @@ export function DesktopPiRemoteRuntimeGroup({
         tooltip={LAUNCHER_TOOLTIP}
         value={ctrl.current?.launcher ?? "hidden"}
         options={ctrl.launcherOptions}
-        disabled={ctrl.disabled}
+        disabled={ctrl.disabled || ctrl.current?.launcherLocked}
         onChange={ctrl.onLauncherChange}
       />
       <SettingsSelect
         label={t("Idle auto-stop")}
         tooltip={IDLE_TOOLTIP}
-        value={String(ctrl.current?.idleTimeoutMinutes ?? 30)}
+        value={String(ctrl.current?.idleTimeoutMinutes ?? PI_REMOTE_IDLE_DEFAULT_MINUTES)}
         options={ctrl.idleOptions}
-        disabled={ctrl.disabled}
+        disabled={ctrl.disabled || ctrl.current?.idleTimeoutLocked}
         onChange={ctrl.onIdleTimeoutChange}
       />
       {ctrl.statusText ? (
@@ -189,15 +199,15 @@ export function MobilePiRemoteRuntimeGroup({
         tooltip={LAUNCHER_TOOLTIP}
         value={ctrl.current?.launcher ?? "hidden"}
         options={ctrl.launcherOptions}
-        disabled={ctrl.disabled}
+        disabled={ctrl.disabled || ctrl.current?.launcherLocked}
         onChange={ctrl.onLauncherChange}
       />
       <MobileSelect
         label={t("Idle auto-stop")}
         tooltip={IDLE_TOOLTIP}
-        value={String(ctrl.current?.idleTimeoutMinutes ?? 30)}
+        value={String(ctrl.current?.idleTimeoutMinutes ?? PI_REMOTE_IDLE_DEFAULT_MINUTES)}
         options={ctrl.idleOptions}
-        disabled={ctrl.disabled}
+        disabled={ctrl.disabled || ctrl.current?.idleTimeoutLocked}
         onChange={ctrl.onIdleTimeoutChange}
       />
       {ctrl.statusText ? (

@@ -93,7 +93,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
   const [subQuery, setSubQuery] = useState("")
   const [page, setPage] = useState<"root" | "folders">(initialPage === "folders" ? "folders" : "root")
   const searchRef = useRef<HTMLInputElement>(null)
-  const display = (path: string) => homeShort(path, homeRoots)
+  const display = (path: string) => homeRoots && homeRoots.length > 1 ? path : homeShort(path, homeRoots, platform)
   const pick = (path: string) => {
     onSelect?.(path)
     close?.()

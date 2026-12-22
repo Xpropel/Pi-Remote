@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils"
 import { MenuItem, MenuLabel, MenuSearch, MenuSeparator, MenuSurface } from "@/components/kit"
 import { Check, Copy, Layers } from "@/components/kit/icons"
 import { paletteMatches } from "@/pi/model/composerInput"
-import { piAgo, piDuration, piPercent, piTokens } from "./format"
+import { piAgo, piPercent, piTokens } from "./format"
 import { PiPlatformIcon } from "./PiMark"
 import { usePiMenuSurface } from "./layers"
 import type { PiDevice } from "./types"
@@ -137,7 +137,7 @@ export function PiContextRing({ percent, trusted, tokens, size = 14, showLabel =
 /** Device row secondary text: e.g. "Online · 5h 12m window left" / "Offline · last online 1d ago". */
 export function piDeviceStatusText(device: PiDevice, now: number): string {
   if (device.online) {
-    return device.windowExpiresAt ? tpl`Online · ${piDuration(device.windowExpiresAt - now)} window remaining` : t("Online")
+    return t("Online")
   }
   const ago = piAgo(device.lastAttachAt, now)
   return ago ? tpl`Disconnected · ${ago} online` : t("Not connected")

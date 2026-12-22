@@ -5,27 +5,20 @@ The UI design is based on a replica of the Cursor 3 Agents Window (`--cw-*` toke
 
 ## Interface languages
 
-The product UI supports English (`en`) and Simplified Chinese (`zh-CN`).
-Change it in **Settings → General → Interface language** on desktop or mobile,
-or use the language picker before login. The preference uses the existing
-`pi_remote_pi_settings_v2.prefs.language` store; a saved choice wins over the
-browser language. Changing language reloads the app so module-level option
-lists, notifications and visible labels all agree. Draft persistence is unchanged.
+The web client and mobile apps open in English regardless of the device language.
+Change the language before login or in **Settings → General → Interface language**.
+The app saves the selection in `pi_remote_pi_settings_v2.prefs.language` on this
+device. Missing, invalid, or inaccessible settings fall back to English.
+Changing language reloads the app so labels, options, and notifications agree.
 
-- `src/i18n/en.ts`: English catalog keyed by original source-owned messages.
-  Preserve numbered placeholders such as `{0}`; values are inserted as text.
-- `src/i18n/locale.ts`: language detection, safe storage reads and cross-tab sync.
-- `src/i18n/index.ts`: exact catalog lookup and tagged-template interpolation.
-- `i18n-plugin.ts`: TypeScript-syntax-aware Vite transform, enabled for product
-  development and production. It wraps cataloged literals, JSX text/attributes,
-  templates and corresponding label comparisons. Types, object keys, selectors,
-  tagged code templates and developer-gallery fixtures are excluded. Browser
-  number formatting and locale-aware sorting follow the selected language.
-- New source-owned copy needs an English entry. `npm run test:i18n` at the
-  repository root checks catalog coverage, interpolation and transform behavior.
-- Relay/session/user text is never scanned or rewritten; original errors can
-  still be in the language of the device. The developer gallery and attach CLI
-  keep their original language.
+- `src/i18n/locale.ts` defines the default, validates saved preferences and syncs
+  changes across tabs. The first paint script in `index.html` and the standalone
+  `deploy/verify.html` page follow the same rule.
+- English copy lives in the source. Use `t()` or `tpl` and add translations to
+  the Simplified Chinese, Japanese, Korean, Spanish, and French catalogs.
+  Preserve numbered placeholders such as `{0}`. The app loads only the
+  selected translation catalog. English requires no catalog.
+- Relay messages, session content, and user text keep their original language.
 
 Browser regression tests exercise the built UI against a fake WebSocket relay,
 with no real credentials or remote commands:
@@ -41,8 +34,8 @@ npm run test:i18n
 
 To use an existing Chromium/Chrome binary, set
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to its executable path. Tests cover English
-login, desktop/mobile settings, switching both ways, persistence after reload,
-and preservation of names received from the relay.
+startup in both Chinese and English browser locales, desktop/mobile settings,
+switching languages, clearing preferences, and preserving names from the relay.
 
 ## Entry points
 

@@ -13,429 +13,28 @@
  *  - Offline: once gets a 15-minute grace period from its original `at`, then expires (missed); every skips
  *    missed ticks without backlog and restarts nextAt at recovery + intervalMs.
  *  - every advances nextAt on schedule (max(now, prevNextAt) + intervalMs), firing only once when behind.
- *  - expireAt (default creation +24h) retires silently (expired; no inbox error).
+ *  - An explicit earlier expiry is silent. A missed once window records a reminder even after a longer outage.
  *  - Plain text only for now: requests containing images are rejected on creation.
  */
-const fs = require("node:fs");
-const path = require("node:path");
-const crypto = require("node:crypto");
-const { safeKey } = require("./index");
+const { cleanCid } = require("./store/codec");
+const { UNREGISTERED_DEVICE } = require("./devices");
 const { log } = require("./util");
-
-/** Coarse tick: 5s resolution is plenty and saves power (section 3.4). */
-const SCHEDULE_TICK_MS = 5000;
-/** Minimum heartbeat interval (section 3.6): every trigger runs a real billed turn. */
-const SCHEDULE_MIN_INTERVAL_MS = 60 * 1000;
-/** Default expiration: creation +24h to prevent zombie heartbeats (section 3.3). */
-const SCHEDULE_DEFAULT_EXPIRE_MS = 24 * 60 * 60 * 1000;
-/** Grace period for delayed once deliveries (measured from original at; section 3.5). */
-const SCHEDULE_ONCE_GRACE_MS = 15 * 60 * 1000;
-/** How long retired/failed entries remain visible before cleanup (section 3.3). */
-const SCHEDULE_RETAIN_MS = 24 * 60 * 60 * 1000;
-/** Armed limits per room and per account (section 3.3). */
-const SCHEDULE_ROOM_ARMED_MAX = 10;
-const SCHEDULE_ACCOUNT_ARMED_MAX = 30;
-/** Persisted body cap: matches queue full-text limit of 1MB (section 3.3). */
-const SCHEDULE_TEXT_MAX_BYTES = 1024 * 1024;
-/** List-wire preview: rooms lists and schedule updates carry only this many
- * leading characters of the body (see wireOf); the full text stays in the
- * store and is fetched on demand. */
-const SCHEDULE_TEXT_PREVIEW_CHARS = 60;
-/** Clock-skew tolerance for `at`: accepts timestamps slightly before now (10s, section 3.6). */
-const SCHEDULE_AT_TOLERANCE_MS = 10 * 1000;
-
-const SEGMENTS = new Set(["steer", "follow_up"]);
-const KINDS = new Set(["once", "every"]);
-const STATES = new Set(["armed", "retired", "failed"]);
-const RETIRE_REASONS = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed"]);
-
-const ID_RE = /^sch_[a-z0-9]{8,32}$/;
-const CID_RE = /^(sch_[a-z0-9]{8,32})_(\d{1,9})$/;
-
-function newScheduleId() {
-  return "sch_" + crypto.randomBytes(8).toString("hex");
-}
-
-/** Schedule delivery cid: sch_<random>_<fireNo> (1-based). Carried on extension queue entries for
- *  UI labeling and remote_message_failed correlation. */
-function scheduleCid(entry, fireNo) {
-  return `${entry.id}_${fireNo}`;
-}
-
-/** Parse a scheduled cid -> { scheduleId, fireNo }; returns null if not a scheduled cid. */
-function parseScheduleCid(cid) {
-  if (typeof cid !== "string") return null;
-  const match = CID_RE.exec(cid);
-  if (!match) return null;
-  const fireNo = Number(match[2]);
-  if (!Number.isSafeInteger(fireNo) || fireNo < 1) return null;
-  return { scheduleId: match[1], fireNo };
-}
-
-function capStr(value, maxChars) {
-  if (typeof value !== "string" || !value) return null;
-  const chars = Array.from(value);
-  return chars.length > maxChars ? chars.slice(0, maxChars).join("") : value;
-}
-
-function numOr(value, fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-/** Sanitize a persisted schedule record; drop malformed entries completely (matches inbox cleanEntry discipline). */
-function cleanEntry(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) return null;
-  const accountId = capStr(raw.accountId, 128);
-  const roomId = capStr(raw.roomId, 128);
-  const text = typeof raw.text === "string" ? raw.text : null;
-  if (!accountId || !roomId || text === null || !text) return null;
-  if (Buffer.byteLength(text, "utf8") > SCHEDULE_TEXT_MAX_BYTES) return null;
-  if (!SEGMENTS.has(raw.segment) || !KINDS.has(raw.kind) || !STATES.has(raw.state)) return null;
-  const nextAt = numOr(raw.nextAt, NaN);
-  const expireAt = numOr(raw.expireAt, NaN);
-  const createdAt = numOr(raw.createdAt, NaN);
-  if (!Number.isFinite(nextAt) || !Number.isFinite(expireAt) || !Number.isFinite(createdAt)) return null;
-  const entry = {
-    id: raw.id,
-    accountId,
-    roomId,
-    deviceId: capStr(raw.deviceId, 128),
-    text,
-    segment: raw.segment,
-    kind: raw.kind,
-    nextAt,
-    firedCount: Number.isSafeInteger(raw.firedCount) && raw.firedCount >= 0 ? raw.firedCount : 0,
-    expireAt,
-    state: raw.state,
-    createdAt,
-    stateAt: numOr(raw.stateAt, createdAt),
-  };
-  if (raw.kind === "once") {
-    const at = numOr(raw.at, NaN);
-    if (!Number.isFinite(at)) return null;
-    entry.at = at;
-  } else {
-    const intervalMs = numOr(raw.intervalMs, NaN);
-    if (!Number.isFinite(intervalMs) || intervalMs < SCHEDULE_MIN_INTERVAL_MS) return null;
-    entry.intervalMs = intervalMs;
-  }
-  if (Number.isSafeInteger(raw.maxFires) && raw.maxFires >= 1) entry.maxFires = raw.maxFires;
-  if (RETIRE_REASONS.has(raw.retireReason)) entry.retireReason = raw.retireReason;
-  if (Number.isFinite(numOr(raw.lastFiredAt, NaN))) entry.lastFiredAt = Number(raw.lastFiredAt);
-  const lastError = capStr(raw.lastError, 300);
-  if (lastError) entry.lastError = lastError;
-  return entry;
-}
-
-/**
- * Persistence shape (schedules.json on disk): the ONLY serializer that
- * carries the full body text. The store has to hold the text so the engine
- * can deliver it when the schedule fires, and the entry is read back through
- * cleanEntry, which requires the full `text`. Transient internal fields
- * (_firing/_missedOffline) never leak into this shape.
- */
-function persistOf(entry) {
-  const wire = {
-    id: entry.id,
-    accountId: entry.accountId,
-    roomId: entry.roomId,
-    deviceId: entry.deviceId || null,
-    text: entry.text,
-    segment: entry.segment,
-    kind: entry.kind,
-    nextAt: entry.nextAt,
-    firedCount: entry.firedCount,
-    expireAt: entry.expireAt,
-    state: entry.state,
-    createdAt: entry.createdAt,
-    stateAt: entry.stateAt,
-  };
-  if (entry.kind === "once") wire.at = entry.at;
-  else wire.intervalMs = entry.intervalMs;
-  if (entry.maxFires) wire.maxFires = entry.maxFires;
-  if (entry.retireReason) wire.retireReason = entry.retireReason;
-  if (entry.lastFiredAt) wire.lastFiredAt = entry.lastFiredAt;
-  if (entry.lastError) wire.lastError = entry.lastError;
-  return wire;
-}
-
-/**
- * List/broadcast shape (rooms list, schedule_update, schedule_list, and the
- * schedule_create / schedule_cancel acks): metadata-level only. The full
- * body is deliberately not fanned out to every viewer of the account; it is
- * replaced by a leading preview plus a hasText flag. A viewer that needs
- * the full body fetches it on demand for one schedule id (the schedule_text
- * request surface, ScheduleEngine.textOf), which the relay answers to the
- * requesting viewer only. The store record itself keeps the full text —
- * see persistOf. Classification background: README "Security model" lists
- * scheduled-message text as accepted metadata-level plaintext at the relay.
- */
-function wireOf(entry) {
-  const wire = persistOf(entry);
-  const fullText = typeof entry.text === "string" ? entry.text : "";
-  delete wire.text;
-  wire.textPreview = Array.from(fullText).slice(0, SCHEDULE_TEXT_PREVIEW_CHARS).join("");
-  wire.hasText = fullText.length > 0;
-  return wire;
-}
-
-/**
- * Validate schedule creation input (shared by viewer command handler and tests): returns { fields } or { code, error }.
- * Uses existing error codes: bad_args (shape/time/interval), payload_too_large (body over limit).
- * Rejects non-empty images in phase 1 (section 3.6).
- */
-function validateScheduleInput(raw, now) {
-  const bad = (error) => ({ code: "bad_args", error });
-  if (!raw || typeof raw !== "object") return bad("Invalid schedule parameters");
-  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
-  if (!roomId) return bad("Scheduled message requires a target room");
-  const text = typeof raw.text === "string" ? raw.text : "";
-  if (!text.trim()) return bad("Scheduled message body is empty");
-  if (Buffer.byteLength(text, "utf8") > SCHEDULE_TEXT_MAX_BYTES) {
-    return { code: "payload_too_large", error: "Scheduled message body exceeds the 1 MB limit" };
-  }
-  if (Array.isArray(raw.images) && raw.images.length) {
-    return bad("Scheduled messages currently support plain text only (messages with images cannot be scheduled)");
-  }
-  const segment = raw.segment === "follow_up" ? "follow_up" : raw.segment === "steer" ? "steer" : null;
-  if (!segment) return bad("Scheduled message requires a lane (steer / follow_up)");
-  const kind = raw.kind === "every" ? "every" : raw.kind === "once" ? "once" : null;
-  if (!kind) return bad("Invalid schedule mode (once / every)");
-  const fields = { roomId, text, segment, kind };
-  if (kind === "once") {
-    const at = Number(raw.at);
-    if (!Number.isFinite(at) || at <= 0) return bad("One-time schedule requires a target time");
-    if (at < now - SCHEDULE_AT_TOLERANCE_MS) return bad("Target time is in the past");
-    fields.at = at;
-    fields.nextAt = at;
-  } else {
-    const intervalMs = Number(raw.intervalMs);
-    if (!Number.isFinite(intervalMs) || intervalMs < SCHEDULE_MIN_INTERVAL_MS) {
-      return bad("Heartbeat interval must be at least 60 seconds");
-    }
-    fields.intervalMs = Math.floor(intervalMs);
-    fields.nextAt = now + fields.intervalMs;
-  }
-  if (raw.maxFires != null) {
-    const maxFires = Number(raw.maxFires);
-    if (!Number.isSafeInteger(maxFires) || maxFires < 1 || maxFires > 10000) return bad("Invalid maximum run count");
-    fields.maxFires = maxFires;
-  }
-  if (raw.expireAt != null) {
-    const expireAt = Number(raw.expireAt);
-    if (!Number.isFinite(expireAt) || expireAt <= now) return bad("Expiration time must be in the future");
-    fields.expireAt = expireAt;
-  } else {
-    fields.expireAt = now + SCHEDULE_DEFAULT_EXPIRE_MS;
-  }
-  return { fields };
-}
-
-/** Local fsync matching prefs.js/inbox.js: logs a warning and returns false on failure. */
-function fsyncFile(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, "r+");
-    fs.fsyncSync(fd);
-    return true;
-  } catch (fsyncError) {
-    log("schedule table fsync failed (data may only be in page cache):", file, fsyncError.message);
-    return false;
-  } finally {
-    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
-  }
-}
-
-class ScheduleStore {
-  /** accountsDir matches InboxStore/PrefsStore: data/accounts/<safeKey(accountId)>/schedules.json. */
-  constructor(accountsDir, opts = {}) {
-    this.dir = accountsDir ? path.resolve(accountsDir) : null;
-    this._now = typeof opts.now === "function" ? opts.now : Date.now;
-    /** accountId -> Map<id, entry>, lazy-loaded */
-    this._accounts = new Map();
-    /** Dirty room keys `${accountId}|${roomId}` changed since last drain (used by rooms to broadcast schedule_update). */
-    this._dirtyRooms = new Set();
-  }
-
-  _file(accountId) {
-    return this.dir ? path.join(this.dir, safeKey(accountId), "schedules.json") : null;
-  }
-
-  _load(accountId) {
-    let bucket = this._accounts.get(accountId);
-    if (bucket) return bucket;
-    bucket = new Map();
-    this._accounts.set(accountId, bucket);
-    const file = this._file(accountId);
-    if (!file) return bucket;
-    let raw = null;
-    try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { raw = null; }
-    if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) return bucket;
-    const now = this._now();
-    for (const item of raw.entries) {
-      const entry = cleanEntry(item);
-      if (!entry || entry.accountId !== accountId) continue;
-      // Terminal entries are kept 24h for display; prune expired ones on load to prevent unbounded growth.
-      if (entry.state !== "armed" && now - entry.stateAt > SCHEDULE_RETAIN_MS) continue;
-      bucket.set(entry.id, entry);
-    }
-    return bucket;
-  }
-
-  _persist(accountId) {
-    const file = this._file(accountId);
-    if (!file) return;
-    const bucket = this._load(accountId);
-    const now = this._now();
-    for (const [scheduleId, entry] of bucket) {
-      if (entry.state !== "armed" && now - entry.stateAt > SCHEDULE_RETAIN_MS) bucket.delete(scheduleId);
-    }
-    const payload = { v: 1, accountId, entries: [...bucket.values()].map(persistOf) };
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const temporaryFile = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(temporaryFile, JSON.stringify(payload), { mode: 0o600 });
-      if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
-      fs.renameSync(temporaryFile, file);
-    } catch (writeError) {
-      log("schedule table persist failed (continuing in memory):", writeError && writeError.message ? writeError.message : writeError);
-    }
-  }
-
-  _noteDirty(entry) {
-    this._dirtyRooms.add(`${entry.accountId}|${entry.roomId}`);
-  }
-
-  /** Drain room keys (accountId|roomId) modified since the previous broadcast flush. */
-  drainDirtyRooms() {
-    if (!this._dirtyRooms.size) return [];
-    const out = [...this._dirtyRooms];
-    this._dirtyRooms.clear();
-    return out;
-  }
-
-  /** Preload the primary account during wiring. */
-  prime(accountId) {
-    if (accountId) this._load(accountId);
-  }
-
-  /**
-   * Scan accountsDir and load every existing schedules.json: timers are relay-global, so every account's
-   * armed schedules must resume on restart without waiting for room activity (bucketed by payload.accountId).
-   */
-  primeAll() {
-    if (!this.dir) return;
-    let names = [];
-    try { names = fs.readdirSync(this.dir); } catch { return; }
-    for (const name of names) {
-      const file = path.join(this.dir, name, "schedules.json");
-      let raw = null;
-      try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
-      if (!raw || typeof raw !== "object") continue;
-      const accountId = typeof raw.accountId === "string" && raw.accountId ? raw.accountId
-        : (Array.isArray(raw.entries) && raw.entries[0] && typeof raw.entries[0].accountId === "string" ? raw.entries[0].accountId : null);
-      if (accountId) this._load(accountId);
-    }
-  }
-
-  _knownAccounts() {
-    return [...this._accounts.keys()];
-  }
-
-  /** Create an armed schedule (caller has already validated input and enforced limits). */
-  create(accountId, fields, now = this._now()) {
-    const bucket = this._load(accountId);
-    const entry = {
-      id: newScheduleId(),
-      accountId,
-      roomId: fields.roomId,
-      deviceId: fields.deviceId || null,
-      text: fields.text,
-      segment: fields.segment,
-      kind: fields.kind,
-      nextAt: fields.nextAt,
-      firedCount: 0,
-      expireAt: fields.expireAt,
-      state: "armed",
-      createdAt: now,
-      stateAt: now,
-    };
-    if (fields.kind === "once") entry.at = fields.at;
-    else entry.intervalMs = fields.intervalMs;
-    if (fields.maxFires) entry.maxFires = fields.maxFires;
-    bucket.set(entry.id, entry);
-    this._persist(accountId);
-    this._noteDirty(entry);
-    return entry;
-  }
-
-  get(accountId, id) {
-    return this._load(accountId).get(id) || null;
-  }
-
-  /** Look up a schedule across all loaded accounts (for remote_message_failed correlation / room retirement). */
-  findById(id) {
-    for (const accountId of this._knownAccounts()) {
-      const entry = this._accounts.get(accountId).get(id);
-      if (entry) return entry;
-    }
-    return null;
-  }
-
-  /** Persist state transition and mark the room dirty (all engine transitions go through here). */
-  update(entry, now = this._now()) {
-    entry.stateAt = now;
-    this._persist(entry.accountId);
-    this._noteDirty(entry);
-    return entry;
-  }
-
-  /** Outbound room schedule list: all armed plus retained retired/failed entries (section 3.7), sorted by createdAt. */
-  listRoom(accountId, roomId, now = this._now()) {
-    const bucket = this._load(accountId);
-    const out = [];
-    for (const entry of bucket.values()) {
-      if (entry.roomId !== roomId) continue;
-      if (entry.state !== "armed" && now - entry.stateAt > SCHEDULE_RETAIN_MS) continue;
-      out.push(wireOf(entry));
-    }
-    out.sort((left, right) => left.createdAt - right.createdAt);
-    return out;
-  }
-
-  /** All armed entries (tick working set) in internal shape including transient fields. */
-  armedEntries() {
-    const out = [];
-    for (const accountId of this._knownAccounts()) {
-      for (const entry of this._accounts.get(accountId).values()) {
-        if (entry.state === "armed") out.push(entry);
-      }
-    }
-    return out;
-  }
-
-  armedCount(accountId, roomId = null) {
-    let armed = 0;
-    for (const entry of this._load(accountId).values()) {
-      if (entry.state !== "armed") continue;
-      if (roomId && entry.roomId !== roomId) continue;
-      armed += 1;
-    }
-    return armed;
-  }
-
-  /** All armed entries for a room across accounts (used when retiring on session end). */
-  armedOfRoom(roomId) {
-    return this.armedEntries().filter((entry) => entry.roomId === roomId);
-  }
-}
+const { ScheduleStore } = require("./scheduleStore");
+const {
+  SCHEDULE_TICK_MS, SCHEDULE_MIN_INTERVAL_MS, SCHEDULE_DEFAULT_EXPIRE_MS, SCHEDULE_ONCE_GRACE_MS,
+  SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
+  SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
+  validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
+  sameRequest, matchesTarget, awaitingReceipt,
+} = require("./scheduleRecord");
 
 /** Fixed inbox error titles: report status only, never message body (matches push-content minimization). */
 const INBOX_TITLES = {
+  unconfirmed: "Delivery unconfirmed. Check the session before retrying.",
   delivery_failed: "Failed to deliver scheduled message",
   missed: "Scheduled message expired (missed delivery window)",
+  ended_delivered: "The timer stopped when the session ended. Pi received the last message.",
+  ended_pending: "The session ended. Check the last scheduled message in Pi.",
   session_ended: "Scheduled message canceled (session ended)",
 };
 
@@ -445,6 +44,8 @@ const INBOX_TITLES = {
  * deliver(room, entry, fireNo, done): done({ok:true}) / done({ok:false, error}); a token guard ensures
  * single settlement and ignores late callbacks.
  */
+const CREATION_UNKNOWN = "Creation unconfirmed. Check the schedule list before creating another task.";
+
 class ScheduleEngine {
   constructor({ store, inbox = null, now, tickMs, graceMs, startGraceMs } = {}) {
     if (!store) throw new Error("ScheduleEngine requires a ScheduleStore");
@@ -458,6 +59,8 @@ class ScheduleEngine {
     this.startGraceMs = Number.isFinite(startGraceMs) && startGraceMs >= 0 ? startGraceMs : 60 * 1000;
     this.host = null;
     this._timer = null;
+    this._outcomes = [];
+    this._flushHandle = null;
     this._startedAt = 0;
   }
 
@@ -486,26 +89,53 @@ class ScheduleEngine {
   stop() {
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
+    this._flushOutcomes();
+    this.store.retryWrites();
   }
 
   /* ---------------- Command surface (viewer -> rooms -> engine) ---------------- */
 
+  _resolveCreation(entry, fields) {
+    if (entry._uncertainCreation && !this.store.saveUpdate(entry.accountId)) {
+      return { code: "result_unknown", error: CREATION_UNKNOWN };
+    }
+    return sameRequest(entry, fields);
+  }
+
+  /** Reconcile a viewer whose original create ack was
+   * lost and whose host has since gone offline. Never create a room or
+   * schedule here, even if retention expires during the retry. */
+  priorCreation(accountId, raw, now = this._now()) {
+    const key = cleanCid(raw?.creationKey);
+    if (!key) return null;
+    const prior = this.store.findCreation(accountId, key, now);
+    if (!prior || prior.roomId !== raw.roomId || !prior.deviceId) return null;
+    const validated = validateScheduleInput(raw, prior.createdAt);
+    return validated.fields ? this._resolveCreation(prior, { ...validated.fields, deviceId: prior.deviceId }) : validated;
+  }
+
   /** Create a schedule: validate, enforce caps, persist. Returns { entry } or { code, error }. */
   create(accountId, raw, now = this._now()) {
-    const validated = validateScheduleInput(raw, now);
+    const key = cleanCid(raw?.creationKey);
+    const previous = key ? this.store.findCreation(accountId, key, now) : null;
+    if (key && this.store.unavailable(accountId)) return { code: "server_error", error: SAVE_ERROR };
+    // Relative times and default expiry belong to the first accepted request.
+    // A retry can arrive after the original target fired, expired or was canceled.
+    const validated = validateScheduleInput(raw, previous?.createdAt ?? now);
     if (!validated.fields) return validated;
+    const room = this.host && typeof this.host.peekRoom === "function" ? this.host.peekRoom(validated.fields.roomId) : null;
+    const fields = { ...validated.fields, deviceId: room ? (room.deviceId || UNREGISTERED_DEVICE) : null };
+    if (previous) return this._resolveCreation(previous, fields);
     if (this.store.armedCount(accountId, validated.fields.roomId) >= SCHEDULE_ROOM_ARMED_MAX) {
       return { code: "queue_locked", error: `This session has reached the scheduled message limit (${SCHEDULE_ROOM_ARMED_MAX})` };
     }
     if (this.store.armedCount(accountId) >= SCHEDULE_ACCOUNT_ARMED_MAX) {
       return { code: "queue_locked", error: `Total scheduled message limit reached (${SCHEDULE_ACCOUNT_ARMED_MAX})` };
     }
-    const room = this.host && typeof this.host.peekRoom === "function" ? this.host.peekRoom(validated.fields.roomId) : null;
-    const entry = this.store.create(accountId, {
-      ...validated.fields,
-      deviceId: room && room.deviceId ? room.deviceId : null,
-    }, now);
+    const entry = this.store.create(accountId, { ...fields, creationKey: key }, now);
+    if (!entry) return { code: "server_error", error: SAVE_ERROR };
     this._changed();
+    if (entry._uncertainCreation) return { code: "result_unknown", error: CREATION_UNKNOWN };
     return { entry };
   }
 
@@ -521,32 +151,46 @@ class ScheduleEngine {
     return { id: entry.id, roomId: entry.roomId, text: entry.text };
   }
 
-  /** Cancel: only armed entries can be canceled (terminal entries never fire again). Returns canceled entry or null. */
-  cancel(accountId, id, now = this._now()) {
+  /** Cancel or retry an uncommitted cancellation. Never confirm a memory-only change. */
+  cancel(accountId, id, now = this._now(), stopTimer = false) {
     const entry = typeof id === "string" ? this.store.get(accountId, id) : null;
-    if (!entry || entry.state !== "armed") return null;
-    entry._firing = null;
-    this._retire(entry, "canceled", now);
+    if (!entry || (entry.state !== "armed" && !entry._cancelPending)) return null;
+    // Once the frame was sent, only the host can cancel its queued copy.
+    if (entry._firing && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
+    const saved = this._retire(entry, "canceled", now);
+    if (!saved) entry._cancelPending = true;
     this._changed();
-    return entry;
+    return saved ? entry : { code: "server_error", error: CANCEL_ERROR };
   }
 
   /* ---------------- State transitions ---------------- */
 
-  _retire(entry, reason, now) {
+  _retire(entry, reason, now, writes = null) {
+    if (entry._firing) {
+      // Stop future runs now. The host may already be working on this
+      // one. Persist the expected receipt with the stopped state so a
+      // restart never turns it into a new dispatch or a false cancel.
+      entry.firedCount = entry._firing.fireNo;
+      entry.lastFiredAt = Math.min(entry._firing.at, now);
+      entry.deliveryPending = true;
+    }
     entry.state = "retired";
     entry.retireReason = reason;
+    delete entry.lastError;
     entry._firing = null;
-    this.store.update(entry, now);
+    return this.store.update(entry, now, writes);
   }
 
-  _fail(entry, now, errorText) {
+  _fail(entry, now, errorText, unconfirmedFire = 0) {
+    if (unconfirmedFire) entry._unconfirmedFire = unconfirmedFire;
+    else delete entry._unconfirmedFire;
     entry.state = "failed";
     entry.retireReason = "delivery_failed";
+    delete entry.deliveryPending;
     if (errorText) entry.lastError = String(errorText).slice(0, 300);
     entry._firing = null;
     this.store.update(entry, now);
-    this._inboxError(entry, "delivery_failed", now);
+    this._inboxError(entry, unconfirmedFire ? "unconfirmed" : "delivery_failed", now);
   }
 
   _inboxError(entry, reason, now) {
@@ -566,12 +210,57 @@ class ScheduleEngine {
     }
   }
 
+  // The schedule and inbox are independent atomic files. Reconcile a
+  // partial save only after the durable receipt has been checked. A
+  // failed read keeps the work pending until the inbox is available.
+  _restoreAlert(entry, now) {
+    if (!this.inbox?.reconcileSchedule) { delete entry._restoreAlert; return; }
+    let reason;
+    if (entry.state === "failed") reason = entry._unconfirmedFire ? "unconfirmed" : "delivery_failed";
+    else if (entry.retireReason === "missed") reason = "missed";
+    else if (entry.retireReason === "session_ended") reason = this._endedReason(entry);
+    const complete = this.inbox.reconcileSchedule({
+      key: `sched:${entry.id}`, roomId: entry.roomId, accountId: entry.accountId,
+      deviceId: entry.deviceId || null, title: INBOX_TITLES[reason], at: entry.stateAt,
+    }, now);
+    if (!complete) entry._restoreAlert = true;
+    else {
+      delete entry._restoreAlert;
+      if (reason && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId) &&
+          !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+      this.host.flushInbox?.();
+    }
+  }
+
+  _endedReason(entry) {
+    if (entry.deliveryPending) return "ended_pending";
+    return entry._confirmedFire === entry.firedCount ? "ended_delivered" : "session_ended";
+  }
+
+  // Only a precisely identified late verdict can resolve an uncertain run.
+  // Reconcile the count but never silently re-arm a stopped recurring timer.
+  _settleLate(entry, fireNo, canceled, now) {
+    delete entry._unconfirmedFire;
+    // A canceled command recovered without a queue acknowledgement
+    // has a verdict but must not increment the accepted run count.
+    if (canceled) entry._canceledFire = fireNo;
+    else {
+      entry.firedCount = fireNo;
+      entry._confirmedFire = fireNo;
+      entry.lastFiredAt = now;
+    }
+    const final = entry.kind === "once" || (entry.maxFires && fireNo >= entry.maxFires);
+    this._retire(entry, canceled ? "canceled" : final ? "max_fires" : "confirmed_late", now);
+    if (this.inbox?.remove?.(entry.accountId, `sched:${entry.id}`, "resolved", now)) this.host?.flushInbox?.();
+    this._changed();
+  }
+
   /** Session ended/reset (clearSessionState hook in rooms): retire all armed entries for the room and record inbox notice. */
   retireRoom(roomId, now = this._now()) {
     let retired = 0;
     for (const entry of this.store.armedOfRoom(roomId)) {
       this._retire(entry, "session_ended", now);
-      this._inboxError(entry, "session_ended", now);
+      this._inboxError(entry, this._endedReason(entry), now);
       retired += 1;
     }
     if (retired) this._changed();
@@ -583,51 +272,165 @@ class ScheduleEngine {
    * succeeded (queued on the extension), so a later injection failure must still halt the schedule (section 3.4).
    * Fails either the in-flight fire or the latest counted fire; stale/unrelated cids are ignored.
    */
-  noteRemoteFailed(cid, errorText, now = this._now()) {
+  noteRemoteFailed(cid, errorText, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
     const entry = this.store.findById(parsed.scheduleId);
-    if (!entry || entry.state !== "armed") return false;
-    if (entry._firing && entry._firing.fireNo === parsed.fireNo) {
+    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    if (entry.state !== "armed" && !entry.deliveryPending && entry._unconfirmedFire !== parsed.fireNo) return false;
+    if (entry._unconfirmedFire === parsed.fireNo) {
       this._fail(entry, now, errorText || "Message was not injected");
       this._changed();
       return true;
     }
-    if (entry.firedCount === parsed.fireNo) {
-      this._fail(entry, now, errorText || "Message was not injected");
-      this._changed();
+    if (entry._confirmedFire === parsed.fireNo || entry._canceledFire === parsed.fireNo || (entry._firing?.fireNo ?? entry.firedCount) !== parsed.fireNo) return false;
+    this._fail(entry, now, errorText || "Message was not injected");
+    this._changed();
+    return true;
+  }
+
+  /** Canceling an individual queued run is distinct from stopping a timer.
+   * Future intervals stay armed. Never turn a past confirmed run into a cancellation. */
+  noteRemoteCanceled(cid, now = this._now(), sourceRoom = null) {
+    const parsed = parseScheduleCid(cid);
+    if (!parsed) return false;
+    const entry = this.store.findById(parsed.scheduleId);
+    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    if (entry._unconfirmedFire === parsed.fireNo) {
+      this._settleLate(entry, parsed.fireNo, true, now);
       return true;
     }
-    return false;
+    if (entry._firing?.fireNo === parsed.fireNo) {
+      entry._firing.cancel();
+      return true;
+    }
+    if (!entry.deliveryPending || entry.firedCount !== parsed.fireNo) return false;
+    entry._canceledFire = parsed.fireNo;
+    if (entry.state === "armed") {
+      this._resumeInterval(entry, now);
+    } else {
+      delete entry.deliveryPending;
+      const ended = entry.retireReason === "session_ended";
+      this._retire(entry, "canceled", now);
+      if (ended) this._restoreAlert(entry, now);
+    }
+    this._changed();
+    return true;
+  }
+
+  /** Skip intervals missed while the previous prompt waited in the host queue.
+   * A final or manually stopped timer must stay stopped after a late verdict. */
+  _resumeInterval(entry, now) {
+    delete entry.deliveryPending;
+    if (entry.state === "armed" && entry.kind === "every" && entry.nextAt <= now) {
+      entry.nextAt = now + entry.intervalMs;
+    }
+    this.store.update(entry, now);
+    if (entry.retireReason === "session_ended") this._restoreAlert(entry, now);
+  }
+
+  /** The extension may confirm injection before the prompt command returns. */
+  noteRemoteDelivered(cid, now = this._now(), sourceRoom = null) {
+    const parsed = parseScheduleCid(cid);
+    if (!parsed) return;
+    const entry = this.store.findById(parsed.scheduleId);
+    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return;
+    if (entry._unconfirmedFire === parsed.fireNo) {
+      this._settleLate(entry, parsed.fireNo, false, now);
+      return;
+    }
+    // A real injection is stronger than a pending command reply. Commit now:
+    // a restart between the two frames must not report this run as interrupted.
+    if (entry._firing?.fireNo === parsed.fireNo) {
+      entry._firing.confirm();
+      return;
+    }
+    if ((entry.deliveryPending || entry.state === "armed") &&
+        entry.firedCount === parsed.fireNo && entry._confirmedFire !== parsed.fireNo && entry._canceledFire !== parsed.fireNo) {
+      entry._confirmedFire = parsed.fireNo;
+      this._resumeInterval(entry, now);
+      this._changed();
+    }
+  }
+
+  // The terminal receipt and the schedule update are separate atomic
+  // writes. A process exit between them may leave the latter behind.
+  // Only reconcile the exact run and binding, never dispatch to find out.
+  _recoverReceipt(entry, now) {
+    const fireNo = entry._interrupted ? entry.firedCount + 1 :
+      entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
+    const retryUntil = entry._checkReceiptUntil;
+    delete entry._checkReceiptUntil;
+    if (!fireNo || !this.host.lookupReceipt) return;
+    const cid = scheduleCid(entry, fireNo);
+    const receipt = this.host.lookupReceipt(entry, cid);
+    if (receipt === undefined) {
+      if (now < retryUntil) entry._checkReceiptUntil = retryUntil;
+      return;
+    }
+    if (!receipt || receipt.at < entry.createdAt) return;
+    if (entry._interrupted) {
+      // As with live late confirmations, settle the interrupted run
+      // without silently restarting a recurring timer.
+      delete entry._interrupted;
+      entry._unconfirmedFire = fireNo;
+    }
+    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now);
+    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now);
+    else this.noteRemoteFailed(cid, "Message was not injected", now);
   }
 
   /* ---------------- tick and delivery ---------------- */
 
   tick(now = this._now()) {
     if (!this.host) return;
-    for (const entry of this.store.armedEntries()) {
+    this._flushOutcomes();
+    const due = new Map();
+    if (this.host.paused?.()) return;
+    this.store.expireRetained(now);
+    this.store.retryWrites();
+    for (const entry of this.store.armedEntries(true, true)) {
+      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now);
+      if (entry._restoreAlert) this._restoreAlert(entry, now);
+      if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+      if (entry.deliveryPending) {
+        if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now);
+        if (now - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS) {
+          this._fail(entry, now, UNCONFIRMED, entry.firedCount);
+        }
+        continue;
+      }
       if (entry.state !== "armed" || entry._firing) continue;
-      // Overall expiration takes priority: retire silently without writing an inbox error.
+      if (entry._interrupted) {
+        delete entry._interrupted;
+        this._fail(entry, now, UNCONFIRMED, entry.firedCount + 1);
+        continue;
+      }
+      // A sleeping relay can wake after both deadlines. Whichever
+      // deadline came first must have the same result as a timely tick.
+      // Explicit expiration wins an exact tie (the grace end is inclusive).
+      if (entry.kind === "once" && entry.at + this.graceMs < entry.expireAt && now > entry.at + this.graceMs) {
+        if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+        this._retire(entry, "missed", now);
+        this._inboxError(entry, "missed", now);
+        continue;
+      }
       if (now >= entry.expireAt) {
         this._retire(entry, "expired", now);
         continue;
       }
-      const room = typeof this.host.peekRoom === "function" ? this.host.peekRoom(entry.roomId) : null;
-      if (!room && now - this._startedAt >= this.startGraceMs) {
-        // Room is gone from the in-memory table (evicted / never registered): retire as session_ended
-        // once outside the startup grace window.
+      let room = typeof this.host.peekRoom === "function" ? this.host.peekRoom(entry.roomId) : null;
+      if (!room && entry.deviceId) room = this.host.restoreRoom?.(entry);
+      // Lack of a live registration says nothing about whether a bound
+      // session still exists. Only old entries with no recorded target
+      // need the legacy startup deadline.
+      if (!room && !entry.deviceId && now - this._startedAt >= this.startGraceMs) {
         this._retire(entry, "session_ended", now);
         this._inboxError(entry, "session_ended", now);
         continue;
       }
       if (!room || !room.online) {
-        if (entry.kind === "once") {
-          if (now > entry.at + this.graceMs) {
-            this._retire(entry, "missed", now);
-            this._inboxError(entry, "missed", now);
-          }
-          // Within grace window: stay armed until the room returns and the next tick catches up.
-        } else if (entry.nextAt <= now) {
+        if (entry.kind === "every" && entry.nextAt <= now) {
           entry._missedOffline = true; // In-memory flag only: restart rhythm on recovery (section 3.5)
         }
         continue;
@@ -639,47 +442,88 @@ class ScheduleEngine {
         this.store.update(entry, now);
         continue;
       }
-      if (entry.kind === "once" && now > entry.at + this.graceMs) {
-        // Relay downtime exceeded the grace window: expire just like offline (section 3.5).
-        this._retire(entry, "missed", now);
-        this._inboxError(entry, "missed", now);
+      if (entry.nextAt > now) continue;
+      if (!matchesTarget(entry, room)) {
+        this._fail(entry, now, "The scheduled session changed devices. Recreate the schedule on the intended device.");
         continue;
       }
-      if (entry.nextAt <= now) this._fire(entry, room, now);
+      if (!due.has(entry.accountId)) due.set(entry.accountId, []);
+      due.get(entry.accountId).push({ entry, room, fireNo: entry.firedCount + 1 });
+    }
+    for (const group of due.values()) {
+      this.store.dispatchGroup(group, now, run => this._fire(run, group.length > 1));
     }
     this._changed();
   }
 
-  _fire(entry, room, now) {
-    const fireNo = entry.firedCount + 1;
+  /** Host acknowledgements from the same poll cycle can share a save.
+   * Final receipt events and user cancellations still apply immediately.
+   * Flush synchronously before shutdown and before evaluating another tick. */
+  _flushOutcomes() {
+    if (this._flushHandle) clearImmediate(this._flushHandle);
+    this._flushHandle = null;
+    if (!this._outcomes.length) return;
+    const writes = new Set();
+    const pending = this._outcomes;
+    this._outcomes = [];
+    try {
+      for (const { done, outcome } of pending) done(outcome, writes);
+    } finally {
+      for (const accountId of writes) this.store.saveUpdate(accountId);
+    }
+  }
+
+  _fire({ entry, room, fireNo }, grouped) {
+    if (entry._firing?.fireNo !== fireNo || entry.state !== "armed") return;
     const prevNextAt = entry.nextAt;
-    entry._firing = { fireNo, cid: scheduleCid(entry, fireNo), at: now };
-    const done = (outcome) => {
+    let settled = false;
+    const done = (outcome, writes = null) => {
+      if (settled) return;
+      settled = true;
       // Token guard: settle each firing at most once (first of ack/timeout/remote failure wins).
-      if (!entry._firing || entry._firing.fireNo !== fireNo) return;
+      if (!entry._firing || entry._firing.fireNo !== fireNo) {
+        // A user stop or session end can win the race against the host
+        // reply. It closes the timer, not the separate delivery record.
+        if (entry.state !== "retired" || !entry.deliveryPending || entry.firedCount !== fireNo ||
+            this.store.get(entry.accountId, entry.id) !== entry) return;
+        const cid = scheduleCid(entry, fireNo);
+        if (outcome?.confirmed) this.noteRemoteDelivered(cid);
+        else if (outcome?.canceled) this.noteRemoteCanceled(cid);
+        else if (!outcome?.ok && !outcome?.unknown) this.noteRemoteFailed(cid, outcome?.error);
+        return;
+      }
       entry._firing = null;
       const settledAt = this._now();
       if (entry.state !== "armed") return; // Canceled/retired while in flight: ignore late result
-      if (outcome && outcome.ok) {
+      if (outcome?.ok) {
+        if (outcome.confirmed) entry._confirmedFire = fireNo;
+        if (outcome.canceled) entry._canceledFire = fireNo;
+        // A queued or started acknowledgement is not proof of injection.
+        // Hold at most one outstanding prompt per timer, including non-final runs.
+        if (outcome.pending) entry.deliveryPending = true;
         entry.firedCount = fireNo;
         entry.lastFiredAt = settledAt;
         delete entry.lastError;
-        if (entry.kind === "once") {
-          this._retire(entry, "max_fires", settledAt); // once retires on completion (section 3.4)
-        } else if (entry.maxFires && entry.firedCount >= entry.maxFires) {
-          this._retire(entry, "max_fires", settledAt);
+        if (entry.kind === "once" || (entry.maxFires && entry.firedCount >= entry.maxFires)) {
+          this._retire(entry, outcome.canceled ? "canceled" : "max_fires", settledAt, writes);
         } else {
           // Advance on schedule: max(settledAt, prevNextAt) + intervalMs avoids drift and burst catch-up.
           entry.nextAt = Math.max(settledAt, prevNextAt) + entry.intervalMs;
-          this.store.update(entry, settledAt);
+          this.store.update(entry, settledAt, writes);
         }
       } else {
-        this._fail(entry, settledAt, (outcome && outcome.error) || "Delivery failed");
+        this._fail(entry, settledAt, outcome?.error || "Delivery failed", outcome?.unknown ? fireNo : 0);
       }
       this._changed();
     };
+    entry._firing.cancel = () => done({ ok: true, canceled: true });
+    entry._firing.confirm = () => done({ ok: true, confirmed: true });
     try {
-      this.host.deliver(room, entry, fireNo, done);
+      this.host.deliver(room, entry, fireNo, outcome => {
+        if (!grouped || !this._timer || !outcome?.ok || settled) return done(outcome);
+        this._outcomes.push({ done, outcome });
+        if (!this._flushHandle) this._flushHandle = setImmediate(() => this._flushOutcomes());
+      });
     } catch (deliverError) {
       done({ ok: false, error: deliverError && deliverError.message ? deliverError.message : "Delivery failed" });
     }

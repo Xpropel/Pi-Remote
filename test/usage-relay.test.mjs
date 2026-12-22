@@ -240,3 +240,132 @@ test("cache survives relay restart: returns stale cache when device is not in th
     v2.close()
   } finally { await relay2.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+test("late replies and older pushes cannot roll back a successful forced usage refresh", async () => {
+  const dir = mkTemp()
+  const relay = await bootRelay(dir)
+  try {
+    const ext = await fakeExtension(relay)
+    const v = await viewer(relay)
+    const read = (requestId, force = false) => {
+      v.send({ type: "usage_get", deviceId: DEVICE, requestId, force })
+      return v.type("usage_snapshot", f => f.requestId === requestId)
+    }
+    const send = (generatedAt, requestId) => ext.send({ type: "usage_snapshot", deviceId: DEVICE, requestId, snapshot: snapshotOf({ generatedAt }) })
+    const barrier = async () => {
+      ext.send({ type: "sync", room: "room-usage" })
+      await ext.type("room_registered")
+    }
+    const first = read("first", true)
+    const oldId = (await ext.type("usage_refresh")).requestId
+    send(1000, oldId)
+    assert.equal((await first).snapshot.generatedAt, 1000)
+    const fresh = read("fresh", true)
+    send(2000, (await ext.type("usage_refresh")).requestId)
+    assert.equal((await fresh).snapshot.generatedAt, 2000)
+    send(1000, oldId)
+    await barrier()
+    assert.equal((await read("after-late")).snapshot.generatedAt, 2000)
+    send(1500)
+    await barrier()
+    assert.equal((await read("after-old-push")).snapshot.generatedAt, 2000)
+    send(3000)
+    await barrier()
+    assert.equal((await read("after-new-push")).snapshot.generatedAt, 3000)
+    v.close()
+    ext.close()
+  } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("a lost usage host returns the last cache immediately and lets the next host refresh", async () => {
+  const dir = mkTemp()
+  const relay = await bootRelay(dir)
+  try {
+    const host = await fakeExtension(relay)
+    const v = await viewer(relay)
+    const get = requestId => v.send({ type: "usage_get", deviceId: DEVICE, requestId, force: true })
+    get("seed")
+    const seed = await host.type("usage_refresh")
+    host.send({ type: "usage_snapshot", deviceId: DEVICE, requestId: seed.requestId, snapshot: snapshotOf({ generatedAt: 1000 }) })
+    await v.type("usage_snapshot", f => f.requestId === "seed")
+    get("interrupted")
+    await host.type("usage_refresh")
+    host.ws.terminate()
+    const cached = await v.type("usage_snapshot", f => f.requestId === "interrupted", 1500)
+    assert.equal(cached.stale, true)
+    assert.equal(cached.snapshot.generatedAt, 1000)
+    const replacement = await fakeExtension(relay)
+    get("again")
+    const fresh = await replacement.type("usage_refresh")
+    replacement.send({ type: "usage_snapshot", deviceId: DEVICE, requestId: fresh.requestId, snapshot: snapshotOf({ generatedAt: 2000 }) })
+    assert.equal((await v.type("usage_snapshot", f => f.requestId === "again")).snapshot.generatedAt, 2000)
+    v.close()
+    host.close()
+    replacement.close()
+  } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("a second room on the same device completes a refresh when the first room disconnects", async () => {
+  const dir = mkTemp()
+  const relay = await bootRelay(dir)
+  try {
+    const ext = await fakeExtension(relay)
+    const second = await client(relay.localPort)
+    second.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: [CAP] })
+    await second.type("auth_result", f => f.ok)
+    second.send({ type: "room_register", room: { id: "another-room", deviceId: DEVICE, cwd: "/tmp/another", epoch: 1, instance: "other" } })
+    await second.type("room_registered")
+    const v = await viewer(relay)
+    v.send({ type: "usage_get", deviceId: DEVICE, requestId: "read", force: true })
+    const first = await ext.type("usage_refresh")
+    ext.ws.terminate()
+    const next = await second.type("usage_refresh", () => true, 1500)
+    assert.notEqual(next.requestId, first.requestId)
+    second.send({ type: "usage_snapshot", deviceId: DEVICE, requestId: next.requestId, snapshot: snapshotOf() })
+    const result = await v.type("usage_snapshot", f => f.requestId === "read")
+    assert.equal(result.stale, false)
+    assert.equal(result.snapshot.summary.totals.tokens, 150)
+    v.close()
+    second.close()
+    ext.close()
+  } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("usage replies identify the device and reject mismatched inner snapshots before caching", async () => {
+  const dir = mkTemp(), relay = await bootRelay(dir)
+  try {
+    const ext = await fakeExtension(relay)
+    const v = await viewer(relay)
+    const read = (requestId, force = false) => {
+      v.send({ type: "usage_get", deviceId: DEVICE, requestId, force })
+      return v.type("usage_snapshot", f => f.requestId === requestId)
+    }
+    const first = read("inner", true)
+    const { requestId } = await ext.type("usage_refresh")
+    for (const deviceId of ["different-computer", 123]) {
+      ext.send({ type: "usage_snapshot", requestId, deviceId: DEVICE, snapshot: snapshotOf({ deviceId, generatedAt: 9000 }) })
+    }
+    ext.send({ type: "usage_snapshot", requestId, deviceId: DEVICE, snapshot: snapshotOf({ generatedAt: 1000 }) })
+    const actual = await first
+    assert.equal(actual.snapshot.generatedAt, 1000)
+    assert.equal(actual.deviceId, DEVICE)
+    ext.send({ type: "usage_snapshot", deviceId: DEVICE, snapshot: snapshotOf({ deviceId: "wrong", generatedAt: 8000 }) })
+    ext.send({ type: "sync", room: "room-usage" })
+    await ext.type("room_registered")
+    const cache = await read("cached")
+    assert.equal(cache.deviceId, DEVICE)
+    assert.equal(cache.snapshot.generatedAt, 1000)
+    const legacy = read("legacy", true)
+    const last = await ext.type("usage_refresh")
+    ext.send({ type: "usage_snapshot", requestId: last.requestId, deviceId: DEVICE, snapshot: snapshotOf({ deviceId: undefined, generatedAt: 2000 }) })
+    const compatible = await legacy
+    assert.equal(compatible.deviceId, DEVICE)
+    assert.equal(compatible.snapshot.generatedAt, 2000)
+    v.send({ type: "usage_get", deviceId: "absent", requestId: "missing" })
+    const missing = await v.type("usage_snapshot", f => f.requestId === "missing")
+    assert.equal(missing.deviceId, "absent")
+    assert.equal(missing.available, false)
+    v.close()
+    ext.close()
+  } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
+})

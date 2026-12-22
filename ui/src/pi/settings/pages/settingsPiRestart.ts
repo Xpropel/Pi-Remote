@@ -115,7 +115,7 @@ export function settingsPiRestartTargetOf(
   const deviceName = deviceNameOf(device)
   const busy = deviceBusyOf(relay?.rooms, deviceId)
 
-  if (relay?.browserOnline === false) {
+  if (relay?.authed === false || relay?.browserOnline === false) {
     return { deviceId, deviceName, canRestart: false, reason: t("Browser is offline; cannot restart"), busy }
   }
   if (!deviceOnlineOf(device)) {

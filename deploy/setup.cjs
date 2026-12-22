@@ -14,6 +14,7 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 
+const { recoverSetup, savePair } = require("./lib/local-config.cjs");
 const ROOT = path.resolve(__dirname, "..");
 const examplePath = path.join(ROOT, ".env.example");
 const envPath = path.join(ROOT, ".env");
@@ -131,6 +132,7 @@ function setupLocal(options = {}) {
   const localEnvPath = path.join(root, ".env");
   const localExamplePath = path.join(root, ".env.example");
 
+  recoverSetup(root);
   const existing = [];
   if (fs.existsSync(configPath)) existing.push(configPath);
   if (fs.existsSync(localEnvPath)) existing.push(localEnvPath);
@@ -145,26 +147,28 @@ function setupLocal(options = {}) {
   }
 
   const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes });
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  try {
-    fs.chmodSync(configPath, 0o600);
-  } catch (chmodError) {
-    writeError("Warning: failed to tighten permissions on " + configPath + " to 0600 (contains three tokens): " + (chmodError && chmodError.message ? chmodError.message : chmodError));
+  if (options.localOnly) {
+    config.viewerHost = "127.0.0.1";
+    config.personalAccess = "local";
   }
-
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
   // Device .env: generated from template with the same replacement rules as the legacy flow; relay is pinned to loopback and token is the new localToken.
   let text = fs.readFileSync(localExamplePath, "utf8").replace(/^\uFEFF/, "");
+  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_PROJECTS"]) {
+    const lines = text.split(/\r?\n/).filter(line => line.split("=", 1)[0].trim() === name);
+    if (lines.length !== 1 || !lines[0].startsWith(name + "=")) {
+      throw new Error("Invalid .env.example. Expected exactly one " + name + " entry.");
+    }
+  }
   text = text.replace(/^PI_REMOTE_RELAY=.*$/m, () => "PI_REMOTE_RELAY=ws://127.0.0.1:7001");
   const localToken = config.localToken;
   text = text.replace(/^PI_REMOTE_TOKEN=.*$/m, () => "PI_REMOTE_TOKEN=" + localToken);
   text = text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => `PI_REMOTE_PROJECTS=${root}`);
-  fs.writeFileSync(localEnvPath, text, { encoding: "utf8", mode: 0o600 });
-  try {
-    fs.chmodSync(localEnvPath, 0o600);
-  } catch (chmodError) {
-    writeError("Warning: failed to tighten permissions on " + localEnvPath + " to 0600 (contains tokens): " + (chmodError && chmodError.message ? chmodError.message : chmodError));
-  }
+  if (options.folders) text = require("./lib/attach-env.cjs").withEnvValues(text, options.folders);
+  const device = require("./lib/attach-env.cjs").parseEnv(text);
+  if (device.PI_REMOTE_TOKEN !== config.localToken || device.PI_REMOTE_RELAY !== "ws://127.0.0.1:7001" ||
+      !device.PI_REMOTE_PROJECTS) throw new Error("The device template did not produce a usable local configuration.");
+  savePair(root, config, text, force);
 
   out("Serverless (local) mode initialized:");
   out("  relay config = " + configPath + " (mode 600; distinct random localToken / viewerToken / adminToken generated, not printed)");
@@ -186,6 +190,7 @@ function maybeWriteAutoProfile(rootDir, targetEnvPath) {
       attachScript: path.join(rootDir, "deploy", "attach.cjs"),
     });
   } catch {
+    console.error("Pi profile was not updated. Check pi-remote.json and PI_CODING_AGENT_DIR before starting Pi.");
     return null;
   }
 }

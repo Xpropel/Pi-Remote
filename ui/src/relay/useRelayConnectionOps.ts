@@ -3,7 +3,7 @@
  * identity action callbacks extracted from `useRelay.ts`.
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
-import type { CommandChannel } from "./commands.ts"
+import { payloadLimitMessage, type CommandChannel } from "./commands.ts"
 import {
   COPY,
   GET_SESSIONS_TIMEOUT_MS,
@@ -16,8 +16,7 @@ import {
 } from "./devices.ts"
 import { parsePairLookup, type PairLookupInfo } from "./pairLink.ts"
 import { pairLookupFrame } from "./protocol.ts"
-import { safeStore } from "./relayHelpers.ts"
-import { PROBE_TIMEOUT_MS, type Notice, type RelayQueryWaiter } from "./relayTypes.ts"
+import type { Notice, RelayQueryWaiter } from "./relayTypes.ts"
 import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
@@ -26,14 +25,17 @@ export interface UseRelayConnectionOpsArgs {
   authedRef: MutableRefObject<boolean>
   tokenRef: MutableRefObject<string>
   stopRef: MutableRefObject<boolean>
+  genRef: MutableRefObject<number>
+  setTrying: Dispatch<SetStateAction<boolean>>
+  setStatus: Dispatch<SetStateAction<string>>
+  setRetryAt: Dispatch<SetStateAction<number | null>>
+  setRetryCount: Dispatch<SetStateAction<number>>
   backoffRef: MutableRefObject<number>
-  lastRxRef: MutableRefObject<number>
-  probeTimerRef: MutableRefObject<number | null>
   roomRef: MutableRefObject<string>
   roomsRef: MutableRefObject<RoomInfo[]>
   devicesRef: MutableRefObject<Device[]>
-  expectedSessionFile: MutableRefObject<string | null>
-  expectedRoomId: MutableRefObject<string | null>
+  expectedSessionFileRef: MutableRefObject<string | null>
+  switchTicketRef: MutableRefObject<number>
   queriesRef: MutableRefObject<Map<string, RelayQueryWaiter>>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   keyAuthBlockedFpRef: MutableRefObject<string | null>
@@ -43,9 +45,6 @@ export interface UseRelayConnectionOpsArgs {
   ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
   syncIdentityState: () => void
   setAuthed: Dispatch<SetStateAction<boolean>>
-  setToken: Dispatch<SetStateAction<string>>
-  setEverConnected: Dispatch<SetStateAction<boolean>>
-  setAuthError: Dispatch<SetStateAction<string>>
   setNotice: (next: Notice | ((prev: Notice) => Notice)) => void
 }
 
@@ -55,13 +54,13 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     authedRef,
     tokenRef,
     stopRef,
+    genRef, setTrying, setStatus, setRetryAt, setRetryCount,
     backoffRef,
-    lastRxRef,
-    probeTimerRef,
     roomsRef,
     devicesRef,
-    expectedSessionFile,
-    expectedRoomId,
+    roomRef,
+    expectedSessionFileRef,
+    switchTicketRef,
     queriesRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
@@ -71,9 +70,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     ensureIdentityReady,
     syncIdentityState,
     setAuthed,
-    setToken,
-    setEverConnected,
-    setAuthError,
     setNotice,
   } = args
 
@@ -107,6 +103,8 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       const ws = wsRef.current
       if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
       const id = "q" + (++querySeq.current) + "_" + Math.random().toString(36).slice(2, 8)
+      const data = JSON.stringify({ ...frame, id })
+      if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
       return new Promise<Record<string, unknown>>((resolve, reject) => {
         const timer = window.setTimeout(() => {
           queriesRef.current.delete(id)
@@ -114,7 +112,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
         }, GET_SESSIONS_TIMEOUT_MS)
         queriesRef.current.set(id, { resolve, reject, timer })
         try {
-          ws.send(JSON.stringify({ ...frame, id }))
+          ws.send(data)
         } catch {
           window.clearTimeout(timer)
           queriesRef.current.delete(id)
@@ -122,8 +120,73 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
         }
       })
     },
-    [queriesRef, wsRef],
+    [channel, queriesRef, wsRef],
   )
+
+  const suspendSocketRef = useRef<(() => void) | null>(null)
+  const reconnectRef = useRef<number | null>(null)
+  const clearConnectionHandlers = useCallback(() => {
+    if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current)
+    reconnectRef.current = null
+    suspendSocketRef.current = null
+  }, [])
+  const suspendConnection = useCallback(() => {
+    const suspend = suspendSocketRef.current
+    clearConnectionHandlers()
+    setRetryAt(null)
+    suspend?.()
+  }, [clearConnectionHandlers, setRetryAt])
+
+  /** Both close paths release the socket once. A network outage waits for
+   * recovery. A server disconnect uses backoff while the network is up. */
+  const bindDisconnect = useCallback((ws: WebSocket, gen: number, guard: number, clearLiveState: () => void) => {
+    const disconnected = (suspended: boolean) => {
+      if (gen !== genRef.current || wsRef.current !== ws) return
+      suspendSocketRef.current = null
+      window.clearTimeout(guard)
+      if (suspended) ++genRef.current
+      if (stopRef.current) {
+        channel.dispose(t("Connection closed"))
+        return
+      }
+      wsRef.current = null
+      channel.attach(null)
+      authedRef.current = false
+      setAuthed(false)
+      setTrying(false)
+      clearLiveState()
+      // Suspend in-flight commands: same relay process returns result via dedupeKey after reconnect without re-executing
+      channel.disconnected()
+      // Fail pending queries (get_sessions, etc.) immediately instead of waiting 10s to time out
+      // and misclassifying an empty device list as a legacy relay
+      rejectQueries(new RelayError("offline", t("Connection disconnected")))
+      if (!tokenRef.current) {
+        setStatus(t("Not connected"))
+        setRetryAt(null)
+        channel.dispose(t("Connection closed"))
+        return
+      }
+      setStatus(t("Disconnected"))
+      if (suspended) {
+        setRetryAt(null)
+        return
+      }
+      // Real retry counter: +1 per unexpected disconnect, reset on auth success. Never fabricate attempt 1.
+      setRetryCount((count) => count + 1)
+      const wait = backoffRef.current
+      backoffRef.current = Math.min(wait * 2, 20000)
+      setRetryAt(Date.now() + wait)
+      reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
+    }
+    ws.onclose = () => disconnected(false)
+    suspendSocketRef.current = () => {
+      // WebSocket.close() may wait for the dead network. Do not depend
+      // on its close event to fence commands, queries or outbox claims.
+      disconnected(true)
+      try { ws.close() } catch { /* already detached */ }
+    }
+  }, [authedRef, backoffRef, channel, connectRef, genRef, rejectQueries, setAuthed,
+    setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
     (force: boolean) => {
@@ -143,72 +206,45 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [authedRef, backoffRef, channel, connectRef, rejectQueries, setAuthed, stopRef, tokenRef, wsRef],
   )
 
-  const probe = useCallback(() => {
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current || probeTimerRef.current) return
-    const sentAt = Date.now()
-    try {
-      ws.send(JSON.stringify({ type: "ping" }))
-    } catch {
-      reconnect(true)
-      return
-    }
-    probeTimerRef.current = window.setTimeout(() => {
-      probeTimerRef.current = null
-      if (wsRef.current === ws && lastRxRef.current < sentAt) reconnect(true)
-    }, PROBE_TIMEOUT_MS)
-  }, [authedRef, lastRxRef, probeTimerRef, reconnect, wsRef])
-
   const reconnectNow = useCallback(() => reconnect(false), [reconnect])
-
-  const login = useCallback(
-    (value: string) => {
-      const next = value.trim()
-      if (!next) {
-        setAuthError(t("Enter viewerToken"))
-        return
-      }
-      safeStore.set("pi_remote_viewer_token", next)
-      tokenRef.current = next
-      setToken(next)
-      setEverConnected(false)
-      setAuthError("")
-    },
-    [setAuthError, setEverConnected, setToken, tokenRef],
-  )
 
   const checkSwitchedRoom = useCallback(
     async (roomId: string, sessionFile: string) => {
+      const ticket = switchTicketRef.current
+      const current = () => ticket === switchTicketRef.current && roomRef.current === roomId && expectedSessionFileRef.current === sessionFile
       try {
         const state = (await channel.command(roomId, "get_state", {}, t("Verification timed out"))) as { sessionFile?: string } | null
         const actual = state && state.sessionFile ? String(state.sessionFile).replace(/\\/g, "/") : ""
-        expectedSessionFile.current = null
-        expectedRoomId.current = null
+        if (!current()) return
         const switchedRoom = roomsRef.current.find((room) => room.id === roomId)
         const platform = switchedRoom ? devicePlatformOf(devicesRef.current, roomDeviceId(switchedRoom)) : undefined
         if (actual && !samePath(actual, sessionFile, platform)) {
           setNotice({ text: t("The switched session doesn't match expectations. Confirm which session to view in the list on the left."), tone: "warn" })
         }
       } catch {
-        expectedSessionFile.current = null
-        expectedRoomId.current = null
+        // Verification is best-effort. A newer switch still owns its own target.
+      } finally {
+        if (current()) expectedSessionFileRef.current = null
       }
     },
-    [channel, devicesRef, expectedRoomId, expectedSessionFile, roomsRef, setNotice],
+    [channel, devicesRef, expectedSessionFileRef, roomRef, roomsRef, setNotice, switchTicketRef],
   )
 
   const lookupPairLink = useCallback(
     async (code: string): Promise<PairLookupInfo> => {
-      const data = await channel.raw(pairLookupFrame(code), t("No response received. Please try again."))
+      // The relay returns pair_lookup_result (or an id-bearing error), not
+      // a generic ack. Keep the same query cancellation path as sessions.
+      pairLookupStashRef.current = null
+      const data = await sendQuery(pairLookupFrame(code))
       const info = parsePairLookup(data)
       pairLookupStashRef.current = { code, info }
       return info
     },
-    [channel, pairLookupStashRef],
+    [sendQuery, pairLookupStashRef],
   )
 
-  const enableViewerIdentity = useCallback(async () => {
-    const state = await viewerIdentityFacade.enable()
+  const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
+    const state = await viewerIdentityFacade.enable(registrationToken)
     keyAuthBlockedFpRef.current = null
     syncIdentityState()
     reconnect(true)
@@ -240,10 +276,8 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     settleQuery,
     rejectQueries,
     sendQuery,
-    reconnect,
-    probe,
+    reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
     reconnectNow,
-    login,
     checkSwitchedRoom,
     lookupPairLink,
     enableViewerIdentity,

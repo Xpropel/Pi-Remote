@@ -106,7 +106,7 @@ function makeServeWeb(webRoot) {
             "Cache-Control": cacheable ? "public, max-age=31536000, immutable" : "no-cache",
           };
           if (request.method === "HEAD") {
-            response.writeHead(200, headers);
+            response.writeHead(200, { ...headers, "Content-Length": fileStat.size });
             response.end();
             return;
           }

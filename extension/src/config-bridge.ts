@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import * as crypto from "node:crypto";
+import { saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList } from "./config-providers";
+import { editProfileFiles, readProfileDocument, checkRuntimePatch } from "./config-io";
 import { fileURLToPath } from "node:url";
 import { RemoteError } from "./constants";
 
@@ -40,7 +41,6 @@ const SETTINGS_NESTED_FIELDS: Record<string, Set<string>> = {
 
 const SETTINGS_PATCH_MAX_FIELDS = 32;
 
-const SETTINGS_FILE_MAX_BYTES = 1024 * 1024;
 
 const SETTINGS_STRING_MAX = 200;
 
@@ -95,12 +95,6 @@ export function authFilePath(env: any = process.env, home: string = os.homedir()
 
 export function mcpFilePath(env: any = process.env, home: string = os.homedir()): string {
   return path.join(settingsAgentDir(env, home), "mcp.json");
-}
-
-/** On I/O failure return only the error code, never raw fs paths. */
-function settingsIoFailure(action: string, e: any): never {
-  const code = e && typeof e.code === "string" && /^[A-Z0-9_]+$/.test(e.code) ? e.code : "";
-  throw new RemoteError("internal", action + (code ? " (" + code + ")" : ""));
 }
 
 function settingsBadArg(field: string, detail: string): never {
@@ -323,38 +317,7 @@ export function settingsPatchFromArgs(args: any): any {
 }
 
 export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "settings.json", fsImpl: any = fs): { data: any; existed: boolean } {
-  let st: any;
-  try {
-    st = fsImpl.lstatSync(filePath);
-  } catch (e: any) {
-    if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
-  }
-  if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new RemoteError("internal", fileLabel + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
-  }
-  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " is not a regular file; write bridge skipped writing");
-  if (Number(st.size) > SETTINGS_FILE_MAX_BYTES) {
-    throw new RemoteError("internal", fileLabel + " is too large (" + st.size + " bytes); write bridge skipped writing");
-  }
-  let text: string;
-  try {
-    text = fsImpl.readFileSync(filePath, "utf8");
-  } catch (e: any) {
-    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
-  }
-  const body = String(text || "").replace(/^\uFEFF/, "");
-  if (!body.trim()) return { data: {}, existed: true };
-  let parsed: any;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    throw new RemoteError("internal", "Existing " + fileLabel + " is not valid JSON; skipped writing to avoid corrupting the original file");
-  }
-  if (!settingsIsObject(parsed)) {
-    throw new RemoteError("internal", "Top-level value of existing " + fileLabel + " is not an object; skipped writing to avoid corrupting the original file");
-  }
-  return { data: parsed, existed: true };
+  return readProfileDocument(filePath, fileLabel, fsImpl, RemoteError);
 }
 
 /** Read existing global settings (missing or empty -> {}). Rejects invalid JSON, non-objects, symlinks, and special files. */
@@ -387,52 +350,24 @@ export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
   return next;
 }
 
-/** Atomic write: same-dir random .tmp (wx, 0600) -> write -> fsync -> close -> chmod 0600 -> rename.
- *  Cleans up tmp on failure leaving the original intact. Best-effort directory fsync (ignored on Windows). */
+/** Standalone replace. Read-modify-write commands use one lock around the whole edit. */
 export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any = fs): { bytes: number } {
-  const dir = path.dirname(filePath);
-  const json = JSON.stringify(settings, null, 2) + "\n";
-  try {
-    fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch (e: any) {
-    settingsIoFailure("Failed to create settings directory", e);
-  }
-  const tmp = path.join(dir, "." + path.basename(filePath) + ".tmp-" + process.pid + "-" + crypto.randomBytes(6).toString("hex"));
-  let fd: any = null;
-  try {
-    fd = fsImpl.openSync(tmp, "wx", 0o600);
-    fsImpl.writeFileSync(fd, json, "utf8");
-    fsImpl.fsyncSync(fd);
-    fsImpl.closeSync(fd);
-    fd = null;
-    // umask may relax openSync's 0600; explicit chmod guarantees final mode 0600.
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, filePath);
-  } catch (e: any) {
-    if (fd !== null) {
-      try { fsImpl.closeSync(fd); } catch {}
-    }
-    try { fsImpl.unlinkSync(tmp); } catch {}
-    if (e instanceof RemoteError) throw e;
-    settingsIoFailure("Failed to write settings; original file was not modified", e);
-  }
-  try {
-    const dfd = fsImpl.openSync(dir, "r");
-    try { fsImpl.fsyncSync(dfd); } finally { fsImpl.closeSync(dfd); }
-  } catch {}
-  return { bytes: Buffer.byteLength(json, "utf8") };
+  return editProfileFiles([filePath], fsImpl, RemoteError, tx => tx.write(filePath, settings));
 }
 
 /** Read -> validate -> merge -> atomic write. Returns flattened applied map without paths or full settings. */
 export function settingsWritePatch(filePath: string, rawPatch: any, options: { fs?: any } = {}): { applied: Record<string, any>; existed: boolean; bytes: number } {
   const fsImpl = options.fs || fs;
   const patch = validateSettingsPatch(rawPatch);
-  const current = settingsReadFile(filePath, fsImpl);
-  const next = settingsApplyPatch(current.settings, patch);
-  const info = settingsAtomicWrite(filePath, next, fsImpl);
-  const applied: Record<string, any> = {};
-  for (const key of Object.keys(patch)) applied[key] = patch[key];
-  return { applied, existed: current.existed, bytes: info.bytes };
+  checkRuntimePatch(patch, process.env, RemoteError);
+  return editProfileFiles([filePath], fsImpl, RemoteError, tx => {
+    const current = tx.read(filePath, "settings.json");
+    const next = settingsApplyPatch(current.data, patch);
+    const info = tx.write(filePath, next);
+    const applied: Record<string, any> = {};
+    for (const key of Object.keys(patch)) applied[key] = patch[key];
+    return { applied, existed: current.existed, bytes: info.bytes };
+  });
 }
 
 /* ================= Model/Provider and MCP config read/write (models.json / auth.json / mcp.json) ================= */
@@ -497,7 +432,7 @@ function redactModelConfigEntry(m: any): any {
   const out: any = { id: String(m.id || "") };
   if (typeof m.name === "string" && m.name) out.name = m.name;
   if (typeof m.api === "string" && m.api) out.api = m.api;
-  if (typeof m.baseUrl === "string" && m.baseUrl) out.baseUrl = m.baseUrl;
+  if (typeof m.baseUrl === "string" && m.baseUrl && !/[?#@]/.test(m.baseUrl)) out.baseUrl = m.baseUrl;
   if (typeof m.reasoning === "boolean") out.reasoning = m.reasoning;
   if (Array.isArray(m.input)) out.input = m.input.filter((x: any) => typeof x === "string");
   if (typeof m.contextWindow === "number") out.contextWindow = m.contextWindow;
@@ -517,13 +452,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
     if (SETTINGS_FORBIDDEN_KEYS.has(id)) continue;
     const cfg = settingsIsObject(rawProviders[id]) ? rawProviders[id] : {};
     const authEntry = settingsIsObject(authData[id]) ? authData[id] : null;
-    const keyInfo = typeof cfg.apiKey === "string" && cfg.apiKey.trim()
-      ? maskApiKeyInfo(cfg.apiKey, "models.json")
-      : authEntry && authEntry.type === "api_key" && typeof authEntry.key === "string"
-        ? maskApiKeyInfo(authEntry.key, "auth.json")
-        : authEntry && authEntry.type === "oauth"
-          ? { hasApiKey: true, apiKeyHint: "OAuth", apiKeySource: "auth.json" as const }
-          : { hasApiKey: false, apiKeySource: "none" as const };
+    const keyInfo = profileKeyInfo(cfg, authEntry, maskApiKeyInfo);
     const row: any = {
       id,
       inModelsJson: Object.prototype.hasOwnProperty.call(rawProviders, id),
@@ -534,7 +463,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
       models: Array.isArray(cfg.models) ? cfg.models.filter((m: any) => settingsIsObject(m) && typeof m.id === "string").map(redactModelConfigEntry) : [],
     };
     if (typeof cfg.name === "string" && cfg.name) row.name = cfg.name;
-    if (typeof cfg.baseUrl === "string" && cfg.baseUrl) row.baseUrl = cfg.baseUrl;
+    if (typeof cfg.baseUrl === "string" && cfg.baseUrl && !/[?#@]/.test(cfg.baseUrl)) row.baseUrl = cfg.baseUrl;
     if (typeof cfg.api === "string" && cfg.api) row.api = cfg.api;
     if (typeof cfg.authHeader === "boolean") row.authHeader = cfg.authHeader;
     if (settingsIsObject(cfg.headers)) row.headerKeys = Object.keys(cfg.headers);
@@ -548,70 +477,10 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const authRead = safeReadJsonObjectFile(authPath, "auth.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existing = settingsIsObject(providers[id]) ? { ...providers[id] } : null;
-
-  const hasName = Object.prototype.hasOwnProperty.call(args, "name");
-  const hasBaseUrl = Object.prototype.hasOwnProperty.call(args, "baseUrl");
-  const hasApi = Object.prototype.hasOwnProperty.call(args, "api");
-  const hasAuthHeader = Object.prototype.hasOwnProperty.call(args, "authHeader");
-  const clearApiKey = args.clearApiKey === true;
-  const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
-  if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new RemoteError("bad_args", "Invalid API Key format");
-  }
-
-  const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? safeHttpUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API protocol", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider name", 120) : "") : undefined;
-
-  const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
-
-  if (writeToModelsJson) {
-    const entry: any = existing ? { ...existing } : {};
-    if (hasName) {
-      if (nextName) entry.name = nextName;
-      else delete entry.name;
-    }
-    if (hasBaseUrl) {
-      if (nextBaseUrl) entry.baseUrl = nextBaseUrl;
-      else delete entry.baseUrl;
-    }
-    if (hasApi) {
-      if (nextApi) entry.api = nextApi;
-      else delete entry.api;
-    }
-    if (hasAuthHeader) {
-      if (typeof args.authHeader === "boolean") entry.authHeader = args.authHeader;
-      else delete entry.authHeader;
-    }
-    if (clearApiKey) delete entry.apiKey;
-    else if (rawApiKey) entry.apiKey = rawApiKey;
-    providers[id] = entry;
-    modelsData.providers = providers;
-    settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-
-    if (clearApiKey && settingsIsObject(authRead.data[id])) {
-      const nextAuth = { ...authRead.data };
-      delete nextAuth[id];
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    }
-  } else {
-    const nextAuth: any = { ...authRead.data };
-    if (clearApiKey) {
-      delete nextAuth[id];
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    } else if (rawApiKey) {
-      nextAuth[id] = { type: "api_key", key: rawApiKey };
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    } else {
-      throw new RemoteError("bad_args", "Please provide a Base URL or API Key");
-    }
-  }
-  return { ok: true, id };
+  return editProfileFiles([modelsPath, authPath], fsImpl, RemoteError, tx => saveProfileProvider({
+    tx, id, args, modelsPath, authPath, validateUrl: safeHttpUrl, validateId: safeConfigId,
+    builtin: BUILTIN_PROVIDER_DEFAULTS[id.toLowerCase()], ErrorType: RemoteError,
+  }));
 }
 
 export function deleteModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string; deleted: boolean } {
@@ -619,22 +488,24 @@ export function deleteModelProviderConfig(args: any, env: any = process.env, hom
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const authRead = safeReadJsonObjectFile(authPath, "auth.json", fsImpl);
-  let deleted = false;
-  if (settingsIsObject(modelsRead.data.providers) && Object.prototype.hasOwnProperty.call(modelsRead.data.providers, id)) {
-    const nextProviders = { ...modelsRead.data.providers };
-    delete nextProviders[id];
-    settingsAtomicWrite(modelsPath, { ...modelsRead.data, providers: nextProviders }, fsImpl);
-    deleted = true;
-  }
-  if (Object.prototype.hasOwnProperty.call(authRead.data, id)) {
-    const nextAuth = { ...authRead.data };
-    delete nextAuth[id];
-    settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    deleted = true;
-  }
-  return { ok: true, id, deleted };
+  return editProfileFiles([modelsPath, authPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const authRead = tx.read(authPath, "auth.json");
+    let deleted = false;
+    if (settingsIsObject(modelsRead.data.providers) && Object.prototype.hasOwnProperty.call(modelsRead.data.providers, id)) {
+      const nextProviders = { ...modelsRead.data.providers };
+      delete nextProviders[id];
+      tx.write(modelsPath, { ...modelsRead.data, providers: nextProviders });
+      deleted = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(authRead.data, id)) {
+      const nextAuth = { ...authRead.data };
+      delete nextAuth[id];
+      tx.write(authPath, nextAuth);
+      deleted = true;
+    }
+    return { ok: true, id, deleted };
+  });
 }
 
 function validateModelDefinitionInput(raw: any): any {
@@ -669,35 +540,40 @@ export function upsertProviderModelConfig(args: any, env: any = process.env, hom
   const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "Original model ID", 160) : model.id;
 
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const modelsData: any = { ...modelsRead.data };
+    const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
 
-  const idx = list.findIndex((m: any) => m && m.id === originalId);
-  if (idx >= 0) {
-    const rawM = settingsIsObject(args.model) ? args.model : {};
-    const merged: any = { ...list[idx], ...model };
-    if (Object.prototype.hasOwnProperty.call(rawM, "name") && !model.name) delete merged.name;
-    if (Object.prototype.hasOwnProperty.call(rawM, "api") && !model.api) delete merged.api;
-    if (Object.prototype.hasOwnProperty.call(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
-    if (Object.prototype.hasOwnProperty.call(rawM, "input") && !model.input) delete merged.input;
-    if (Object.prototype.hasOwnProperty.call(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) {
-      delete merged.contextWindow;
+    const idx = list.findIndex((m: any) => m && m.id === originalId);
+    if (originalId !== model.id) {
+      checkProfileRename(idx >= 0, list.some((m: any) => m.id === model.id), RemoteError);
     }
-    if (Object.prototype.hasOwnProperty.call(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) {
-      delete merged.maxTokens;
+    if (idx >= 0) {
+      const rawM = settingsIsObject(args.model) ? args.model : {};
+      const merged: any = { ...list[idx], ...model };
+      if (Object.prototype.hasOwnProperty.call(rawM, "name") && !model.name) delete merged.name;
+      if (Object.prototype.hasOwnProperty.call(rawM, "api") && !model.api) delete merged.api;
+      if (Object.prototype.hasOwnProperty.call(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
+      if (Object.prototype.hasOwnProperty.call(rawM, "input") && !model.input) delete merged.input;
+      if (Object.prototype.hasOwnProperty.call(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) {
+        delete merged.contextWindow;
+      }
+      if (Object.prototype.hasOwnProperty.call(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) {
+        delete merged.maxTokens;
+      }
+      list[idx] = merged;
+    } else {
+      list.push(model);
     }
-    list[idx] = merged;
-  } else {
-    list.push(model);
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-  return { ok: true, provider, modelId: model.id };
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, modelId: model.id };
+  });
 }
 
 export function upsertProviderModelsConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; added: number; existing: number; total: number } {
@@ -715,39 +591,41 @@ export function upsertProviderModelsConfig(args: any, env: any = process.env, ho
     incoming.push(validated);
   }
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < list.length; i += 1) {
-    if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
-  }
-  let added = 0;
-  let existing = 0;
-  for (const model of incoming) {
-    const idx = indexById.get(model.id);
-    if (idx !== undefined) {
-      existing += 1;
-      const cur: any = { ...list[idx] };
-      if (!cur.name && model.name) cur.name = model.name;
-      if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
-      if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
-      if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
-      if (!cur.input && model.input) cur.input = model.input;
-      list[idx] = cur;
-    } else {
-      indexById.set(model.id, list.length);
-      list.push(model);
-      added += 1;
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const modelsData: any = { ...modelsRead.data };
+    const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
     }
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-  return { ok: true, provider, added, existing, total: list.length };
+    let added = 0;
+    let existing = 0;
+    for (const model of incoming) {
+      const idx = indexById.get(model.id);
+      if (idx !== undefined) {
+        existing += 1;
+        const cur: any = { ...list[idx] };
+        if (!cur.name && model.name) cur.name = model.name;
+        if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
+        if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
+        if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
+        if (!cur.input && model.input) cur.input = model.input;
+        list[idx] = cur;
+      } else {
+        indexById.set(model.id, list.length);
+        list.push(model);
+        added += 1;
+      }
+    }
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, added, existing, total: list.length };
+  });
 }
 
 export const BUILTIN_PROVIDER_DEFAULTS: Record<string, { baseUrl: string; api: string; envVars: string[] }> = {
@@ -769,17 +647,6 @@ export const BUILTIN_PROVIDER_DEFAULTS: Record<string, { baseUrl: string; api: s
 const EXT_FETCH_MODELS_MAX_BYTES = 4 * 1024 * 1024;
 const EXT_FETCH_MODELS_MAX_ITEMS = 500;
 const EXT_FETCH_MODELS_TIMEOUT_MS = 12000;
-
-function resolveHostSecretValue(raw: any, env: any): string {
-  if (typeof raw !== "string") return "";
-  const text = raw.trim();
-  if (!text || text.startsWith("!")) return "";
-  if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
-    const val = env && env[text.slice(1)];
-    return typeof val === "string" ? val.trim() : "";
-  }
-  return text;
-}
 
 function positiveSafeInt(value: any, max: number): number | undefined {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > max) return undefined;
@@ -922,40 +789,15 @@ export async function fetchProviderModelsConfig(
       ? "anthropic-messages"
       : "openai-compatible";
 
-  let apiKey = "";
-  if (typeof args.apiKey === "string" && args.apiKey.trim()) {
-    apiKey = resolveHostSecretValue(args.apiKey, env);
-  }
-  if (!apiKey && typeof cfg.apiKey === "string" && cfg.apiKey.trim()) {
-    apiKey = resolveHostSecretValue(cfg.apiKey, env);
-  }
-  if (!apiKey && authEntry) {
-    if (authEntry.type === "api_key" && typeof authEntry.key === "string") apiKey = resolveHostSecretValue(authEntry.key, env);
-    else if (authEntry.type === "oauth" && typeof authEntry.access === "string") apiKey = resolveHostSecretValue(authEntry.access, env);
-  }
-  if (!apiKey && builtin && Array.isArray(builtin.envVars)) {
-    for (const envName of builtin.envVars) {
-      if (env && typeof env[envName] === "string" && env[envName].trim()) {
-        apiKey = env[envName].trim();
-        break;
-      }
-    }
-  }
+  const { apiKey, customHeaders } = profileDiscoveryAccess({
+    cfg, authEntry, args, builtin, baseUrl, env, ErrorType: RemoteError,
+  });
 
   const useAuthHeader = typeof args.authHeader === "boolean"
     ? args.authHeader
     : typeof cfg.authHeader === "boolean"
       ? cfg.authHeader
       : true;
-
-  const customHeaders: Record<string, string> = {};
-  if (settingsIsObject(cfg.headers)) {
-    for (const [k, v] of Object.entries(cfg.headers)) {
-      if (SETTINGS_FORBIDDEN_KEYS.has(k) || typeof v !== "string") continue;
-      const resolved = resolveHostSecretValue(v, env);
-      if (resolved) customHeaders[k] = resolved;
-    }
-  }
 
   const candidates: Array<{ url: string; headers: Record<string, string>; protocol: string; retryOnAuthError?: boolean }> = [];
   if (protocol === "google-generative-ai") {
@@ -1010,9 +852,10 @@ export async function fetchProviderModelsConfig(
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs || EXT_FETCH_MODELS_TIMEOUT_MS);
     let res: any;
     try {
-      res = await fetchImpl(cand.url, { method: "GET", headers: cand.headers, signal: ac.signal });
+      res = await fetchProfileList(fetchImpl, cand, ac.signal, RemoteError);
     } catch (e: any) {
       clearTimeout(timer);
+      if (e instanceof RemoteError) throw e;
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
         ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
@@ -1062,6 +905,9 @@ export async function fetchProviderModelsConfig(
       };
     } finally {
       clearTimeout(timer);
+      if (res?.body && !res.bodyUsed) {
+        try { await res.body.cancel(); } catch { /* response was already closed */ }
+      }
     }
   }
   if (lastStatus === 401 || lastStatus === 403) {
@@ -1078,17 +924,19 @@ export function deleteProviderModelConfig(args: any, env: any = process.env, hom
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const modelId = safeConfigId(args.modelId, "Model ID", 160);
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
-  if (!providers || !settingsIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
-    return { ok: true, provider, modelId, deleted: false };
-  }
-  const before = providers[provider].models;
-  const after = before.filter((m: any) => !m || m.id !== modelId);
-  if (after.length === before.length) return { ok: true, provider, modelId, deleted: false };
-  const nextProviders = { ...providers, [provider]: { ...providers[provider], models: after } };
-  settingsAtomicWrite(modelsPath, { ...modelsRead.data, providers: nextProviders }, fsImpl);
-  return { ok: true, provider, modelId, deleted: true };
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
+    if (!providers || !settingsIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
+      return { ok: true, provider, modelId, deleted: false };
+    }
+    const before = providers[provider].models;
+    const after = before.filter((m: any) => !m || m.id !== modelId);
+    if (after.length === before.length) return { ok: true, provider, modelId, deleted: false };
+    const nextProviders = { ...providers, [provider]: { ...providers[provider], models: after } };
+    tx.write(modelsPath, { ...modelsRead.data, providers: nextProviders });
+    return { ok: true, provider, modelId, deleted: true };
+  });
 }
 
 function validateStringMap(raw: any, label: string): Record<string, string> {
@@ -1154,86 +1002,91 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
     ? safeConfigId(args.originalName, "Original MCP name", 120)
     : name;
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  const root: any = { ...read.data };
-  const servers: any = settingsIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
-  const existing = settingsIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
-
-  let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
-  if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
-
-  const nextEntry: any = { ...existing, transport };
-  if (transport === "stdio") {
-    const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
-    if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
-      throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    const root: any = { ...read.data };
+    const servers: any = settingsIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
+    if (originalName !== name) {
+      checkProfileRename(Object.hasOwn(servers, originalName), Object.hasOwn(servers, name), RemoteError);
     }
-    nextEntry.command = cmdRaw.trim();
-    if (Object.prototype.hasOwnProperty.call(args, "args")) {
-      if (Array.isArray(args.args)) {
-        nextEntry.args = args.args.slice(0, 64).map((a: any) => {
-          if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
-            throw new RemoteError("bad_args", "Invalid MCP args entry");
-          }
-          return a;
-        });
-      } else if (args.args == null) {
-        delete nextEntry.args;
+    const existing = settingsIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
+
+    let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
+    if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
+    if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
+
+    const nextEntry: any = { ...existing, transport };
+    if (transport === "stdio") {
+      const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
+      if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
+        throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
+      }
+      nextEntry.command = cmdRaw.trim();
+      if (Object.prototype.hasOwnProperty.call(args, "args")) {
+        if (Array.isArray(args.args)) {
+          nextEntry.args = args.args.slice(0, 64).map((a: any) => {
+            if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
+              throw new RemoteError("bad_args", "Invalid MCP args entry");
+            }
+            return a;
+          });
+        } else if (args.args == null) {
+          delete nextEntry.args;
+        } else {
+          throw new RemoteError("bad_args", "MCP args must be an array of strings");
+        }
+      }
+      delete nextEntry.url;
+    } else {
+      const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
+      nextEntry.url = safeHttpUrl(urlRaw, "MCP URL");
+      delete nextEntry.command;
+      delete nextEntry.args;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
+      if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
+      nextEntry.enabled = args.enabled;
+    } else if (nextEntry.enabled === undefined) {
+      nextEntry.enabled = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
+      const exp = String(args.exposure || "").trim();
+      if (exp) {
+        if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
+        nextEntry.exposure = exp;
       } else {
-        throw new RemoteError("bad_args", "MCP args must be an array of strings");
+        delete nextEntry.exposure;
       }
     }
-    delete nextEntry.url;
-  } else {
-    const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
-    nextEntry.url = safeHttpUrl(urlRaw, "MCP URL");
-    delete nextEntry.command;
-    delete nextEntry.args;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
-    nextEntry.enabled = args.enabled;
-  } else if (nextEntry.enabled === undefined) {
-    nextEntry.enabled = true;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
-    const exp = String(args.exposure || "").trim();
-    if (exp) {
-      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
-      nextEntry.exposure = exp;
-    } else {
-      delete nextEntry.exposure;
+    if (Object.prototype.hasOwnProperty.call(args, "description")) {
+      const desc = typeof args.description === "string" ? args.description.trim() : "";
+      if (desc) nextEntry.description = desc.slice(0, 500);
+      else delete nextEntry.description;
     }
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "description")) {
-    const desc = typeof args.description === "string" ? args.description.trim() : "";
-    if (desc) nextEntry.description = desc.slice(0, 500);
-    else delete nextEntry.description;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
-    if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
-    else {
-      const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
-      nextEntry.timeout = t;
+    if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
+      if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
+      else {
+        const t = Number(args.timeout);
+        if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
+        nextEntry.timeout = t;
+      }
     }
-  }
-  if (args.clearEnv === true) delete nextEntry.env;
-  else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) {
-    nextEntry.env = validateStringMap(args.env, "MCP env");
-  }
-  if (args.clearHeaders === true) delete nextEntry.headers;
-  else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) {
-    nextEntry.headers = validateStringMap(args.headers, "MCP headers");
-  }
+    if (args.clearEnv === true) delete nextEntry.env;
+    else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) {
+      nextEntry.env = validateStringMap(args.env, "MCP env");
+    }
+    if (args.clearHeaders === true) delete nextEntry.headers;
+    else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) {
+      nextEntry.headers = validateStringMap(args.headers, "MCP headers");
+    }
 
-  if (originalName !== name) delete servers[originalName];
-  servers[name] = nextEntry;
-  root.mcpServers = servers;
-  settingsAtomicWrite(mcpPath, root, fsImpl);
-  return { ok: true, name };
+    if (originalName !== name) delete servers[originalName];
+    servers[name] = nextEntry;
+    root.mcpServers = servers;
+    tx.write(mcpPath, root);
+    return { ok: true, name };
+  });
 }
 
 export function toggleMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; enabled: boolean } {
@@ -1241,26 +1094,30 @@ export function toggleMcpServerConfig(args: any, env: any = process.env, home: s
   const name = safeConfigId(args.name, "MCP name", 120);
   if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
-  if (!settingsIsObject(servers[name])) {
-    throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
-  }
-  servers[name] = { ...servers[name], enabled: args.enabled };
-  settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
-  return { ok: true, name, enabled: args.enabled };
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
+    if (!settingsIsObject(servers[name])) {
+      throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
+    }
+    servers[name] = { ...servers[name], enabled: args.enabled };
+    tx.write(mcpPath, { ...read.data, mcpServers: servers });
+    return { ok: true, name, enabled: args.enabled };
+  });
 }
 
 export function deleteMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; deleted: boolean } {
   if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server requires an object argument");
   const name = safeConfigId(args.name, "MCP name", 120);
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {
-    return { ok: true, name, deleted: false };
-  }
-  const servers = { ...read.data.mcpServers };
-  delete servers[name];
-  settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
-  return { ok: true, name, deleted: true };
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {
+      return { ok: true, name, deleted: false };
+    }
+    const servers = { ...read.data.mcpServers };
+    delete servers[name];
+    tx.write(mcpPath, { ...read.data, mcpServers: servers });
+    return { ok: true, name, deleted: true };
+  });
 }

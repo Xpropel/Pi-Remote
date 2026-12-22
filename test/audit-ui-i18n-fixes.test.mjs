@@ -90,14 +90,15 @@ describe("C-5: cross-room message & command isolation in lazy send", () => {
     const ready = relay.slice(readyStart, queueStart)
 
     assert.match(flush, /const isStillActive = \(\) => lazySendRef\.current\?\.token === token && roomRef\.current === send\.sessionId/)
-    assert.ok((flush.match(/if \(!isStillActive\(\)\) return/g) ?? []).length >= 5, "guard before/after each await in flushLazySend")
-    assert.match(flush, /commandSendRef\.current\("set_model"[\s\S]*?send\.sessionId\)/)
-    assert.match(flush, /commandSendRef\.current\("set_thinking_level"[\s\S]*?send\.sessionId\)/)
+    assert.match(flush, /prepareInitialPrompt\(\{\s*run: commandSendRef.current, roomId: send.sessionId, active: isStillActive/)
+    assert.match(flush, /if \(!expected \|\| !isStillActive\(\)\) return/)
     assert.match(flush, /pinnedCommandRoomRef\.current = send\.sessionId/)
-
-    assert.ok((ready.match(/if \(roomRef\.current !== roomId \|\| lazySendRef\.current\) return/g) ?? []).length >= 5)
-    assert.match(ready, /commandSendRef\.current\(\s*"set_model"[\s\S]*?roomId,?\s*\)/)
-    assert.match(ready, /commandSendRef\.current\("set_thinking_level"[\s\S]*?roomId\)/)
+    assert.match(ready, /const active = \(\) => selection.active\(\) && roomRef.current === roomId && !lazySendRef.current/)
+    assert.match(ready, /run: commandSendRef.current, roomId, active, model: target.model/)
+    const initial = read("ui/src/relay/initialPrompt.ts")
+    assert.match(initial, /await run\("set_model", choice, roomId\)/)
+    assert.match(initial, /await run\("set_thinking_level", \{ level: thinkingLevel \}, roomId\)/)
+    assert.match(initial, /if \(!active\(\)\) return null/)
   })
 })
 
@@ -106,10 +107,10 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
 
   test("sendText routes failed lazy bubble retries into queueLazySend and only clears pending files when queued", () => {
     const sendStart = relay.indexOf("const sendText = useCallback")
-    const sendBody = relay.slice(sendStart, sendStart + 1800)
+    const sendBody = relay.slice(sendStart, relay.indexOf("const replayOutbox = useCallback", sendStart))
     assert.match(sendBody, /if \(lazy\) \{/)
     assert.doesNotMatch(sendBody, /if \(lazy && fromDraft\)/)
-    assert.match(sendBody, /const queued = queueLazySendRef\.current\(lazy, wireText, \{ fromDraft, retryKey \}\)/)
+    assert.match(sendBody, /const queued = queueLazySendRef\.current\(lazy, wireText, \{ fromDraft, retryKey, retryImages: initial\?\.retryImages \}\)/)
     assert.match(sendBody, /if \(queued && attachedFiles\.length\) clearPendingFiles\(\)/)
   })
 
@@ -146,8 +147,10 @@ describe("H-14 & M-17: voice dictation language, lifecycle guards, and overlay/t
     assert.equal(voice.resolveRecognitionLang("zh-TW", "en-US"), "zh-TW")
     assert.equal(voice.resolveRecognitionLang("auto", "ja"), "ja-JP")
     assert.equal(voice.resolveRecognitionLang("auto", "ko-KR"), "ko-KR")
-    assert.equal(voice.resolveRecognitionLang("", "es"), "es-ES")
-    assert.equal(voice.resolveRecognitionLang(undefined, ""), "zh-CN")
+    assert.equal(voice.resolveRecognitionLang("auto", "es"), "es-ES")
+    assert.equal(voice.resolveRecognitionLang("", "es"), "en-US")
+    assert.equal(voice.resolveRecognitionLang(undefined, "zh-CN"), "en-US")
+    assert.equal(voice.resolveRecognitionLang(undefined, ""), "en-US")
   })
 
   test("useVoiceDictation guards stale callbacks, ignores terminal pane keys, and exposes abort", () => {
@@ -435,7 +438,9 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
     const commitIdx = settingsCtx.indexOf("const commit = useCallback")
     const commitBlock = settingsCtx.slice(commitIdx, commitIdx + 700)
-    assert.ok(commitBlock.indexOf("saveSettingsLocal(target(), next)") < commitBlock.indexOf("setPrefs(next)"))
+    const save = commitBlock.indexOf("editSettingsLocal(target(), change)")
+    const reject = commitBlock.indexOf("if (!result.ok)")
+    assert.ok(save >= 0 && save < reject && reject < commitBlock.indexOf("setPrefs(next)"))
 
     assert.equal(fs.existsSync(path.join(UI_ROOT, "src/i18n/en.ts")), false, "en is source language and has no catalog file")
     const i18nIndex = read("ui/src/i18n/index.ts")

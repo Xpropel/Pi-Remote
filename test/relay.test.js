@@ -2736,16 +2736,34 @@ test("conn.js: internal exception returns stable code and generic message; detai
   assert.match(logs.join("\n"), /ECONNREFUSED \/secret\/internal\/path/, "detailed error still logged");
 });
 
-test("retention sweep cancels resend timers before deleting in-memory rooms (consistent with close path)", () => {
-  const src = fs.readFileSync(path.join(__dirname, "..", "relay", "server.js"), "utf8");
-  const start = src.indexOf("const sweep = () =>");
-  const end = src.indexOf("setInterval(sweep", start);
-  assert.ok(start > 0 && end > start, "could not locate retention sweep");
-  const body = src.slice(start, end);
-  const cancel = body.indexOf("cancelResend(r)");
-  const del = body.indexOf("rooms.map.delete(id)");
-  assert.ok(cancel > 0, "sweep must call cancelResend before deleting room");
-  assert.ok(del > cancel, "must cancel timer before deleting room");
+test("retention sweep cancels resend timers and clears waiters before deleting in-memory rooms", async t => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const relay = await boot(dataDir, { persistTranscripts: true });
+  const { store, rooms } = relay;
+  t.after(() => relay.close());
+  const old = Date.now() - 45 * 86400000;
+  const file = path.join(dataDir, ROOM + ".jsonl");
+  fs.writeFileSync(file, "old\u005cn");
+  fs.utimesSync(file, old / 1000, old / 1000);
+  const room = rooms.get(ROOM);
+  room.lastActivity = old;
+  room.resendWaiters = [{}];
+  room.resendTimer = setTimeout(() => assert.fail("orphan timer"), 60000);
+  room.resendTimer.unref();
+  const original = rooms.map.delete.bind(rooms.map);
+  let checked = false;
+  t.mock.method(rooms.map, "delete", id => {
+    assert.equal(room.resendTimer, null);
+    assert.deepEqual(room.resendWaiters, []);
+    checked = true;
+    return original(id);
+  });
+  const removed = await require("../relay/retention").sweepInBackground({ dataDir, rooms, store, retentionDays: 30 });
+  assert(checked);
+  assert.equal(removed, 1);
+  assert(!rooms.peek(ROOM));
+  assert(!fs.existsSync(file));
 });
 
 test("hardcoded error codes in relay source exist in protocol table", () => {
@@ -2813,6 +2831,21 @@ test("task_list_state: caches latest state per room, replays on subscribe/delta;
   assert.deepEqual(clearReplay.event, { type: "task_list_state", tasks: [] });
 
   const file = relay.store._file(ROOM);
+  const large = Array.from({ length: 160 }, (_, i) => ({ id: String(i), content: String(i), status: i === 159 ? "in_progress" : "completed" }));
+  const taskEvent = (f) => f.event?.type === "task_list_state";
+  c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks: large } });
+  const window = (await v.type("room_event", taskEvent)).event;
+  assert.deepEqual(window.progress, { total: 160, completed: 159 });
+  assert.equal(window.tasks.length, 120);
+  assert.equal(window.tasks.at(-1).id, "159");
+  c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks: [null] } });
+  c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: [] } });
+  await v.type("room_event", f => f.event?.type === "agent_state");
+  const { v: fresh } = await viewer(relay);
+  t.after(() => fresh.close());
+  fresh.send({ type: "subscribe", room: ROOM });
+  await fresh.type("snapshot");
+  assert.deepEqual((await fresh.type("room_event", taskEvent)).event, window);
   assert.equal(fs.readFileSync(file, "utf8").includes("task_list_state"), false, "task_list_state is not persisted to disk");
 });
 
@@ -2874,6 +2907,12 @@ test("sendCachedTaskList: replays only online rooms, sends empty list, omits seq
   assert.equal(frames.length, 0, "no cache fabricates nothing");
   sendCachedTaskList(ws, { id: "r", online: true, taskList: { tasks: [{ id: "1", content: "x", status: "pending" }] } }, { maxPayloadBytes: 10 });
   assert.equal(frames.length, 0, "skips oversized list without disconnecting");
+  const previous = { id: "secret name", content: "private", activeForm: "private activity", status: "in_progress" };
+  sendCachedTaskList(ws, { id: "r", online: true, taskList: { tasks: [previous] }, store: { encInfo: () => ({}) } }, cfg);
+  assert.deepEqual(frames[0].event, {
+    type: "task_list_state", redacted: true, tasks: [{ id: "1", content: "Task 1", status: "in_progress" }],
+  });
+  assert.equal(previous.id, "secret name");
 });
 
 test("sendCachedRemoteQueue: skips offline rooms, replays online with cached timestamp", () => {
@@ -3857,4 +3896,20 @@ test("D8 routing (P2-1): falls back to active room when index has no matching ro
   ext.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "n" } });
   const ack = await v.type("ack", (f) => f.id === "rn-fb");
   assert.equal(ack.ok, true);
+});
+
+test("queue replay shrinks UTF-8 previews, keeps all pending IDs, marks truncation and preserves the version", () => {
+  const frames=[];
+  const socket={readyState:1,bufferedAmount:0,send(data){frames.push(data)}};
+  const text="提醒🌱".repeat(1000);
+  const items=Array.from({length:30},(_,i)=>({
+    id:"rq_"+i,text,segment:"steer",status:i<20?"pending":"injected",textHash:"11aaff32",at:100,images:[]
+  }));
+  sendCachedRemoteQueue(socket,{id:"r5",online:true,remoteQueue:{items,rev:25,at:100}},{maxPayloadBytes:256*1024});
+  assert.equal(frames.length,1);
+  assert(Buffer.byteLength(frames[0])<=256*1024);
+  const replay=JSON.parse(frames[0]).event.items;
+  assert.deepEqual(replay.map(i=>i.id),items.map(i=>i.id));
+  assert(replay.every(i=>i.truncated===true&&i.textLen===text.length&&i.textHash==="11aaff32"&&i.text.isWellFormed()));
+  assert(items.every(i=>i.text===text&&!i.truncated));
 });

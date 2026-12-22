@@ -28,115 +28,31 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { RoomStore } = require("./store");
+const { personalDataDir } = require("./personalData");
 const { AccountIndex } = require("./index");
-const { setQuiet, log, safeId } = require("./util");
+const { setQuiet, log } = require("./util");
+const { sweepExpiredRooms, sweepInBackground } = require("./retention");
 const { LOG_DIR, DEFAULT_CONFIG, loadConfig, normalizeAccount } = require("./config");
 const { RELAY_VERSION, send } = require("./wire");
 const { PAIR_FAIL_WINDOW_MS, requestSource } = require("./pairing");
 const { commandTimeoutMs, pruneDedupe } = require("./commands");
 const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
-const { cancelResend, Rooms, shrinkImagesDeep } = require("./rooms");
+const { Rooms, shrinkImagesDeep } = require("./rooms");
 const { ackTrackerOf } = require("./acktrack");
+const { SessionCleanup } = require("./sessionCleanup");
+const { purgeSessions } = require("./purge");
 const { InboxStore } = require("./inbox");
+const { DeliveryReceipts } = require("./receipts");
 const { ScheduleStore, ScheduleEngine } = require("./schedule");
 const { startLocalServer } = require("./local");
+const { recentViewerPressure } = require("./viewerFlow");
 const { startViewerServer } = require("./viewer");
 const { UsageBroker } = require("./usage");
 const { EphemeralFileCache } = require("./fileCache");
 
-/* ---------------- Data directory process lock (L-5) ----------------
- * Two relays sharing data/rooms would overwrite each other's room files and clear indexes/caches.
- * An atomically created lock file ensures only one relay process owns a given dataDir at a time;
- * it stores only pid/timestamp (no tokens or content). Removed on normal close; stale locks after kill -9
- * are reclaimed on next startup via pid liveness probing.
- */
-const DATA_DIR_LOCK_FILE = ".relay.lock";
-/** resolved dataDir -> lock (reject duplicate starts on the same directory within the same process) */
-const heldDataDirLocks = new Map();
-
-function readLockPid(file) {
-  try {
-    const raw = fs.readFileSync(file, "utf8");
-    const first = String(raw).split("\n", 1)[0].trim();
-    let pid = Number(first);
-    if (!Number.isSafeInteger(pid) || pid <= 0) {
-      // Compatibility with plain-text pid locks / legacy unversioned locks
-      const parsed = JSON.parse(first);
-      pid = Number(parsed && parsed.pid);
-    }
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (killError) {
-    // EPERM means the process exists under another user; treat it as still active.
-    return !!(killError && killError.code === "EPERM");
-  }
-}
-
-function acquireDataDirLock(dataDir) {
-  const resolvedDir = path.resolve(String(dataDir || ""));
-  if (!resolvedDir) throw new Error("dataDir cannot be empty");
-  if (heldDataDirLocks.has(resolvedDir)) {
-    throw new Error(`Data directory ${resolvedDir} is already in use by another relay instance in this process; cannot start two relays on the same dataDir`);
-  }
-  fs.mkdirSync(resolvedDir, { recursive: true });
-  const lockFile = path.join(resolvedDir, DATA_DIR_LOCK_FILE);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd;
-    try {
-      fd = fs.openSync(lockFile, "wx", 0o600);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), v: 1 }) + "\n", "utf8");
-      try { fs.fsyncSync(fd); } catch {}
-      fs.closeSync(fd);
-      fd = null;
-      const lock = { dir: resolvedDir, file: lockFile, pid: process.pid };
-      heldDataDirLocks.set(resolvedDir, lock);
-      return lock;
-    } catch (createError) {
-      if (fd !== null && fd !== undefined) {
-        try { fs.closeSync(fd); } catch {}
-        fd = null;
-      }
-      if (!createError || createError.code !== "EEXIST") throw new Error(`Failed to create data directory lock (${lockFile}): ${createError && createError.message ? createError.message : createError}`);
-      const pid = readLockPid(lockFile);
-      // Same-process locks already rejected via heldDataDirLocks above; matching pid here can only be a reused PID.
-      if (pid && pid !== process.pid && pidAlive(pid)) {
-        throw new Error(`Data directory ${resolvedDir} is already locked by another relay process (pid ${pid}). Stop that instance or choose a different dataDir; sharing a dataDir will overwrite room files.`);
-      }
-      // Stale lock: rename exclusively before unlinking so concurrent startups do not race.
-      const stale = lockFile + ".stale-" + process.pid + "-" + Date.now();
-      try {
-        fs.renameSync(lockFile, stale);
-        try { fs.unlinkSync(stale); } catch {}
-      } catch (reclaimError) {
-        if (!reclaimError || reclaimError.code !== "ENOENT") throw new Error(`Failed to reclaim data directory lock (${lockFile}): ${reclaimError && reclaimError.message ? reclaimError.message : reclaimError}`);
-      }
-    }
-  }
-  throw new Error(`Failed to acquire data directory lock (${lockFile}): another relay is starting concurrently; please retry`);
-}
-
-function releaseDataDirLock(lock) {
-  if (!lock) return false;
-  heldDataDirLocks.delete(lock.dir);
-  try {
-    const pid = readLockPid(lock.file);
-    if (pid && pid !== process.pid) return false; // Lock was taken over by another process; do not delete it
-    fs.unlinkSync(lock.file);
-    return true;
-  } catch (releaseError) {
-    if (!releaseError || releaseError.code !== "ENOENT") log("failed to release data directory lock (file may remain and will be reclaimed by pid on restart):", lock.file, releaseError && releaseError.message);
-    return false;
-  }
-}
+// Both directories are writable state. A separately configured accountsDir
+// can be shared accidentally even when the two transcript roots are distinct.
+const { acquireDataDirLock, releaseDataDirLock } = require("./dirLock");
 
 /**
  * Shut down the viewer HTTP server (L-14). Node's server.close() only stops accepting new connections and
@@ -168,7 +84,7 @@ function closeHttpServer(server) {
     if (forceTimer.unref) forceTimer.unref();
     watchdog = setTimeout(() => {
       try { if (typeof server.closeAllConnections === "function") server.closeAllConnections(); } catch {}
-      log("viewer HTTP connections did not close within grace period; force-closing");
+      log("HTTP connections did not close within grace period; force-closing");
       finish();
     }, 1500);
     if (watchdog.unref) watchdog.unref();
@@ -181,10 +97,12 @@ function closeHttpServer(server) {
  * Returns Promise<{cfg, rooms, store, localPort, viewerPort, close()}>; on startup failure (port in use, unwritable dir, etc.),
  * cleans up the other channel before rejecting so no half-started listener lingers (report relay M-11).
  */
-function startRelay(overrides = {}) {
+function startRelay(overrides = {}, onFatalChannel) {
   let dataDirLock = null;
+  let store;
   try {
     const config = { ...DEFAULT_CONFIG, ...overrides };
+    require("./access").validateAccess(config);
     // L-13: reject duplicate localPort/viewerPort explicitly before hitting a cryptic EADDRINUSE on the second listen.
     // port 0 retains ephemeral-port semantics for tests/embedding.
     if (config.localPort !== 0 && config.viewerPort !== 0 && Number(config.localPort) === Number(config.viewerPort)) {
@@ -198,7 +116,7 @@ function startRelay(overrides = {}) {
         : path.join(resolved, "accounts");
     }
     // L-5: allow only one relay process per dataDir before constructing rooms/store.
-    dataDirLock = acquireDataDirLock(config.dataDir);
+    dataDirLock = acquireDataDirLock(config.dataDir, config.accountsDir);
     setQuiet(config.quiet);
     // Startup security warnings (warn only, preserve legacy device behavior)
     if (config.localToken && config.viewerToken && config.localToken === config.viewerToken) {
@@ -215,29 +133,62 @@ function startRelay(overrides = {}) {
     };
     rooms.deviceSnapshot = () => buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));
     rooms.deviceConns = () => [...devices.values()].map((deviceRecord) => deviceRecord.conn).filter(Boolean);
-    const store = new RoomStore(config.dataDir, {
+    const activeDir = personalDataDir(config, index);
+    if (activeDir !== config.dataDir) dataDirLock.push(...acquireDataDirLock(activeDir));
+    store = new RoomStore(activeDir, {
+      accountsDir: config.accountsDir,
       cacheSize: config.cacheSize,
+      cacheTotalMaxBytes: config.cacheTotalMaxBytes,
+      cacheInUse: id => {
+        const room = rooms.peek(id);
+        return !!(room && (room.local || room.online || room.viewers.size));
+      },
       cacheMaxBytes: config.cacheMaxBytes,
       flushIntervalMs: config.flushIntervalMs,
       persist: !!config.persistTranscripts,
       maxRoomFileBytes: config.persistMaxRoomBytes,
     });
+    rooms.cleanup = new SessionCleanup(config.accountsDir, normalizeAccount(config.accountId));
     rooms.bindStore(store);
     // Inbox ledger (design D section 1): stored under accountsDir as per-account inbox.json, metadata only;
     // prime the default account so the first room_list after restart includes restored unread entries.
-    const inboxStore = new InboxStore(config.accountsDir);
+    // A persisted session tombstone wins over an older ledger or timer file
+    // if the previous process exited between the index and metadata writes.
+    // A display lookup may fall back to a generic label. Restoring a
+    // stored action needs proof that its session has not been removed.
+    const isDeleted = entry => {
+      if (!entry.deviceId) return false;
+      if (rooms.cleanup.has(entry.accountId, entry.deviceId, entry.roomId)) return true;
+      if (rooms.cleanup.unavailable) return undefined;
+      try {
+        const row = index.getSession(entry.accountId, entry.deviceId, entry.roomId);
+        const at = entry.createdAt ?? entry.at;
+        return row?.deleted === true || (row?.clearedAt > 0 && Number.isFinite(at) && at < row.clearedAt);
+      } catch { return undefined; }
+    };
+    rooms.receipts = new DeliveryReceipts(config.accountsDir, {
+      isDeleted, deferSweep: true,
+      onStateChange: (roomId, table) => {
+        if (!rooms.shuttingDown && rooms.peek(roomId)?.finalFrames === table) rooms.broadcastRoomList();
+      },
+      onSaved: (roomId, table, acks) => rooms.acknowledgeReceipts(roomId, table, acks),
+    });
+    const inboxStore = new InboxStore(config.accountsDir, { isDeleted });
     inboxStore.prime(normalizeAccount(config.accountId));
     rooms.bindInbox(inboxStore);
-    // Schedules (design D section 3): persisted alongside inbox as per-account schedules.json. Timers are global,
-    // so primeAll loads every account immediately. Engine starts only after both listeners are ready (see ready()).
-    const scheduleStore = new ScheduleStore(config.accountsDir);
-    scheduleStore.primeAll();
+    // Personal mode owns one account at a time. Opening a different
+    // profile must neither dispatch nor retire the previous one's timers.
+    const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted });
+    scheduleStore.prime(normalizeAccount(config.accountId));
     const scheduleEngine = new ScheduleEngine({
       store: scheduleStore,
       inbox: inboxStore,
       tickMs: config.scheduleTickMs,
       graceMs: config.scheduleOnceGraceMs,
       startGraceMs: config.scheduleStartGraceMs,
+    });
+    const retryRemoved = () => rooms.cleanup.retry((accountId, deviceId, ids) => {
+      purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index, config, recovering: true });
     });
     rooms.bindSchedule(scheduleEngine);
     // pairCodes: code -> {accountId, name, expiresAt} (memory only); QR link entries (pair_request) also carry
@@ -251,11 +202,16 @@ function startRelay(overrides = {}) {
     const relayContext = {
       index,
       devices,
+      viewerPressure: () => recentViewerPressure(rooms.viewerBudget),
+      cachePressure: () => store.cachePressure(),
       pairCodes: new Map(),
       pairFailures: new Map(),
       startedAt: Date.now(),
       usage: null,
       fileCache,
+      instance: require("node:crypto").randomUUID(),
+      ready: false,
+      localPort: 0,
       publicUrl: config.publicUrl || "",
       viewerPort: 0,
       broadcastControllers: null,
@@ -269,61 +225,125 @@ function startRelay(overrides = {}) {
     return new Promise((resolve, reject) => {
       let pending = 2;
       let settled = false;
+      let metadataTimer = null;
+      const metadata = () => ({
+        inbox: inboxStore,
+        preferences: viewer?.prefsStore,
+        receipts: rooms.receipts,
+        schedules: scheduleStore,
+        cleanup: { writePending: rooms.cleanup.dirty, readPending: rooms.cleanup.unavailable },
+      });
+      const unsaved = () => Object.entries(metadata()).filter(([, table]) => table?.writePending).map(([name]) => name);
+      relayContext.metadataPending = () => Object.values(metadata()).some(table => table?.readPending || table?.writePending);
+      const retryMetadata = () => {
+        if (inboxStore.retryWrites()) {
+          for (const room of rooms.map.values()) {
+            if (room.online && inboxStore.restoredWaitingKeys(room.accountId, room.id).size) rooms.syncInboxDialogs(room);
+          }
+          rooms._flushInbox();
+        }
+        rooms.receipts.retry((roomId, table, recovered) => rooms.recoveredReceipts(roomId, table, recovered));
+        retryRemoved();
+        viewer?.prefsStore.retryWrites();
+      };
       let evictTimer = null;
       let localWss = null;
       let viewer = null;
       let localPort = 0;
       let viewerPort = 0;
 
-      /** Tear down half-started resources (listeners, keepalives, timers, caches) on startup failure. */
-      const cleanup = () => {
-        if (evictTimer) clearInterval(evictTimer);
-        try { scheduleEngine.stop(); } catch {}
-        try { usageBroker.dispose(); } catch {}
-        try { fileCache.dispose(); } catch {}
-        try { for (const room of rooms.map.values()) cancelResend(room); } catch {}
-        try { for (const query of rooms.viewerQueries.values()) clearTimeout(query.timer); } catch {}
-        try { rooms.viewerQueries.clear(); } catch {}
-        try {
-          if (localWss) {
-            if (localWss._keepalive) clearInterval(localWss._keepalive);
-            for (const connection of localWss.clients) connection.terminate();
-            localWss.close();
-          }
-        } catch {}
-        try {
-          if (viewer) {
-            if (viewer.wss._keepalive) clearInterval(viewer.wss._keepalive);
-            for (const connection of viewer.wss.clients) connection.terminate();
-            viewer.wss.close();
-            // Force-close keep-alive sockets on startup failure too, otherwise server.close hangs and keeps the lock.
-            try { if (typeof viewer.server.closeIdleConnections === "function") viewer.server.closeIdleConnections(); } catch {}
-            try { if (typeof viewer.server.closeAllConnections === "function") viewer.server.closeAllConnections(); } catch {}
-            viewer.server.close();
-          }
-        } catch {}
-        try { store.flushAll(); } catch {}
-        releaseDataDirLock(dataDirLock);
-        dataDirLock = null;
+      // Startup failure, programmatic close and process shutdown share one
+      // barrier. Keep the directory locks until disconnect handlers and all
+      // writes they initiate have completed, even on a repeated close().
+      let closing = null;
+      const shutdown = async () => {
+        relayContext.ready = false;
+        rooms.shuttingDown = true;
+        clearInterval(metadataTimer);
+        clearInterval(evictTimer);
+        scheduleEngine.stop();
+        for (const channel of [localWss, viewer?.wss]) {
+          if (!channel) continue;
+          clearInterval(channel._keepalive);
+          for (const connection of channel.clients) connection.terminate();
+        }
+        const closeChannel = channel => new Promise(done => {
+          if (channel) channel.close(() => done());
+          else done();
+        });
+        await Promise.all([
+          viewer?.dispatches?.drain(),
+          rooms.receipts.stopSweeping(),
+          closeChannel(localWss), closeChannel(viewer?.wss),
+          viewer?.lan.close(),
+          closeHttpServer(localWss?.httpServer), closeHttpServer(viewer?.server),
+        ]);
+        usageBroker.dispose();
+        fileCache.dispose();
+        rooms.dispose();
+        // A removable volume or sync client may still be releasing a file.
+        // Keep the locks during recovery. Never report a clean handoff
+        // while the only copy of a changed table is in this process.
+        let remaining;
+        for (const delay of [0, 50, 125, 325, 650]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          scheduleStore.retryWrites();
+          retryMetadata();
+          remaining = unsaved();
+          if (!remaining.length) break;
+        }
+        // AccountIndex coalesces a rewrite in setImmediate. Never let a
+        // previous cached index replace new registrations after handover.
+        await new Promise(resolve => setImmediate(resolve));
+        index.release();
+        devices.clear();
+        relayContext.pairCodes.clear();
+        relayContext.pairFailures.clear();
+        relayContext.broadcastControllers = null;
+        if (remaining.length) throw Object.assign(
+          new Error("Could not save the latest relay changes before shutdown (" + remaining.join(", ") + ")"),
+          { code: "METADATA_UNFLUSHED", stores: remaining },
+        );
+      };
+      const close = () => {
+        if (!closing) {
+          closing = shutdown()
+            .finally(() => store.close())
+            .finally(() => {
+              releaseDataDirLock(dataDirLock);
+              dataDirLock = null;
+            });
+        }
+        return closing;
       };
 
       const fail = (channelError) => {
         const startupError = channelError instanceof Error ? channelError : new Error(String(channelError));
+        if (closing) return;
         if (settled) {
-          // Post-startup channel error: preserve existing behavior (exit for systemd restart by default); configurable in tests.
+          // A supervisor needs a failing exit status, but the channel
+          // error does not invalidate already accepted transcript data.
           log("channel error:", startupError.message);
-          if (config.exitOnListenError !== false) process.exit(1);
+          if (config.exitOnListenError !== false) {
+            if (onFatalChannel) onFatalChannel(close);
+            else void stopAndExit(close, 1);
+          }
           return;
         }
         settled = true;
-        cleanup();
-        reject(startupError);
+        close().then(() => reject(startupError), (cleanupError) => {
+          log("Startup cleanup failed:", cleanupError.message);
+          reject(startupError);
+        });
       };
 
       const ready = () => {
-        if (settled) return;
-        if (--pending) return;
-        settled = true;
+        if (settled || --pending) return;
+        // Both callbacks run after the Promise executor returned. Route
+        // failures here through the same startup cleanup as listen errors.
+        try { activate(); } catch (startupError) { fail(startupError); }
+      };
+      const activate = () => {
         evictTimer = setInterval(() => {
           const evictedRooms = rooms.evictIdle();
           const evictedStoreEntries = store.evictIdle(config.storeIdleEvictMs, (roomId) => {
@@ -357,9 +377,20 @@ function startRelay(overrides = {}) {
           for (const [source, failureTimes] of relayContext.pairFailures) if (failureTimes[failureTimes.length - 1] <= sweepNow - PAIR_FAIL_WINDOW_MS) relayContext.pairFailures.delete(source);
           if (evictedRooms || evictedStoreEntries) log("memory eviction: rooms", evictedRooms, "store hot-cache entries", evictedStoreEntries);
         }, Math.min(config.storeIdleEvictMs, 10 * 60 * 1000));
+        // Keep serving during transient I/O failures without waiting for another user action.
+        metadataTimer = setInterval(retryMetadata, 5000);
+        metadataTimer.unref();
         evictTimer.unref();
         // Start the schedule engine only once listeners are up so startup tick and delivery run on live channels.
+        if (rooms.cleanup.pending.size) {
+          inboxStore.retryWrites();
+          scheduleStore.retryWrites();
+          retryRemoved();
+        }
+        rooms.receipts.sweep();
+        relayContext.ready = true;
         scheduleEngine.start();
+        settled = true;
         resolve({
           cfg: config,
           rooms,
@@ -375,45 +406,22 @@ function startRelay(overrides = {}) {
             relayContext.publicUrl = typeof url === "string" ? url.trim() : "";
             if (typeof relayContext.broadcastControllers === "function") relayContext.broadcastControllers();
           },
-          close() {
-            clearInterval(evictTimer);
-            scheduleEngine.stop();
-            if (localWss._keepalive) clearInterval(localWss._keepalive);
-            if (viewer.wss._keepalive) clearInterval(viewer.wss._keepalive);
-            for (const room of rooms.map.values()) cancelResend(room);
-            for (const query of rooms.viewerQueries.values()) clearTimeout(query.timer);
-            try { usageBroker.dispose(); } catch {}
-            try { fileCache.dispose(); } catch {}
-            rooms.viewerQueries.clear();
-            for (const connection of localWss.clients) connection.terminate();
-            for (const connection of viewer.wss.clients) connection.terminate();
-            try { store.flushAll(); } catch {}
-            const lock = dataDirLock;
-            const releaseLock = () => {
-              if (dataDirLock === lock) dataDirLock = null;
-              releaseDataDirLock(lock);
-            };
-            // L-14: keep-alive viewer HTTP sockets must not stall close(); closeHttpServer closes idle/half-open connections.
-            return Promise.all([
-              new Promise((settle) => localWss.close(() => settle())),
-              new Promise((settle) => viewer.wss.close(() => settle())),
-              closeHttpServer(viewer.server),
-            ]).finally(releaseLock);
-          },
+          close,
         });
       };
 
       try {
-        localWss = startLocalServer(config, rooms, store, relayContext, (port) => { localPort = port; ready(); }, fail);
+        localWss = startLocalServer(config, rooms, store, relayContext, (port) => { localPort = port; relayContext.localPort = port; ready(); }, fail);
         viewer = startViewerServer(config, rooms, store, relayContext, (port) => { viewerPort = port; ready(); }, fail);
       } catch (startError) {
         fail(startError);
       }
     });
   } catch (startError) {
-    releaseDataDirLock(dataDirLock);
-    dataDirLock = null;
-    return Promise.reject(startError);
+    return Promise.resolve(store?.close()).catch(error => log("Store cleanup failed:", error.message)).then(() => {
+      releaseDataDirLock(dataDirLock);
+      throw startError;
+    });
   }
 }
 
@@ -430,87 +438,6 @@ function warnMissingWebRoot(config, logger = log) {
   if (ok) return true;
   logger(`WARNING: web assets are missing (${indexFile || "webRoot not configured"} is not a valid index.html). Browsers/phones will receive 404, while relay API and WebSocket remain operational. Reinstall the full release package (including web/) or run npm run build in ui/ and deploy the output into relay's web/ directory.`);
   return false;
-}
-
-/* ---------------- Retention sweep (M-1: supports grouped subdirs and segments) ----------------
- * Recursively walks dataDir (skipping dotfiles/lock files, symlinks, and accountsDir), groups `<roomId>.jsonl`
- * and `<roomId>.NNNN.jsonl` by logical roomId using the newest mtimeMs across all segments; calls store.drop(id)
- * and rooms.map.delete(id) only when the entire room is expired and not online/viewed/recently active, then removes
- * empty grouped subdirectories.
- */
-function sweepExpiredRooms({ dataDir, accountsDir, retentionDays, rooms, store, now = Date.now(), dropRoom }) {
-  const cutoff = now - retentionDays * 86400 * 1000;
-  const resolvedDataDir = path.resolve(String(dataDir || ""));
-  const resolvedAccountsDir = accountsDir
-    ? path.resolve(String(accountsDir))
-    : (path.basename(resolvedDataDir) === "rooms"
-        ? path.join(path.dirname(resolvedDataDir), "accounts")
-        : path.join(resolvedDataDir, "accounts"));
-  const roomLatestMtime = new Map(); // roomId -> latest mtimeMs across active + sealed segments
-  const visitedSubdirs = []; // collected top-down for bottom-up empty dir cleanup
-
-  const walk = (dir) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.name || entry.name.startsWith(".")) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (path.resolve(fullPath) === resolvedAccountsDir) continue;
-        visitedSubdirs.push(fullPath);
-        walk(fullPath);
-        continue;
-      }
-      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-      const id = entry.name.replace(/(?:\.\d{4})?\.jsonl$/, "");
-      if (!safeId(id)) continue;
-      let fileStat;
-      try {
-        fileStat = fs.statSync(fullPath);
-      } catch {
-        continue;
-      }
-      const prev = roomLatestMtime.get(id);
-      if (prev === undefined || fileStat.mtimeMs > prev) roomLatestMtime.set(id, fileStat.mtimeMs);
-    }
-  };
-
-  let removed = 0;
-  try {
-    walk(resolvedDataDir);
-    for (const [id, latestMtimeMs] of roomLatestMtime) {
-      if (latestMtimeMs >= cutoff) continue;
-      // Read-only lookup without refreshing activity: protect online or recently active rooms only
-      const r = rooms.peek(id);
-      if (r && (r.online || r.viewers.size || (r.lastActivity || 0) > cutoff)) continue;
-      const storeLast = store && typeof store.lastActivityOf === "function" ? store.lastActivityOf(id) : null;
-      if (storeLast != null && storeLast > cutoff) continue;
-      if (typeof dropRoom === "function") {
-        dropRoom(id, r);
-      } else {
-        if (r) cancelResend(r);
-        store.drop(id);
-        rooms.map.delete(id);
-      }
-      removed++;
-      log("retention sweep removed:", id);
-    }
-    if (removed > 0) {
-      for (let i = visitedSubdirs.length - 1; i >= 0; i--) {
-        const sub = visitedSubdirs[i];
-        try {
-          if (fs.readdirSync(sub).length === 0) fs.rmdirSync(sub);
-        } catch {}
-      }
-    }
-  } catch (sweepError) {
-    log("retention sweep error:", sweepError.message);
-  }
-  return removed;
 }
 
 /* ---------------- main ---------------- */
@@ -545,7 +472,27 @@ Environment variables (convenient for Docker / scripts):
   PI_REMOTE_QR_INCLUDE_TOKEN=0  PI_REMOTE_NO_BROWSER=1  PI_REMOTE_QR_PORT=0`);
 }
 
+async function stopAndExit(close, status, companion) {
+  const watchdog = setTimeout(() => {
+    console.error("[relay] Shutdown timed out waiting for listeners or local companion");
+    process.exit(1);
+  }, 5000);
+  const results = await Promise.allSettled([
+    close(),
+    Promise.resolve().then(() => companion?.stop()),
+  ]);
+  clearTimeout(watchdog);
+  const failed = results.find(result => result.status === "rejected");
+  if (failed) console.error("[relay] Shutdown failed:", failed.reason?.message);
+  process.exit(failed ? 1 : status);
+}
+
 async function main() {
+  // The supervising terminal can die while the relay is still running.
+  // Logging a broken pipe through the same pipe from uncaughtException
+  // repeatedly schedules another error, starving signal and close handlers.
+  process.stdout.on("error", () => setQuiet(true));
+  process.stderr.on("error", () => setQuiet(true));
   // Install process-level escape handlers first so startup errors are logged consistently (report relay M-11).
   process.on("uncaughtException", (uncaughtError) => log("uncaughtException (ignored, continuing):", uncaughtError && uncaughtError.message, uncaughtError && uncaughtError.stack ? String(uncaughtError.stack).split("\n")[1] : ""));
   process.on("unhandledRejection", (rejectionReason) => log("unhandledRejection (ignored, continuing):", rejectionReason && rejectionReason.message ? rejectionReason.message : rejectionReason));
@@ -579,6 +526,16 @@ async function main() {
     }
   }
 
+  let localCompanion = null;
+  let shuttingDown = false;
+  let retentionTimer = null;
+  const shutdown = (sig, status = 0, close = relay.close) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(retentionTimer);
+    log("closing relay", sig);
+    return stopAndExit(close, status, localCompanion);
+  };
   let cfg;
   let relay;
   try {
@@ -589,19 +546,22 @@ async function main() {
     }
     fs.mkdirSync(LOG_DIR, { recursive: true });
     warnMissingWebRoot(cfg);
-    relay = await startRelay(cfg);
+    relay = await startRelay(cfg, close => shutdown("channel error", 1, close));
   } catch (startError) {
     console.error("[relay] Startup failed:", startError && startError.message ? startError.message : startError);
     process.exit(1);
   }
   const { rooms, store } = relay;
-  log(`relay started (dataDir ${cfg.dataDir}, snapshot cap ${cfg.maxSnapshotRecords} records / ${Math.round(cfg.maxSnapshotBytes / 1048576)}MB)`);
+  log(`relay started (dataDir ${store.dir}, snapshot cap ${cfg.maxSnapshotRecords} records / ${Math.round(cfg.maxSnapshotBytes / 1048576)}MB)`);
 
-  let localCompanion = null;
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+
   if (localQr && (cli.qr || cli.tunnel || cli.publicUrl)) {
     try {
+      const publishedViewer = localQr.publishedViewer(process.env);
       localCompanion = await localQr.startRelayLocalCompanion({
-        cfg,
+        cfg: publishedViewer ? { ...cfg, publishedViewer } : cfg,
         cli,
         onPublicUrlChange: (url) => relay.setPublicUrl(url),
       });
@@ -610,43 +570,23 @@ async function main() {
     }
   }
 
-  // Flush to disk before exiting (append-only; at most one flush interval lost) and stop local QR page / tunnel
-  let shuttingDown = false;
-  const shutdown = (sig) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    log(`received ${sig}; flushing and exiting`);
-    const finish = () => {
-      try {
-        store.flushAll();
-      } catch {}
-      process.exit(0);
-    };
-    if (localCompanion) {
-      Promise.resolve(localCompanion.stop()).then(finish, finish);
-      return;
-    }
-    finish();
-  };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-
   // Retention sweep: remove expired room files to prevent unbounded disk growth
-  const sweep = () => sweepExpiredRooms({
-    dataDir: cfg.dataDir,
-    accountsDir: relay.cfg && relay.cfg.accountsDir,
-    retentionDays: cfg.retentionDays,
-    rooms,
-    store,
-    dropRoom(id, r) {
-      // Match the close path: cancel resend fallback timer before deleting the in-memory room.
-      if (r) cancelResend(r);
-      store.drop(id);
-      rooms.map.delete(id);
-    },
-  });
-  sweep();
-  setInterval(sweep, 24 * 3600 * 1000).unref();
+  let sweeping = false;
+  const sweep = async () => {
+    if (sweeping || shuttingDown) return;
+    sweeping = true;
+    try {
+      await sweepInBackground({
+        dataDir: store.dir, accountsDir: relay.cfg.accountsDir, retentionDays: cfg.retentionDays,
+        rooms, store,
+      });
+    } finally { sweeping = false; }
+  };
+  if (!shuttingDown) {
+    sweep();
+    retentionTimer = setInterval(sweep, 24 * 3600 * 1000);
+    retentionTimer.unref();
+  }
 }
 
 if (require.main === module) main();

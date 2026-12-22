@@ -18,7 +18,9 @@
  * stops all polling; the persisted status is re-read on the next mount, so
  * closing and reopening the area loses nothing.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { settingsSessionKey, useSettingsOperationTarget } from "./useSettingsOperationTarget.ts"
+import type { SettingsRelayLike } from "./settingsWrite.ts"
 import { hostDiagErrorText } from "../../model/hostDiag.ts"
 import type { DeviceLike } from "./devicesLogic.ts"
 import { notifySettingsPiRestarted } from "./settingsWriteHooks.ts"
@@ -27,8 +29,11 @@ import {
   IDLE_OPERATION_STATUS,
   mergedOperationStatusOf,
   normalizePiUpdateInfo,
+  updateVersionChanged,
   operationErrorTextOf,
   operationStartedStatusOf,
+  trackedOperationId,
+  requestedStatusOf,
   operationStatusReplyOf,
   systemOpsDiagOf,
   SYSTEM_OPS_NO_COMMAND_TEXT,
@@ -41,10 +46,8 @@ import {
 } from "./systemOpsLogic.ts"
 import { t } from "../../../i18n/index.ts"
 
-export interface SystemOpsRelayLike {
-  roomId?: string | null
-  runDeviceCommand?: (deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>
-}
+export type SystemOpsRelayLike = Pick<SettingsRelayLike,
+  "sidebarOwner" | "roomId" | "runDeviceCommand" | "settingsSession" | "authed" | "browserOnline">
 
 export interface SystemOpsDeviceLike extends DeviceLike {
   id: string
@@ -72,8 +75,13 @@ export interface UseSystemOps {
 export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceLike, rooms: readonly RoomBusyLike[]): UseSystemOps {
   const deviceId = device.id
   const relayRef = useRef(relay)
-  relayRef.current = relay
-  const aliveRef = useRef(true)
+  useLayoutEffect(() => { relayRef.current = relay }, [relay])
+  const scopeKey = JSON.stringify([settingsSessionKey(relay), deviceId])
+  const scope = useMemo(() => ({ key: scopeKey }), [scopeKey])
+  const live = useRef<typeof scope | null>(scope)
+  const waiting = useRef<typeof scope | null>(null)
+  const isCurrent = useCallback(() => live.current === scope && relayRef.current.settingsSession?.current() !== false, [scope])
+  const updateSeq = useRef(0)
   const loadSeqRef = useRef(0)
 
   const [loadPhase, setLoadPhase] = useState<"loading" | "ready" | "error">("loading")
@@ -82,28 +90,39 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
   const [update, setUpdate] = useState<PiUpdateInfo | null>(null)
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null)
   const [status, setStatus] = useState<OperationStatus>(IDLE_OPERATION_STATUS)
-  const [confirmKind, setConfirmKind] = useState<OperationKind | null>(null)
+  const { checkTarget, setConfirmOpen, confirmOpen } = useSettingsOperationTarget(relay, deviceId)
+  const [selected, setSelected] = useState<OperationKind | null>(null)
+  const confirmKind = confirmOpen ? selected : null
+  const setConfirmKind = useCallback((kind: OperationKind | null) => {
+    setSelected(kind)
+    setConfirmOpen(kind !== null)
+  }, [setConfirmOpen])
 
-  useEffect(() => {
-    aliveRef.current = true
+  useLayoutEffect(() => {
+    live.current = scope
     return () => {
-      aliveRef.current = false
+      live.current = null
+      waiting.current = null
     }
-  }, [])
+  }, [scope])
 
   const runCommand = useCallback(
-    (command: string): Promise<unknown> => {
+    (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      if (!isCurrent() || relayRef.current.authed === false || relayRef.current.browserOnline === false) {
+        return Promise.reject(new Error(t("The selected computer changed. Review the target before continuing.")))
+      }
       const fn = relayRef.current.runDeviceCommand
       if (typeof fn !== "function") return Promise.reject(new Error(SYSTEM_OPS_NO_COMMAND_TEXT))
-      return fn(deviceId, command)
+      return fn(deviceId, command, args)
     },
-    [deviceId],
+    [deviceId, isCurrent],
   )
 
   const fetchUpdate = useCallback(async () => {
+    const seq = ++updateSeq.current
     try {
       const info = normalizePiUpdateInfo(await runCommand("get_pi_update_info"))
-      if (!aliveRef.current) return
+      if (!isCurrent() || seq !== updateSeq.current) return
       if (info) {
         setUpdate(info)
         setUpdateCheckError(null)
@@ -112,11 +131,11 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
         setUpdateCheckError(t("Device did not return version information"))
       }
     } catch (error) {
-      if (!aliveRef.current) return
+      if (!isCurrent() || seq !== updateSeq.current) return
       setUpdate(null)
       setUpdateCheckError(operationErrorTextOf(error))
     }
-  }, [runCommand])
+  }, [runCommand, isCurrent])
 
   const loadAll = useCallback(
     async (initial: boolean) => {
@@ -131,7 +150,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
         // The update check runs alongside; its failure is a row state, not a load failure.
         fetchUpdate(),
       ])
-      if (!aliveRef.current || seq !== loadSeqRef.current) return
+      if (!isCurrent() || seq !== loadSeqRef.current) return
       const commandStatus = statusResult.status === "fulfilled" ? operationStatusReplyOf(statusResult.value) : null
       if (diagResult.status === "fulfilled") {
         const next = systemOpsDiagOf(diagResult.value)
@@ -141,7 +160,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
           // While an operation is tracked as running, a read that raced its
           // acceptance may still report the previous status; only adopt
           // statuses that belong to the same operation kind.
-          setStatus((prev) => (prev.state === "running" && mergedStatus.kind !== prev.kind ? prev : mergedStatus))
+          setStatus(prev => prev.state === "running" && (prev.operationId || mergedStatus.kind !== prev.kind) ? prev : mergedStatus)
           setLoadPhase("ready")
           setLoadError("")
           return
@@ -152,7 +171,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
         setLoadError(diagResult.status === "rejected" ? hostDiagErrorText(diagResult.reason) : t("No device data to display"))
       }
     },
-    [runCommand, fetchUpdate],
+    [runCommand, fetchUpdate, isCurrent],
   )
 
   // Initial load on mount / device change.
@@ -170,30 +189,33 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
   const refreshDiag = useCallback(async () => {
     try {
       const next = systemOpsDiagOf(await runCommand("get_host_diag"))
-      if (next && aliveRef.current) setDiag(next)
+      if (next && isCurrent()) setDiag(next)
     } catch {
       // The block keeps its last values; reopening the area reloads anyway.
     }
-  }, [runCommand])
+  }, [runCommand, isCurrent])
 
   // Poll the attach-held status while an operation runs.
   const running = status.state === "running"
+  const { kind, operationId } = status
   useEffect(() => {
-    if (!running) return
+    if (!running || !kind) return
     let cancelled = false
+    let inFlight = false
     const tick = async () => {
       let nextStatus: OperationStatus | null = null
       try {
-        nextStatus = operationStatusReplyOf(await runCommand("get_operation_status"))
+        const reply = await runCommand("get_operation_status", operationId ? { operationId } : undefined)
+        nextStatus = requestedStatusOf(reply, kind, operationId)
       } catch {
         // A device build without the status command, or the device is
         // mid-restart; the diag fallback below (or the next poll) covers it.
       }
-      if (!nextStatus) {
+      if (!nextStatus && !operationId && !cancelled) {
         try {
           const nextDiag = systemOpsDiagOf(await runCommand("get_host_diag"))
           if (nextDiag) {
-            if (!cancelled && aliveRef.current) setDiag(nextDiag)
+            if (!cancelled && isCurrent()) setDiag(nextDiag)
             nextStatus = nextDiag.operationStatus
           }
         } catch {
@@ -201,36 +223,53 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
           // offline; the next poll reads the boot-completed status.
         }
       }
-      if (cancelled || !aliveRef.current || !nextStatus) return
+      if (cancelled || !isCurrent() || !nextStatus || nextStatus.kind !== kind) return
       setStatus(nextStatus)
       if (nextStatus.state === "succeeded" || nextStatus.state === "failed") {
-        if (nextStatus.state === "succeeded" && (nextStatus.kind === "harness_restart" || nextStatus.kind === "update_pi")) {
-          notifySettingsPiRestarted(deviceId, relayRef.current.roomId)
+        if (nextStatus.state === "succeeded" && nextStatus.restart?.restarted !== 0 && (nextStatus.kind === "harness_restart" || nextStatus.kind === "update_pi")) {
+          notifySettingsPiRestarted(deviceId, relayRef.current.roomId, relayRef.current.sidebarOwner)
         }
         void fetchUpdate()
         void refreshDiag()
       }
     }
     const timer = window.setInterval(() => {
-      void tick()
+      if (cancelled || inFlight) return
+      inFlight = true
+      void tick().finally(() => { inFlight = false })
     }, POLL_MS)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [running, runCommand, fetchUpdate, refreshDiag])
+  }, [running, kind, operationId, runCommand, fetchUpdate, refreshDiag, deviceId, isCurrent])
 
   const startOperation = useCallback(
     async (kind: OperationKind) => {
-      try {
-        await runCommand(kind)
-      } catch (error) {
-        throw new Error(operationErrorTextOf(error))
+      checkTarget()
+      if (confirmKind !== kind || !isCurrent() || !device.online || running || waiting.current === scope) {
+        throw new Error(t("The selected computer changed. Review the target before continuing."))
       }
-      if (!aliveRef.current) return
-      setStatus(operationStartedStatusOf(kind, Date.now()))
+      if (kind === "update_pi" && (!update?.latestVersion || !update.canUpdate)) {
+        throw new Error(t("Check for Pi updates"))
+      }
+      waiting.current = scope
+      let operationId: string | undefined
+      try {
+        const args = kind === "update_pi" && update?.latestVersion ? { expectedVersion: update.latestVersion } : undefined
+        operationId = trackedOperationId(await runCommand(kind, args))
+      } catch (error) {
+        if (isCurrent() && updateVersionChanged(error)) void fetchUpdate()
+        throw new Error(operationErrorTextOf(error))
+      } finally {
+        if (waiting.current === scope) waiting.current = null
+      }
+      if (!isCurrent()) return
+      ++loadSeqRef.current
+      ++updateSeq.current
+      setStatus(operationStartedStatusOf(kind, Date.now(), operationId))
     },
-    [runCommand],
+    [runCommand, update?.latestVersion, update?.canUpdate, fetchUpdate, checkTarget, confirmKind, scope, isCurrent, device.online, running],
   )
 
   const recheckUpdate = useCallback(() => {

@@ -10,6 +10,8 @@
  * Lower half defines PiHostDiagDialog view states: offline / loading / unsupported / error / ready; missing fields show "Not provided" (design §1.9).
  * Directly loadable via node --test: relative imports include .ts extension and never import tsx.
  */
+import { shareableHostDiag } from "./diagnosticSummary.ts"
+import { redactDiagnosticText } from "../../relay/diagnosticText.ts"
 import { errorCode } from "../../relay/devices.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -76,23 +78,10 @@ function timestampField(value: unknown): number | null {
   return null
 }
 
-/**
- * Conservative redaction: backend already redacts; this catches common `key=value` / `Bearer` forms so logs never accidentally leak tokens.
- * Leaves bare tokens in free text to the backend; replaces only explicit key-value / Bearer contexts.
- */
+/** Local display applies the same protections as current extensions, even
+ * for an older remote host. Copy/export use a strict summary below. */
 export function redactSecrets(text: string): string {
-  if (!text) return ""
-  return text
-    .replace(
-      /\b(admin[_-]?token|access[_-]?token|viewer[_-]?token|token|secret|password|passwd|api[_-]?key)\b(\s*[:=]\s*)(["']?)([^\s"',;]+)/gi,
-      (_match, key: string, separator: string, quote: string) => `${key}${separator}${quote}[redacted]`,
-    )
-    .replace(
-      /\b(authorization|proxy-authorization)\b(\s*[:=]\s*)((?:bearer|basic)\s+)?(["']?)([^\s"',;]+)/gi,
-      (_match, key: string, separator: string, scheme: string | undefined, quote: string) =>
-        `${key}${separator}${scheme ?? ""}${quote}[redacted]`,
-    )
-    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]")
+  return redactDiagnosticText(text, "[redacted]")
 }
 
 function normalizeRecentErrors(value: unknown): HostDiagRecentError[] {
@@ -101,15 +90,15 @@ function normalizeRecentErrors(value: unknown): HostDiagRecentError[] {
   for (const item of raw) {
     if (errors.length >= MAX_RECENT_ERRORS) break
     if (typeof item === "string") {
-      const message = redactSecrets(item.trim())
+      const message = redactSecrets(item.trim()).slice(0, 500)
       if (message) errors.push({ code: "", message, at: null })
       continue
     }
     if (!isRecord(item)) continue
-    const message = redactSecrets(textField(item.message) || textField(item.text) || textField(item.error))
+    const message = redactSecrets(textField(item.message) || textField(item.text) || textField(item.error)).slice(0, 500)
     if (!message) continue
     errors.push({
-      code: textField(item.code),
+      code: redactSecrets(textField(item.code)).slice(0, 80),
       message,
       at: timestampField(item.at ?? item.time ?? item.timestamp),
     })
@@ -118,12 +107,9 @@ function normalizeRecentErrors(value: unknown): HostDiagRecentError[] {
 }
 
 function normalizeLogTail(value: unknown): string {
-  const raw = Array.isArray(value)
-    ? value.filter((line): line is string => typeof line === "string").join("\n")
-    : typeof value === "string"
-      ? value
-      : ""
-  return redactSecrets(raw.replace(/\s+$/, ""))
+  const rows = Array.isArray(value) ? value : typeof value === "string" ? value.split(/\r?\n/) : []
+  return rows.slice(-100).filter((line): line is string => typeof line === "string")
+    .map(line => redactSecrets(line).slice(0, 2000)).join("\n").trimEnd()
 }
 
 /**
@@ -210,7 +196,8 @@ function formatErrorLine(error: HostDiagRecentError): string {
 }
 
 /** Single copy-diagnostics output: allowlisted fields only; unknown fields (including tokens) cannot leak. */
-export function formatHostDiag(diag: HostDiag): string {
+export function formatHostDiag(input: HostDiag): string {
+  const diag = shareableHostDiag(input)
   const lines: string[] = [t("Pi-Remote host diagnostics"), ""]
   lines.push(tpl`Pi: ${diag.piVersion || t("Not provided")}`)
   lines.push(tpl`Node: ${diag.nodeVersion || t("Not provided")}`)
@@ -218,8 +205,6 @@ export function formatHostDiag(diag: HostDiag): string {
   lines.push(tpl`Extension: ${diag.extensionVersion || t("Not provided")}`)
   lines.push("")
   lines.push(tpl`Attach: ${attachStateText(diag.attach.active)}`)
-  if (diag.attach.expiresAt != null) lines.push(tpl`Expires: ${formatDiagTimestamp(diag.attach.expiresAt)}`)
-  if (diag.attach.deviceId) lines.push(tpl`Device ID: ${diag.attach.deviceId}`)
   if (diag.tap) {
     const counts = [
       diag.tap.captures != null ? tpl`Captured ${diag.tap.captures}` : "",
@@ -237,6 +222,7 @@ export function formatHostDiag(diag: HostDiag): string {
   lines.push("")
   lines.push(t("Log tail:"))
   lines.push(diag.logTail || t("(empty)"))
+  lines.push(t("Names, IDs, paths, logs and message text are omitted."))
   return lines.join("\n")
 }
 

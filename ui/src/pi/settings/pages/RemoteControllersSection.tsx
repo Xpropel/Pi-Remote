@@ -5,6 +5,7 @@
  */
 import { useEffect, useMemo, useState } from "react"
 import { Check, ChevronRight, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "lucide-react"
+import { LocalAccessSteps } from "@/components/pi/shell/LocalAccessSteps"
 import { PiMiddleTruncate, PiSegmentedControl } from "@/components/pi/shared"
 import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
@@ -90,9 +91,9 @@ function useRemoteControllersData() {
   const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
-    if (!relay.authed || !relay.online) return
+    if (!relay.authed) return
     relay.refreshRemoteControllers?.()
-  }, [relay.authed, relay.online])
+  }, [relay.authed])
 
   const state = useMemo(() => {
     const live = relay.remoteControllers
@@ -122,7 +123,7 @@ function useRemoteControllersData() {
     accessOptions,
     refreshing,
     refresh,
-    viewerToken: relay.token || "",
+    viewerToken: relay.authed ? relay.token || "" : "",
     serverName: state.access.serverName || relay.serverName || "",
   }
 }
@@ -153,7 +154,7 @@ function ControllerQrPanel({
   const [savingPng, setSavingPng] = useState(false)
 
   useEffect(() => {
-    if (!options.length) return
+    if (!options.length) { setSelectedUrl(""); return }
     if (!selectedUrl || !options.some((opt) => opt.url === selectedUrl)) {
       setSelectedUrl(options[0].url)
     }
@@ -164,7 +165,7 @@ function ControllerQrPanel({
   }, [hasToken, mode])
 
   const customNormalized = customOpen ? normalizeOriginUrl(customInput) : ""
-  const activeOrigin = customNormalized || selectedUrl || options[0]?.url || ""
+  const activeOrigin = customOpen ? customNormalized : options.find(opt => opt.url === selectedUrl)?.url || options[0]?.url || ""
   const onlyLoopback = Boolean(activeOrigin && isLoopbackOrigin(activeOrigin))
 
   const qrPayload = useMemo(
@@ -229,8 +230,8 @@ function ControllerQrPanel({
     <div className={`${clsPrefix} pi-anim-panel`} data-controller-qr-panel="">
       <div className={`${clsPrefix}-head`}>
         <div className={`${clsPrefix}-title-wrap`}>
-          <span className={`${clsPrefix}-title`}>{t("Scan QR to add controller device")}</span>
-          <span className={`${clsPrefix}-sub`}>{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</span>
+          <span className={`${clsPrefix}-title`}>{qrPayload ? t("Scan QR to add controller device") : t("Add controller device")}</span>
+          {qrPayload && <span className={`${clsPrefix}-sub`}>{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</span>}
         </div>
         <button
           type="button"
@@ -246,7 +247,7 @@ function ControllerQrPanel({
       </div>
 
       {/* Mode toggle: shared sliding segmented control (One-tap QR join / App direct code / URL only) */}
-      <div className={`${clsPrefix}-modes`}>
+      {qrPayload && <div className={`${clsPrefix}-modes`}>
         <PiSegmentedControl
           ariaLabel={t("QR code type")}
           value={mode}
@@ -265,7 +266,7 @@ function ControllerQrPanel({
                 ]
           }
         />
-      </div>
+      </div>}
 
       {/* Access URL selector (public/temporary domain and LAN IP delivered by deployment) */}
       {options.length > 0 ? (
@@ -321,12 +322,10 @@ function ControllerQrPanel({
         </div>
       ) : null}
 
-      {onlyLoopback ? (
-        <div className={`${clsPrefix}-warn`}>{t("Only a local loopback address was detected, which other devices cannot reach. Enable a temporary tunnel (--tunnel) on the host, use a LAN IP, or click Custom above to enter your tunnel URL.")}</div>
-      ) : null}
+      {onlyLoopback ? <LocalAccessSteps /> : null}
 
       {/* QR code body */}
-      <div className={`${clsPrefix}-body`}>
+      {qrPayload && <div className={`${clsPrefix}-body`}>
         <div className={`${clsPrefix}-card`}>
           {qrDataUrl ? (
             <img src={qrDataUrl} alt={t("Add controller device QR code")} className={`${clsPrefix}-img`} />
@@ -371,7 +370,7 @@ function ControllerQrPanel({
               ? t("The native App QR (pi-remote://) opens the installed Android / iOS Pi-Remote App directly and fills the connection settings.")
               : t("This QR contains only the server URL (no viewer token). Enter the viewer token manually on the new device after scanning.")}
         </p>
-      </div>
+      </div>}
     </div>
   )
 }

@@ -4,18 +4,15 @@
  *
  * Launches `pi --mode rpc` without opening any visible terminal or console window,
  * keeping stdin open as an anonymous pipe so pi stays alive until explicitly stopped,
- * restarted, or closed by the idle auto-kill timer.
+ * restarted, or closed by an explicitly enabled idle timer.
  */
 "use strict";
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const { parseEnv } = require("./lib/attach-env.cjs");
+const { parseEnv, resolvePiBinary } = require("./lib/attach-env.cjs");
 const { findPiBinary } = require("./lib/attach-sysops.cjs");
-
-const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
 function parseArgs(argv) {
   let cwd = "";
@@ -51,25 +48,17 @@ function writeExitCode(file, code) {
   } catch {}
 }
 
-function openLogFd(file) {
-  if (!file) return { fd: fs.openSync(os.devNull || (process.platform === "win32" ? "NUL" : "/dev/null"), "a"), close: true };
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    try {
-      const st = fs.statSync(file);
-      if (st.size > MAX_LOG_BYTES) fs.truncateSync(file, 0);
-    } catch {}
-    return { fd: fs.openSync(file, "a", 0o600), close: true };
-  } catch {
-    return { fd: fs.openSync(os.devNull || (process.platform === "win32" ? "NUL" : "/dev/null"), "a"), close: true };
-  }
-}
-
-function appendLog(file, line) {
+// Pi emits entire RPC events, including message bodies, to stdout and may
+// write credentials or project data to stderr. The extension handles sync.
+// Keep at most one small launch diagnostic in the private per-attempt file.
+function recordFailure(file, code) {
   if (!file) return;
+  const reason = /^(ENOENT|EACCES|EPERM|ENOEXEC|ENOMEM|EAGAIN|EMFILE|ENFILE|E2BIG)$/.test(code)
+    ? code : Number.isInteger(code) ? "exit " + code : "process error";
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(file, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(file, "[error] Pi startup or runtime failure (" + reason + "). Check the Pi installation on this computer.\n",
+      { flag: "wx", mode: 0o600 });
   } catch {}
 }
 
@@ -82,13 +71,12 @@ function quoteCmdArg(value) {
 
 function mergeEnvFile(baseEnv, envFile) {
   const merged = { ...baseEnv };
-  if (!envFile || !fs.existsSync(envFile)) return merged;
-  try {
-    const parsed = parseEnv(fs.readFileSync(envFile, "utf8"));
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v !== "") merged[k] = v;
-    }
-  } catch {}
+  const parsed = envFile && fs.existsSync(envFile) ? parseEnv(fs.readFileSync(envFile, "utf8")) : {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string" && v !== "") merged[k] = v;
+  }
+  const selected = resolvePiBinary(envFile, baseEnv, parsed);
+  if (selected) merged.PI_REMOTE_PI_BIN = selected;
   return merged;
 }
 
@@ -122,6 +110,44 @@ function killChild(child, platform = process.platform) {
   } catch {}
 }
 
+// Legacy extension compatibility. The dedicated IPC channel only ever
+// returns the session ID. Drop all other output, including oversized lines.
+function probeLaunchedRoom(child) {
+  const id = "pi-remote-launch-" + require("node:crypto").randomUUID();
+  let tail = "";
+  let skip = false;
+  const consume = chunk => {
+    const parts = chunk.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const end = i < parts.length - 1;
+      if (!skip && tail.length + part.length <= 256 * 1024) tail += part;
+      else skip = true;
+      if (!end) continue;
+      const line = skip ? "" : tail;
+      tail = "";
+      skip = false;
+      if (!line.includes(id)) continue;
+      let frame;
+      try { frame = JSON.parse(line); } catch { continue; }
+      if (frame.id !== id || frame.type !== "response" || frame.command !== "get_state") continue;
+      const sessionId = frame.success && frame.data?.sessionId;
+      finish(typeof sessionId === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(sessionId) ? sessionId : "");
+      return;
+    }
+  };
+  const finish = sessionId => {
+    clearTimeout(timer);
+    child.stdout.off("data", consume);
+    child.stdout.resume();
+    if (process.connected) process.send({ sessionId }, () => { if (process.connected) process.disconnect(); });
+  };
+  const timer = setTimeout(() => finish(""), 15000);
+  timer.unref();
+  child.stdout.setEncoding("utf8").on("data", consume);
+  child.stdin.write(JSON.stringify({ type: "get_state", id }) + "\n");
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cwd = opts.cwd || process.cwd();
@@ -130,9 +156,20 @@ function main() {
   const exitFile = String(process.env.PI_REMOTE_EXIT_FILE || "").trim();
   const logFile = String(opts.logFile || process.env.PI_REMOTE_HIDDEN_LOG_FILE || "").trim();
 
-  const childEnv = mergeEnvFile(process.env, envFile);
+  let childEnv;
+  try { childEnv = mergeEnvFile(process.env, envFile); }
+  catch (error) {
+    recordFailure(logFile, error.code);
+    writeExitCode(exitFile, 1);
+    process.exit(1);
+  }
   // Explicit attach-supplied values win over stale values in .env
   for (const key of [
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_REMOTE_PROJECTS",
+    "PI_REMOTE_DEVICE_KEY_FILE",
+    "PI_REMOTE_LAUNCHER",
     "PI_REMOTE_PID_FILE",
     "PI_REMOTE_EXIT_FILE",
     "PI_REMOTE_HIDDEN_LOG_FILE",
@@ -142,11 +179,23 @@ function main() {
   ]) {
     if (process.env[key]) childEnv[key] = process.env[key];
   }
+  // An env file may be shared by many sessions. Only the launcher can
+  // supply the per-process association with a new-session request.
+  if (process.env.PI_REMOTE_LAUNCH_ID) childEnv.PI_REMOTE_LAUNCH_ID = process.env.PI_REMOTE_LAUNCH_ID;
+  else delete childEnv.PI_REMOTE_LAUNCH_ID;
+  if (process.env.PI_REMOTE_PROFILE_BOUND === "1") {
+    for (const key of ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_REMOTE_PI_BIN"]) {
+      if (process.env[key]) childEnv[key] = process.env[key];
+      else delete childEnv[key];
+    }
+  }
+  delete childEnv.PI_REMOTE_PROFILE_BOUND;
+  delete childEnv.PI_REMOTE_LAUNCH_VALUES;
   childEnv.PI_REMOTE_HIDDEN_SESSION = "1";
 
   const piBin = findPiBinary(spawnSync, childEnv, process.platform);
   if (!piBin) {
-    appendLog(logFile, "[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env");
+    recordFailure(logFile, "ENOENT");
     writeExitCode(exitFile, 127);
     process.exit(127);
   }
@@ -156,25 +205,25 @@ function main() {
   if (opts.extra.length) piArgs.push(...opts.extra);
 
   const cmd = buildPiCommand(piBin, piArgs, process.platform, childEnv);
-  const logHandle = openLogFd(logFile);
+  const probe = typeof process.send === "function";
   let child;
   try {
     child = spawn(cmd.file, cmd.args, {
       cwd,
       env: childEnv,
-      stdio: ["pipe", logHandle.fd, logHandle.fd],
+      stdio: ["pipe", probe ? "pipe" : "ignore", "ignore"],
       windowsHide: true,
       windowsVerbatimArguments: cmd.windowsVerbatimArguments,
     });
   } catch (err) {
-    if (logHandle.close) try { fs.closeSync(logHandle.fd); } catch {}
-    appendLog(logFile, `[error] failed to spawn pi: ${err && err.message ? err.message : String(err)}`);
+    recordFailure(logFile, err?.code);
     writeExitCode(exitFile, 1);
     process.exit(1);
   }
 
-  // Keep stdin pipe open so `pi --mode rpc` stays running until stopped or idle-killed.
+  // The open stdin pipe keeps RPC mode alive between replies.
   if (child.stdin) child.stdin.on("error", () => {});
+  if (probe && child.stdout && child.stdin) probeLaunchedRoom(child);
 
   let exiting = false;
   const onSignal = (code) => {
@@ -183,7 +232,6 @@ function main() {
     killChild(child, process.platform);
     setTimeout(() => {
       writeExitCode(exitFile, code);
-      if (logHandle.close) try { fs.closeSync(logHandle.fd); } catch {}
       process.exit(code);
     }, 500).unref();
   };
@@ -192,17 +240,16 @@ function main() {
   process.on("SIGHUP", () => onSignal(129));
 
   child.on("error", (err) => {
-    appendLog(logFile, `[error] pi process error: ${err && err.message ? err.message : String(err)}`);
+    recordFailure(logFile, err?.code);
     writeExitCode(exitFile, 1);
-    if (logHandle.close) try { fs.closeSync(logHandle.fd); } catch {}
     process.exit(1);
   });
 
   child.on("exit", (code, signal) => {
     const rc = typeof code === "number" ? code : signal === "SIGTERM" ? 143 : signal === "SIGINT" ? 130 : 1;
+    if (rc && !exiting && !signal && ![129, 130, 143].includes(rc)) recordFailure(logFile, rc);
     writeExitCode(exitFile, rc);
     if (child.stdin && !child.stdin.destroyed) try { child.stdin.end(); } catch {}
-    if (logHandle.close) try { fs.closeSync(logHandle.fd); } catch {}
     process.exit(rc);
   });
 }

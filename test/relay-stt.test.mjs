@@ -260,6 +260,12 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     assert.equal(testDash.ok, true)
     assert.equal(testDash.model, "qwen3.8-omni-flash")
     assert.equal(testDash.text, "Bailian 3.8 Omni result")
+    await clientStt.testSttProvider({
+      relayUrl: relayWsUrl,
+      token: VIEWER_TOKEN,
+      payload: { providerId: "dashscope", model: "qwen3-asr-flash" },
+    })
+    assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, "en")
 
     // 6. Test /api/stt/transcribe (raw WAV binary -> default Bailian 3.8 omni)
     const wav = sttMod.createTestWavBuffer(0.4, 16000)

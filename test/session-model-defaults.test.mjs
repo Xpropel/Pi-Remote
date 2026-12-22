@@ -366,7 +366,7 @@ test("Source contracts: useRelay hydrates existing/fallback models and NewSessio
   const newSessionSrc = fs.readFileSync(path.resolve("ui/src/pi/containers/NewSessionContainer.tsx"), "utf8");
   assert.match(newSessionSrc, /const defaultModel = useDeviceDefaultModel\(relay, device\?\.id \?\? null\)/);
   assert.match(newSessionSrc, /defaultModel: state\.model \? null : defaultModel/);
-  assert.match(newSessionSrc, /const chosenModel = s\.model \?\? s\.defaultModel \?\? null/);
+  assert.match(newSessionSrc, /prepareInitialPrompt\(\{[\s\S]*?model: s\.model \?\? s\.defaultModel/);
 
   for (const p of ["ui/src/pi/settings/pages/ModelPage.tsx", "ui/src/pi/settings/mobile/pages/ModelPage.tsx"]) {
     const src = fs.readFileSync(path.resolve(p), "utf8");

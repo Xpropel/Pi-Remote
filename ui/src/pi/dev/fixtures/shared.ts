@@ -33,7 +33,7 @@ export const MBP: Device = {
   browseRoots: ["/Users/dev"],
   lastAttachAt: NOW - 3 * H,
   firstSeenAt: NOW - 52 * D,
-  windowExpiresAt: NOW + 5 * H + 12 * M,
+  windowExpiresAt: null,
   auth: "token",
   paired: true,
   // Device heartbeat RTT sample (smoothed integer ms from relay ping/pong)
@@ -49,7 +49,7 @@ export const STUDIO: Device = {
   browseRoots: ["/Users/dev/work"],
   lastAttachAt: NOW - 9 * H,
   firstSeenAt: NOW - 40 * D,
-  windowExpiresAt: NOW + 21 * H,
+  windowExpiresAt: null,
   auth: "token",
   paired: true,
   latencyMs: null,

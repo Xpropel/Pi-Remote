@@ -4,15 +4,24 @@
 # Stage 2 ships relay/, the built web/ bundle, production dependencies
 # (ws, pure JS), deploy/docker/pre-upgrade-check.cjs, and LICENSE.
 # Base image tracks the engines field in package.json (node >= 22.18).
+# The build cache contains package downloads only. Keep the registry URL
+# credential-free. Package integrity is still checked against the lockfiles.
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG NPM_CONFIG_OFFLINE=false
 FROM node:22-bookworm-slim AS web-builder
+ARG NPM_REGISTRY
+ARG NPM_CONFIG_OFFLINE
 
 WORKDIR /build/ui
 COPY ui/package.json ui/package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
+    npm ci --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always
 COPY ui/ ./
 RUN npm run build
 
 FROM node:22-bookworm-slim
+ARG NPM_REGISTRY
+ARG NPM_CONFIG_OFFLINE
 
 ENV NODE_ENV=production
 WORKDIR /app
@@ -20,7 +29,8 @@ WORKDIR /app
 # Production dependencies first, so this layer stays cached across
 # code-only rebuilds. Installed as root; the runtime never writes here.
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
+    npm ci --omit=dev --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always
 
 # Relay code, built static web UI, local QR helper (optional for LAN/temporary-domain
 # local deployments), the pre-upgrade check helper, and the license. Never copy

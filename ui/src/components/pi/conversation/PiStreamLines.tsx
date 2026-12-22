@@ -1,4 +1,5 @@
-import { useEffect, useId, useState, type ReactNode } from "react"
+import { useId, useState, type ReactNode } from "react"
+import { useNow } from "@/pi/hooks/useNow"
 import { Collapsible } from "radix-ui"
 import { RotateCw, Square } from "lucide-react"
 import { InlineLink, ReceiptLine, ThinkingBlock, ToolLine } from "@/components/kit"
@@ -222,11 +223,7 @@ const TOUCH_44_TRIGGER =
   "[&>button]:relative [&>button]:after:absolute [&>button]:after:inset-x-0 [&>button]:after:top-1/2 [&>button]:after:h-11 [&>button]:after:-translate-y-1/2 [&>button]:after:content-['']"
 /** Elapsed thinking seconds: ticks every second from observed start time (re-renders only this span); hidden under 1s */
 function ThinkingElapsed({ since }: { since: number }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+  const now = useNow(1000)
   const ms = now - since
   return ms >= 1000 ? <span className={cn("pi-tabular", T_SECONDARY)}>{piThinkSeconds(ms)}</span> : null
 }

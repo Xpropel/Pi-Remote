@@ -632,7 +632,18 @@ export const MODEL_NEW_SESSION_DEFAULT: ModelNewSessionMode = "agent"
 /* Provider config payload builder                                    */
 /* ------------------------------------------------------------------ */
 
+/** A disk change and a running model registry refresh have separate results. */
+export function modelChangeWarning(response: unknown): string {
+  const result = settingsRecordOf(response)
+  if (result.ok !== true) return t("Could not confirm the change. Reload the model list before retrying.")
+  if (result.refreshError) return t("Saved. Pi could not reload the model list. Check the configuration on the computer.")
+  return result.restartRequired === true ? t("Saved. Restart Pi to reload the model list.") : ""
+}
+
+/** Snapshot of the editable fields rendered when the dialog opened. */
+export type OriginalProviderFields = Pick<ModelConfigProviderData, "id" | "name" | "baseUrl" | "api" | "authHeader">
 export interface BuildUpsertProviderInput {
+  original?: OriginalProviderFields | null
   isEdit: boolean
   inModelsJson: boolean
   id: string
@@ -670,6 +681,20 @@ export function buildUpsertProviderPayload(input: BuildUpsertProviderInput): Ups
   const isModelsConfig = Boolean(input.inModelsJson || baseUrl || name || effectiveApi || input.authHeaderTouched)
   const keyPart = apiKey ? { apiKey } : input.clearApiKey ? { clearApiKey: true } : {}
 
+  if (input.isEdit && input.original) {
+    // A blank field can also mean a hidden URL or an inherited default.
+    // Omit unchanged fields so a key update cannot clear or override them.
+    const original = input.original
+    const initialName = original.name && original.name !== original.id ? original.name : ""
+    return {
+      id,
+      ...(initialName !== name ? { name } : {}),
+      ...((original.baseUrl ?? "") !== baseUrl ? { baseUrl } : {}),
+      ...(input.apiTouched && (original.api ?? "") !== effectiveApi ? { api: effectiveApi } : {}),
+      ...(input.authHeaderTouched && original.authHeader !== input.authHeader ? { authHeader: input.authHeader } : {}),
+      ...keyPart,
+    }
+  }
   if (!isModelsConfig) {
     return { id, ...keyPart }
   }

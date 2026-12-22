@@ -158,14 +158,9 @@ const I18N = {
 function resolveLang() {
   try {
     const env = JSON.parse(localStorage.getItem("pi_remote_pi_settings_v2") || "null");
-    if (env && env.v === 1 && env.prefs && I18N[env.prefs.language]) return env.prefs.language;
+    const saved = env?.v === 1 && env.prefs?.language;
+    if (typeof saved === "string" && Object.hasOwn(I18N, saved)) return saved;
   } catch {}
-  const nav = (navigator.language || "en").toLowerCase();
-  if (nav.startsWith("zh")) return "zh-CN";
-  if (nav.startsWith("ja")) return "ja";
-  if (nav.startsWith("ko")) return "ko";
-  if (nav.startsWith("es")) return "es";
-  if (nav.startsWith("fr")) return "fr";
   return "en";
 }
 

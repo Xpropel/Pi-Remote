@@ -355,10 +355,8 @@ export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   return bridge.ensureRoomKey(roomId);
 }
 
-/** Room crypto bookkeeping on room_registered. Returns true when it
- *  started a migration (the caller then skips the normal syncSnapshot:
- *  bumpEpoch already queued a fresh registration whose reply drives the
- *  encrypted seed). */
+/** A pending migration owns snapshot delivery until the relay verifies it.
+ *  Returning true prevents regular seed/append from replacing the old history. */
 export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   const room = bridge.roomId;
   if (!room) return false;
@@ -394,45 +392,29 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
       bridge.closeActiveShell("room_encrypted");
     }
   }
-  const n = Number(msg.msgCount) || 0;
+  const pending = bridge.migrationPending?.roomId === room;
   if (relayEnc) {
+    // If the reply was lost, reconnect can see the committed generation.
+    // Reconcile its real anchors normally instead of migrating it again.
     bridge.plainHistoryRooms.delete(room);
+    if (pending) {
+      bridge.migrationPending = null;
+      bridge.migrationTrailerSent = false;
+    }
     return false;
   }
-  if (!bridge.contentReady()) return false;
-  if (n > 0) {
-    // The relay holds plaintext history for this room. Any key material
-    // created speculatively at register time must NOT seal live traffic
-    // into the plaintext generation: drop it (its wrap persists in the
-    // key file, and migration re-adopts the very same RCK for the
-    // encrypted generation it seeds).
-    bridge.roomKeyCache.delete(room);
+  if (!bridge.contentReady()) return pending;
+  if (Number(msg.msgCount) > 0 || pending) {
+    if (!pending) bridge.roomKeyCache.delete(room);
     bridge.plainHistoryRooms.add(room);
-    return bridge.maybeMigrateRoom(room);
-  }
-  // n === 0 with a pending migration: the relay now holds (part of) the
-  // encrypted generation. Once its count reaches the migrated count,
-  // re-offer the verification trailer once per connection via a full
-  // snapshot (seedOrMerge makes the duplicate content a no-op).
-  if (bridge.migrationPending && bridge.migrationPending.roomId === room && !bridge.migrationTrailerSent) {
-    if (n === bridge.migrationPending.msgCount) {
-      log("Migration verification re-offer: relay encrypted generation count matches migration ledger (", n, "items); resending snapshot with verification trailer");
-      bridge.pushSnapshot("migration-verify");
-      return true;
-    }
+    return bridge.maybeMigrateRoom(room) || pending;
   }
   return false;
 }
 
-/** Migrate the live room's plaintext history to an encrypted generation
- *  (design section 5): seal the full local mirror, seed it as a new
- *  generation through the existing epoch/seedOrMerge channel, and attach
- *  the verification trailer (msgCount + lastHash, where lastHash is the
- *  last record's h). The relay deletes the plaintext generation only
- *  after its own verification passes. Refuses to run while the room has
- *  live write traffic -- mixing a generation swap with a live stream
- *  would interleave plaintext and encrypted records. Re-entrant: an
- *  interrupted migration simply re-runs on the next idle registration. */
+/** Offer the full local mirror as one verified replacement. No branch change
+ *  occurs: a new epoch would reset the relay before the snapshot arrived.
+ *  Defer during live writes and retry a failed offer on the next idle probe. */
 export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
   if (room !== bridge.roomId) {
     // The relay binds one room per local socket, so a non-live room
@@ -442,7 +424,7 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     log("Room", room, "has plaintext history pending migration; it will migrate when that session's pi next connects");
     return false;
   }
-  if (bridge.migrationPending && bridge.migrationPending.roomId === room) return false;
+  if (bridge.migrationPending?.roomId === room && bridge.migrationTrailerSent) return true;
   if (!bridge.contentReady()) {
     log("Room", room, "has plaintext history, but no ACK is held or relay did not declare crypto.content; skipping migration this round");
     return false;
@@ -452,27 +434,21 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     return false;
   }
   const L = bridge.mirror();
-  if (!L) {
-    log("Room", room, "migration skipped: local mirror unavailable");
-    return false;
+  if (!L?.length) {
+    log("Room", room, "migration deferred: no local history available");
+    return true; // Never replace a nonempty generation with an empty mirror.
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
     log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
-  const envs = L.map((m) => sealBody(entry.rck, shrinkImagesWithBudget(m)));
-  const lastHash = envs.length ? envs[envs.length - 1].h : "";
-  bridge.migrationPending = { roomId: room, msgCount: envs.length, lastHash };
+  bridge.migrationPending = { roomId: room };
   bridge.migrationTrailerSent = false;
   if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  log(
-    "Starting plaintext history migration for room", room + ":", envs.length,
-    "items will be encrypted into a new generation (msgCount " + envs.length + ", lastHash " + lastHash + "); plaintext generation is kept until relay verification passes",
-  );
-  bridge.bumpEpoch("crypto-migration");
+  bridge.pushSnapshot("migration", L);
   return true;
 }
 
@@ -665,6 +641,16 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       return null;
     case "shell_output":
       return ev.enc === 1 && typeof ev.ct === "string" && ev.data === undefined ? ev : null;
+    case "task_list_state": {
+      // Task titles, activeForm and tool-provided IDs may contain private
+      // prompt content. Only expose ordinal numbers and coarse state.
+      if (!Array.isArray(ev.tasks)) return null;
+      const tasks = ev.tasks.map((task: any, index: number) => ({
+        id: String(index + 1), content: `Task ${index + 1}`,
+        status: task?.status === "completed" || task?.status === "in_progress" ? task.status : "pending",
+      }));
+      return { type: "task_list_state", tasks, redacted: true };
+    }
     case "remote_queue_state": {
       const items = Array.isArray(ev.items)
         ? ev.items.map((it: any) => {

@@ -106,12 +106,14 @@ test("About: reads pi version via get_host_diag, exports real diagnostic JSON, c
   assert.match(ABOUT, /fetchRelayHealthVersion/, "relay version must be fetched live from /healthz")
   assert.match(ABOUT, /formatRelayVersionText/)
   assert.equal((ABOUT.match(/status="bridge"/g) ?? []).length, 0, "AboutPage has no remaining read-only bridge rows")
-  assert.match(ABOUT, /get_host_diag/, "pi version must come from get_host_diag")
-  assert.match(ABOUT, /normalizeHostDiag/)
+  assert.match(ABOUT, /useAboutDiagnostics\(relay, relayHealthVersion, act\.notify\)/)
+  const aboutDiagnostics = read("ui/src/pi/settings/pages/useAboutDiagnostics.ts")
+  assert.match(aboutDiagnostics, /get_host_diag/, "pi version must come from get_host_diag")
+  assert.match(aboutDiagnostics, /normalizeHostDiag/)
   assert.match(ABOUT, /piVersion/)
   assert.ok((ABOUT.match(/status="reserved"/g) ?? []).length === 0, "AboutPage has no reserved items left")
-  assert.match(ABOUT, /buildDiagnosticsExport/, "Export diagnostics must assemble real JSON")
-  assert.match(ABOUT, /downloadTextFile/)
+  assert.match(aboutDiagnostics, /buildDiagnosticsExport/, "Export diagnostics must assemble real JSON")
+  assert.match(aboutDiagnostics, /downloadTextFile/)
   assert.match(ABOUT, /checkLatestRelease/, "Check for updates must compare GitHub Releases")
   assert.match(ABOUT, /measureCacheBytes|measureBrowserCacheBytes/)
   assert.match(ABOUT, /clearCacheStorage/)
@@ -284,11 +286,12 @@ test("cache measure/clear removes only cache keys, preserving token, settings, o
     pi_remote_outbox_v1: "outbox",
     pi_remote_pi_sidebar_local: "pins",
   })
-  const session = make({ pi_remote_draft_images_v1: "img" })
+  const session = make({ pi_remote_draft_images_v1: "img", pi_remote_tab_drafts_v1: "conflict" })
   assert.ok(tools.measureCacheBytes(local, session) > 0)
   assert.equal(tools.clearCacheStorage(local, session), true)
   assert.equal(local.has("pi_remote_drafts_v1"), false)
   assert.equal(local.has("pi_remote_slash_usage_v1"), false)
+  assert.equal(session.has("pi_remote_tab_drafts_v1"), false)
   assert.equal(session.has("pi_remote_draft_images_v1"), false)
   for (const keep of ["pi_remote_pi_settings_v2", "pi_remote_pi_prefs", "pi_remote_viewer_token", "pi_remote_outbox_v1", "pi_remote_pi_sidebar_local"]) {
     assert.equal(local.has(keep), true, `clearCacheStorage deleted ${keep}`)
@@ -339,4 +342,28 @@ test("data export: settings + allowlisted session index + current session", () =
   assert.equal(file.text.includes("cwd"), false)
   assert.equal(file.text.includes("pi_remote_viewer_token"), false)
   assert.equal(/"access_?token"|"viewer_?token"|"authorization"/i.test(file.text), false)
+})
+
+test("shared diagnostics drop untrusted values even in known fields and keep device relationships without identifiers", () => {
+  const sample = "arbitrary-private-identifier"
+  const file = aboutData.buildDiagnosticsExport({
+    hostDiag: {
+      piVersion: "1.10.0+" + sample, platform: sample, arch: sample,
+      attach: { active: true, deviceId: sample }, tap: { state: sample },
+      logTail: ["unrecognized text " + sample],
+      recentErrors: [{ code: "timeout", message: sample }, { code: sample, message: sample }],
+    },
+    relay: { authed: true, serverName: sample, clientVersion: sample, relayVersion: sample },
+    devices: [{ name: sample, id: sample, platform: sample, auth: sample, online: true }],
+    selectedDeviceId: sample, appVersion: sample, now: Number.MAX_VALUE,
+  })
+  const data = JSON.parse(file.text)
+  assert.equal(file.text.includes(sample), false)
+  assert.equal(data.devices[0].id, data.selectedDeviceId)
+  assert.equal(data.hostDiag.attach.deviceId, data.selectedDeviceId)
+  assert.equal(data.hostDiag.piVersion, "1.10.0")
+  assert.equal(data.hostDiag.recentErrors[0].code, "timeout")
+  assert.equal(data.hostDiag.recentErrors[1].code, "other")
+  assert.equal(data.hostDiagUnavailable, false)
+  assert.equal(data.privacy, "summary")
 })

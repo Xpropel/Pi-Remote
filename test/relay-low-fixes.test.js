@@ -143,6 +143,47 @@ test("low-5: stale lock reclaimed when pid is dead; rejected when live process h
   }
 });
 
+test("relay CLI releases its own data lock on SIGTERM and SIGINT before exiting", {
+  skip: process.platform === "win32" && "Windows terminates child processes without POSIX signal delivery",
+  timeout: 20000,
+}, async (t) => {
+  const dir = tmpDir("pi-relay-signal-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Keep user config, tokens, accounts and ports out of the subprocess.
+  fs.cpSync(path.join(__dirname, "../relay"), path.join(dir, "relay"), {
+    recursive: true, filter: (file) => path.basename(file) !== "config.json",
+  });
+  const localPort = await freePort();
+  let viewerPort = await freePort();
+  while (viewerPort === localPort) viewerPort = await freePort();
+  const env = {
+    NODE_PATH: path.join(__dirname, "../node_modules"),
+    PI_REMOTE_LOCAL_HOST: "127.0.0.1", PI_REMOTE_VIEWER_HOST: "127.0.0.1",
+    PI_REMOTE_LOCAL_PORT: String(localPort), PI_REMOTE_VIEWER_PORT: String(viewerPort),
+    PI_REMOTE_LOCAL_TOKEN: LOCAL_TOKEN, PI_REMOTE_VIEWER_TOKEN: VIEWER_TOKEN, PI_REMOTE_ADMIN_TOKEN: ADMIN_TOKEN,
+  };
+  const lock = path.join(dir, "data", "rooms", ".relay.lock");
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    const child = spawn(process.execPath, ["relay/server.js"], { cwd: dir, env, stdio: ["ignore", "pipe", "inherit"] });
+    const exited = require("node:events").once(child, "exit");
+    try {
+      let output = "";
+      child.stdout.on("data", chunk => { output += chunk; });
+      for (let i = 0; i < 250 && child.exitCode === null && !output.includes("relay started"); i++) await sleep(20);
+      assert.match(output, /relay started/);
+      assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).pid, child.pid);
+      const viewer = await wsClient(viewerPort);
+      child.kill(signal);
+      assert.deepEqual(await exited, [0, null]);
+      await viewer.closed;
+      assert.equal(fs.existsSync(lock), false, signal + " left a stale lock");
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+    }
+  }
+});
+
 /* ---------------- low-9: protocol doc sync/dedupe contract ---------------- */
 
 test("low-9: protocol/relay-sync.md documents sync.v3, dedupeKey, version handshake, and prefs/usage arbitration", () => {
@@ -407,7 +448,7 @@ test("low-23: rejects usage summary inconsistent with days (types/totals/peaks/s
 
 /* ---------------- low-24: no fake turn_done with zero messages ---------------- */
 
-test("low-24: agent_settled with zero message_end sends nothing; user message still settles done", () => {
+test("low-24: agent_settled without an assistant result sends nothing", () => {
   const calls = [];
   const notifier = createNotifier(
     { notifyWebhookUrl: "http://127.0.0.1:9/lowfix-topic", notifyEvents: { turn_done: true, turn_error: true, dialog_waiting: true } },
@@ -421,9 +462,13 @@ test("low-24: agent_settled with zero message_end sends nothing; user message st
   notifier.observe(room, { type: "agent_settled" });
   assert.equal(calls.length, 0, "no messages observed means no fake turn_done");
 
-  // Compatibility: user-only observation still settles as turn_done (matches rooms summary parity)
+  // Seeing a question does not show that the user received an answer.
   notifier.observe(room, { type: "agent_start" });
   notifier.observe(room, { type: "message_end", message: { role: "user" } });
+  notifier.observe(room, { type: "agent_settled" });
+  assert.equal(calls.length, 0, "user-only runs have no confirmed result");
+  notifier.observe(room, { type: "agent_start" });
+  notifier.observe(room, { type: "message_end", message: { role: "assistant", stopReason: "stop" } });
   notifier.observe(room, { type: "agent_settled" });
   assert.deepEqual(calls.map((c) => c.kind), ["turn_done"]);
 });
@@ -600,6 +645,7 @@ test("R-3: taskList cache capped at 120 items; oversize snapshot does not overwr
     assert.equal(room.taskList.tasks.length, 120);
   });
   assert.equal(room.taskList.tasks[0].id, "0");
+  assert.deepEqual(room.taskList.progress, { total: 200, completed: 0 });
   assert.equal(room.taskList.tasks[119].id, "119");
 
   c.send({ type: "event", room: "room-r3-tasks", event: { type: "task_list_state", tasks: [{ id: "keep", content: "x", status: "pending" }], source: "todo" } });
@@ -609,6 +655,7 @@ test("R-3: taskList cache capped at 120 items; oversize snapshot does not overwr
   c.send({ type: "event", room: "room-r3-tasks", event: { type: "task_list_state", tasks: [{ id: "huge", content: "x".repeat(300 * 1024), status: "pending" }], source: "todo" } });
   c.send({ type: "event", room: "room-r3-tasks", event: { type: "agent_state", agents: [{ id: "probe", status: "running" }] } });
   await until(() => assert.ok(room.agentState, "probe frame processed"));
+  assert.equal(room.taskListUnavailable, true, "kept cache cannot be replayed while stale");
   assert.deepEqual(room.taskList.tasks.map((x) => x.id), ["keep"], "oversize list does not overwrite cache");
 });
 
@@ -723,4 +770,118 @@ test("web assets: main() calls warnMissingWebRoot (source wiring)", () => {
   const mainAt = src.indexOf("async function main()");
   assert.ok(mainAt > 0, "main() must exist");
   assert.match(src.slice(mainAt), /warnMissingWebRoot\(cfg\)/, "main() calls warnMissingWebRoot");
+});
+
+test("usage refresh fails over to an open host and excludes disconnected viewers", (t) => {
+  const { dir, broker } = usageHarness();
+  t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const deviceId = "device";
+  const original = fakeWs([USAGE_CAP]);
+  const alternate = fakeWs([USAGE_CAP]);
+  const left = fakeWs();
+  const live = fakeWs();
+  broker.devices.set(deviceId, { accountId: "admin", conn: original, online: true });
+  broker.rooms.map.set("second", { deviceId, local: alternate });
+  broker.handleGet(left, { deviceId, requestId: "leaving" }, "admin");
+  broker.handleGet(live, { deviceId, requestId: "staying" }, "admin");
+  broker.viewerDisconnected(left);
+  original.readyState = 3;
+  broker.hostDisconnected(original);
+  assert.equal(broker.usageConnOf(deviceId), alternate);
+  const requestId = alternate.frames[0].requestId;
+  assert.notEqual(requestId, original.frames[0].requestId);
+  broker.onSnapshot(deviceId, "admin", { requestId, snapshot: usageSnapshot() }, original);
+  assert.equal(live.frames.length, 0);
+  broker.onSnapshot(deviceId, "admin", { requestId, snapshot: usageSnapshot() }, alternate);
+  assert.equal(live.frames[0].requestId, "staying");
+  assert.equal(left.frames.length, 0);
+  assert.equal(broker.pending.size, 0);
+});
+
+test("two relays cannot write the same account data via different transcript roots", async t => {
+  const dir = tmpDir("pi-owned-account-");
+  const cfg = i => ({ dataDir: path.join(dir, "db-" + i), accountsDir: path.join(dir, "shared") });
+  const first = await boot(cfg(1));
+  let second;
+  try {
+    try { second = await boot(cfg(2)); } catch (error) { assert.match(error.message, /already|locked/); }
+    assert.ok(!second, "account timers and receipts must have one writer");
+    assert.equal(fs.existsSync(path.join(cfg(2).dataDir, ".relay.lock")), false, "release partial locks");
+  } finally {
+    if (second) await second.close();
+    await first.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("directory aliases, a fresh incomplete lock and an old close cannot steal a live writer", async t => {
+  const dir = tmpDir("pi-owned-alias-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const live = path.join(dir,"data"), alt = path.join(dir,"alias");
+  fs.mkdirSync(live);
+  fs.symlinkSync(live, alt, process.platform === "win32" ? "junction" : "dir");
+  const original = await boot({ dataDir: live });
+  let other;
+  try {
+    try { other = await boot({ dataDir: alt }); } catch (error) { assert.match(error.message, /already|locked/); }
+    assert.ok(!other, "a symbolic link does not create a second database");
+  } finally {
+    if (other) await other.close();
+    await original.close();
+  }
+  const lock = path.join(live, ".relay.lock");
+  fs.writeFileSync(lock, "");
+  await assert.rejects(boot({ dataDir: live }), /lock|in use/i);
+  fs.unlinkSync(lock);
+  const next = await boot({ dataDir: alt });
+  try {
+    await original.close();
+    assert.ok(fs.existsSync(lock), "calling close twice must not unlock the next owner");
+  } finally { await next.close(); }
+});
+
+test("usage cached from a different computer or a future clock is not fresh", t => {
+  const { dir, broker } = usageHarness();
+  t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const deviceId = "local-pi";
+  const accountId = "admin";
+  const local = fakeWs([USAGE_CAP]);
+  broker.devices.set(deviceId, { accountId, conn: local, online: true });
+  broker.writeCache(accountId, deviceId, usageSnapshot());
+  const file = broker.cacheFile(accountId, deviceId);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  const change = values => fs.writeFileSync(file, JSON.stringify({ ...saved, ...values }));
+  change({ snapshot: { ...saved.snapshot, deviceId: "other" } });
+  assert.equal(broker.readCache(accountId, deviceId), null);
+  change({ receivedAt: Date.now() + 3600_000 });
+  const v = fakeWs();
+  broker.handleGet(v, { deviceId, requestId: "read" }, accountId);
+  assert.equal(v.frames.length, 0);
+  assert.equal(local.frames.length, 1);
+  broker.hostDisconnected(local);
+  assert.equal(v.frames.length, 1);
+  assert.equal(v.frames[0].deviceId, deviceId);
+  assert.equal(v.frames[0].stale, true);
+});
+
+test("usage refresh cannot combine requests from a retired device owner with a different login", t => {
+  const { dir, broker } = usageHarness();
+  t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const deviceId = "local-pi", first = fakeWs(), next = fakeWs(), oldHost = fakeWs([USAGE_CAP]), newHost = fakeWs([USAGE_CAP]);
+  const read = (viewer, accountId, conn) => {
+    broker.devices.set(deviceId, { id: deviceId, accountId, online: true, conn });
+    broker.handleGet(viewer, { deviceId, requestId: accountId, force: true }, accountId);
+  };
+  read(first, "previous", oldHost);
+  read(next, "current", newHost);
+  assert.equal(oldHost.frames.length, 1);
+  assert.equal(newHost.frames.length, 1);
+  broker.onSnapshot(deviceId, "previous", { requestId: oldHost.frames[0].requestId, snapshot: usageSnapshot() }, oldHost);
+  assert.equal(next.frames.length, 0);
+  broker.onSnapshot(deviceId, "current", { requestId: newHost.frames[0].requestId, snapshot: usageSnapshot() }, newHost);
+  assert.equal(next.frames.length, 1);
+  assert.equal(next.frames[0].available, true);
+  assert.equal(first.frames.length, 1);
+  assert.equal(first.frames[0].available, false);
+  assert.equal(broker.pending.size, 0);
 });

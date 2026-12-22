@@ -15,7 +15,7 @@ import {
 } from "@/pi/model/folderBrowser"
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { C_SECONDARY, ROW_FOCUS, type CVariant } from "./styles"
-import { t, tpl } from "../../../i18n/index.ts"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiFolderBrowserProps extends PiOverlayControl {
   viewport: PiLayout
@@ -23,8 +23,10 @@ export interface PiFolderBrowserProps extends PiOverlayControl {
   scopeLabel: string
   /** Starting path on open (currently selected folder); empty or outside browseRoots makes attach use the first root (default home dir) */
   initialPath?: string | null
+  roots?: readonly string[]
+  platform?: string | null
   /** Live data: container injects bound relay.listDirs. Called on enter / toggle "Show hidden folders" / retry; omitted in static gallery */
-  listDirs?: (path?: string, showHidden?: boolean) => Promise<DirListResult>
+  listDirs?: (path?: string, showHidden?: boolean, after?: string) => Promise<DirListResult>
   /** Gallery / screenshots: render this snapshot directly (used when listDirs is absent) */
   snapshot?: FolderBrowserState | null
   /** Focus target after close (default = element focused before open) */
@@ -53,12 +55,14 @@ const PHONE_ROW = cn("min-h-[52px] border-b border-solid px-1 text-[15px] leadin
  * Folder browser (P9 C, spec §5.5): desktop PiDialog (title "Choose folder on <device>"), mobile full-height PiSheet.
  * Content: clickable breadcrumbs -> "Parent folder" -> subfolder list -> "Show hidden folders" switch (kit Switch);
  * Footer left-to-right: current path (middle-truncated), "Cancel", "New session here".
- * Four states: loading / error (red text + retry) / empty (no subfolders) / truncated (first 500 only).
+ * Devices that return a continuation name support paging. Earlier devices retain their truncation notice.
  * Props-only component: container injects listDirs (relay.listDirs, command list_dirs); gallery passes snapshot statically.
  */
 export function PiFolderBrowser({
   viewport,
   scopeLabel,
+  roots = [],
+  platform,
   initialPath,
   listDirs,
   snapshot,
@@ -73,6 +77,7 @@ export function PiFolderBrowser({
   const v: CVariant = phone ? "phone" : "desktop"
   const [state, setState] = useState<FolderBrowserState | null>(() => snapshot ?? (isStatic ? emptyFolderBrowserState() : null))
   const initialRef = useRef(initialPath ?? null)
+  const lastRequest = useRef<{ target?: string; pages: string[] }>({ pages: [] })
   const requestRef = useRef(0)
   const startedRef = useRef(false)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -81,18 +86,21 @@ export function PiFolderBrowser({
   const settleRef = useRef<{ from: Element | null } | null>(null)
 
   const load = useCallback(
-    async (target: string | undefined, showHidden: boolean) => {
+    async (target: string | undefined, showHidden: boolean, pages: string[] = []) => {
       if (!listDirs) return
+      lastRequest.current = { target, pages }
       const seq = ++requestRef.current
       setState((prev) => ({ ...(prev ?? emptyFolderBrowserState()), loading: true, error: null, showHidden }))
       try {
-        const result = await listDirs(target, showHidden)
+        const result = await listDirs(target, showHidden, pages.at(-1))
         if (seq !== requestRef.current) return
         setState({
           path: result.path,
           root: result.root,
           parent: result.parent,
           entries: result.entries,
+          pages,
+          nextAfter: result.nextAfter && !pages.includes(result.nextAfter) ? result.nextAfter : undefined,
           truncated: result.truncated,
           loading: false,
           error: null,
@@ -100,7 +108,9 @@ export function PiFolderBrowser({
         })
       } catch (error) {
         if (seq !== requestRef.current) return
-        setState((prev) => ({ ...(prev ?? emptyFolderBrowserState()), loading: false, error: errorTextOf(error), showHidden }))
+        const reason = errorTextOf(error)
+        const message = target ? t("Could not open {0}. {1}", [target, reason]) : reason
+        setState((prev) => ({ ...(prev ?? emptyFolderBrowserState()), loading: false, error: message, showHidden }))
       }
     },
     [listDirs],
@@ -108,11 +118,12 @@ export function PiFolderBrowser({
 
   // Load starting directory once on open (skip in static/gallery mode)
   useEffect(() => {
+    if (open === false) { startedRef.current = false; requestRef.current++; return }
     if (startedRef.current || isStatic || !listDirs) return
     startedRef.current = true
     settleRef.current = { from: null }
     void load(initialRef.current ?? undefined, false)
-  }, [isStatic, listDirs, load])
+  }, [isStatic, listDirs, load, open])
 
   const current = state ?? emptyFolderBrowserState({ loading: !isStatic })
 
@@ -153,34 +164,45 @@ export function PiFolderBrowser({
   }
   const toggleHidden = (next: boolean) => {
     if (isStatic) return
-    void load(current.path || initialRef.current || undefined, next)
+    void load(current.error ? lastRequest.current.target : current.path || initialRef.current || undefined, next)
   }
   const retry = () => {
     if (isStatic) return
     settleRef.current = { from: document.activeElement }
-    void load(current.path || initialRef.current || undefined, current.showHidden)
+    void load(lastRequest.current.target, current.showHidden, lastRequest.current.pages)
   }
   const pick = () => {
-    if (isStatic || !current.path) return
+    if (isStatic || !current.path || current.loading || current.error) return
     onPick?.(current.path)
   }
-  const crumbs = breadcrumbOf(current.path, current.root)
+  const crumbs = breadcrumbOf(current.path, current.root, platform)
+  const pages = current.pages ?? []
+  const page = (next: boolean) => {
+    if (isStatic || current.loading || current.error) return
+    if (next && !current.nextAfter) return
+    settleRef.current = { from: document.activeElement }
+    void load(current.path, current.showHidden, next ? [...pages, current.nextAfter!] : pages.slice(0, -1))
+  }
   const footer: ReactNode = (
-    <>
+    <div className={cn("flex w-full min-w-0 items-center justify-end gap-2", phone && "flex-wrap")}>
       <span
         data-slot="pi-folder-browser-path"
         title={current.path || undefined}
-        className={cn("min-w-0 flex-1 truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}
+        dir="auto"
+        className={cn("min-w-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY,
+          phone ? "basis-full [overflow-wrap:anywhere]" : "flex-1 truncate")}
       >
-        {current.path ? middleEllipsis(current.path, phone ? 30 : 52) : "…"}
+        {current.path ? middleEllipsis(current.path, phone ? 58 : 52) : "…"}
       </span>
       <PiButton kind="outline" variant={v} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
-      <PiButton variant={v} disabled={!current.path || current.loading} onClick={isStatic ? undefined : pick}>{t("Start a new session here")}</PiButton>
-    </>
+      <PiButton variant={v} className={phone ? "h-auto min-h-11 min-w-0 flex-1 py-2 whitespace-normal" : undefined}
+        disabled={!current.path || current.loading || !!current.error} onClick={isStatic ? undefined : pick}>{t("Start a new session here")}</PiButton>
+    </div>
   )
   return (
     <PiDialog
-      title={tpl`${scopeLabel} Select folder`}
+      title={t("Select folder")}
+      subtitle={scopeLabel}
       viewport={viewport}
       width={560}
       static={isStatic}
@@ -191,6 +213,20 @@ export function PiFolderBrowser({
     >
       <div ref={bodyRef} data-slot="pi-folder-browser" data-state={current.loading ? "loading" : current.error ? "error" : "ready"} className="flex flex-col gap-3 pt-1">
         <div className="flex min-w-0 flex-col gap-1">
+          {roots.length > 1 && (
+            <label className="flex min-w-0 items-center gap-2 text-(length:--cw-text-sm)">
+              <span className="shrink-0 text-(--cw-text-2)">{t("Browse root")}</span>
+              <select
+                aria-label={t("Browse root")}
+                className="h-9 min-w-0 flex-1 truncate rounded-md border border-(--cw-border) bg-(--cw-surface) px-2 text-(--cw-text)"
+                disabled={isStatic || current.loading}
+                value={current.root || roots[0]}
+                onChange={event => navigate(event.target.value)}
+              >
+                {roots.map(root => <option key={root} value={root}>{root}</option>)}
+              </select>
+            </label>
+          )}
           <nav aria-label={t("Directory path")} className="flex min-w-0 items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {crumbs.map((crumb, index) => {
               const last = index === crumbs.length - 1
@@ -199,7 +235,7 @@ export function PiFolderBrowser({
                   {index > 0 && <ChevronRight aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 text-(--cw-text-4)" />}
                   <button
                     type="button"
-                    disabled={isStatic || last}
+                    disabled={isStatic || current.loading || (last && !current.error)}
                     onClick={() => navigate(crumb.path)}
                     className={cn(
                       "max-w-[160px] truncate rounded-[4px] px-1 text-(length:--cw-text-sm) leading-[22px] disabled:pointer-events-none",
@@ -226,6 +262,17 @@ export function PiFolderBrowser({
             <CornerLeftUp aria-hidden strokeWidth={1.5} className="size-4 shrink-0 text-(--cw-icon-fg)" />
             <span className="min-w-0 flex-1 truncate">{t("Up one level")}</span>
           </button>
+          {(current.nextAfter || pages.length > 0) && (
+            <div className="flex items-center justify-between gap-2" data-slot="pi-folder-pages">
+              <PiButton variant={v} kind="outline" disabled={isStatic || current.loading || !!current.error || !pages.length} onClick={() => page(false)}>
+                {t("Previous folders")}
+              </PiButton>
+              <span role="status" className={cn("shrink-0 text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Page {0}", [pages.length + 1])}</span>
+              <PiButton variant={v} kind="outline" disabled={isStatic || current.loading || !!current.error || !current.nextAfter} onClick={() => page(true)}>
+                {t("Next folders")}
+              </PiButton>
+            </div>
+          )}
           <div
             ref={listRef}
             role="group"
@@ -261,7 +308,7 @@ export function PiFolderBrowser({
                   ))}
                 </div>
               )}
-              {current.truncated && (
+              {current.truncated && !current.nextAfter && (
                 <p data-slot="pi-folder-browser-truncated" className={cn("m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>{t("Show only the first ")}{DIR_LIST_MAX}{t(" items")}</p>
               )}
             </PiDialogStatus>

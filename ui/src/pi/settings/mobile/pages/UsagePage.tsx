@@ -190,7 +190,7 @@ function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[];
 export function UsagePage() {
   const { p, prefs, act } = useSettings()
   const relay = p.relay
-  const usage = useUsageActivity(relay, { deviceId: relay.selectedDevice?.id ?? relay.selectedDeviceId ?? undefined })
+  const usage = useUsageActivity(relay, { deviceId: relay.selectedDeviceId ?? relay.selectedDevice?.id ?? undefined })
   const snapshot = usage.snapshot
   const metric = prefs.usageMetric
   const range = prefs.usageRange

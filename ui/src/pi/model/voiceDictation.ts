@@ -104,13 +104,10 @@ function normalizeRecognitionTag(tag: string | undefined): string {
   return trimmed
 }
 
-/** Normalize dictation recognition language; "auto" follows browser language and falls back to zh-CN. */
+/** Only an explicit "auto" follows the browser. Otherwise default to English. */
 export function resolveRecognitionLang(language: string | undefined, browserLang?: string): string {
-  const normalized = language?.trim()
-  if (normalized && normalized.toLowerCase() !== "auto") {
-    return normalizeRecognitionTag(normalized)
-  }
-  return normalizeRecognitionTag(browserLang) || "zh-CN"
+  const tag = language?.trim().toLowerCase() === "auto" ? browserLang : language
+  return normalizeRecognitionTag(tag) || "en-US"
 }
 
 const SHORTCUT_MODIFIER_ALIASES: Record<string, string> = {

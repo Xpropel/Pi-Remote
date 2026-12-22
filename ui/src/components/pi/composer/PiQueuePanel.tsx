@@ -2,12 +2,16 @@ import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from
 import { MENU_DIVIDER_BG, MENU_ROW_HL_HOVER, MenuSurface } from "@/components/kit"
 import { ArrowUp, Pencil, Plus, RotateCcw, X, type LucideIcon } from "@/components/kit/icons"
 import { PiButton, PiSegmentedControl } from "@/components/pi/shared"
+import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
+import { queueSummary } from "@/pi/model/tray"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { agoText, DELIVERY_LABEL, hostMessageText } from "./options"
 import type { CHostMessage } from "./types"
 import type { PiRemoteQueueItem, PiRemoteQueueState } from "@/components/pi/shared/types"
-import { scheduleDisplayText, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
+import { newCid } from "@/relay/protocol"
+import { ScheduleBody, type FetchScheduleText } from "./ScheduleBody"
+import { localScheduleTimes, toLocalInputValue, utcOffset, scheduleCancelAction, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
 import { C_ERROR, C_SECONDARY, rowText, TOUCH_44, type CVariant } from "./styles"
 import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
@@ -31,7 +35,7 @@ export interface PiQueuePanelProps extends Omit<ComponentProps<"div">, "children
    */
   outbox?: { title: string; items: PiQueueOutboxItem[] } | null
   /** P5 interactive: outbox row "Cancel / Retry" actions (keyed by cid). */
-  onOutboxAction?: (cid: string, action: "cancel" | "retry") => void
+  onOutboxAction?: (cid: string, action: "cancel" | "retry", reviewed?: boolean) => void
   /**
    * P5: remote pending row currently being edited inline (design states "editing", "conflict"). `loading` = fetching full text for a truncated item;
    * `conflict` = extension returned `queue_conflict` on save (modified elsewhere): keep draft and offer "Use mine / Use new". `note` = inline red error text.
@@ -50,6 +54,7 @@ export interface PiQueuePanelProps extends Omit<ComponentProps<"div">, "children
    * Scheduled messages (design D §3.7): room schedule list (armed + retained terminal items), rendered in the same column as the pending
    * queue card. Omitted = hide section (gallery / old relay).
    */
+  fetchScheduleText?: FetchScheduleText
   schedules?: ScheduleEntry[]
   /** Interactive: cancel an armed schedule (schedules cannot be edited in place; change = cancel and recreate). */
   onScheduleCancel?: (id: string) => void
@@ -98,29 +103,22 @@ export interface PiQueueOutboxItem {
   unknown?: boolean
 }
 
-/** Note shown when outbox replay fails with an unknown delivery result (P5 lane c copy). */
-export const OUTBOX_UNKNOWN_TEXT = __piT("May have been delivered; check the session first")
-
 /** Source label: "web" -> localized Web label; otherwise keep raw value (relay sends source string only). */
 function sourceLabel(source: string): string {
   return source === "web" ? __piT("Web") : source
 }
 
-/** Local timestamp string for `<input type="datetime-local">` (YYYY-MM-DDTHH:mm). */
-function toLocalInputValue(at: number): string {
-  const d = new Date(at)
-  const pad = (n: number) => String(n).padStart(2, "0")
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
+// Expiration is exclusive at the relay. Preserve the full inclusive
+// 15-minute grace period even on older servers with a 24-hour default.
+const ONCE_WINDOW_MS = 15 * 60 * 1000 + 1
 const SCHEDULE_INTERVAL_CHIPS = [5, 10, 20, 30, 60]
 
 /**
  * New schedule form (design D §3.7): one-shot / interval modes; interval mode notes quota usage (every trigger is a real
  * send); segment is read-only here and tracks the current composer delivery mode.
- * Advanced fields (max runs / expiry) start collapsed as one row; blank = unlimited / 24h.
+ * Recurring schedules default to 24 hours. One-time sends use the selected local minute.
  */
-function ScheduleCreateForm({
+export function ScheduleCreateForm({
   variant,
   segment,
   onCreate,
@@ -136,12 +134,20 @@ function ScheduleCreateForm({
   const [text, setText] = useState("")
   const [kind, setKind] = useState<"once" | "every">("once")
   const [when, setWhen] = useState(() => toLocalInputValue(Date.now() + 10 * 60 * 1000))
+  const [occurrence, setOccurrence] = useState("")
+  const times = kind === "once" ? localScheduleTimes(when) : []
+  const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
+  const [zone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [minutes, setMinutes] = useState(20)
   const [customMinutes, setCustomMinutes] = useState("")
   const [maxFires, setMaxFires] = useState("")
   const [expireHours, setExpireHours] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  // Keep the entire submitted request (including absolute expiry) until
+  // confirmation. A changed form starts a new operation.
+  const attempted = useRef<{ signature: string; input: ScheduleCreateInput } | null>(null)
+  const inFlight = useRef(false)
   const chipCls = (active: boolean) =>
     cn(
       "rounded-full border border-solid px-2.5 py-1",
@@ -152,33 +158,73 @@ function ScheduleCreateForm({
     "rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) px-2.5 py-1.5 text-(--cw-text) outline-none focus-visible:border-(--cw-pi-field-focus-border)",
     phone ? "text-[16px] leading-[22px]" : t.main,
   )
+  const save = async (input: ScheduleCreateInput) => {
+    inFlight.current = true
+    setSaving(true)
+    setError(null)
+    try {
+      await onCreate(input)
+      onClose()
+    } catch (e) {
+      inFlight.current = false
+      setSaving(false)
+      setError(e instanceof Error && e.message ? e.message : __piT("Creation failed. Please try again"))
+    }
+  }
   const submit = () => {
-    if (saving) return
+    if (inFlight.current) return
     const body = text.trim()
     if (!body) {
       setError(__piT("Enter the content to schedule first"))
       return
     }
+    const signature = JSON.stringify([body, segment, kind, kind === "once" ? [when, instant] : [customMinutes.trim() || String(minutes), maxFires.trim()], expireHours.trim()])
+    const previous = attempted.current
+    if (previous?.signature === signature) {
+      void save(previous.input)
+      return
+    }
+    const now = Date.now()
     const input: ScheduleCreateInput = { text: body, segment, kind }
     if (kind === "once") {
-      const at = new Date(when).getTime()
-      if (!Number.isFinite(at) || at <= Date.now()) {
+      if (when && !times.length) {
+        setError(__piT("This time does not exist in your time zone. Choose another time."))
+        return
+      }
+      if (times.length > 1 && instant === undefined) {
+        setError(__piT("This time occurs twice. Choose the UTC offset."))
+        return
+      }
+      if (instant === undefined || instant <= now) {
         setError(__piT("Select a time in the future"))
         return
       }
-      input.at = at
+      input.at = instant
+      if (!expireHours.trim()) input.expireAt = instant + ONCE_WINDOW_MS
     } else {
       const m = customMinutes.trim() ? Number(customMinutes) : minutes
       if (!Number.isFinite(m) || m < 1) {
         setError(__piT("Interval must be at least 1 minute"))
         return
       }
-      input.intervalMs = Math.round(m) * 60000
+      if (!Number.isSafeInteger(m)) {
+        setError(__piT("Enter a whole number of minutes."))
+        return
+      }
+      input.intervalMs = m * 60000
+      if (!Number.isFinite(new Date(now + input.intervalMs).getTime())) {
+        setError(__piT("Expiration time is outside the supported range."))
+        return
+      }
     }
-    if (maxFires.trim()) {
+    if (kind === "every" && maxFires.trim()) {
       const n = Number(maxFires)
       if (!Number.isSafeInteger(n) || n < 1) {
         setError(__piT("Trigger limit must be a positive integer"))
+        return
+      }
+      if (n > 10000) {
+        setError(__piT("Choose 10,000 triggers or fewer."))
         return
       }
       input.maxFires = n
@@ -189,20 +235,23 @@ function ScheduleCreateForm({
         setError(__piT("Expiration hours must be greater than 0"))
         return
       }
-      input.expireAt = Date.now() + h * 60 * 60 * 1000
+      input.expireAt = now + h * 60 * 60 * 1000
+      if (!Number.isFinite(new Date(input.expireAt).getTime())) {
+        setError(__piT("Expiration time is outside the supported range."))
+        return
+      }
     }
-    setSaving(true)
-    setError(null)
-    onCreate(input).then(
-      () => onClose(),
-      (e: unknown) => {
-        setSaving(false)
-        setError(e instanceof Error && e.message ? e.message : __piT("Creation failed. Please try again"))
-      },
-    )
+    const firstRun = input.at ?? now + (input.intervalMs ?? 0)
+    if (firstRun >= (input.expireAt ?? now + 24 * 60 * 60 * 1000)) {
+      setError(__piT("Set the expiration after the first scheduled run."))
+      return
+    }
+    input.creationKey = newCid(now)
+    attempted.current = { signature, input }
+    void save(input)
   }
   return (
-    <div data-slot="pi-schedule-form" className="flex min-w-0 flex-col gap-2 py-2">
+    <fieldset disabled={saving} data-slot="pi-schedule-form" className="m-0 flex min-w-0 flex-col gap-2 border-0 px-0 py-2" onChange={() => setError(null)}>
       <textarea
         data-cw-id="pi-schedule-text"
         aria-label={__piT("Scheduled message content")}
@@ -217,7 +266,7 @@ function ScheduleCreateForm({
         <PiSegmentedControl
           ariaLabel={__piT("Schedule type")}
           value={kind}
-          onChange={setKind}
+          onChange={(next) => { setError(null); setKind(next) }}
           options={[
             { value: "once", label: __piT("Once") },
             { value: "every", label: __piT("At intervals") },
@@ -226,7 +275,30 @@ function ScheduleCreateForm({
         <span className={cn("ml-auto", C_SECONDARY)}>{segment === "follow_up" ? __piT("Send after the turn ends") : __piT("Insert into current turn")}</span>
       </div>
       {kind === "once" ? (
-        <input type="datetime-local" aria-label={__piT("Scheduled time")} value={when} onChange={(event) => setWhen(event.currentTarget.value)} className={cn("pi-tabular w-full", inputCls)} />
+        <>
+          <input
+            type="datetime-local"
+            aria-label={__piT("Scheduled time")}
+            value={when}
+            onChange={(event) => { setWhen(event.currentTarget.value); setOccurrence("") }}
+            className={cn("pi-tabular w-full min-w-0", inputCls)}
+          />
+          <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", t.sub, C_SECONDARY)}>
+            <span className="[overflow-wrap:anywhere]">{zone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</span>
+            {times.length > 1 && (
+              <select
+                aria-label={__piT("UTC offset")}
+                className={cn("pi-tabular min-w-0 max-w-full", inputCls)}
+                value={occurrence}
+                onChange={(event) => setOccurrence(event.currentTarget.value)}
+              >
+                <option value="">{__piT("UTC offset")}</option>
+                {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
+              </select>
+            )}
+          </div>
+          <span className={cn(t.sub, C_SECONDARY)}>{__piT("If Pi is offline, delivery can be up to 15 minutes late.")}</span>
+        </>
       ) : (
         <>
           <div className={cn("flex flex-wrap items-center gap-1.5", t.sub)}>
@@ -237,6 +309,7 @@ function ScheduleCreateForm({
                 data-pi-press="sm"
                 className={cn("pi-tabular", chipCls(!customMinutes.trim() && minutes === m))}
                 onClick={() => {
+                  setError(null)
                   setMinutes(m)
                   setCustomMinutes("")
                 }}
@@ -250,7 +323,7 @@ function ScheduleCreateForm({
                 placeholder={__piT("Custom")}
                 value={customMinutes}
                 onChange={(event) => setCustomMinutes(event.currentTarget.value)}
-                className={cn("pi-tabular w-[64px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
+                className={cn("pi-tabular w-[88px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
               />
               <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("Minutes")}</span>
             </span>
@@ -259,27 +332,29 @@ function ScheduleCreateForm({
         </>
       )}
       <div className={cn("flex flex-wrap items-center gap-2.5", t.sub)}>
+        {kind === "every" && (
+          <label className="inline-flex items-center gap-1.5">
+            <span className={C_SECONDARY}>{__piT("Maximum triggers")}</span>
+            <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
+              <input
+                aria-label={__piT("Maximum number of triggers")}
+                inputMode="numeric"
+                placeholder={__piT("Unlimited")}
+                value={maxFires}
+                onChange={(event) => setMaxFires(event.currentTarget.value)}
+                className={cn("pi-tabular w-[104px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
+              />
+              <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("times")}</span>
+            </span>
+          </label>
+        )}
         <label className="inline-flex items-center gap-1.5">
-          <span className={C_SECONDARY}>{__piT("Maximum triggers")}</span>
-          <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
-            <input
-              aria-label={__piT("Maximum number of triggers")}
-              inputMode="numeric"
-              placeholder={__piT("Unlimited")}
-              value={maxFires}
-              onChange={(event) => setMaxFires(event.currentTarget.value)}
-              className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
-            />
-            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("times")}</span>
-          </span>
-        </label>
-        <label className="inline-flex items-center gap-1.5">
-          <span className={C_SECONDARY}>{__piT("Expires")}</span>
+          <span className={C_SECONDARY}>{__piT("Expires in")}</span>
           <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
             <input
               aria-label={__piT("Expiration hours")}
-              inputMode="numeric"
-              placeholder="24"
+              inputMode="decimal"
+              placeholder={kind === "every" ? "24" : "—"}
               value={expireHours}
               onChange={(event) => setExpireHours(event.currentTarget.value)}
               className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
@@ -299,7 +374,7 @@ function ScheduleCreateForm({
           {saving ? __piT("Creating…") : __piT("Create schedule")}
         </PiButton>
       </div>
-    </div>
+    </fieldset>
   )
 }
 
@@ -423,6 +498,7 @@ export function PiQueuePanel({
   onEditCancel,
   onEditResolve,
   editFooter,
+  fetchScheduleText,
   schedules,
   onScheduleCancel,
   onScheduleCreate,
@@ -460,17 +536,23 @@ export function PiQueuePanel({
   const outboxRow = (item: PiQueueOutboxItem, index: number) => {
     const failed = item.status === "failed"
     const on = isStatic || !onOutboxAction ? undefined : (action: "cancel" | "retry") => onOutboxAction(item.cid, action)
+    if (failed && item.unknown) return (
+      <div key={item.cid} data-slot="pi-queue-outbox-row" data-status="failed" className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
+        <span className={cn("max-h-28 overflow-auto whitespace-pre-wrap wrap-anywhere text-(--cw-text)", t.main)}>{item.text}</span>
+        <div className={t.sub}>
+          <PiDeliveryReview label={tpl`Retry: ${item.text}`} onSend={on ? () => onOutboxAction?.(item.cid, "retry", true) : undefined} onDismiss={on ? () => on("cancel") : undefined} />
+        </div>
+      </div>
+    )
     const sub = failed
-      ? item.unknown
-        ? OUTBOX_UNKNOWN_TEXT
-        : item.error
-          ? tpl`Send failed · ${item.error}`
-          : __piT("Send failed")
+      ? item.error
+        ? tpl`Send failed · ${item.error}`
+        : __piT("Send failed")
       : item.status === "replaying"
         ? __piT("Sending…")
         : item.status === "awaiting"
           ? item.handedAt != null
-            ? tpl`Delivered to device · Waiting for pi to process (${agoText(item.handedAt, now)} yielded)`
+            ? tpl`Device received it ${agoText(item.handedAt, now)} · Waiting for Pi`
             : __piT("Delivered to device · Waiting for pi to process")
           : item.at != null
             ? tpl`${agoText(item.at, now)} · Will send in order when connected`
@@ -580,7 +662,7 @@ export function PiQueuePanel({
       {!bare && (
         <div className={cn("flex items-center justify-between pb-1", t.main)}>
           <span className="font-(--cw-weight-semibold) text-(--cw-text)">{__piT("Queue")}</span>
-          <span className={cn(t.sub, C_SECONDARY)}>{pending}{__piT(" waiting")}</span>
+          <span className={cn(t.sub, C_SECONDARY)}>{queueSummary(pending, outboxItems.filter(item => item.status === "failed").length, armedSchedules)}</span>
         </div>
       )}
       {outboxItems.length > 0 && (
@@ -614,22 +696,24 @@ export function PiQueuePanel({
         <>
           {sectionHead(__piT("Scheduled"), outboxItems.length === 0 && remote.items.length === 0 && hostRows.length === 0)}
           <div className="flex flex-col">
-            {scheduleItems.map((s) => (
-              <div key={s.id} data-slot="pi-schedule-row" data-state={s.state} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
-                <div className="flex min-w-0 items-center gap-3">
-                  <span className={cn("min-w-0 flex-1 truncate text-(--cw-text)", t.main)}>{scheduleDisplayText(s)}</span>
-                  {!phone && s.state === "armed" && !isStatic && onScheduleCancel && (
-                    <IconAction icon={X} label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`} title={__piT("Cancel schedule")} onClick={() => onScheduleCancel(s.id)} />
+            {scheduleItems.map((s) => {
+              const cancel = scheduleCancelAction(s)
+              return (
+                <div key={s.id} data-slot="pi-schedule-row" data-state={s.state} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
+                  <ScheduleBody entry={s} phone={phone} fetchText={isStatic ? undefined : fetchScheduleText} className={t.main}>
+                    {!phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                      <IconAction icon={X} label={cancel.label} title={cancel.title} onClick={() => onScheduleCancel(s.id)} />
+                    )}
+                  </ScheduleBody>
+                  <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
+                  {phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                    <div className={cn("-mr-2 flex justify-end", t.sub)}>
+                      <TextButton variant={variant} label={cancel.label} onClick={() => onScheduleCancel(s.id)}>{cancel.text}</TextButton>
+                    </div>
                   )}
                 </div>
-                <span className={cn(t.sub, s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
-                {phone && s.state === "armed" && !isStatic && onScheduleCancel && (
-                  <div className={cn("-mr-2 flex justify-end", t.sub)}>
-                    <TextButton variant={variant} label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`} onClick={() => onScheduleCancel(s.id)}>{__piT("Cancel")}</TextButton>
-                  </div>
-                )}
-              </div>
-            ))}
+              )
+            })}
           </div>
           {!isStatic &&
             onScheduleCreate &&
@@ -646,7 +730,7 @@ export function PiQueuePanel({
                 )}
                 onClick={() => setScheduleFormOpen(true)}
               >
-                <Plus aria-hidden strokeWidth={1.5} className="size-[15px] shrink-0 text-(--cw-icon-fg)" />{__piT("Scheduling…")}</button>
+                <Plus aria-hidden strokeWidth={1.5} className="size-[15px] shrink-0 text-(--cw-icon-fg)" />{__piT("New schedule")}</button>
             ))}
         </>
       )}

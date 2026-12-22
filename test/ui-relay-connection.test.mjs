@@ -105,8 +105,10 @@ test("reconnect backoff: not reset on ws.onopen, reset only on auth_result.ok", 
   const authAt = relay.indexOf('if (type === "auth_result") {')
   const authOk = relay.slice(authAt, relay.indexOf("const pendingResync", authAt))
   assert.match(authOk, /backoffRef\.current = 1000/, "reset backoff only on auth_result.ok")
-  const closeAt = relay.indexOf("ws.onclose = () => {")
-  const close = relay.slice(closeAt, relay.indexOf("ws.onerror =", closeAt) > closeAt ? relay.indexOf("ws.onerror =", closeAt) : relay.length)
+  const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
+  assert.match(relay, /bindDisconnect\(ws, gen, guard,/)
+  assert.match(ops, /ws\.onclose = \(\) => disconnected\(false\)/)
+  const close = ops.slice(ops.indexOf("const disconnected = (suspended: boolean)"), ops.indexOf("ws.onclose ="))
   assert.match(close, /backoffRef\.current = Math\.min\(wait \* 2, 20000\)/, "close doubles backoff up to 20s")
 })
 
@@ -197,15 +199,32 @@ test("crypto gate order: snapshot keyInfo recorded before enc early return", () 
   assert.equal(noters.length, 1, "single noteRoomKeyInfo recording point in gate")
 })
 
-test("wiring: logout clears admin token (UI med-2 regression)", () => {
+test("logout clears viewer and admin together in memory, saved session and every tab sharing that login", async () => {
+  const { LoginSession, SIGN_OUT_KEY } = await import("../ui/src/relay/loginSession.ts")
+  const map = new Map()
+  const storage = { getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, v), removeItem: k => map.delete(k) }
+  const origin = "ws://127.0.0.1:7012/"
+  const url = "ws://office.lan:7002/"
+  const tab = new LoginSession(storage, origin)
+  tab.begin(url, url)
+  tab.accept(url, "test-viewer")
+  tab.setAdmin("test-admin")
+  const another = new LoginSession(storage, origin)
+  assert.equal(another.admin, "test-admin")
+  assert.equal(another.viewer, "test-viewer")
+  tab.forget("test-viewer", true)
+  assert.equal(another.signedOutElsewhere(map.get(SIGN_OUT_KEY)), true)
+  assert.equal(tab.admin, "")
+  assert.equal(tab.viewer, "")
+  assert.ok(!JSON.stringify([...map]).includes("test-admin"))
+  assert.ok(!JSON.stringify([...map]).includes("test-viewer"))
+  assert.equal(new LoginSession(storage, origin).admin, "")
   const relay = relaySource()
-  const start = relay.indexOf("const logout = useCallback")
-  assert.notEqual(start, -1, "logout must exist")
-  const logoutBody = relay.slice(start, relay.indexOf("/** retryKey", start))
-  // setAdminToken("") clears both state and ADMIN_TOKEN_STORAGE_KEY
-  assert.match(logoutBody, /setAdminToken\(""\)/, "logout clears admin token")
-  assert.match(logoutBody, /\}, \[[^\]]*setAdminToken[^\]]*\]\)/, "setAdminToken listed in logout deps")
-  assert.match(relay, /else safeStore\.remove\(ADMIN_TOKEN_STORAGE_KEY\)/, "empty admin token removes storage key")
+  const reset = relay.slice(relay.indexOf("const resetLogin = useCallback"), relay.indexOf("const login = useCallback"))
+  assert.match(reset, /setAdminToken\(""\)/)
+  assert.match(reset, /\}, \[[^\]]*setAdminToken[^\]]*\]\)/)
+  assert.match(reset, /const logout = useCallback\(\(\) => \{\s*forgetLogin\(tokenRef.current, true\)\s*resetLogin\(\)/)
+  assert.match(reset, /usePeerLogout\(loginSession, resetLogin\)/)
 })
 
 test("tunnel detection: true only for hostnames ending with .trycloudflare.com (serverless mode §4.3)", () => {
@@ -229,4 +248,102 @@ test("wiring: useRelay exposes isViaTunnel and PiApp renders TUNNEL_COPY.badge (
   assert.equal(TUNNEL_COPY.badge, "Connected through a Cloudflare tunnel")
   const fake = readFileSync(new URL("../ui/src/pi/dev/fakeRelay.ts", import.meta.url), "utf8")
   assert.match(fake, /isViaTunnel: false/, "fake relay includes isViaTunnel default")
+})
+
+test("viewer heartbeat follows one socket through wakeups, stale callbacks, same-tick frames and cleanup", async t => {
+  const { watchRelayHeartbeat } = await import("../ui/src/relay/heartbeat.ts")
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" })
+  const timers = new Map()
+  let serial = 0
+  const add = (fn, ms) => { timers.set(++serial, { fn, ms }); return serial }
+  const clear = id => timers.delete(id)
+  const win = Object.assign(new EventTarget(), {
+    setInterval: add, setTimeout: add, clearInterval: clear, clearTimeout: clear,
+  })
+  const oldWindow = globalThis.window, oldDocument = globalThis.document
+  globalThis.window = win
+  globalThis.document = doc
+  t.after(() => {
+    if (oldWindow === undefined) delete globalThis.window
+    else globalThis.window = oldWindow
+    if (oldDocument === undefined) delete globalThis.document
+    else globalThis.document = oldDocument
+  })
+  const reconnects = []
+  const socket = () => ({
+    readyState: 1, pings: 0,
+    send(data) { assert.deepEqual(JSON.parse(data), { type: "ping" }); this.pings++ },
+  })
+  let ws = socket(), received = 0, authenticated = true
+  let retired = 0
+  const stop = watchRelayHeartbeat(() => ws, () => authenticated, () => received, force => reconnects.push(force),
+    () => { retired++; ws = null; authenticated = false })
+  const tick = () => [...timers.values()].find(t => t.ms === 25000).fn()
+  const probe = () => [...timers.values()].find(t => t.ms === 8000).fn
+  tick()
+  received++
+  tick()
+  assert.deepEqual(reconnects, [], "traffic in a single millisecond is still visible")
+  win.dispatchEvent(new Event("online"))
+  win.dispatchEvent(new Event("pageshow"))
+  assert.equal(timers.size, 2, "coalesce two foreground probes")
+  const old = probe()
+  ws = socket()
+  win.dispatchEvent(new Event("online"))
+  old()
+  assert.deepEqual(reconnects, [], "discard a probe from the superseded connection")
+  const pending = probe()
+  doc.visibilityState = "hidden"
+  doc.dispatchEvent(new Event("visibilitychange"))
+  pending()
+  tick()
+  assert.equal(timers.size, 1)
+  assert.deepEqual(reconnects, [])
+  doc.visibilityState = "visible"
+  doc.dispatchEvent(new Event("visibilitychange"))
+  probe()()
+  assert.deepEqual(reconnects, [true])
+  clear(serial)
+  authenticated = false
+  tick()
+  tick()
+  assert.deepEqual(reconnects, [true])
+  ws = null
+  win.dispatchEvent(new Event("online"))
+  assert.deepEqual(reconnects, [true, false])
+  win.navigator = { onLine: true }
+  ws = socket()
+  authenticated = true
+  win.dispatchEvent(new Event("pageshow"))
+  const abandoned = probe()
+  win.navigator.onLine = false
+  win.dispatchEvent(new Event("offline"))
+  win.dispatchEvent(new Event("offline"))
+  assert.equal(retired, 1, "detach a stale OPEN socket once without waiting for its close")
+  assert.equal(timers.size, 1)
+  abandoned()
+  doc.dispatchEvent(new Event("visibilitychange"))
+  tick()
+  assert.equal(reconnects.length, 2, "avoid a retry loop during the outage")
+  doc.visibilityState = "hidden"
+  win.navigator.onLine = true
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.equal(reconnects.length, 2)
+  doc.visibilityState = "visible"
+  win.dispatchEvent(new Event("pageshow"))
+  assert.deepEqual(reconnects, [true, false, false], "recover after a missed online event")
+  ws = socket()
+  authenticated = true
+  win.navigator.onLine = false
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.equal(retired, 2, "detect a missed offline event as well")
+  win.navigator.onLine = true
+  win.dispatchEvent(new Event("online"))
+  assert.deepEqual(reconnects, [true, false, false, false])
+  stop()
+  win.dispatchEvent(new Event("online"))
+  win.dispatchEvent(new Event("offline"))
+  assert.equal(timers.size, 0)
+  assert.equal(retired, 2)
+  assert.equal(reconnects.length, 4)
 })

@@ -63,33 +63,31 @@ Capability: `msg.cid`. Goal: allow two identical messages sent in sequence to be
 
 Extension delivery matching: pi still exposes only user message text, so when multiple items with identical text are pending, the extension confirms them FIFO and emits the matched item's `cid`.
 
+A viewer message with a `cid` requires a persisted reservation before host delivery. An exact cached result can be returned on retry. Across a restart the scoped digest still prevents a second handoff during the ten-minute window. A reservation alone cannot establish delivery. See [the synchronization contract](../protocol/relay-sync.md) for limits, expiry and recovery.
+
 ## 4. Device Tokens and Pairing
 
-Capability: `device.token`. Goal: give each device its own token so compromising one cannot impersonate another.
+The current attach client uses a device identity key. The `device.token` capability also supports existing token clients.
 
 ### 4.1 Pairing Flow
 
-1. Web (authenticated viewer) sends `{type:"pair_create", id, name?}` -> relay replies `ack{ok:true, data:{code, expiresAt}}`.
-   The pairing code is 8 characters from `limits.pairCodeAlphabet` (excludes `0`/`O`/`1`/`I`), displayed as `XXXX-XXXX`, valid for 10 minutes, **single-use**, stored in relay memory only.
-2. On the device, run `attach --pair XXXX-XXXX` (Windows `node deploy\attach.cjs --pair …`, macOS / Linux `deploy/attach.sh --pair …`):
-   Connects to 7001 and sends **as the first frame** `{type:"pair", proto:4, code, device:{id?, name, platform}}` (no prior `auth`).
-   - `device.id`: include `PI_REMOTE_DEVICE_ID` if already present in local `.env` (preserves existing roster and manifest); otherwise the relay generates a UUID.
-3. Relay verifies the code -> issues `deviceToken` (32 random bytes, `base64url`) -> replies `{type:"pair_result", ok:true, accountId, deviceId, deviceToken}` -> closes that connection.
-   Failure: `{type:"pair_result", ok:false, code:"pair_invalid"|"pair_expired", error}`.
-4. `attach` writes `PI_REMOTE_DEVICE_ID` and `PI_REMOTE_DEVICE_TOKEN` into `.env` (replacing existing lines in place) and prompts to restart pi.
-   `start-pi.cmd` / `start-pi.sh` export them to pi so the extension authenticates with them.
+1. An authenticated administrator sends `pair_create`. The relay acknowledges with `data.code` and `data.expiresAt`. The code is single use and normally expires after ten minutes. Pending codes live in memory and must stay out of logs and rosters.
+2. When both peers declare `device.pair-status`, the acknowledgment also includes `pairRef`, a random reference independent of the code. A dialog matches this value against the device roster. Regenerating with `replacePairRef` withdraws just the corresponding unused manual code on that account. A different dialog or a pending device link stays valid.
+3. Run `node deploy/attach.cjs --pair XXXX-XXXX` on the computer. Its first local frame carries the code and device information. Current clients send public keys and proof of possession. The result includes `keyRegistered` and a device ID. Legacy clients receive a device token.
+4. Check that the computer reports success before restarting Pi. The private device key remains on that computer. The environment file stores the key path. Failed persistence must be surfaced to the user.
+
+For a computer-initiated link, `pair_request` on the local channel remains pending until `pair_approve` succeeds, the connection closes or the code expires. The viewer sends `pair_lookup` with an ID. Settle that request with the matching `pair_lookup_result` or `error` frame. Display the two check digits and device name before approval. Approval uses an administrator credential and returns an acknowledgment.
 
 ### 4.2 Server Storage and Authentication
 
-- Tokens are stored hashed only: `data/accounts/<account>/device-tokens.jsonl`, rows `{kind:"token", deviceId, hash:sha256hex, createdAt, revokedAt?}`; re-pairing a device revokes all its previous tokens.
-- local v4 auth: `auth{role:"local", proto:4, deviceId, deviceToken}` -> hash check (timing-safe compare) -> binds the connection to `deviceId`.
-- Once bound: `device_register.device.id`, `room_register.room.deviceId`, and `session_manifest.deviceId` must match the bound device; otherwise reply `error{code:"device_mismatch"}` and drop the frame.
-- Legacy shared `localToken` remains accepted during migration, tagged `legacy`; rejected when `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`.
-- Revocation: web sends `{type:"device_revoke", id, deviceId}` -> revokes all tokens for that device, disconnects its window and extension connections, replies `ack`.
+- A personal relay loads one configured account. A registered device from another profile gets `profile_mismatch`. If the roster or token file is temporarily unreadable, the relay returns retryable `server_error`. The client keeps the existing binding and retries with backoff.
+- The account roster records public keys and revocation state. Identity changes use a synced temporary file and atomic rename. Device token hashes use the existing append log. Failed writes or companion roster updates roll back the append before a retry.
+- A key-bound connection uses challenge authentication. A token-bound connection authenticates using its device ID and token. Only that ID may register devices, rooms or manifests on the connection. Previously paired devices cannot fall back to shared local authentication.
+- Administrative `device_revoke` disables active device tokens and the registered key, closes live connections and broadcasts the new roster. Administrative updates remain authoritative when a system clock is corrected backwards. Revocation does not erase material already held by a device.
 
 ### 4.3 Roster Fields
 
-Each item in `room_list.devices[]` adds: `auth: "token" | "legacy" | null` (auth method of the active connection; `null` when offline) and `paired: boolean` (whether a valid token exists).
+`auth` is `"key"`, `"token"`, `"legacy"` or `null` when offline. `paired` is true while a registered key or token is active. An offline computer can be paired. An online shared-token connection does not establish pairing. Only clients declaring `device.pair-status` receive `pairRef`. The separate `crypto.auth` capability controls the key fingerprint and registration time.
 
 **Added later (additive, no `proto` bump, no frame rename)**: `latencyMs: number | null` — smoothed device <-> relay latency in integer milliseconds.
 
@@ -140,11 +138,39 @@ Extensions (`client.kind=extension`) and attach windows (`client.kind=attach`) s
 
 | Frame | Dir | Reply |
 |---|---|---|
-| `pair_create{id, name?}` | ↑ | `ack{data:{code, expiresAt}}` |
+| `pair_create{id, name?, adminToken?, adminSig?, replacePairRef?}` | ↑ | `ack{data:{code, expiresAt, pairRef?}}` |
 | `device_revoke{id, deviceId}` | ↑ | `ack` |
 | `auth_result.proto / caps` | ↓ | |
 | `room_list.devices[].auth / paired` | ↓ | |
 | `room_event.event.type = remote_message_delivered` | ↓ | |
+
+### 7.1 Account preferences
+
+The current viewer uploads only `mobileNav`. Opening a page never seeds a new account from this device. Older `prefs.sync` clients keep receiving the original receipt and can still merge the five legacy appearance fields. A missing snapshot during a temporary read failure is distinct from a known empty profile.
+
+When both parties advertise `prefs.confirm` alongside `prefs.sync`, every `prefs_set` carries an `id` of 1–64 ASCII letters, digits, underscores or hyphens. The reply `prefs_saved` echoes it with the current subset. Snapshots, receipts and changes carry `navRev`, the global revision of the last navigation change, and may include its correlation ID in `navEdit`. A regular edit follows arrival order. Offline replay also includes `expectedNavRev` and can change only the navigation field. A mismatch returns `conflict: true` and the authoritative snapshot without changing the record. A receipt with `persisted: false` still requires a disk retry.
+
+One pending choice can survive a reload of the same tab, bound to relay, account and sign-in. The client clears it at sign-out. When another device changed navigation in the meantime, the client displays that choice and explains the conflict. Updating only a legacy appearance field leaves the navigation revision unchanged.
+
+### 7.2 Launch confirmation
+
+For relays advertising `session.launch`, a new `harness_start` by directory can return `data.launchId`, a random 32-digit hexadecimal value. The extension echoes it for that first room, including reconnects, and drops it after a session change. An online room can include this value in the live roster. Match the device, canonical directory, launch ID and any returned room ID before delivering a waiting draft. A pending start can complete after its reply deadline. An older hidden runner can confirm its own session by RPC. An unconfirmed result leaves the draft unsent.
+
+The Pi instance ID has a separate purpose. A device receives `hostInstance` for its own online rooms to correlate them with local process records. The viewer roster omits it. Neither identifier grants access.
+
+### 7.3 Device maintenance
+
+Use `deviceId` for `device.ops`. The relay routes these commands to the device connection even when no room is open.
+
+| Command | Expected interpretation |
+| --- | --- |
+| `get_pi_update_info` | Read `currentVersion`, `latestVersion`, `installMethod`, `canUpdate` and the optional `supervised` and `launchedPiCount` fields. Prefer the device reply when a room answered `get_host_diag`. |
+| `harness_restart`, `update_pi`, `restart_host`, `update_components` | An acknowledgement with `accepted: true` records acceptance only. For `update_pi` send `expectedVersion`. A mismatch returns `update_version_changed` before installation and requires another confirmation. |
+| `get_operation_status` | When `operationStatusById` is true on acceptance, request the returned `operationId` and match both that ID and the operation kind. An empty request retrieves the latest status. Earlier devices may support only the latter form. |
+
+A terminal response includes `operationStatus.state` of `succeeded` or `failed`. The optional `installedVersion` identifies an installed release even if a subsequent restart failed. `result.restarted` counts successful restarts and `result.failed` lists failures. A completed component update may need a separate Pi restart. Zero managed workers means the installation can complete without restarting Pi. Report the distinction to the user.
+
+The device keeps up to 16 previous results in memory. A pending supervised operation carries its ID across the requested restart. An unknown ID returns `operationUnavailable: true`. Report an unknown outcome and check the computer before repeating a change.
 
 ## 8. Development Conventions
 
@@ -163,24 +189,37 @@ Machine-readable definitions for capabilities, error codes, and limits are regis
 - New frame `room_waiting`: `{type, room, waiting, waitingPrompt}`, broadcast to every connection in `rooms.viewers` that declares `room.dialogs` (not filtered by subscription; same audience as `room_attention`); each frame is a full state sent whenever the summary changes.
 - Fields are trimmed per capability set: without `room.attention` drop `lastTurnEnd`; without `room.dialogs` drop `waiting/waitingPrompt`; without `dialog.respond` drop `waiting[].answerable`. `broadcastRoomList` groups viewers by capability set (up to 8 groups) and computes one copy per group; device window connections always receive the empty-capability copy.
 
-### 9.2 B: `session.purge` (Declared by Relay and Web; Implemented in Relay)
+### 9.2 Session files and removal
 
-- Web device-level delete: `{type:"command", id, deviceId, command:"delete_session", args:{sessionId}}`.
-  Relay's `routeDeleteSession` checks four routes in fixed order:
-  1. `attach` is online and declares `session.files` -> delegate to `attach` to delete across the session root;
-  2. Otherwise find an online room with matching `cwd` -> delegate to that extension (legacy R25 path, `args.sessionPath`);
-  3. Device is online but `attach` lacks `session.files` -> `device_update_required`;
-  4. Device is offline -> `device_offline`.
-  - If an online room exists for the target id -> `session_running`; if already absent from the index -> reply `ack{ok:true, data:{status:"already_deleted", method:null}}` and still purge leftover server copies (idempotent).
-- After deletion succeeds (`attach`/extension returns `ok`), the relay cleans up server copies before replying to the web client: offline room entry in roster, `data/rooms/<id>.jsonl` and checkpoint, `dev.archives` session store content, and old index rows (leaving only a minimal `{kind,id,deleted,updatedAt}` tombstone). It then broadcasts `session_removed{deviceId, ids[]}` to connections declaring `session.purge` and refreshes `room_list`. Online rooms are always skipped.
-- Legacy room-addressed `delete_session` remains supported and goes through the same cleanup entry point (session id parsed from the segment after the last `_` and before `.jsonl` in `sessionPath`).
-- New `device_register.device` fields: `trash: boolean`, `browse:{roots:string[]}`; relay stores them as `dev.trash` / `dev.features` / `dev.browseRoots` and exposes them on `room_list.devices[]` as `features: string[]` (intersection with `session.files` and `fs.browse`, non-empty only when online), `trash: boolean`, and `browseRoots: string[]` (non-empty only when online).
-- Full `session_manifest` from `attach` may include `scope:"device"` and `root:"<absolute path to session root>"`: when `full && !truncated`, the relay tombstones any non-deleted session under `root` omitted from the frame (reverse sync) and feeds `tombstoned[]` directly into the same cleanup helper; rows outside `root` are untouched. Sessions that reappear on the device recover from their tombstone (row `updatedAt` becomes `max(frame value, tombstone time + 1)`).
-- `RELAY_CAPS` now advertises `room.dialogs` and `session.purge`. `session.files` / `fs.browse` are declared by `attach` and merely forwarded by the relay, so they are **not** in relay caps (surfaced via `room_list.devices[].features`).
+#### Directory and preview
+
+The device publishes `session_manifest`. Only a complete `full` device scan with `scope="device"` and an absolute `root` can infer removals under that root. Incomplete or paged scans carry `truncated=true`. The device retains its previous list if it cannot queue a change. The optional device field `libraryRev` tells clients to refresh file paths and names. It is local to a device connection and has no meaning across independent hosts.
+
+With `session.resync` on the local connection, an index read or write error triggers `session_resync{deviceId,resyncId}`. The same source scans its current metadata and echoes the 32-character lowercase hexadecimal `resyncId` on the last full report. A failed page invalidates the current request. The relay retries after 2 seconds and doubles the interval to at most 60 seconds. A successful matching report or disconnection ends the retry. Older sources refresh on normal reconnection. No prompt, file operation or deletion command is replayed.
+
+A viewer declaring `session.preview` sends `session_preview` with `deviceId` and `sessionId` for its current unloaded session. Sending the same type without a selection ends that subscription. The relay checks account ownership, serves a current cached body if available or asks a capable attach process for that id. The device uses its scanned files. A relay-generated `previewId` correlates the response and rejects superseded reads. The wire format remains `session_archive`. The device includes the newest messages that fit the 200 KiB serialized budget and reports `omitted`. Encrypted bodies retain their existing envelope. Older peers can still use bounded proactive replay.
+
+#### Deletion and recovery
+
+The web client sends `delete_session` to a device, with `sessionId`, `expectedClearedAt` and optional `requireTrash`. If the UI promised Trash, failure to verify the move fails the request. Operators should check both the original location and Trash if the command itself failed. The `trash` flag in a device record describes its most recent registration.
+
+1. Reject running sessions, changed targets and an unreadable cleanup ledger. A missing index row alone never establishes absence.
+2. Prefer a device with `session.files`. The relay supplies an indexed path as a hint. The host checks the original directory, identity, file type and actual session header. An ambiguous or incomplete scan cannot authorize removal. A running extension in the same workspace can serve the fallback path. Older room-addressed requests remain supported.
+3. After a device confirmation or an authoritative removal, record unfinished cleanup under the account in `pending-removals.json`. This file holds device ids, session ids and timestamps. Stop schedules, remove inbox entries and terminal receipts, invalidate previews, clean scoped transcripts and rewrite the index with minimal deletion records. A failed step returns `cleanup_pending`. The relay retries its own work every five seconds and on startup. It never repeats the source-file deletion during replay. A disk unable to save the intent can only retain that work in memory until storage recovers.
+4. After completion, send `session_removed` to matching viewers with `session.purge`, up to 200 ids per frame. Matching clients remove drafts, queued sends and local sidebar records. A device confirmation of absence or an existing tombstone permits idempotent cleanup with status `already_deleted`.
+
+#### Reconnect and restore
+
+Viewers with `session.cleanup` receive the relay-bound `accountId` and a `cleanupPending` flag. A `session_check` request names one device and up to 200 locally held ids. The relay returns verified deletions to that viewer only. Unreadable metadata returns `session_check_deferred`. Browser content never travels with this query.
+
+A device can rediscover a file on a complete scan, on a verified single-file discovery under its root, or through the live room that owns the session. A delayed ordinary partial update cannot restore a deleted entry. The relay emits `session_restored` and preserves the last removal timestamp as `clearedAt` in the new row. The value is a server-owned generation identifier. Clients use equality for command targeting and never compare it to their local clocks. A reconnecting viewer receives `session_generations` with the applicable id and generation pairs. This clears earlier local sends while retaining newer work. A stale command carrying `expectedClearedAt` fails with `session_switched`.
+
+Older browsers and devices cannot enforce the new checks. Update all three components together. Session-index compaction can retire tombstones older than seven days. Offline reconciliation relies on the retained record or the restoration marker in the current row. Trash and external backups are managed independently.
 
 ### 9.3 C: `fs.browse` (Declared by `attach`, Forwarded by Relay)
 
-- New device command `list_dirs{path?, showHidden?}`: relay forwards only to an `attach` declaring `fs.browse` (8s timeout, in `DEVICE_COMMANDS` allowlist); otherwise replies `device_update_required` without falling through to extension-room routing. Reply: `data:{root, path, parent, entries:[{name,path}], truncated}`.
+- The relay forwards `list_dirs{path?, showHidden?, after?}` to an attach process advertising `fs.browse`. The command has an 8 second request timeout. Older devices without the capability return `device_update_required`.
+- A successful page has `root`, `path`, `parent`, `entries` and `truncated`. The optional `nextAfter` names the last directory returned and is present only when there are more entries. Send it unchanged as `after` for the same path and hidden-folder choice. The device checks access and sorts again on every request. Entries added before that name appear on refresh. Removing the cursor directory does not skip the next one. The 500 item response cap still applies. Older devices with no continuation name keep the first-page notice.
 - `harness_start{cwd}` relaxed: allowed if `cwd` is in the allowlist **or** the device declares `fs.browse` and `cwd` sits under `browseRoots` (relay coarse-checks with `underRoots`; `attach` re-checks resolved real path). Error codes are `fs_outside_root / fs_not_found / fs_not_dir / fs_denied / browse_disabled` in `protocol/v4.json`, with limits `dirListMax / dirNameMax / browseRootsMax`.
 
 ### 9.4 D: `settings_set` (Extension-Side Settings Write Bridge, Additive)

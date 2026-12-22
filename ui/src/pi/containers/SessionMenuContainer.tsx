@@ -1,13 +1,16 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
+import { ScheduleBody } from "@/components/pi/composer/ScheduleBody"
+import { ScheduleCreateForm } from "@/components/pi/composer/PiQueuePanel"
 import { AAnchored, PiDeleteDialog, PiRenameDialog, PiSessionMenu, type PiSessionMenuAction, type PiSessionMenuSession } from "@/components/pi/shell"
 import { PiButton, PiDialog, PiSheet, piBaseName, usePiStatic, type PiReturnFocus } from "@/components/pi/shared"
 import { cn } from "@/lib/utils"
 import { mobileRouteUrl } from "@/mobile/model"
+import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { sessionDeleteErrorText, sessionDeleteRouteOf, sessionMenuCrossDeviceOf, sessionMenuOf, sessionMenuSubtitleOf, type PiSessionDeleteRoute, type PiSessionMenuModel } from "@/pi/model/sessionMenu"
 import { openSessionRow, sidebarDataOf, type PiDeviceListedSession, type PiSidebarData } from "@/pi/model/sidebarSource"
-import { deviceErrorText, type Device } from "@/relay/devices"
-import { scheduleDisplayText, scheduleStatusLine } from "@/relay/schedule"
+import { deviceErrorText, errorCode, type Device } from "@/relay/devices"
+import { scheduleCancelAction, scheduleStatusLine } from "@/relay/schedule"
 import { closePiDialog, openPiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps } from "./types"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
@@ -101,7 +104,8 @@ function returnTo(rowId: string): PiReturnFocus {
     return (
       document.querySelector<HTMLElement>(`[data-pi-sidebar] [data-pi-row-key="${key}"]`) ??
       document.querySelector<HTMLElement>(`[data-pi-sidebar] [data-pi-row-key="attention:${key}"]`) ??
-      document.querySelector<HTMLElement>("[data-pi-session-more]")
+      document.querySelector<HTMLElement>(`[data-pi-row-key="${key}"]`) ??
+      document.querySelector<HTMLElement>("[data-pi-session-more], .pm-device-strip")
     )
   }
 }
@@ -158,13 +162,16 @@ function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuActi
 
 /**
  * Scheduled messages list dialog (design D §3.7 room management): all schedules for this room (same relay.schedulesByRoom source as queue panel
- * and room_list), armed items can be cancelled; creation lives in the active session's composer queue panel, not here.
+ * and room_list). The active session can create its first schedule even when the queue tray is empty.
  */
 function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: () => void }) {
   const { relay, variant } = props
   const t = props.t
   const list = relay.schedulesByRoom[t.row.id] ?? []
-  const now = Date.now()
+  const [creating, setCreating] = useState(false)
+  const active = relay.roomId === t.row.id && !relay.lazySession
+  const available = active && relay.authed && !relay.roomCryptoStatus && t.scheduleCount !== undefined
+  const now = useNow(30_000)
   const phone = variant === "phone"
   return (
     <PiDialog
@@ -175,32 +182,55 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
         if (!open) props.onClose()
       }}
       returnFocus={returnTo(t.row.id)}
-      footer={
+      footer={!creating && (
         <PiButton kind="outline" variant={phone ? "phone" : "desktop"} className={phone ? "flex-1" : undefined} onClick={props.onClose}>{__piT("Close")}</PiButton>
-      }
+      )}
     >
-      {list.length === 0 ? (
-        <p className="mt-0 mb-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-pi-text-secondary)">{__piT("This session has no scheduled messages yet. Open the session to create one in the queue panel.")}</p>
-      ) : (
+      <div className="flex min-w-0 items-center justify-between gap-3">
+        <span className="truncate text-(length:--cw-text-md) text-(--cw-pi-text-secondary)">{t.session.title}</span>
+        {available && !creating && (
+          <PiButton variant={phone ? "phone" : "desktop"} className="shrink-0" onClick={() => setCreating(true)}>
+            {__piT("New schedule")}
+          </PiButton>
+        )}
+      </div>
+      {!active && <p className="mb-0 text-(--cw-pi-text-secondary)">{__piT("Open this session first")}</p>}
+      {active && relay.roomCryptoStatus && (
+        <p className="mb-0 text-(--cw-pi-text-secondary)">{__piT("Plaintext scheduled messages are not supported in encrypted sessions")}</p>
+      )}
+      {creating && active && !relay.roomCryptoStatus && (
+        <ScheduleCreateForm
+          variant={phone ? "phone" : "desktop"}
+          segment={relay.sendMode === "follow_up" ? "follow_up" : "steer"}
+          onCreate={(input) => relay.createSchedule(input, t.row.id)}
+          onClose={() => setCreating(false)}
+        />
+      )}
+      {list.length > 0 && (
         <div className="flex flex-col divide-y divide-(--cw-divider-soft)">
-          {list.map((s) => (
-            <div key={s.id} className="flex min-w-0 flex-col gap-0.5 py-2">
-              <div className="flex min-w-0 items-center gap-3">
-                <span className="min-w-0 flex-1 truncate text-(length:--cw-text-md) text-(--cw-text)">{scheduleDisplayText(s)}</span>
-                {s.state === "armed" && (
-                  <button
-                    type="button"
-                    className="shrink-0 rounded-[4px] px-0.5 text-(length:--cw-text-sm) text-(--cw-text-2) hover:underline"
-                    aria-label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`}
-                    onClick={() => {
-                      void relay.cancelSchedule(s.id).catch(() => relay.pushNotice({ level: "error", title: __piT("Failed to cancel scheduled message. Please try again") }))
-                    }}
-                  >{__piT("Cancel")}</button>
-                )}
+          {list.map((s) => {
+            const cancel = scheduleCancelAction(s)
+            return (
+              <div key={s.id} className="flex min-w-0 flex-col gap-1 py-2">
+                <ScheduleBody entry={s} phone={phone} fetchText={relay.fetchScheduleText} className="text-(length:--cw-text-md)">
+                  {s.state === "armed" && !(s.kind === "once" && s.dispatching) && (
+                    <button
+                      type="button"
+                      className={cn("shrink-0 rounded-md px-2 text-(length:--cw-text-sm) text-(--cw-text-2) hover:underline", phone ? "min-h-11 min-w-11" : "min-h-8")}
+                      aria-label={cancel.label}
+                      onClick={() => {
+                        void relay.cancelSchedule(s.id).catch((error: unknown) => relay.pushNotice({
+                          level: "error",
+                          title: error instanceof Error && error.message ? error.message : __piT("Failed to cancel scheduled message. Please try again"),
+                        }))
+                      }}
+                    >{cancel.text}</button>
+                  )}
+                </ScheduleBody>
+                <span className={cn("text-(length:--cw-text-sm) [overflow-wrap:anywhere]", s.state === "failed" ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>{scheduleStatusLine(s, now)}</span>
               </div>
-              <span className={cn("text-(length:--cw-text-sm)", s.state === "failed" ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>{scheduleStatusLine(s, now)}</span>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </PiDialog>
@@ -284,6 +314,9 @@ export function SessionMenuContainer(props: PiContainerProps) {
         deviceName={t.crossDevice ? t.device?.name : undefined}
         serverPurge={serverPurge}
         trash={!!t.device?.trash}
+        targetKey={JSON.stringify([t.row.deviceId, t.row.id, t.row.path, t.device?.accountId, t.row.clearedAt])}
+        disabledReason={t.model.items.delete.disabled ? t.model.items.delete.reason || __piT("This session cannot be deleted right now") : undefined}
+        scheduleCount={t.scheduleCount}
         localOnly={localOnly}
         returnFocus={returnTo(t.row.id)}
         onOpenChange={(open) => {
@@ -307,13 +340,19 @@ export function SessionMenuContainer(props: PiContainerProps) {
             // P9 B: single entry. With relay session.purge, sends device-level delete_session - after device confirms,
             // relay clears all copies and broadcasts session_removed (which updates list/roster without reload);
             // legacy relay falls back inside deleteSession to R25 deleteSessionFile (online room in same cwd + local hidden set).
-            data = await relay.deleteSession({ deviceId: t.row.deviceId, sessionId: t.row.id, sessionPath: t.row.path, roomId: route.roomId ?? "" })
+            data = await relay.deleteSession({ deviceId: t.row.deviceId, sessionId: t.row.id, sessionPath: t.row.path, roomId: route.roomId ?? "", requireTrash: !!t.device?.trash, clearedAt: t.row.clearedAt })
           } catch (error) {
+            if (errorCode(error) === "cleanup_pending" && relay.serverCaps.includes("session.cleanup")) {
+              close()
+              return
+            }
             throw new Error(sessionDeleteErrorText(error))
           }
           relay.pushNotice({
             level: "success",
-            title: data?.method === "trash" ? tpl`Moved to the trash on ${deleteDeviceName}` : tpl`Deleted from ${deleteDeviceName}`,
+            title: data?.status === "already_deleted"
+              ? __piT("The file was already gone. Server copies have been cleared.")
+              : data?.method === "trash" ? tpl`Moved to the trash on ${deleteDeviceName}` : tpl`Deleted from ${deleteDeviceName}`,
           })
           close()
         }}

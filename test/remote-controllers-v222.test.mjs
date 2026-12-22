@@ -543,3 +543,43 @@ test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobi
   assert.ok(hubContainer.includes("refreshRemoteControllers"));
   assert.ok(hubContainer.includes("remoteControllers={relay.remoteControllers}"));
 });
+
+test("phone links require an eligible viewer listener even when a different interface is available", () => {
+  const cfg = { viewerPort: 8921, viewerHost: "127.0.0.1", localHost: "127.0.0.1" };
+  const addr = "10.22.3.17";
+  const deps = { networkInterfaces: () => ({ lan: [{ address: addr, family: 4 }], alt: [{ address: "192.168.2.8", family: 4 }] }) };
+  const urls = (config, context) => controllers.resolveDeploymentAccess(config, context, deps).lanUrls;
+  assert.deepEqual(urls(cfg, {}), []);
+  assert.deepEqual(urls({ ...cfg, personalAccess: "local" }, { lanAddress: addr }), []);
+  const lan = { ...cfg, personalAccess: addr };
+  assert.deepEqual(urls(lan, {}), []);
+  assert.deepEqual(urls(lan, { lanAddress: "192.168.2.8" }), []);
+  assert.deepEqual(urls(lan, { lanAddress: addr }), ["http://10.22.3.17:8921/"]);
+  assert.deepEqual(urls({ ...cfg, viewerHost: "192.168.2.8" }, {}), ["http://192.168.2.8:8921/"]);
+  for (const mode of ["join", "app", "url"]) {
+    for (const origin of ["http://localhost", "http://127.0.0.2", "http://test.localhost/", "http://[::1]", "http://0.0.0.0",
+      "http://[::]", "https://name@example.com"]) {
+      assert.equal(buildControllerJoinPayload(origin, { mode, viewerToken: "private-test" }), "");
+    }
+  }
+});
+
+test("the personal relay rejects unintended host changes and stays local when a selected interface vanishes", async t => {
+  const tmp = mkTmp(t);
+  const cfg = { localPort: 0, viewerPort: 0, dataDir: tmp, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
+    localToken: "fixture-private-local-channel", viewerToken: "fixture-private-viewer-channel", personalAccess: "local", quiet: true };
+  for (const invalid of [{ localHost: "0.0.0.0" }, { viewerHost: "0.0.0.0" }, { personalAccess: "0.0.0.0" }, { personalAccess: 3 }]) {
+    await assert.rejects(Promise.resolve().then(() => startRelay({ ...cfg, ...invalid })), /Personal mode|personalAccess/);
+  }
+  const { privateInterfaces } = require("../relay/access.js");
+  const addresses = privateInterfaces().map(item => item.address);
+  const missing = ["192.168.254.222", "10.43.2.84", "172.20.22.188"].find(a => !addresses.includes(a));
+  if (!missing) return t.skip("All test addresses are assigned to this computer");
+  const relay = await startRelay({ ...cfg, personalAccess: missing });
+  try {
+    const health = await (await fetch("http://127.0.0.1:" + relay.viewerPort + "/healthz")).json();
+    assert.equal(health.lanReady, false);
+    assert.equal(health.ok, true);
+    assert(!JSON.stringify(health).includes(missing));
+  } finally { await relay.close(); }
+});

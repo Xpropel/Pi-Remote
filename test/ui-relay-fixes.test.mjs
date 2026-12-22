@@ -404,7 +404,7 @@ test("reconnect when current room is not yet online: resubscribes once it appear
   assert.ok(authAt > 0)
   assert.match(relay.slice(authAt, authAt + 400), /socketRoomRef\.current = null/, "auth_result success resets socketRoomRef")
   // Both subscribe send sites record socketRoomRef
-  const sends = [...relay.matchAll(/ws\.send\(JSON\.stringify\((?:frame|resume \? \{ type: "subscribe")[^\n]*\n\s*socketRoomRef\.current = id/g)]
+  const sends = [...relay.matchAll(/traffic\.subscribe\(ws, frame, [^\n]*\n\s*socketRoomRef\.current = id/g)]
   assert.equal(sends.length, 2, "both subscribe / sendResync record socketRoomRef")
   // room_list: current room online and unsubscribed on this socket -> resubscribe with since
   const listAt = relay.indexOf('if (type === "room_list") {')
@@ -443,6 +443,22 @@ test("B-3 bubble chain: awaiting settles to failed on device failure frame or lo
   t = reduceTranscript(t, { type: "send-failed", cid: "cb3", error: "Result unknown", drop: false })
   assert.equal(bubbleOf(t, "cb3")?.failed, "Result unknown", "lost command result after awaiting must fail instead of stalling")
   assert.equal(bubbleOf(t, "cb3")?.text, "Unknown-result message")
+})
+
+test("late receipts replace an uncertain bubble without offering a second delivery", () => {
+  let t = reduceTranscript(emptyTranscript(), { type: "echo", text: "sample", cid: "x1", outboxOrigin: true })
+  t = reduceTranscript(t, { type: "send-failed", cid: "x1", error: "unknown", unknown: true, drop: false })
+  assert.equal(t.items[0]?.deliveryUnknown, true)
+  assert.equal(t.items[0]?.outboxOrigin, true)
+  const delivered = reduceTranscript(t, { type: "delivered", cid: "x1" })
+  assert.equal(delivered.items[0].deliveryUnknown, undefined)
+  assert.equal(delivered.items[0].failed, undefined)
+  const refusal = { type: "remote-failed", text: "sample", cid: "x1", error: "declined" }
+  assert.equal(reduceTranscript(delivered, refusal), delivered)
+  const rejected = reduceTranscript(t, refusal)
+  assert.equal(rejected.items[0].failed, "declined")
+  assert.equal(rejected.items[0].deliveryUnknown, undefined)
+  assert.equal(reduceTranscript(rejected, { type: "send-failed", cid: "x1", error: "unknown", unknown: true, drop: false }), rejected)
 })
 
 test("B-3 bubble chain: send-queued advances only sending bubbles; late replies never revert settled state", () => {
@@ -486,7 +502,7 @@ test("B-2/B-3 wiring: all three send paths capture reply disposition (sendText /
   assert.match(helper, /dispatch\(\{ type: "send-queued", cid \}\)/, "dispatches send-queued")
 
   const sendText = relay.slice(relay.indexOf("const sendText = useCallback"), relay.indexOf("const replayOutbox = useCallback"))
-  assert.match(sendText, /const accepted = await commandSendRef\.current\(plan\.command, args\)/, "sendText captures reply")
+  assert.match(sendText, /const accepted = await commandSendRef\.current\(plan\.command, args, targetRoom\)/, "sendText pins the room and captures reply")
   assert.match(sendText, /noteSendAccepted\(targetRoom, cid, accepted\)/, "sendText advances bubble")
 
   const replay = relay.slice(relay.indexOf("const replayOutbox = useCallback"), relay.indexOf("const outboxCancel = useCallback"))
@@ -506,4 +522,82 @@ test("B-2/B-3 presentation: awaiting is a first-class status displaying 'Queued 
 
   const parts = readFileSync(new URL("../ui/src/components/pi/conversation/PiTurnParts.tsx", import.meta.url), "utf8")
   assert.match(parts, /item\.status === "awaiting"[\s\S]{0,700}Queued on device · waiting for pi/, "shared bubble awaiting copy")
+})
+
+test("pending snapshot header waits must detach on arrival, timeout and logout", async () => {
+  const { waitForHeader, releaseHeaderWaiters } = await import("../ui/src/relay/roomLifetime.ts")
+  const queue = []
+  const early = Array.from({ length: 500 }, () => waitForHeader(queue, 30_000))
+  assert.equal(queue.length, 500)
+  releaseHeaderWaiters(queue)
+  await Promise.all(early)
+  assert.equal(queue.length, 0)
+  await Promise.all(Array.from({ length: 500 }, () => waitForHeader(queue, 1)))
+  assert.equal(queue.length, 0)
+  releaseHeaderWaiters(queue)
+})
+
+test("room metadata and previews keep stable references until their roster changes", async () => {
+  const { retainRoomFacts, retainKeys } = await import("../ui/src/relay/roomLifetime.ts")
+  const facts = { a: "kept", b: "gone" }
+  const previews = new Map(Object.entries(facts))
+  const live = new Set(["a", "b"])
+  assert.strictEqual(retainRoomFacts(facts, live), facts)
+  assert.strictEqual(retainKeys(previews, live), previews)
+  live.delete("b")
+  assert.deepEqual(retainRoomFacts(facts, live), { a: "kept" })
+  assert.deepEqual([...retainKeys(previews, live)], [["a", "kept"]])
+  assert.equal(previews.size, 2)
+})
+
+test("session traffic: an overdue retry cannot undo a later selection or survive a disconnect", async () => {
+  const { createRoomTraffic } = await import("../ui/src/relay/roomTraffic.ts")
+  const traffic = createRoomTraffic()
+  const frames = []
+  const socket = { readyState: 1, send: line => frames.push(JSON.parse(line)) }
+  const subscribe = room => traffic.subscribe(socket, { type: "subscribe", room }, () => true)
+  subscribe("a")
+  assert.equal(traffic.handled(frames[0].id, "rate_limited"), true)
+  subscribe("b")
+  assert.equal(traffic.handled(frames[0].id, "no_room"), true, "ignore stale refusal")
+  assert.equal(traffic.confirmed("a", frames[0].id), false)
+  assert.equal(traffic.confirmed("b", frames[1].id), true)
+  subscribe("c")
+  assert.equal(traffic.handled(frames[2].id, "rate_limited"), true)
+  traffic.reset()
+  await new Promise(resolve => setTimeout(resolve, 290))
+  assert.deepEqual(frames.map(f => f.room), ["a", "b", "c"])
+  subscribe("b")
+  assert.equal(traffic.handled(frames.at(-1).id, "room_full"), false, "surface terminal error")
+  assert.equal(traffic.refused("b"), true, "can retry with a click on the selected room")
+  subscribe("b")
+  assert.equal(traffic.refused("b"), false)
+  assert.equal(traffic.confirmed("b"), true, "older host has no request id")
+  assert.equal(traffic.handled("cmd-1", "rate_limited"), false)
+})
+
+test("metadata reads are scoped and shared, retries never include a write", async () => {
+  const { createRoomTraffic } = await import("../ui/src/relay/roomTraffic.ts")
+  const traffic = createRoomTraffic()
+  let ops = 0
+  const socket = { readyState: 1, send() {} }
+  const call = async () => ++ops
+  traffic.subscribe(socket, { type: "subscribe", room: "a" }, () => true)
+  const stale = traffic.read("get_settings", "a", call)
+  traffic.subscribe(socket, { type: "subscribe", room: "b" }, () => true)
+  await assert.rejects(stale, { code: "canceled" })
+  const first = traffic.read("get_git_branch", "b", call)
+  const second = traffic.read("get_git_branch", "b", call)
+  assert.equal(first, second)
+  assert.equal(await first, 1)
+  let writes = 0
+  const rejected = () => Object.assign(Error("Busy"), { code: "rate_limited" })
+  await assert.rejects(traffic.read("set_approval_policy", "b", async () => { writes++; throw rejected() }), { code: "rate_limited" })
+  assert.equal(writes, 1)
+  let reads = 0
+  assert.equal(await traffic.read("get_state", "b", async () => {
+    if (!reads++) throw rejected()
+    return "confirmed"
+  }), "confirmed")
+  assert.equal(reads, 2)
 })

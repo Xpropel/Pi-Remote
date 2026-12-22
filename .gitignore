@@ -28,3 +28,18 @@ mock-evidence/
 
 # Internal task materials: only curated Markdown is committed; logs, evidence, env, screenshots, and worktrees stay untracked
 /.agents/
+
+# Disposable staging directory for the personal setup build
+.personal-build-*/
+
+# Private recovery material during local setup
+.pi-remote-move.pending
+.pi-remote-extension.pending
+.pi-remote-device.pending
+.pi-component-*.tmp
+.pi-remote-setup.pending
+.pi-remote-setup-*.tmp
+
+.personal-deps-*/
+.personal-setup.lock*
+.personal-web/

@@ -369,3 +369,45 @@ test("Desktop & Mobile ModelPage place provider toolbar on headerActions and dis
   assert.ok(modalsSrc.includes("export function ProviderModelsFetchModal"), "ConfigModals must export ProviderModelsFetchModal");
   assert.ok(!/\bfetch\s*\(/.test(modalsSrc), "ConfigModals must NOT perform browser-side provider HTTP requests");
 });
+
+test("model lists use the stored Pi key first and never forward it to another origin", async t => {
+  const { dirA, dirB } = mkPairDirs(t);
+  for (const dir of [dirA, dirB]) {
+    const provider = "example";
+    const baseUrl = "https://example.test/v1";
+    const auth = path.join(dir,"auth.json");
+    const env = { PI_CODING_AGENT_DIR: dir, TEST_VALUE: "synthetic-header" };
+    fs.writeFileSync(path.join(dir,"models.json"), JSON.stringify({ providers: { example: {
+      baseUrl, apiKey: "placeholder", headers: { "X-Client": "value-$TEST_VALUE" },
+    } } }));
+    fs.writeFileSync(auth, JSON.stringify({ example: { type: "api_key", key: "$" + "{TEST_VALUE}" } }));
+    const requests = [];
+    const discover = (fetch, args = {}) => dir === dirA
+      ? deployBridge.attachFetchProviderModels(dir,{ provider, ...args },{ fetch, env })
+      : extBridge.fetchProviderModelsConfig({ provider, ...args },env,dir,fs,{ fetch });
+    const response = await discover(async (url, init) => {
+      requests.push(url);
+      assert.equal(init.headers.Authorization,"Bearer " + env.TEST_VALUE);
+      assert.equal(init.headers["X-Client"],"value-" + env.TEST_VALUE);
+      assert.equal(init.redirect,"manual");
+      if (requests.length === 1) return new Response(null,{ status: 307, headers: { location: "/v1/chat-models" } });
+      return makeJsonResponse({ data: [{ id: "offline" }] });
+    });
+    assert.deepEqual(requests,[baseUrl + "/models", baseUrl + "/chat-models"]);
+    assert.equal(response.models[0].id,"offline");
+    assert.ok(!JSON.stringify(response).includes(env.TEST_VALUE));
+    const moved = "https://another.test/v1";
+    let reached = 0;
+    const reject = async url => {
+      if (!url.startsWith(baseUrl + "/")) reached++;
+      return new Response(null,{ status: 307, headers: { location: moved } });
+    };
+    await assert.rejects(discover(reject), /redirected/);
+    await assert.rejects(discover(reject,{ baseUrl: moved }),/address changed/);
+    assert.equal(reached,0);
+    delete env.TEST_VALUE;
+    let calls = 0;
+    await assert.rejects(discover(async () => { calls++; }), /could not be resolved/);
+    assert.equal(calls,0);
+  }
+});

@@ -493,6 +493,7 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "./useRelaySessionOps",
       "./useRelayConnectionOps",
       "./useRelayAttachments",
+      "./useRelayDrafts",
       "./useRelayOutbox",
       "./useRelayRemoteQueue",
     ]) {
@@ -565,4 +566,15 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     const shortcuts = read("ui/src/pi/hooks/usePiShortcuts.ts")
     assert.equal(shortcuts.includes("import(\"@/pi/containers/NewSessionContainer\")"), false)
   })
+})
+
+test("automatic session replacements must come from the original device even when working directories match", () => {
+  const input = {
+    list: [{id:"other",cwd:"/work",deviceId:"other",online:true}],
+    deviceId:"original",devices:[],currentRoomId:"old",cwd:"/work",
+    pendingSwitch:false,expectedRoomId:null,expectedSessionFile:null,knownRoomIds:new Set(["old"]),
+  }
+  assert.deepEqual(pickAutoSwitchRoom(input),{kind:"none"})
+  const next={id:"new",cwd:"/work",deviceId:"original",online:true}
+  assert.deepEqual(pickAutoSwitchRoom({...input,list:[...input.list,next]}),{kind:"switch",room:next})
 })

@@ -1363,3 +1363,134 @@ test("R4-2 body search end-to-end: viewer command -> relay slow-read route -> ex
   }
   assert.equal(persisted, "", "relay persisted files must not contain search snippets: " + persisted);
 });
+
+test("room commands and schedules reject a stale device or account before dispatch", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const host = await authedLocal(relay);
+  t.after(() => host.close());
+  host.send({ type: "room_register", room: { id: ROOM, deviceId: DEV, cwd: "/tmp", epoch: 1, instance: "fresh" } });
+  await host.type("room_registered");
+  const viewer = client(relay.viewerPort);
+  t.after(() => viewer.close());
+  await viewer.opened;
+  viewer.send({ type: "auth", role: "viewer", token: "vt", proto: 4, caps: ["room.schedule", "msg.cid"] });
+  await viewer.type("auth_result");
+  const ok = { expectedDeviceId: DEV, expectedAccountId: "admin" };
+  let n = 0;
+  for (const target of [{ ...ok, expectedDeviceId: "prior-device" }, { ...ok, expectedAccountId: "prior-account" }]) {
+    for (const frame of [
+      {type: "abort", room: ROOM},
+      {type: "message", room: ROOM, cid: "prior", text:"for prior device"},
+      {type: "command", room: ROOM, command: "prompt", args: { message: "for prior device", cid: "pending" }},
+      {type: "schedule_create", roomId: ROOM, text: "for prior device", kind: "once", at: Date.now() + 60000, segment: "steer"},
+    ]) {
+      const id = "target-" + ++n;
+      viewer.send({ ...frame, ...target, id });
+      const result = await viewer.type("ack", f => f.id === id, 450);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "session_switched");
+    }
+  }
+  assert.equal(host.frames.filter(f => ["command", "message", "abort"].includes(f.type)).length, 0);
+  assert.equal(relay.schedule.store.armedCount("admin"), 0);
+  viewer.send({type: "command", id: "fresh", ...ok, room: ROOM, command: "prompt", args: {message: "for current device", cid: "fresh"}});
+  const cmd = await host.type("command");
+  assert.equal(cmd.args.message, "for current device");
+  host.send({type:"command_result",room:ROOM,id:cmd.id,ok:true,data:{disposition:"started"}});
+  assert.equal((await viewer.type("ack", f => f.id === "fresh")).ok, true);
+});
+
+
+for (const operation of ["list", "start"]) {
+  test("a copied session ID on a different device cannot answer a " + operation + " request", async t => {
+    const relay = await boot();
+    t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+    const v = await authedViewer(relay);
+    const host = await authedLocal(relay);
+    const original = await authedLocal(relay);
+    const copy = await authedLocal(relay);
+    registerDevice(original);
+    registerDevice(copy, { id: "dev-2" });
+    await v.type("room_list", f => [DEV, "dev-2"].every(id => f.devices.some(d => d.id === id && d.online)));
+    for (const [conn, deviceId] of [[original, DEV], [copy, "dev-2"]]) {
+      conn.send({ type: "session_manifest", deviceId, full: true, scope: "device", root: "/sessions",
+        updatedAt: Date.now(), sessions: [{ id: ROOM, name: "sample", cwd: "/work", updatedAt: Date.now() }] });
+      for (let pass = 0; pass < 100 && !relay.index.getSession("admin", deviceId, ROOM); pass++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.ok(relay.index.getSession("admin", deviceId, ROOM));
+    }
+    host.send({ type: "room_register", room: { id: ROOM, deviceId: DEV, cwd: "/work", label: "Original" } });
+    await host.type("room_registered");
+    const ask = async deviceId => {
+      const id = operation + "-" + deviceId;
+      if (operation === "list") {
+        v.send({ type: "get_sessions", id, deviceId });
+        const data = await v.type("session_list", f => f.id === id);
+        return data.sessions.find(s => s.id === ROOM).online;
+      }
+      v.send({ type: "command", id, deviceId, command: "harness_start", args: { sessionId: ROOM } });
+      return v.wait(f => f.id === id);
+    };
+    if (operation === "list") {
+      assert.equal(await ask(DEV), true);
+      assert.equal(await ask("dev-2"), false, "the copy is offline");
+    } else {
+      assert.equal((await ask(DEV)).data.status, "already_running");
+      const reply = await ask("dev-2");
+      assert.equal(reply.ok, false, "another device's live room cannot be opened or replaced");
+      assert.equal(reply.code, "session_switched");
+      assert.equal(reply.data?.roomId, undefined);
+      assert.equal(copy.frames.some(f => f.type === "command"), false);
+    }
+  });
+}
+
+test("two pairing dialogs: regeneration retires only the predecessor; the roster receipt is independent and negotiated", async (t) => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const receiptViewer = async () => {
+    const v = client(relay.viewerPort);
+    t.after(() => v.close());
+    await v.opened;
+    v.send({ type: "auth", role: "viewer", token: "vt", proto: 4, caps: ["device.token", "device.pair-status"] });
+    assert.equal((await v.type("auth_result")).ok, true);
+    return v;
+  };
+  const a = await receiptViewer();
+  const b = await receiptViewer();
+  const old = await authedViewer(relay);
+  t.after(() => old.close());
+  const create = async (v, id, replacePairRef) => {
+    v.send({ type: "pair_create", adminToken: ADMIN_TOKEN, id, replacePairRef });
+    const result = await v.type("ack", f => f.id === id);
+    assert.ok(result.ok);
+    return result.data;
+  };
+  const first = await create(a, "a");
+  const other = await create(b, "b");
+  const next = await create(a, "again", first.pairRef);
+  const legacy = await create(old, "old");
+  assert.equal(legacy.pairRef, undefined);
+  assert.match(next.pairRef, /^[a-f0-9-]{36}$/);
+  assert.equal(new Set([first.pairRef, next.pairRef, other.pairRef]).size, 3);
+  const pair = async (item, name) => {
+    const p = client(relay.localPort);
+    t.after(() => p.close());
+    await p.opened;
+    p.send({ type: "pair", proto: 4, code: item.code, device: { name, platform: "linux" } });
+    return p.type("pair_result");
+  };
+  assert.equal((await pair(first, "retired")).ok, false);
+  const accepted = await pair(other, "Desk");
+  assert.equal(accepted.ok, true);
+  const report = async v => (await v.type("room_list", f => f.devices?.some(d => d.id === accepted.deviceId))).devices.find(d => d.id === accepted.deviceId);
+  const current = await report(b);
+  assert.equal(current.paired, true);
+  assert.equal(current.pairRef, other.pairRef);
+  assert.ok(!JSON.stringify(current).includes(other.code));
+  assert.equal((await report(old)).pairRef, undefined);
+  assert.equal((await pair(next, "Laptop")).ok, true);
+  assert.equal((await pair(next, "Duplicate")).ok, false);
+});

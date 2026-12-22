@@ -19,17 +19,35 @@ kit_files=(
   package.json
   package-lock.json
   .env.example
+  relay/readiness.js
+  relay/protocol.json
+  relay/dirLock.js
+  relay/util.js
+  relay/access.js
   protocol/v4.json
   extension/pi-remote-sync.ts
   deploy/attach.cjs
+  deploy/lib/attach-paths.cjs
   deploy/lib/attach-env.cjs
   deploy/lib/attach-keys.cjs
+  deploy/lib/component-update.cjs
+  deploy/lib/launch-values.sh
+  deploy/lib/session-folders.cjs
+  deploy/lib/managed-pi.cjs
   deploy/lib/attach-launch.cjs
+  deploy/lib/session-stream.cjs
+  deploy/lib/attach-library.cjs
   deploy/lib/attach-local-mode.cjs
   deploy/lib/attach-sysops.cjs
+  deploy/lib/config-io.cjs
   deploy/lib/config-bridge.cjs
   deploy/lib/local-qr.cjs
+  deploy/lib/diagnostic-text.cjs
+  deploy/lib/window-control.cjs
+  deploy/lib/local-config.cjs
+  deploy/lib/sync-profile.cjs
   deploy/lib/read-file.cjs
+  deploy/run-pi-hidden.cjs
   deploy/session-library.cjs
   deploy/attach.sh
   deploy/start-pi.sh

@@ -7,6 +7,8 @@ import { useAppliedDefaultModel, useAppliedDefaultModelKey } from "@/pi/settings
 import { settingsPrefsOf, settingsWritesOf, type PiSettingsPrefs } from "@/pi/model/settingsView"
 import { regenerateTargetOf } from "@/components/pi/composer/regenerateTarget"
 import { roomDeviceId } from "@/relay/devices"
+import { confirmsModel } from "@/relay/initialPrompt"
+import { relayStorageId } from "@/relay/sessionTarget"
 import { roomTitle } from "@/relay/useRelay"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
 import type { PiContainerProps, PiVariant, Relay } from "./types"
@@ -162,10 +164,6 @@ function currentRoomDeviceId(relay: Pick<Relay, "rooms" | "roomId">): string | n
 
 export type DeviceDefaultModelInfo = { provider: string; modelId: string; name: string }
 
-/** Default model name and metadata per device (defaultModel from get_available_models): null if absent. Used by new-session page to avoid waiting on every visit */
-const deviceDefaultModelNames = new Map<string, string | null>()
-const deviceDefaultModels = new Map<string, DeviceDefaultModelInfo | null>()
-
 function effectiveDeviceDefaultOf(
   data: unknown,
   applied: { provider: string; modelId: string } | null,
@@ -178,23 +176,6 @@ function effectiveDeviceDefaultOf(
   }
   const resolved = modelDefaultOf(data)
   return resolved ? { provider: resolved.provider, modelId: resolved.modelId, name: resolved.name } : null
-}
-
-function useRememberDeviceDefault(
-  deviceId: string | null,
-  data: unknown,
-  ready: boolean,
-  applied: { provider: string; modelId: string } | null = null,
-) {
-  const info = ready ? effectiveDeviceDefaultOf(data, applied) : applied ? effectiveDeviceDefaultOf(data, applied) : undefined
-  const name = info !== undefined ? (info?.name ?? null) : undefined
-  useEffect(() => {
-    if (deviceId && info !== undefined) {
-      deviceDefaultModels.set(deviceId, info)
-      deviceDefaultModelNames.set(deviceId, info?.name ?? null)
-    }
-  }, [deviceId, info])
-  return name
 }
 
 /** Device id owning the current session (lazySession.deviceId if unloaded, otherwise room device or selected device) */
@@ -228,12 +209,10 @@ export function useModelData(relay: Relay, open: boolean) {
     }
     return Promise.reject(new Error(t("Device not connected")))
   }, [])
-  const models = useRelayCommand(runModels, open && mode !== "off" ? "get_available_models" : null, undefined, `${mode}|${relay.roomId}|${deviceId ?? ""}`)
+  const models = useRelayCommand(runModels, open && mode !== "off" ? "get_available_models" : null, { availableOnly: true }, `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}`)
   const levels = useRelayCommand(relay.runCommand, open && mode === "room" ? "get_available_thinking_levels" : null, undefined, `${relay.roomId}|${relay.model}`)
   const model = relay.model
   const modelMeta = relay.modelMeta
-  const applied = useAppliedDefaultModel(relay, deviceId)
-  useRememberDeviceDefault(deviceId, models.data, models.phase === "ready", applied)
   const rows: PiModelRow[] = useMemo(() => (models.phase === "ready" ? modelRowsOf(models.data, { model, modelMeta }) : []), [models.phase, models.data, model, modelMeta])
   const segments = useMemo(() => {
     if (levels.phase === "ready") return thinkingSegmentsOf(levels.data)
@@ -260,12 +239,9 @@ export function useModelData(relay: Relay, open: boolean) {
   return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }
 }
 
-/**
- * Model used by a new session = that device's default model (harness_start cannot specify a model; new-session page shows read-only, never sends set_model / set_thinking_level).
- * Name is only available in get_available_models response, which requires a room: queries once (read-only) only when the current room is on this device.
- * Returns null if unavailable (no room on this device or field missing); page falls back to "Device default model".
- */
-export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null): string | null {
+/** The label and the identity used for launch come from the same response.
+ * Never borrow the last device with an identical id on another server. */
+export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): DeviceDefaultModelInfo | null {
   const relayRef = useRef(relay)
   relayRef.current = relay
   const applied = useAppliedDefaultModel(relay, deviceId)
@@ -293,23 +269,11 @@ export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null)
   const models = useRelayCommand(
     runModels,
     mode !== "off" ? "get_available_models" : null,
-    undefined,
-    `${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
+    { availableOnly: true },
+    `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
   )
-  const fresh = useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready", applied)
-  const name = fresh !== undefined ? fresh : deviceId ? (deviceDefaultModelNames.get(deviceId) ?? null) : null
-  return name ? modelPillName({ model: name }) : null
-}
-
-/** Read cached device default model (provider + modelId + name), aligned with any overlay just saved from Settings. */
-export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): DeviceDefaultModelInfo | null {
-  const applied = useAppliedDefaultModel(relay, deviceId)
-  if (applied) {
-    const cached = deviceId ? deviceDefaultModels.get(deviceId) : null
-    if (cached && cached.provider === applied.provider && cached.modelId === applied.modelId) return cached
-    return { provider: applied.provider, modelId: applied.modelId, name: applied.modelId }
-  }
-  return deviceId ? (deviceDefaultModels.get(deviceId) ?? null) : null
+  return mode !== "off" && (models.phase === "ready" || applied)
+    ? effectiveDeviceDefaultOf(models.data, applied) : null
 }
 
 /** Composer model picker label: model name (stripping "Claude ") · raw thinking level (design: Sonnet 4.5 · medium) */
@@ -333,20 +297,26 @@ export function useModelActions(relay: Relay) {
     selectModel: async (key: string, rows: readonly PiModelRow[]): Promise<boolean> => {
       const row = rows.find((m) => m.key === key)
       if (!row || row.unconfigured) return false
+      const editor = relay.captureDraft("model")
       try {
-        await relay.runCommand("set_model", { provider: row.provider, modelId: row.modelId })
+        const result = await relay.runCommand("set_model", { provider: row.provider, modelId: row.modelId }) as { model?: unknown }
+        // A parameter dialog may chain a reasoning change to this result.
+        // Invalidate the entire action after a switch, including A → B → A.
+        if (!editor.active()) return false
+        if (result?.model && !confirmsModel(result.model, row)) throw new Error(t("Pi did not confirm the selected model."))
         noteSlashCommandUsed("/model")
         return true
       } catch (error: unknown) {
-        relay.notify(tpl`Failed to switch model: ${commandErrorText(error)}`, "warn")
+        if (editor.active()) relay.notify(tpl`Failed to switch model: ${commandErrorText(error)}`, "warn")
         return false
       }
     },
     setThinking: (level: string, opts?: { force?: boolean }) => {
       if (!opts?.force && level === relay.thinkingLevel) return
+      const editor = relay.captureDraft("thinking")
       void relay.runCommand("set_thinking_level", { level }).then(
-        () => noteSlashCommandUsed("/thinking"),
-        (error: unknown) => relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(error)}`, "warn"),
+        () => { if (editor.active()) noteSlashCommandUsed("/thinking") },
+        (error: unknown) => editor.active() && relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(error)}`, "warn"),
       )
     },
   }
@@ -418,10 +388,9 @@ export function useDeviceModelData(
   const models = useRelayCommand(
     runModels,
     open && mode !== "off" ? "get_available_models" : null,
-    undefined,
-    `${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
+    { availableOnly: true },
+    `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
   )
-  useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready", applied)
   const selectedProvider = selected?.provider ?? ""
   const selectedModelId = selected?.modelId ?? ""
   const selectedName = selected?.name ?? ""

@@ -4,6 +4,16 @@ All notable changes to this project are documented here in reverse chronological
 
 ## Unreleased
 
+- **Relay restarts** — The relay records a short-lived message ID digest before forwarding, requests fresh session metadata after storage errors and protects each personal profile's timers and transcript directory. Shutdown reports unsaved changes. Retention yields between batches and preserves records with uncertain file status.
+- **Message review** — Queues count a pending device copy once. A missing acknowledgement now prompts a review before a new send. Late receipts and actions in other tabs close obsolete retry controls.
+
+- **Default interface language** — Pi-Remote and the deployment verification page open in English when no valid language preference is saved. Existing language choices are preserved.
+
+- **Message delivery** — Reconnecting viewers can look up a pending write without submitting it again. Short-lived receipts reconcile sends after a restart. The offline queue handles reordered replies across tabs and retries receipt storage after temporary failures.
+- **Scheduled messages** — Repeating the same creation request after a lost reply returns the original task. Recurring tasks pause while a run awaits delivery. The relay checks device identity and the current plaintext policy before forwarding.
+- **Session changes** — Drafts, attachments and queued edits stay with their original target. Late replies from a previous session no longer replace a newer selection or redirect a stop request. Stopping Pi also settles pending queue items.
+- **Recovery** — The relay preserves unreadable preferences, schedule and inbox files, reports unavailable data, and retries after storage recovers.
+
 Added one-command Docker deployment for the relay (deployment option only; no runtime behavior changes):
 
 - **One-command Docker Compose startup** — Added `deploy/docker/`: Dockerfile (`node:22-bookworm-slim`, production dependencies only, non-root user, containing only the relay and prebuilt web assets), `docker-compose.yml` (data stored in a named volume, `restart: unless-stopped`, `/healthz` health check; port 7001 published to host loopback only by default), and `.env.example` (tokens injected via `.env`; compose refuses to start when required tokens are missing). See `deploy/docker/README.md`, indexed in Section 3.1 of the ops manual.

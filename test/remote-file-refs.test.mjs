@@ -349,6 +349,79 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     }
   }
 
+  test("late room and device reads cannot replace another room's newer file after an edit", async (t) => {
+    const dataDir = tmpDir("pi-relay-cache-order-")
+    const deviceId = "dev-file-order", cwd = "/work/demo"
+    const relay = await startRelay({
+      localPort: 0, viewerPort: 0, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
+      localToken: "test-local-file-order", viewerToken: "test-viewer-file-order", dataDir, quiet: true,
+    })
+    t.after(async () => {
+      await relay.close()
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    })
+    async function connect(role) {
+      const client = wsClient(role === "local" ? relay.localPort : relay.viewerPort)
+      await client.opened
+      client.send({ type: "auth", role, token: role === "local" ? relay.cfg.localToken : relay.cfg.viewerToken })
+      assert.equal((await client.wait((f) => f.type === "auth_result")).ok, true)
+      return client
+    }
+    async function join(id) {
+      const host = await connect("local")
+      host.send({ type: "room_register", room: { id, cwd, deviceId, platform: "linux" } })
+      await host.wait((f) => f.type === "room_registered")
+      return host
+    }
+    const attach = await connect("local")
+    attach.send({ type: "device_register", device: { id: deviceId, name: "host", platform: "linux", projects: [cwd] } })
+    await attach.wait((f) => f.type === "room_list")
+    const a = await join("room-a")
+    const viewer = await connect("viewer")
+    const read = (id, target, path) => viewer.send({
+      type: "command", command: "get_file", id, dedupeKey: id,
+      ...target, args: { path, ...(target.deviceId ? { cwd } : {}) },
+    })
+    const ack = (id) => viewer.wait((f) => f.type === "ack" && f.id === id)
+    const file = (data) => ({ encoding: "utf8", data, resolvedPath: "src/app.ts" })
+    read("read-device", { deviceId }, "app.ts")
+    const deviceRead = await a.wait((f) => f.type === "command" && f.command === "get_file")
+    read("read-room", { room: "room-a" }, "src/app.ts")
+    const roomRead = await a.wait((f) => f.type === "command" && f.command === "get_file")
+    const b = await join("room-b")
+    async function syncB() {
+      b.send({ type: "sync", room: "room-b" })
+      await b.wait((f) => f.type === "room_registered")
+    }
+    b.send({ type: "file_cache_invalidate", room: "room-b", paths: [cwd + "/src/app.ts"] })
+    await syncB()
+    a.send({ type: "command_result", id: deviceRead.id, ok: true, data: file("old") })
+    assert.equal((await ack("read-device")).data.data, "old", "the original caller still gets its response")
+    assert.equal(relay.fileCache.stats().count, 0, "invalidation before the first cache fill must be honored")
+    b.send({ type: "file_cache_put", room: "room-b", path: "app.ts", file: file("new") })
+    await syncB()
+    a.send({ type: "command_result", id: roomRead.id, ok: true, data: file("old") })
+    assert.equal((await ack("read-room")).data.data, "old")
+    read("check-room", { room: "room-a" }, "app.ts")
+    read("check-device", { deviceId }, "./src/app.ts")
+    assert.equal((await ack("check-room")).data.data, "new")
+    assert.equal((await ack("check-device")).data.data, "new")
+
+    const refresh = (id, room) => viewer.send({
+      type: "command", command: "get_file", id, room, args: { path: "src/app.ts", forceRefresh: true },
+    })
+    refresh("force-a", "room-a")
+    const forceA = await a.wait((f) => f.type === "command" && f.command === "get_file")
+    refresh("force-b", "room-b")
+    const forceB = await b.wait((f) => f.type === "command" && f.command === "get_file")
+    b.send({ type: "command_result", id: forceB.id, ok: true, data: file("latest") })
+    await ack("force-b")
+    a.send({ type: "command_result", id: forceA.id, ok: true, data: file("earlier") })
+    await ack("force-a")
+    read("after-refresh", { deviceId }, "src/app.ts")
+    assert.equal((await ack("after-refresh")).data.data, "latest")
+  })
+
   test("when room A is active, get_file for project B routes directly to attach instead of room A", async (t) => {
     const dataDir = tmpDir("pi-relay-file-")
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
@@ -474,6 +547,54 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
 })
 
 describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache.js + extension/src/file-prefetch.ts)", () => {
+  test("cache backfill respects refresh order, prefetch, alias invalidation and independent paths", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0, maxItems: 4 })
+    const scope = { deviceId: "dev", cwd: "C:/work", platform: "win32" }
+    const file = (data) => ({ encoding: "utf8", data, resolvedPath: "src/app.ts" })
+    const first = cache.beginRead(scope, "app.ts")
+    const second = cache.beginRead(scope, "src/app.ts")
+    assert.equal(second(file("second")), true)
+    assert.equal(first(file("first")), false)
+    assert.equal(cache.get(scope, "src/app.ts").data, "second")
+    const early = cache.beginRead(scope, "src/app.ts")
+    const late = cache.beginRead(scope, "app.ts")
+    assert.equal(early(file("early")), true)
+    assert.equal(late(file("late")), true)
+    assert.equal(cache.get(scope, "src/app.ts").data, "late")
+    const beforePrefetch = cache.beginRead(scope, "src/app.ts")
+    cache.put(scope, { path: "app.ts", file: file("prefetched") })
+    assert.equal(beforePrefetch(file("stale")), false)
+    const beforeEdit = cache.beginRead(scope, "src/app.ts")
+    cache.invalidate(scope, ["./APP.ts"])
+    assert.equal(beforeEdit(file("stale")), false, "invalidating an alias also protects the canonical path")
+    const other = cache.beginRead(scope, "other.md")
+    cache.invalidate(scope, ["C:/work/SRC/APP.ts"])
+    cache.invalidate({ ...scope, deviceId: "other" }, [])
+    assert.equal(other({ encoding: "utf8", data: "ok" }), true)
+    const beforeClear = cache.beginRead(scope, "app.ts")
+    cache.invalidate(scope, [])
+    assert.equal(beforeClear(file("stale")), false)
+    cache.dispose()
+  })
+
+  test("pruning old invalidations never revives a delayed read or grows metadata without bound", () => {
+    let clock = 1000
+    const cache = new EphemeralFileCache({ maxItems: 2, ttlMs: 50, now: () => clock, sweepIntervalMs: 0 })
+    const scope = { roomId: "r" }
+    const read = cache.beginRead(scope, "0.md")
+    for (let i = 0; i < 100; i++) cache.invalidate(scope, [i + ".md"])
+    assert.ok(cache._changes.size <= 8)
+    assert.equal(read({ encoding: "utf8", data: "stale" }), false)
+    const fresh = cache.beginRead(scope, "0.md")
+    assert.equal(fresh({ encoding: "utf8", data: "fresh" }), true)
+    clock += 51
+    cache.sweep()
+    assert.equal(cache._changes.size, 0)
+    assert.equal(read({ encoding: "utf8", data: "stale" }), false)
+    assert.equal(cache.stats().count, 0)
+    cache.dispose()
+  })
+
   test("EphemeralFileCache: fixed 5-minute TTL, alias/abs hits, scope isolation, traversal block, and invalidation", () => {
     assert.equal(DEFAULT_FILE_CACHE_TTL_MS, 5 * 60 * 1000)
     let clock = 1000

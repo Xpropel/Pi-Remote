@@ -231,6 +231,61 @@ test("relay mid-16: keyless in-flight command still invokes onResult after viewe
   assert.equal(relay.store.exists(target), false, "session removed from store");
 });
 
+test("a parked write stays result_unknown across host reconnect, while interrupted reads can retry", async (t) => {
+  const { CommandChannel } = await import("../ui/src/relay/commands.ts");
+  const relay = await boot();
+  const channel = new CommandChannel();
+  t.after(async () => {
+    channel.dispose();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const host = await localRoom(relay);
+  const viewer = await authedViewer(relay);
+  const bootId = viewer.frames.find((f) => f.type === "auth_result").boot;
+  channel.attach(viewer.ws);
+  channel.connected(bootId, viewer.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
+  const pending = channel.command(ROOM, "compact", {}, "lost", "once");
+  const outcome = pending.catch((e) => e.code);
+  const accepted = await viewer.type("command_accepted");
+  channel.accepted(accepted.id, accepted.timeoutMs);
+  await host.type("command", (f) => f.command === "compact");
+  const read = { type: "command", command: "get_state", room: ROOM, id: "read", dedupeKey: "read" };
+  viewer.send(read);
+  await host.type("command", (f) => f.command === "get_state");
+  viewer.close();
+  channel.disconnected();
+  await until(() => !relay.rooms.viewers.size, "viewer detached before host disconnect");
+  host.close();
+  await until(() => !relay.rooms.commandWaiters.size, "host disconnect cleared all wire IDs");
+
+  const host2 = await localRoom(relay);
+  const viewer2 = await authedViewer(relay);
+  const nextBoot = viewer2.frames.find((f) => f.type === "auth_result").boot;
+  assert.equal(nextBoot, bootId);
+  channel.attach(viewer2.ws);
+  channel.connected(nextBoot, viewer2.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
+  const retry = await viewer2.wait((f) => f.id === accepted.id);
+  assert.equal(retry.type, "ack");
+  assert.equal(retry.dedup, true);
+  assert.equal(retry.ok, false);
+  channel.ack(retry);
+  assert.equal(await outcome, "result_unknown");
+
+  viewer2.send(read);
+  const fresh = await host2.type("command");
+  assert.equal(fresh.command, "get_state", "the first command on the replacement host must be the read");
+  host2.send({ type: "command_result", id: fresh.id, ok: true, data: { fresh: true } });
+  assert.equal((await viewer2.type("ack", (f) => f.id === read.id)).data.fresh, true);
+  viewer2.send({ type: "command", id: "explicit", command: "compact", room: ROOM, dedupeKey: "new" });
+  const explicit = await host2.type("command");
+  assert.equal(explicit.command, "compact", "a fresh request key still works");
+  host2.send({ type: "command_result", id: explicit.id, ok: true });
+  assert.equal((await viewer2.type("ack", (f) => f.id === "explicit")).ok, true);
+  viewer2.close();
+  host2.close();
+});
+
 /* ---------------- relay mid-8: dedupe eviction preserves in-flight entries ---------------- */
 
 test("relay mid-8: dedupe eviction drops completed entries only and retains waiterless in-flight entries", () => {
@@ -597,3 +652,844 @@ test("merged high · negative timezone: usage offset accepts signed integers in 
     assert.ok(checked.errors.some((e) => e.includes("timezone")), "should report invalid timezone");
   }
 });
+
+test("purge removes offline session timers, scheduled text and inbox metadata across restarts", async (t) => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const accountId = "admin";
+  const deviceId = "purge-host";
+  const relay = await boot({ dataDir });
+  const id = "to-delete";
+  const other = "to-keep";
+  const ids = [];
+  const dir = path.join(relay.cfg.accountsDir, require("../relay/index").safeKey(accountId));
+  const before = new Map();
+  try {
+    for (const roomId of [id, other]) {
+      const room = relay.rooms.get(roomId);
+      room.deviceId = deviceId;
+      const created = relay.rooms.createSchedule(accountId, {
+        roomId, kind: "once", segment: "steer", at: Date.now() + 3600000, text: "schedule " + roomId,
+      });
+      ids.push(created.entry.id);
+      relay.inbox.upsertScheduleError({ accountId, deviceId, roomId, key: "sched:" + roomId, at: Date.now() });
+    }
+    for (const file of ["inbox.json", "schedules.json"]) {
+      before.set(file, fs.readFileSync(path.join(dir, file)));
+    }
+    const watcher = await authedViewer(relay);
+    const room = relay.rooms.peek(id);
+    watcher.send({ type: "subscribe", room: id });
+    await watcher.type("subscribed");
+    assert.equal(room.viewers.size, 1);
+    const done = purgeSessions({ ...relay, config: relay.cfg, accountId, deviceId, ids: [id] });
+    assert.deepEqual(done, [id]);
+    await watcher.type("session_removed");
+    assert.equal(relay.rooms.scheduleText(accountId, ids[0]), null);
+    assert.equal(relay.inbox.snapshot().some(x => x.roomId === id), false);
+    for (const file of before.keys()) {
+      assert.equal(fs.readFileSync(path.join(dir, file), "utf8").includes(id), false);
+    }
+    assert.equal(room.viewers.size, 0);
+    watcher.close();
+  } finally { await relay.close(); }
+  // Simulate interruption after the durable tombstone but before both ledgers are replaced.
+  for (const [file, bytes] of before) fs.writeFileSync(path.join(dir, file), bytes);
+  const fresh = await boot({ dataDir });
+  try {
+    assert.equal(fresh.rooms.scheduleText(accountId, ids[0]), null);
+    assert.equal(fresh.rooms.scheduleText(accountId, ids[1]).text, "schedule " + other);
+    assert.deepEqual(fresh.inbox.snapshot().map(entry => entry.roomId), [other]);
+    assert.equal(fresh.schedule.store.armedCount(accountId), 1);
+  } finally { await fresh.close(); }
+  for (const file of before.keys()) {
+    assert.equal(fs.readFileSync(path.join(dir, file), "utf8").includes(id), false);
+  }
+});
+
+test("purge never drops an offline room owned by a different device", () => {
+  const h = purgeHarness();
+  h.room.deviceId = "other-device";
+  try {
+    const args = { accountId: "admin", deviceId: "dev-1", ids: [h.id], ...h, config: {} };
+    assert.deepEqual(purgeSessions(args), []);
+    assert.equal(fs.existsSync(h.file), true);
+    assert.equal(h.rooms.peek(h.id), h.room);
+    assert.equal(h.frames.length, 0);
+  } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("bulk session removal splits notifications at the viewer parser limit", async () => {
+  const { parseSessionRemoved, SESSION_REMOVED_MAX_IDS } = await import("../ui/src/relay/sessionRemoved.ts");
+  const ids = Array.from({ length: 403 }, (_, i) => "old-" + i);
+  const h = purgeHarness({ drop() { return true; } });
+  try {
+    const purged = purgeSessions({ ...h, accountId: "admin", deviceId: "dev-1", ids, config: {} });
+    assert.deepEqual(purged, ids);
+    const frames = h.frames.filter(f => f.type === "session_removed");
+    assert.ok(frames.every(f => f.ids.length <= SESSION_REMOVED_MAX_IDS));
+    assert.deepEqual(frames.flatMap(f => parseSessionRemoved(f).ids), ids);
+  } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("an in-flight write survives its viewer disconnecting past the completed-result TTL", async (t) => {
+  const relay = await boot({ dedupeTtlMs: 10 });
+  const host = await localRoom(relay);
+  const first = await authedViewer(relay);
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const command = { type: "command", room: ROOM, command: "compact", dedupeKey: "still-processing" };
+  first.send({ ...command, id: "first" });
+  const original = await host.type("command");
+  await first.type("command_accepted");
+  first.close();
+  await until(() => !relay.rooms.viewers.size, "first viewer left");
+  const orphan = relay.rooms.commandWaiters.get(original.id);
+  assert.ok(orphan._orphanTimer, "a lost viewer leaves bounded cleanup");
+  await new Promise(resolve => setTimeout(resolve, 35));
+  const second = await authedViewer(relay);
+  second.send({ ...command, id: "retry" });
+  const receipt = await second.type("command_accepted");
+  assert.equal(receipt.dedup, true);
+  assert.equal(relay.rooms.commandWaiters.size, 1);
+  const entry = relay.rooms.commandWaiters.get(original.id);
+  assert.equal(entry._orphanTimer, null, "a new waiter takes ownership of the deadline");
+  assert.equal(entry.waiters.length, 1);
+  host.send({ type: "command_result", id: original.id, ok: true, data: { count: 1 } });
+  assert.equal((await second.type("ack", f => f.id === "retry")).data.count, 1);
+  assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+  assert.equal(relay.rooms.commandWaiters.size, 0);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  pruneDedupe(relay.rooms, relay.cfg);
+  assert.equal(relay.rooms.dedupe.size, 0, "completed results do expire normally");
+  second.close();
+  host.close();
+});
+
+test("large completed writes retain a lightweight receipt while large reads remain refreshable", async (t) => {
+  const relay = await boot();
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const v = await authedViewer(relay);
+  const send = (command, id) => v.send({ type: "command", room: ROOM, command, id, dedupeKey: "same-" + command });
+  for (const [command, text] of [["compact", "x".repeat(280000)], ["get_state", "中".repeat(96000)]]) {
+    send(command, "first-" + command);
+    const frame = await host.type("command", f => f.command === command);
+    host.send({ type: "command_result", id: frame.id, ok: true, data: { text } });
+    const result = await v.type("ack", f => f.id === "first-" + command);
+    assert.equal(result.data.text.length, text.length, "the original viewer gets the whole result");
+    send(command, "again-" + command);
+    const retry = await v.wait(f => f.id === "again-" + command);
+    if (command === "compact") {
+      assert.equal(retry.type, "ack", "a write with a large result must not execute again");
+      assert.equal(retry.code, "result_unknown");
+      assert.equal(retry.dedup, true);
+      assert.equal(host.frames.filter(f => f.command === command).length, 1);
+    } else {
+      assert.equal(retry.type, "command_accepted", "read result size must use UTF-8 bytes");
+      const refresh = await host.type("command", f => f.command === command);
+      host.send({ type: "command_result", id: refresh.id, ok: true, data: { text: "refreshed" } });
+      assert.equal((await v.type("ack", f => f.id === "again-" + command)).data.text, "refreshed");
+    }
+  }
+  for (const entry of relay.rooms.dedupe.values()) {
+    assert.equal(entry.local, undefined);
+    assert.equal(entry.room, undefined);
+    assert.equal(entry.onResult, undefined);
+  }
+  v.close();
+  host.close();
+});
+
+test("a burst of medium command results fits the byte budget without discarding write receipts", () => {
+  const { rememberCommandResult, DEDUPE_CACHE_MAX_BYTES } = require("../relay/commands.js");
+  const rooms = { dedupe: new Map(), commandWaiters: new Map() };
+  const config = { dedupeTtlMs: 600000 };
+  for (let i = 0; i < 130; i++) {
+    const entry = { key: "k" + i, wireId: "w" + i, command: i % 2 ? "get_state" : "compact" };
+    rooms.dedupe.set(entry.key, entry);
+    rememberCommandResult(rooms, entry, { ok: true, data: "中".repeat(60000) }, config);
+  }
+  const kept = [...rooms.dedupe.values()].filter(e => e.result.ok);
+  const bytes = kept.reduce((sum, e) => sum + Buffer.byteLength(JSON.stringify(e.result)), 0);
+  assert.ok(bytes <= DEDUPE_CACHE_MAX_BYTES);
+  assert.equal(rooms.dedupe.get("k0").result.code, "result_unknown");
+  assert.equal(rooms.dedupe.has("k1"), false);
+  assert.equal(rooms.dedupe.get("k129").result.ok, true);
+  for (let i = 0; i < 130; i += 2) assert.ok(rooms.dedupe.has("k" + i));
+});
+
+test("lost ack after result eviction never repeats a viewer write, including on same-boot reconnect", async (t) => {
+  const { CommandChannel } = await import("../ui/src/relay/commands.ts");
+  const relay = await boot({ dedupeTtlMs: 15 });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const v = await authedViewer(relay);
+  const ch = new CommandChannel({ acceptTimeoutMs: 500, graceMs: 1000 });
+  t.after(() => ch.dispose());
+  ch.attach(v.ws);
+  ch.connected(relay.rooms.boot, true);
+  const outcome = ch.command(ROOM, "prompt", { message: "one test", cid: "once" })
+    .then(() => "success", e => e.code);
+  const accepted = await v.type("command_accepted");
+  ch.accepted(accepted.id, accepted.timeoutMs);
+  const original = await host.type("command");
+  host.send({ type: "command_result", id: original.id, ok: true, data: { disposition: "started" } });
+  await v.type("ack"); // Lost in transit to the real command channel.
+  v.close();
+  ch.disconnected();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  pruneDedupe(relay.rooms, relay.cfg);
+  assert.equal(relay.rooms.dedupe.size, 0);
+  const again = await authedViewer(relay);
+  ch.attach(again.ws);
+  ch.connected(relay.rooms.boot, true);
+  const reply = await again.wait(f => f.id === accepted.id);
+  assert.equal(reply.type, "ack", "a lookup cannot start a new model call after eviction");
+  assert.equal(reply.code, "result_unknown");
+  ch.ack(reply);
+  assert.equal(await outcome, "result_unknown");
+  assert.equal(relay.rooms.commandWaiters.size, 0);
+  assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+  again.close();
+  host.close();
+});
+
+test("repeated in-flight requests from one socket do not multiply waiters, timers or final acks", async (t) => {
+  const relay = await boot();
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const v = await authedViewer(relay);
+  const frame = { type: "command", id: "same", room: ROOM, command: "prompt", args: {message:"once"}, dedupeKey:"one" };
+  v.send(frame);
+  const original = await host.type("command");
+  await v.type("command_accepted");
+  for (let i = 0; i < 6; i++) {
+    v.send({ ...frame, lookupOnly: true });
+    assert.equal((await v.type("command_accepted")).dedup, true);
+  }
+  const entry = relay.rooms.commandWaiters.get(original.id);
+  assert.equal(entry.waiters.length, 1);
+  v.send({ ...frame, id: "other", lookupOnly: true });
+  assert.equal((await v.type("command_accepted")).dedup, true);
+  assert.equal(entry.waiters.length, 2, "separate requests still get separate results");
+  host.send({ type: "command_result", id: original.id, ok: true, data: { n: 1 } });
+  await v.type("ack", f => f.id === "other");
+  assert.equal(v.frames.filter(f => f.type === "ack" && f.id === "same").length, 1);
+  v.send({ ...frame, id: "late", lookupOnly: true });
+  const cached = await v.type("ack", f => f.id === "late");
+  assert.equal(cached.dedup, true);
+  assert.equal(cached.data.n, 1);
+  for (const replace of [{ dedupeKey: null }, { dedupeKey: "missing" }, { args: {message:"other"} }]) {
+    v.send({ ...frame, ...replace, id: "no-match", lookupOnly: true });
+    const r = await v.wait(f => f.id === "no-match");
+    assert.equal(r.type, "ack");
+    assert.equal(r.code, "result_unknown");
+  }
+  assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+  v.close();
+  host.close();
+});
+
+
+test("pending cid blocks a second send from another tab before and after queue acceptance, independent of delivery mode", async (t) => {
+  const relay = await boot();
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const first = await authedViewer(relay);
+  const second = await authedViewer(relay);
+  const frame = { type: "command", room: ROOM, command: "prompt", args: { message: "same sample", cid: "one-send" }, dedupeKey: "same-key" };
+  first.send({ ...frame, id: "first" });
+  const original = await host.type("command");
+  await first.type("command_accepted");
+  async function refused(request) {
+    second.send(request);
+    const ack = await second.wait(f => f.id === request.id);
+    assert.equal(ack.type, "ack", "a different command with a reserved cid cannot reach the host");
+    assert.equal(ack.ok, false);
+    assert.equal(ack.code, "result_unknown");
+  }
+  await refused({ ...frame, id: "other-mode", command: "follow_up" });
+  await refused({ ...frame, id: "different-body", args: { ...frame.args, message: "different" } });
+  second.send({ ...frame, id: "same-command" });
+  assert.equal((await second.type("command_accepted")).dedup, true);
+  host.send({ type: "command_result", room: ROOM, id: original.id, ok: true, data: { disposition: "queued" } });
+  assert.equal((await first.type("ack")).ok, true);
+  assert.equal((await second.type("ack")).data.disposition, "queued");
+  await refused({ ...frame, id: "different-key", command: "steer", dedupeKey: "other-key" });
+  await refused({ type: "message", id: "legacy", room: ROOM, cid: frame.args.cid, text: frame.args.message });
+  second.send({ type: "message", id: "new-legacy", room: ROOM, cid: "next", text: frame.args.message });
+  assert.equal((await second.type("ack")).ok, true);
+  await host.type("message");
+  await refused({ ...frame, id: "after-legacy", args: { ...frame.args, cid: "next" } });
+  second.send({ ...frame, id: "new", args: { ...frame.args, cid: "another" } });
+  const next = await host.type("command");
+  assert.equal(next.args.cid, "another");
+  host.send({ type: "command_result", id: next.id, room: ROOM, ok: true });
+  await second.type("ack");
+  assert.equal(host.frames.filter(f => f.type === "command" || f.type === "message").length, 3);
+});
+
+test("a failed handoff leaves its cid usable by a later successful attempt", async (t) => {
+  const relay = await boot();
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const client = await authedViewer(relay);
+  const frame = { type: "command", room: ROOM, command: "prompt", args: { message: "work", cid: "never-handed" } };
+  client.send({ ...frame, id: "one" });
+  const first = await host.type("command");
+  host.send({ type: "command_result", id: first.id, room: ROOM, ok: false, code: "room_offline", error: "Offline" });
+  assert.equal((await client.type("ack")).ok, false);
+  client.send({ ...frame, id: "two" });
+  const next = await host.type("command");
+  assert.equal(next.args.cid, frame.args.cid);
+  host.send({ type: "command_result", room: ROOM, id: next.id, ok: true });
+  assert.equal((await client.type("ack")).ok, true);
+});
+
+test("handover: two close calls share shutdown and neither listener waits on an incomplete request", { timeout: 10000 }, async t => {
+  const relay = await boot();
+  const sockets = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  for (const port of [relay.localPort, relay.viewerPort]) {
+    const socket = net.connect(port, "127.0.0.1");
+    sockets.push(socket);
+    socket.on("error", () => {});
+    await require("node:events").once(socket, "connect");
+    socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n");
+  }
+  const a = relay.close(), b = relay.close();
+  let guard;
+  const timely = await Promise.race([
+    Promise.all([a, b]).then(() => true),
+    new Promise(resolve => { guard = setTimeout(() => resolve(false), 2200); }),
+  ]);
+  clearTimeout(guard);
+  assert.equal(timely, true, "unfinished HTTP requests on either listener cannot stall shutdown");
+  assert.equal(a, b, "there must only be one finalization pass");
+  assert.equal(fs.existsSync(path.join(relay.cfg.dataDir, ".relay.lock")), false);
+});
+
+test("handover: a failed final append is reported and cannot reappear in the next generation", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const original = await boot({ dataDir: dir, flushIntervalMs: 125 });
+  const { store } = original;
+  const append = store._appendBatch;
+  store._appendBatch = () => ({ ok: false, writtenLines: 0, error: new Error("temporary read-only disk") });
+  store.record(ROOM, { type: "remote_message", text: "first generation" });
+  const failure = await original.close().then(() => null, error => error.code);
+  store._appendBatch = append;
+  const next = await boot({ dataDir: dir });
+  try {
+    next.store.record(ROOM, { type: "remote_message", text: "second generation" });
+    next.store.flushAll();
+    const file = next.store._file(ROOM);
+    const data = fs.readFileSync(file, "utf8");
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(fs.readFileSync(file, "utf8"), data, "an old retry wrote across lock handover");
+    assert.equal(store.rooms.get(ROOM).timer, null);
+    assert.equal(failure, "STORE_UNFLUSHED");
+  } finally { await next.close(); }
+});
+
+test("handover: finish live index journal before unlocking and cancel speculative prewarm", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const initial = await boot({ dataDir: dir });
+  initial.store.record(ROOM, { type: "remote_message", text: "earlier" });
+  const file = initial.store._file(ROOM);
+  await initial.close();
+  const relay = await boot({ dataDir: dir, flushIntervalMs: 2000 });
+  const { store } = relay;
+  store.syncScanMaxBytes = 0;
+  const scan = store._scanRangeAsync.bind(store);
+  store._scanRangeAsync = async (...args) => {
+    await new Promise(resolve => setTimeout(resolve, 80));
+    return scan(...args);
+  };
+  store.record(ROOM, { type: "remote_message", text: "last in journal" });
+  assert.ok(store.indexing(ROOM));
+  const placeholder = store.rooms.get(ROOM);
+  const closed = relay.close();
+  const atClose = closed.then(() => ({ jobs: store._indexJobs.size, body: fs.readFileSync(file, "utf8") }));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const held = fs.existsSync(path.join(dir, ".relay.lock"));
+  const result = await atClose;
+  await store.whenIndexed(ROOM);
+  assert.equal(held, true, "the lock covers the entire journal replay");
+  assert.equal(result.jobs, 0);
+  assert.equal(result.body.split("last in journal").length, 2);
+  assert.equal(placeholder.timer, null);
+  assert.equal(store.rooms.size, 0);
+  assert.equal(store._prewarmed.size, 0);
+});
+
+test("handover: shutdown cancels outstanding room, dialog, inbox and command timers", async t => {
+  const relay = await boot({ inboxResyncGraceMs: 150 });
+  t.after(() => fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }));
+  const { rooms } = relay;
+  let late = 0;
+  const arm = () => setTimeout(() => { late++; }, 150);
+  const room = rooms.get(ROOM);
+  room.snap = { body: "retained", timer: arm() };
+  rooms._sweepInboxRoom = () => { late++; };
+  rooms._armInboxGrace(room);
+  rooms.dialogAnswerWaiters.set("dialog", { timer: arm() });
+  rooms.commandWaiters.set("cmd", {
+    waiters: [{ timer: arm() }], _reconcileTimer: arm(), _orphanTimer: arm(),
+  });
+  await relay.close();
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.equal(late, 0);
+  assert.equal(rooms._inboxGrace.size + rooms.dialogAnswerWaiters.size + rooms.commandWaiters.size, 0);
+  assert.equal(room.snap, null);
+});
+
+test("retention: protect armed targets and pending writes, then release each after its own condition clears", async t => {
+  const relay = await boot({ scheduleTickMs: 60000, flushIntervalMs: 60000 });
+  const { rooms, store } = relay;
+  const dir = relay.cfg.dataDir;
+  t.after(async () => { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const ids = ["scheduled", "writing", "finished"];
+  const old = Date.now() - 31 * 86400000;
+  const files = new Map();
+  for (const id of ids) {
+    const r = rooms.get(id);
+    r.deviceId = "this-pc";
+    r.lastActivity = old;
+    store.record(id, { type: "remote_message", text: "old" });
+  }
+  store.flushAll();
+  const job = relay.schedule.create("admin", { roomId: "scheduled", text: "later", kind: "once", at: Date.now() + 60000, segment: "steer" }).entry;
+  assert.ok(job);
+  store.record("writing", { type: "remote_message", text: "unsaved" });
+  for (const id of ids) {
+    const before = store.rooms.get(id);
+    before.lastActivity = old;
+    files.set(id, before.file);
+    fs.utimesSync(before.file, old / 1000, old / 1000);
+  }
+  const sweep = () => require("../relay/server").sweepExpiredRooms({ dataDir: dir, retentionDays: 30, rooms, store });
+  assert.equal(sweep(), 1);
+  assert.equal(fs.existsSync(files.get("finished")), false);
+  assert.equal(fs.existsSync(files.get("scheduled")), true);
+  assert.equal(fs.existsSync(files.get("writing")), true);
+  store.flushAll();
+  assert.ok(fs.readFileSync(files.get("writing"), "utf8").includes("unsaved"));
+  relay.schedule.cancel("admin", job.id);
+  assert.equal(sweep(), 1);
+  assert.equal(fs.existsSync(files.get("scheduled")), false);
+  assert.equal(fs.existsSync(files.get("writing")), true);
+});
+
+test("clock change: unsupported native timer durations do not silently collapse to one millisecond", () => {
+  const { sanitizeNumericConfig } = require("../relay/config");
+  const upper = 0x7fffffff;
+  const limits = {
+    pairCodeTtlMs: upper - 30000, harnessStartTimeoutMs: Math.floor(upper / 2),
+    resendSnapshotWaitMs: upper, flushIntervalMs: upper, snapshotCacheTtlMs: upper,
+  };
+  const valid = { ...limits, roomIdleEvictMs: 40 * 86400000 };
+  sanitizeNumericConfig(valid, DEFAULT_CONFIG, () => {});
+  assert.deepEqual(valid, { ...limits, roomIdleEvictMs: 40 * 86400000 });
+  const invalid = Object.fromEntries(Object.entries(limits).map(([k, v]) => [k, v + 1]));
+  const issues = [];
+  sanitizeNumericConfig(invalid, DEFAULT_CONFIG, warning => issues.push(warning));
+  assert.equal(issues.length, Object.keys(limits).length);
+  for (const key of Object.keys(limits)) assert.equal(invalid[key], DEFAULT_CONFIG[key]);
+});
+
+test("configuration faults and device key errors do not quote the offending data", t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bad-file-"));
+  t.after(() => fs.rmSync(temp, { force: true, recursive: true }));
+  // A legitimate temp folder can itself be named "private". Inspect
+  // messages independently of the exact path the user needs to repair.
+  const file = path.join(temp, "private input.json");
+  const { loadDeviceKeys } = require("../deploy/lib/attach-keys.cjs");
+  for (const raw of ["private-value[invalid", '{"viewerToken":"never-echo-this", "payload": private-value}']) {
+    fs.writeFileSync(file, raw);
+    for (const parse of [loadConfig, loadDeviceKeys]) {
+      assert.throws(() => parse(file), error => {
+        const message = error.message.replaceAll(file, "");
+        assert.match(message, /parse|corrupted/);
+        assert.doesNotMatch(message, /private|never-echo|viewerToken|payload/);
+        return true;
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), raw);
+    }
+  }
+  const messages = [];
+  sanitizeTypedConfig({ viewerToken: 84395711, localToken: 84395711 }, DEFAULT_CONFIG, msg => messages.push(msg));
+  assert.equal(messages.length, 2);
+  assert.doesNotMatch(messages.join(" "), /84395711/);
+  const warn = t.mock.method(console, "warn", msg => messages.push(msg));
+  fs.writeFileSync(file, JSON.stringify({ cryptoPlaintextRooms: "sensitive-unexpected-string" }));
+  try { loadConfig(file); } finally { warn.mock.restore(); }
+  assert.doesNotMatch(messages.join(" "), /sensitive-unexpected-string/);
+});
+
+test("serialized snapshot budget respects UTF-8, LRU, oversize replies, expiry and all removal paths", async () => {
+  const { Rooms } = require("../relay/rooms.js");
+  const rooms = new Rooms({ ...DEFAULT_CONFIG, snapshotCacheMaxBytes: 12, snapshotCacheTtlMs: 60 });
+  const get = id => rooms.snapshotBody(id, () => "字字");
+  get("a");
+  get("b");
+  get("a");
+  get("c");
+  assert.equal(rooms.snapshotCache.bytes, 12);
+  assert.equal(rooms.peek("b").snap, null);
+  assert.ok(rooms.peek("a").snap);
+  assert.equal(rooms.snapshotBody("large", () => "x".repeat(20)).length, 20);
+  assert.equal(rooms.snapshotCache.entries.size, 2);
+  rooms.map.delete("a");
+  assert.equal(rooms.snapshotCache.bytes, 6);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(rooms.snapshotCache.bytes, 0);
+  get("b");
+  rooms.map.clear();
+  assert.equal(rooms.snapshotCache.entries.size, 0);
+  assert.equal(rooms.snapshotCache.bytes, 0);
+  rooms.dispose();
+});
+
+test("local diagnostics report retained pressure only for a verified listener pair and clear after release", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false, cacheTotalMaxBytes: 1 });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = config => inspectRelay(config, { web: false });
+  assert.equal((await inspect(cfg)).cachePressure, undefined);
+  relay.store.seedOrMerge(ROOM, [{ role: "user", content: "short pinned text" }]);
+  await relay.store.settleCache();
+  assert.equal((await inspect(cfg)).cachePressure, true);
+  assert.equal((await inspect({ ...cfg, viewerToken: "other" })).cachePressure, undefined);
+  relay.store.drop(ROOM);
+  assert.equal((await inspect(cfg)).cachePressure, undefined);
+});
+
+test("slow viewers recover only live content, preserve command order and honor capability negotiation", async t => {
+  const relay = await boot({ viewerMaxBufferBytes: 65536, viewerLagBytes: 4096, persistTranscripts: false });
+  const host = await localRoom(relay);
+  const legacy = await authedViewer(relay);
+  const current = await wsClient(relay.viewerPort);
+  t.after(async () => {
+    host.close(); legacy.close(); current.close();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { force: true, recursive: true });
+  });
+  current.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["viewer.live-replay"] });
+  assert.ok((await current.type("auth_result")).caps.includes("viewer.live-replay"));
+  host.send({ type: "snapshot", room: ROOM, messages: [{ role: "user", content: "hello", timestamp: 1 }] });
+  await until(() => relay.store.info(ROOM).seq === 1, "history");
+  for (const v of [legacy, current]) {
+    v.send({ type: "subscribe", room: ROOM });
+    await v.type("snapshot");
+  }
+  const emit = event => host.send({ type: "event", room: ROOM, event });
+  host.send({ type: "state", room: ROOM, busy: true });
+  emit({ type: "message_start", message: { role: "assistant", content: [], timestamp: 2 } });
+  emit({ type: "tool_execution_start", toolCallId: "a", toolName: "read", args: { path: "file" } });
+  await current.type("room_event", m => m.event?.type === "tool_execution_start");
+  let slow = true;
+  for (const socket of relay.rooms.peek(ROOM).viewers) {
+    Object.defineProperty(socket, "bufferedAmount", { configurable: true, get: () => slow ? 5000 : 0 });
+  }
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "complete" } });
+  emit({ type: "tool_execution_update", toolName: "read", toolCallId: "a", partialResult: { text: "preview" } });
+  await until(() => relay.rooms.viewerBudget.skipped === 4, "both viewers slowed down");
+  slow = false;
+  const catchup = await current.type("room_event", m => m.event?.type === "live_preview");
+  assert.equal(catchup.event.message.content[0].text, "complete");
+  assert.equal((await current.type("room_event", m => m.event?.type === "tool_execution_update")).event.partialResult.text, "preview");
+  emit({ type: "message_end", message: { role: "assistant", timestamp: 2, content: "done" } });
+  for (const v of [current, legacy]) {
+    await v.type("room_event", m => m.event?.type === "message_end");
+    assert.equal(v.frames.filter(m => m.type === "snapshot").length, 1);
+    assert.equal(v.frames.filter(m => m.event?.type === "tool_execution_start").length, 1);
+  }
+  assert.equal(legacy.frames.some(m => m.event?.type === "live_preview"), false);
+  assert.equal(legacy.frames.some(m => m.event?.type === "tool_execution_update"), false);
+});
+
+test("running tool cache retains start metadata and discards superseded partial output at its shared cap", async t => {
+  const relay = await boot();
+  const host = await localRoom(relay);
+  t.after(async () => { host.close(); await relay.close(); fs.rmSync(relay.cfg.dataDir, { force: true, recursive: true }); });
+  const sendEvent = event => host.send({ type: "event", room: ROOM, event });
+  const room = relay.rooms.peek(ROOM);
+  const block = "x".repeat(90000);
+  for (let i = 0; i < 14; i++) {
+    const common = { toolCallId: "call" + i, toolName: "example" };
+    sendEvent({ type: "tool_execution_start", ...common, args: { text: block } });
+    sendEvent({ type: "tool_execution_update", ...common, partialResult: block + i });
+  }
+  await until(() => room.runningTools?.[13]?.partialResult, "tool states");
+  assert.ok(Buffer.byteLength(JSON.stringify(room.runningTools)) <= 1024 * 1024);
+  assert.ok(room.runningTools.every(entry => entry.toolName === "example" && entry.startedAt > 0));
+  assert.ok(room.runningTools[0].partial);
+  assert.equal(room.runningTools[13].partialResult, block + 13);
+  sendEvent({ type: "tool_execution_update", toolCallId: "call13", partialResult: block.repeat(4) });
+  await until(() => room.runningTools[13].partial, "oversized replacement");
+  assert.equal(room.runningTools[13].partialResult, undefined);
+  sendEvent({ type: "tool_execution_update", toolCallId: "call13", partialResult: "new" });
+  await until(() => room.runningTools[13].partialResult === "new", "valid update");
+  assert.ok(!room.runningTools[13].partial);
+  sendEvent({ type: "agent_settled" });
+  await until(() => !room.runningTools, "settled");
+});
+
+test("background retention rechecks opened, modified and partially unreadable room generations", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { RoomStore } = require("../relay/store");
+  const store = new RoomStore(dir, { persist: true, prewarm: false });
+  t.after(() => store.close());
+  const old = new Date(Date.now() - 45 * 86400000);
+  const file = id => path.join(dir, id + ".jsonl");
+  const ids = ["a-changed", "a-busy", "a-unreadable", "a-unreadable.0001",
+    ...Array.from({length: 400}, (_, i) => "z-" + i)];
+  for (const id of ids) {
+    fs.writeFileSync(file(id), "obsolete\n");
+    fs.utimesSync(file(id), old, old);
+  }
+  const rooms = { map: new Map(), peek(id) { return this.map.get(id); } };
+  const opts = { rooms, store, dataDir: dir, retentionDays: 30 };
+  const stat = fs.statSync;
+  const blocked = t.mock.method(fs, "statSync", (f, ...args) => {
+    if (f === file("a-unreadable")) throw Object.assign(Error("fixture"), { code: "EIO" });
+    return stat(f, ...args);
+  });
+  const task = sweepInBackground(opts);
+  rooms.map.set("a-busy", { online: true, viewers: new Set() });
+  fs.writeFileSync(file("a-changed"), "recent\n");
+  assert.equal(await task, 400);
+  blocked.mock.restore();
+  assert.equal(fs.readFileSync(file("a-changed"), "utf8"), "recent\n");
+  for (const id of ids.slice(1, 4)) assert(fs.existsSync(file(id)));
+  assert.equal(await sweepInBackground(opts), 1);
+  assert(!fs.existsSync(file("a-unreadable")));
+  assert(!fs.existsSync(file("a-unreadable.0001")));
+  assert(fs.existsSync(file("a-busy")));
+});
+
+test("personal relay retains the old profile, ignores its timers and copies, and restores it on switch back", async t => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const initial = await boot({ dataDir, accountId: "home" });
+  initial.index.touchAccount("home");
+  initial.index.upsertDevice("home", { id: "tested" });
+  const room = initial.rooms.get(ROOM);
+  room.accountId = "home";
+  room.deviceId = "tested";
+  initial.store.record(ROOM, { type: "remote_message", text: "first entry" });
+  const file = initial.store._file(ROOM);
+  assert(initial.rooms.createSchedule("home", {
+    roomId: ROOM, kind: "once", at: Date.now() + 90000, text: "first",
+    creationKey: "personal", segment: "steer",
+  }).entry);
+  const table = initial.schedule.store._file("home");
+  await initial.close();
+  const body = fs.readFileSync(file);
+  const previous = fs.readFileSync(table);
+  // Also upgrade an old installation with no profile marker.
+  fs.unlinkSync(path.join(dataDir, ".pi-remote-profile.json"));
+  const other = await boot({ dataDir, accountId: "other" });
+  try {
+    assert.notEqual(other.store.dir, dataDir);
+    assert(!other.schedule.store._knownAccounts().includes("home"));
+    assert.equal(other.store.info(ROOM).msgCount, 0);
+    other.store.record(ROOM, { type: "remote_message", text: "second entry" });
+    other.schedule.tick(Date.now() + 180000);
+    await assert.rejects(boot({ dataDir: other.store.dir, accountsDir: tmpDir() }), /already|locked/);
+  } finally { await other.close(); }
+  assert.deepEqual(fs.readFileSync(file), body);
+  assert.deepEqual(fs.readFileSync(table), previous);
+  const back = await boot({ dataDir, accountId: "home" });
+  try {
+    assert.equal(back.store.dir, dataDir);
+    assert.equal(back.store._file(ROOM), file);
+    assert.equal(back.schedule.store.listRoom("home", ROOM).length, 1);
+  } finally { await back.close(); }
+});
+
+test("a damaged profile marker cannot silently reassign a transcript root or leave a lock behind", async t => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const marker = path.join(dataDir, ".pi-remote-profile.json");
+  const raw = '{"owner":"unreadable metadata';
+  fs.writeFileSync(marker, raw);
+  await assert.rejects(boot({ dataDir }), /transcript directory owner/);
+  assert.equal(fs.readFileSync(marker, "utf8"), raw);
+  assert(!fs.existsSync(path.join(dataDir, ".relay.lock")));
+  assert(!fs.existsSync(path.join(dataDir, "accounts", ".relay.lock")));
+});
+
+test("an unavailable session index cannot resurrect an erased timer or silently erase a live one", async t => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const initial = await boot({ dataDir });
+  const deviceId = "device";
+  const ids = ["deleted", "kept"];
+  const accountId = "admin";
+  const table = initial.schedule.store._file(accountId);
+  const indexFile = initial.index._sessionsFile(accountId, deviceId);
+  const addSession = id => ({ id, path: "/tmp/" + id + ".jsonl" });
+  initial.index.applyManifest(accountId, deviceId, { sessions: ids.map(addSession), updatedAt: Date.now() });
+  for (const id of ids) {
+    const room = initial.rooms.get(id);
+    Object.assign(room, { deviceId, accountId });
+    assert(initial.rooms.createSchedule(accountId, {
+      roomId: id, kind: "once", at: Date.now() + 120000, text: "test", segment: "follow_up",
+    }).entry);
+    initial.inbox.upsertScheduleError({ accountId, roomId: id, deviceId, key: "sched:" + id, at: Date.now() });
+  }
+  assert(initial.index.forgetSession(accountId, deviceId, "deleted"));
+  await initial.close();
+  const raw = fs.readFileSync(table);
+  const read = fs.readFileSync;
+  const blocked = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === indexFile) throw Object.assign(Error("volume not ready"), { code: "EIO" });
+    return read(name, ...args);
+  });
+  const relay = await boot({ dataDir });
+  t.after(() => relay.close());
+  assert(relay.schedule.store.readPending);
+  assert(relay.inbox.readPending);
+  relay.schedule.tick();
+  assert.deepEqual(fs.readFileSync(table), raw);
+  assert.deepEqual(relay.schedule.store.listRoom(accountId, "deleted"), []);
+  assert.deepEqual(relay.inbox.roomEntries(accountId, "deleted"), []);
+  blocked.mock.restore();
+  relay.schedule.tick();
+  relay.inbox.retryWrites();
+  for (const id of ids) {
+    const expected = id === "kept" ? 1 : 0;
+    assert.equal(relay.schedule.store.listRoom(accountId, id).length, expected);
+    assert.equal(relay.inbox.roomEntries(accountId, id).length, expected);
+  }
+});
+
+test("activation errors after binding both channels release the data lease and allow a new relay", async t => {
+  const dataDir = tmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const { ScheduleEngine } = require("../relay/schedule");
+  const failed = t.mock.method(ScheduleEngine.prototype, "start", () => { throw Error("startup reconciliation failed"); });
+  await assert.rejects(boot({ dataDir }), /startup reconciliation failed/);
+  failed.mock.restore();
+  assert(!fs.existsSync(path.join(dataDir, ".relay.lock")));
+  assert(!fs.existsSync(path.join(dataDir, "accounts", ".relay.lock")));
+  const next = await boot({ dataDir });
+  await next.close();
+});
+
+// Hold just one outbound journal flush. No artificial delay on unrelated I/O.
+for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
+  test("delivery during a slow journal flush preserves scope and order: " + scenario, async t => {
+    const relay = await boot();
+    const host = await localRoom(relay);
+    const other = await localRoom(relay, "another");
+    const v = await authedViewer(relay);
+    const original = fs.fsync;
+    let release, locked = false;
+    const patch = t.mock.method(fs, "fsync", (fd, done) => {
+      if (locked) return original(fd, done);
+      locked = true;
+      release = () => {
+        release = null;
+        if (scenario === "write-error") done(Object.assign(new Error("fixture"), { code: "EIO" }));
+        else original(fd, done);
+      };
+    });
+    t.after(async () => {
+      patch.mock.restore();
+      release?.();
+      v.close();
+      host.close();
+      other.close();
+      await relay.close();
+      fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+    });
+    v.send({ id: "first", room: ROOM, type: "command", command: "prompt", args: { cid: "first", message: "one" } });
+    await until(() => release, "first flush");
+    v.send({ id: "side", type: "message", room: "another", cid: "side", text: "two" });
+    await other.type("message");
+    await v.type("ack", f => f.ok && f.id === "side");
+    assert.ok(!host.frames.some(f => f.type === "command"));
+    assert.ok(!v.frames.some(f => f.id === "first"));
+    if (scenario === "stop") {
+      const closing = relay.close();
+      await until(() => relay.rooms.shuttingDown, "stop requested");
+      await assert.rejects(startRelay(relay.cfg), /already in use/);
+      release();
+      await closing;
+    } else if (scenario === "order") {
+      v.send({ id: "abort", type: "abort", room: ROOM });
+      v.send({ id: "ordered", type: "message", room: ROOM, cid: "next", text: "three" });
+      release();
+      const f = await host.type("command");
+      await host.type("message");
+      assert.deepEqual(host.frames.map(f => f.type).filter(x => ["message", "command", "abort"].includes(x)), ["command", "abort", "message"]);
+      host.send({ type: "command_result", room: ROOM, id: f.id, ok: true });
+      await v.type("ack", f => f.id === "first" && f.ok);
+    } else {
+      if (scenario === "readonly") relay.cfg.cryptoPlaintextRooms = "readonly";
+      if (scenario === "switch") {
+        host.send({ type: "room_register", room: { id: ROOM, epoch: 2, instance: "inst-" + ROOM } });
+        await host.type("room_registered");
+      }
+      release();
+      const failure = await v.type("ack", f => f.id === "first");
+      assert.equal(failure.ok, false);
+      assert.equal(failure.code, scenario === "write-error" ? "busy" : "session_switched");
+    }
+    if (scenario !== "order") assert.ok(!host.frames.some(f => f.type === "command"));
+    assert.equal(relay.rooms.commandWaiters.size, 0);
+  });
+}
+
+for (const saved of [false, true]) {
+  test("waiting for a receipt journal cannot run an expired command after the viewer gives up, flush " + saved, async t => {
+    const { MessageDispatch } = require("../relay/messageDispatch");
+    const room = { id: ROOM, local: {} };
+    const dispatcher = new MessageDispatch({ peek: () => room }, DEFAULT_CONFIG, { encInfo: () => null });
+    const replies = [];
+    const socket = () => ({ readyState: 1, _state: { authed: true }, send: raw => replies.push(JSON.parse(raw)) });
+    const first = socket(), gone = socket();
+    let finish, starts = 0, released = 0;
+    const ready = new Promise(resolve => { finish = resolve; });
+    const route = t.mock.fn(() => ({
+      handoff: { ready, current: () => true, onResult: () => { released++; } },
+      dispatch: () => { starts++; },
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const command = (peer, id, command, args = {}, lookupOnly = false) => {
+      dispatcher.handle(peer, { type: "command", id, room: ROOM, command, args, lookupOnly }, 100, route);
+    };
+    command(first, "slow", "prompt", { cid: "slow" });
+    command(first, "compact", "compact");
+    command(first, "lookup", "regenerate", {}, true);
+    command(gone, "next", "prompt", { cid: "next" });
+    assert.equal(dispatcher.count, 4);
+    gone.readyState = 3;
+    dispatcher.disconnect(gone);
+    assert.equal(dispatcher.count, 3);
+    t.mock.timers.tick(9999);
+    assert.deepEqual(replies.map(row => [row.id, row.code]), [
+      ["slow", "queue_timeout"], ["compact", "queue_timeout"], ["lookup", "result_unknown"],
+    ]);
+    assert.equal(dispatcher.count, 1);
+    assert.equal(dispatcher.bytes, 100);
+    finish(saved);
+    await dispatcher.drain();
+    assert.deepEqual([dispatcher.count, dispatcher.bytes, dispatcher.active.size], [0, 0, 0]);
+    assert.deepEqual([starts, released, route.mock.callCount(), replies.length], [0, saved ? 1 : 0, 1, 3]);
+  });
+}

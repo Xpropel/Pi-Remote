@@ -2,7 +2,7 @@
 // Covers pair_lookup / pair_approve frame builders, #pair= hash parsing & clearing,
 // code normalization, pair_lookup response sanitization, expiry checks, and
 // error-code -> landing page handling (relay/pairLink.ts + relay/protocol.ts).
-// Note: this file is not listed in root package.json's test list; register it there to run with npm test.
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import assert from "node:assert/strict"
 
@@ -86,7 +86,7 @@ test("parsePairLookup: requires complete metadata; defaults name/platform permis
     checkDigits: "47",
   })
   assert.deepEqual(parsePairLookup({ expiresAt: 5, checkDigits: " 09 " }), { name: "", platform: "", expiresAt: 5, checkDigits: "09" })
-  for (const bad of [{ checkDigits: "47" }, { expiresAt: 5 }, { expiresAt: "5", checkDigits: "47" }, null, "x"]) {
+  for (const bad of [{ checkDigits: "47" }, { expiresAt: 5, checkDigits: "x" }, { expiresAt: 5, checkDigits: "123" }, { expiresAt: 5 }, { expiresAt: "5", checkDigits: "47" }, null, "x"]) {
     assert.throws(
       () => parsePairLookup(bad),
       (e) => e instanceof RelayError && e.code === "server_error",
@@ -116,4 +116,12 @@ test("error mapping: known codes map to explicit kinds, unknown codes fall back 
   assert.equal(timeout.kind, "generic")
   assert.equal(timeout.text, "No response from local device; please try again")
   assert.deepEqual(pairLinkError(new Error("boom")), { kind: "generic", text: "boom" })
+})
+
+test("pair links use the relay's dedicated query result with the same cancellation path as session queries", () => {
+  const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
+  const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
+  assert.match(ops, /await sendQuery\(pairLookupFrame\(code\)\)/)
+  assert.doesNotMatch(ops, /channel\.raw\(pairLookupFrame/)
+  assert.match(relay, /type === "pair_lookup_result"\) \{\s*settleQuery\(typeof msg.id/)
 })

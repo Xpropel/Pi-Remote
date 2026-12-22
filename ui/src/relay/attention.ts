@@ -23,6 +23,7 @@
 // test/*.test.mjs runs .ts files directly under Node, so relative imports need extensions
 import { roomDeviceId, type Device, type RoomInfo } from "./devices.ts"
 import { sessionTitleOf } from "./titleText.ts"
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import type { InboxEntry } from "./inbox.ts"
 import { t, tpl } from "../i18n/index.ts"
 
@@ -160,6 +161,20 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   const seen = new Set(items.map((item) => item.key))
   if (snapshot.inbox !== undefined) {
     for (const entry of snapshot.inbox) {
+      if (entry.kind === "error" && entry.subkind === "schedule" && !seen.has(entry.key)) {
+        // A schedule error is independent of the last turn. Opening a
+        // session does not resolve it or prove that Pi received a prompt.
+        seen.add(entry.key)
+        const room = roomsById.get(entry.roomId)
+        items.push({
+          key: entry.key, kind: "error", roomId: entry.roomId,
+          deviceId: entry.deviceId ?? (room ? roomDeviceId(room) : null), dialogId: null,
+          title: attentionRoomTitle(room),
+          detail: entry.title ? localizeServerMessage(entry.title) : t("Scheduled message failed to send"),
+          at: entry.at,
+        })
+        continue
+      }
       if (entry.kind !== "waiting" || entry.roomId === snapshot.currentRoomId) continue
       const room = roomsById.get(entry.roomId)
       const deviceId = entry.deviceId ?? (room ? roomDeviceId(room) : null)
@@ -381,6 +396,7 @@ export function trackRoomListEdges(
   rooms: readonly { id: string; busy: boolean; turnStopped?: boolean }[],
   currentRoomId: string,
   now = Date.now(),
+  hasLedger = false,
 ): RoomTurnTracker {
   const draft = draftOf(tracker)
   const seen = new Set<string>()
@@ -390,6 +406,12 @@ export function trackRoomListEdges(
     const prev = draft.busy.get(room.id)
     if (prev === undefined) draft.busy.set(room.id, room.busy)
     else if (prev && !room.busy) {
+      // The inbox and room_attention carry the authoritative result.
+      // A busy flag alone can fall on disconnect or an empty run.
+      if (hasLedger) {
+        draft.busy.set(room.id, false)
+        continue
+      }
       // relay marked this turn stopped by user: treat like aborted (no entry on settle)
       if (room.turnStopped === true) draft.aborted.add(room.id)
       settle(draft, room.id, currentRoomId, now)

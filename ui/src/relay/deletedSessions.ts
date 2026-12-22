@@ -1,13 +1,12 @@
 /**
- * Sessions deleted from web UI (P8 R25, orch 10-26 00:40). Pure functions, directly loadable with node --test; storage injected (pass null if unavailable).
- * - Why: relay keeps offline rooms in roster until evicted (rooms.evictIdle: offline, no viewers, idle > roomIdleEvictMs, default 6h);
- *   deleting the session file and tombstoning the index does not remove it from roster. mergeDeviceSessions also shows unindexed offline rooms as viewable,
- *   so deleted sessions return to the sidebar under the pi label (remote R25 re-check B / C).
- * - Approach: record deleted session id in localStorage after success, expiring after 6h (pruned on read). Shared across all tabs in the same browser
- *   like P6 prefs. Hide offline rooms matching these ids in roster; never hide online rooms (pi has them open);
- *   also keep the room currently open in this tab (so deleting from another tab does not yank content mid-view; pruned on next roster after leaving).
- * - Limitation: other devices (e.g. phone) lack this record and still see the row for 6h. True fix belongs in relay (R2/protocol-followups.md "P5 add-on" F-R7).
+ * Temporary suppression after a legacy deletion and explicit browser-only
+ * hiding share this table. Current entries belong to one relay, account
+ * and device. Old bare ids remain readable until their original expiry.
  */
+import type { SessionTarget } from "./sessionTarget.ts"
+import { roomDeviceId } from "./devices.ts"
+
+export type SessionOwner = Pick<SessionTarget, "accountId" | "relayId">
 export const DELETED_SESSIONS_KEY = "pi_remote_deleted_sessions"
 export const DELETED_SESSION_TTL_MS = 6 * 60 * 60 * 1000
 /** Long retention for "remove from this list only" (1 year). */
@@ -19,12 +18,13 @@ export type DeletedSessionsStorage = {
   removeItem(key: string): void
 }
 
-function write(storage: DeletedSessionsStorage, live: ReadonlyMap<string, number>): void {
+function write(storage: DeletedSessionsStorage, live: ReadonlyMap<string, number>): boolean {
   try {
     if (live.size) storage.setItem(DELETED_SESSIONS_KEY, JSON.stringify(Object.fromEntries(live)))
     else storage.removeItem(DELETED_SESSIONS_KEY)
+    return true
   } catch {
-    // Private mode / quota full: ignore write failure; at worst the row lingers slightly longer in sidebar
+    return false
   }
 }
 
@@ -65,6 +65,61 @@ export function rememberDeletedSession(storage: DeletedSessionsStorage | null, i
   return live
 }
 
+export function hiddenKey(id: string, target: SessionTarget): string {
+  return JSON.stringify([id, target.deviceId, target.accountId, target.relayId])
+}
+
+function readCurrent(storage: DeletedSessionsStorage | null): Map<string, number> | null {
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(DELETED_SESSIONS_KEY)
+    const data = raw === null ? {} : JSON.parse(raw)
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null
+    const now = Date.now()
+    return new Map(Object.entries(data).filter((entry): entry is [string, number] =>
+      typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] > now))
+  } catch { return null }
+}
+
+export function rememberHidden(
+  storage: DeletedSessionsStorage | null, id: string, target: SessionTarget,
+): Map<string, number> | null {
+  const entries = readCurrent(storage)
+  if (!storage || !entries) return null
+  entries.set(hiddenKey(id, target), Date.now() + HIDDEN_SESSION_TTL_MS)
+  return write(storage, entries) ? entries : null
+}
+
+/** Clear only this device. Missing ids means a user chose to show all
+ * manually hidden sessions. Short legacy deletion guards stay intact. */
+export function clearHidden(
+  storage: DeletedSessionsStorage | null, target: SessionTarget,
+  ids?: readonly string[], legacy?: ReadonlySet<string>,
+): number | null {
+  const entries = readCurrent(storage)
+  if (!storage || !entries) return null
+  let count = 0
+  const wanted = ids ? new Set(ids) : null
+  for (const [key, until] of entries) {
+    if (!ids && until <= Date.now() + DELETED_SESSION_TTL_MS) continue
+    if (!key.startsWith("[")) {
+      if (!legacy?.has(key)) continue
+    } else {
+      let record
+      try { record = JSON.parse(key) } catch { continue }
+      if (!Array.isArray(record) || !record[0] || key !== hiddenKey(record[0], target)) continue
+      if (wanted && !wanted.has(record[0])) continue
+    }
+    entries.delete(key)
+    count++
+  }
+  return !count || write(storage, entries) ? count : null
+}
+
+export function hiddenFor(deleted: ReadonlyMap<string, number>, target: SessionTarget) {
+  return { size: deleted.size, has: (id: string) => deleted.has(id) || deleted.has(hiddenKey(id, target)) }
+}
+
 /**
  * Remove deleted sessions from session list (get_sessions): relay index is tombstoned so fresh lists omit them;
  * this covers stale lists in other tabs (filtered on storage event) and immediate refetches before index updates.
@@ -80,12 +135,19 @@ export function withoutDeletedSessions<T extends { id: string }>(sessions: T[], 
  * Remove deleted sessions offline rooms from roster: always keep online rooms and the open room (keepId).
  * Return the same array reference if nothing is removed (callers use it to skip setRooms).
  */
-export function withoutDeletedRooms<T extends { id: string; online: boolean }>(
+export function withoutDeletedRooms<T extends { id: string; online: boolean; deviceId?: string; accountId?: string }>(
   rooms: T[],
   deleted: { has(id: string): boolean; readonly size: number },
   keepId: string | null = null,
+  owner?: SessionOwner,
 ): T[] {
   if (!deleted.size) return rooms
-  const next = rooms.filter((room) => room.online || (!!keepId && room.id === keepId) || !deleted.has(room.id))
+  const next = rooms.filter(room => {
+    if (room.online || (keepId && room.id === keepId)) return true
+    if (deleted.has(room.id)) return false
+    return !owner || !deleted.has(hiddenKey(room.id, {
+      deviceId: roomDeviceId(room), accountId: room.accountId || owner.accountId, relayId: owner.relayId,
+    }))
+  })
   return next.length === rooms.length ? rooms : next
 }

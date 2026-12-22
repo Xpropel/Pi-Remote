@@ -15,7 +15,7 @@ import { LANGUAGE_LABELS, SUPPORTED_LANGUAGES } from "../../../../i18n/locale.ts
 import { commandErrorText, usePrefsWriter, useSettingsPrefs } from "@/pi/containers/cShared"
 import { useNow } from "@/pi/hooks/useNow"
 import { serverDisplayName } from "@/pi/model/serverName"
-import { isNativeApp, readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
+import { isNativeApp, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -86,7 +86,7 @@ const APPROVAL_TIER_OPTIONS = [
 
 function serverAddress(relayUrl?: string): string {
   try {
-    const custom = relayUrl || readActiveRelayUrl()
+    const custom = relayUrl
     if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window !== "undefined" && window.location.host ? window.location.host : "—"
   } catch {
@@ -96,7 +96,7 @@ function serverAddress(relayUrl?: string): string {
 
 function hostname(relayUrl?: string): string {
   try {
-    const custom = relayUrl || readActiveRelayUrl()
+    const custom = relayUrl
     if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
@@ -143,7 +143,7 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || readActiveRelayUrl())
+      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
       const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -357,6 +357,7 @@ export function GeneralPage() {
             title={t("Switch server")}
             label={t("Switch server")}
             onClick={() => {
+              p.act.closeSettings?.()
               relay.logout()
             }}
           />

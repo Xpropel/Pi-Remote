@@ -108,7 +108,7 @@ const devices: Device[] = [
     browseRoots: [],
     lastAttachAt: Date.now() - 60_000,
     firstSeenAt: Date.now() - 86_400_000 * 40,
-    windowExpiresAt: Date.now() + 3_600_000,
+    windowExpiresAt: null,
     auth: "token",
     paired: true,
     latencyMs: 38,

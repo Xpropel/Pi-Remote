@@ -12,26 +12,24 @@
 import { useEffect, useState } from "react"
 import { PiMark } from "@/components/pi/shared"
 import { useNow } from "@/pi/hooks/useNow"
-import { normalizeHostDiag, type HostDiag } from "@/pi/model/hostDiag"
+import { useAboutDiagnostics } from "@/pi/settings/pages/useAboutDiagnostics"
 import { serverDisplayName } from "@/pi/model/serverName"
-import { readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
+import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { CLIENT_VERSION } from "@/relay/protocol"
 import { useSettings } from "../../SettingsContext.tsx"
 import {
   OPEN_SOURCE_LICENSES,
-  buildDiagnosticsExport,
   checkLatestRelease,
   fetchRelayHealthVersion,
   formatRelayVersionText,
 } from "../../pages/aboutData.ts"
-import { resolveSettingsPiRestartDevice, settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
+import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
 import {
   clearBrowserCaches,
   clearCacheStorage,
-  downloadTextFile,
   formatCacheSize,
   measureBrowserCacheBytes,
   measureCacheBytes,
@@ -47,9 +45,9 @@ import {
 } from "../atoms.tsx"
 import { t } from "../../../../i18n/index.ts"
 
-function hostname(): string {
+function hostname(relayUrl?: string): string {
   try {
-    const custom = readActiveRelayUrl()
+    const custom = relayUrl
     if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
@@ -82,9 +80,6 @@ export function AboutPage() {
   const [licensesOpen, setLicensesOpen] = useState(false)
   const [armedClear, setArmedClear] = useState(false)
   const [cacheBytes, setCacheBytes] = useState<number | null>(null)
-  const [diag, setDiag] = useState<{ deviceId: string; value: HostDiag | null } | null>(null)
-  const [diagPhase, setDiagPhase] = useState<"idle" | "loading" | "ready" | "error">("idle")
-  const [exporting, setExporting] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateText, setUpdateText] = useState("")
   const [relayHealthVersion, setRelayHealthVersion] = useState<string | null>(null)
@@ -92,9 +87,9 @@ export function AboutPage() {
 
   useEffect(() => {
     let active = true
-    const httpBase = relayHttpBaseFromUrl(relay.relayUrl || readActiveRelayUrl())
+    const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
     void fetchRelayHealthVersion(undefined, httpBase || undefined).then((info) => {
-      if (active && info?.version) setRelayHealthVersion(info.version)
+      if (active) setRelayHealthVersion(info?.version || null)
     })
     return () => {
       active = false
@@ -113,47 +108,7 @@ export function AboutPage() {
     }
   }, [])
 
-  // pi version comes strictly from get_host_diag; resolve an online device with the same target rule when none is explicitly selected.
-  const resolvedTarget = resolveSettingsPiRestartDevice(relay)
-  const selectedDevice = resolvedTarget ? (relay.devices.find((device) => device.id === resolvedTarget.id) ?? null) : null
-  const diagDeviceId = selectedDevice?.online ? selectedDevice.id : null
-  const sessionReady =
-    relay.authed &&
-    relay.browserOnline &&
-    relay.online &&
-    !!relay.roomId &&
-    !(relay.lazySession && relay.lazySession.id === relay.roomId)
-  const runDeviceCommand = typeof relay.runDeviceCommand === "function" ? relay.runDeviceCommand : null
-  const runRoomCommand = relay.runCommand
-  useEffect(() => {
-    if (!diagDeviceId) return
-    let alive = true
-    setDiagPhase("loading")
-    const command = runDeviceCommand
-      ? runDeviceCommand(diagDeviceId, "get_host_diag")
-      : sessionReady
-        ? runRoomCommand("get_host_diag")
-        : null
-    if (!command) {
-      setDiagPhase("error")
-      return
-    }
-    void command.then(
-      (data: unknown) => {
-        if (!alive) return
-        setDiag({ deviceId: diagDeviceId, value: normalizeHostDiag(data) })
-        setDiagPhase("ready")
-      },
-      () => {
-        if (!alive) return
-        setDiag({ deviceId: diagDeviceId, value: null })
-        setDiagPhase("error")
-      },
-    )
-    return () => {
-      alive = false
-    }
-  }, [diagDeviceId, runDeviceCommand, sessionReady, runRoomCommand])
+  const { exporting, exportDiagnostics, exportNotice, clearExportNotice, diagDeviceId, loading, version } = useAboutDiagnostics(relay, relayHealthVersion, act.notify)
 
   const clearCache = () => {
     if (!armedClear) {
@@ -169,51 +124,9 @@ export function AboutPage() {
     })
   }
 
-  const effectiveDiag = diag && diag.deviceId === diagDeviceId ? diag.value : null
-
-  const exportDiagnostics = async () => {
-    if (exporting) return
-    setExporting(true)
-    // Include freshly fetched host diag when possible; if initial load hasn't arrived yet, fetch it once before exporting.
-    let hostDiag = effectiveDiag
-    if (!hostDiag && diagDeviceId) {
-      const command = runDeviceCommand
-        ? runDeviceCommand(diagDeviceId, "get_host_diag")
-        : sessionReady
-          ? runRoomCommand("get_host_diag")
-          : null
-      if (command) {
-        try {
-          hostDiag = normalizeHostDiag(await command)
-          setDiag({ deviceId: diagDeviceId, value: hostDiag })
-          setDiagPhase("ready")
-        } catch {
-          hostDiag = null
-        }
-      }
-    }
-    const file = buildDiagnosticsExport({
-      hostDiag,
-      relay: {
-        serverName: relay.serverName,
-        serverProto: relay.serverProto,
-        relayVersion: relayHealthVersion,
-        clientVersion: CLIENT_VERSION,
-        browserOnline: relay.browserOnline,
-        authed: relay.authed,
-        deviceMode: relay.deviceMode,
-      },
-      devices: relay.devices,
-      selectedDeviceId: selectedDevice?.id ?? relay.selectedDeviceId,
-      appVersion: CLIENT_VERSION,
-    })
-    const ok = downloadTextFile(file.fileName, file.text, file.mime)
-    setExporting(false)
-    act.notify(ok ? t("Diagnostic info exported (excluding tokens and session contents)") : t("Could not download diagnostic file"), ok ? undefined : "warn")
-  }
-
   const checkUpdate = async () => {
     if (checkingUpdate) return
+    clearExportNotice()
     setCheckingUpdate(true)
     setUpdateText(t("Checking GitHub Releases…"))
     const result = await checkLatestRelease(CLIENT_VERSION)
@@ -222,7 +135,7 @@ export function AboutPage() {
     act.notify(result.text, result.status === "error" ? "warn" : undefined)
   }
 
-  const piVersion = effectiveDiag?.piVersion || piUpdate.update?.currentVersion || "—"
+  const piVersion = version || piUpdate.update?.currentVersion || "—"
   const updateRow = settingsPiUpdateRowOf({
     target: piUpdate.target,
     checking: piUpdate.checking,
@@ -261,13 +174,13 @@ export function AboutPage() {
           <span className="sm-value">{CLIENT_VERSION}</span>
         </MobileRow>
         <MobileRow title={t("Relay server")}>
-          <span className="sm-value">{serverDisplayName(relay.serverName, hostname())}</span>
+          <span className="sm-value">{serverDisplayName(relay.serverName, hostname(relay.relayUrl))}</span>
         </MobileRow>
         <MobileRow title={t("Relay version")}>
           <span className="sm-value">{relayVersion}</span>
         </MobileRow>
         <MobileRow title={t("Pi version")}>
-          <span className="sm-value">{!diagDeviceId ? "—" : diagPhase === "loading" && !piUpdate.update?.currentVersion ? t("Loading…") : piVersion}</span>
+          <span className="sm-value">{!diagDeviceId ? "—" : loading && !piUpdate.update?.currentVersion ? t("Loading…") : piVersion}</span>
         </MobileRow>
       </MobileGroup>
 
@@ -308,7 +221,7 @@ export function AboutPage() {
       </MobileGroup>
 
       <MobileGroup label={t("Support")} tooltip={t("Export a redacted diagnostic JSON (excluding tokens and session content), check GitHub for new versions, or view open-source licenses")}>
-        <MobileActionBar description={updateText || undefined}>
+        <MobileActionBar description={<span role="status" aria-atomic="true">{exportNotice || updateText || t("Names, IDs, paths, logs and message text are omitted.")}</span>}>
           <MobileActionButton
             title={t("Export diagnostics")}
             label={exporting ? t("Exporting…") : t("Export diagnostics")}

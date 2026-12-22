@@ -15,6 +15,7 @@ import { attentionRoomTitle } from "../../relay/attention.ts"
 import type { Device, ListedSession, RoomInfo } from "../../relay/devices.ts"
 import { inboxDialogIdOf, type InboxEntry } from "../../relay/inbox.ts"
 import { relativeTimeLabel, sidebarWorkspaceLabel } from "../sidebar/model.ts"
+import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
 export type InboxViewGroup = { kind: InboxEntry["kind"]; label: string; entries: InboxEntry[] }
@@ -56,7 +57,10 @@ export function inboxGroupsOf(entries: readonly InboxEntry[]): InboxViewGroup[] 
 
 /** One-line status text for a ledger row (same wording as the Cursor inbox). */
 export function inboxDetailOf(entry: InboxEntry): string {
-  if (entry.kind === "error") return entry.subkind === "schedule" ? entry.title || t("Scheduled message failed to send") : t("Turn errored, not yet viewed")
+  if (entry.kind === "error") {
+    if (entry.subkind === "schedule") return entry.title ? localizeServerMessage(entry.title) : t("Scheduled message failed to send")
+    return t("Turn errored, not yet viewed")
+  }
   if (entry.kind === "done") return t("Turn completed, not yet viewed")
   if (entry.subkind === "ask") return entry.title || t("Waiting for your response")
   if (entry.subkind === "prompt") return entry.title || t("A popup is waiting for your response")

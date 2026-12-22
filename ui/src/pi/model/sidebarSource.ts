@@ -171,7 +171,7 @@ export type PiOpenSessionRelay = {
  * leaves relay alone if already active. Calls onOpened last (switches to session view).
  */
 export function openSessionRow(relay: PiOpenSessionRelay, row: PiDeviceListedSession, onOpened: () => void): void {
-  if (row.id !== relay.roomId) {
+  if (row.id !== relay.roomId || (!!row.deviceId && row.deviceId !== relay.selectedDeviceId)) {
     if (row.deviceId && row.deviceId !== relay.selectedDeviceId) relay.selectDevice(row.deviceId)
     if (row.openable) relay.selectRoom(row.id)
     else relay.selectListedSession(row)

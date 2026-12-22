@@ -13,8 +13,8 @@ import { PiVariantBoundary } from "@/pi/PiVariantBoundary"
 import { CursorApp } from "@/pi/variants/cursor/CursorApp"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { TUNNEL_COPY } from "@/relay/devices"
-import { takePairLinkFromLocation } from "@/relay/pairLink"
-import { isAndroidNative, isIosNative, parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
+import { releasePairLink, takePairLinkFromLocation } from "@/relay/pairLink"
+import { isAndroidNative, isIosNative, parseRelayInput, releaseViewerLink, resolveRelayWsUrl, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
 import { attachAndroidAppListeners, resolveAndroidBackAction, resolveDeXShortcut } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
@@ -34,50 +34,44 @@ import { t } from "../i18n/index.ts"
  * Single presentation tree: CursorApp (PiRoot + PiAppBody), wrapped in PiVariantBoundary to catch render errors.
  */
 export default function PiApp() {
-  const relay = useRelay()
+  // Consume both fragments before useRelay can restore another server's
+  // credentials. Browser join and pair links belong to the serving origin.
+  const [hashJoinToken, setHashJoinToken] = useState(() => takeViewerTokenFromLocation())
+  const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
+  const origin = resolveRelayWsUrl("", location, null)
+  const relay = useRelay(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined)
   const device = usePiDevice()
   const formFactorState = useFormFactor()
-  const [ui, act] = usePiUiState()
-  // Local/random-domain one-click QR landing: if opened via `<url>/#t=<viewerToken>`, consume token and clear hash immediately (not kept in address bar/history)
-  // to auto-login; preserve any `#pair=` fragment for takePairLinkFromLocation right below.
-  const [hashJoinToken] = useState(() => takeViewerTokenFromLocation())
+  const [ui, act] = usePiUiState({
+    onPersistError: () => relay.pushNotice({
+      level: "warning", dedupeKey: "local-prefs-save",
+      title: t("This change may be lost on reload. Check browser storage and the app version."),
+    }),
+  })
   const hashJoinAppliedRef = useRef(false)
-  // QR device-link landing (qr-pairing §3.2): when #pair= is present at boot, open the landing view first (hash cleared on read,
-  // code kept in memory only), then enter the main UI tree after exiting.
-  const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
+  useEffect(() => {
+    releaseViewerLink()
+    releasePairLink()
+  }, [])
   useEffect(() => {
     if (!hashJoinToken || hashJoinAppliedRef.current) return
     hashJoinAppliedRef.current = true
-    if (!relay.authed && relay.token !== hashJoinToken) {
-      relay.login(hashJoinToken)
-    }
+    setHashJoinToken("")
+    relay.login(hashJoinToken)
   }, [hashJoinToken, relay])
-  // P11 prefs-sync (additive): mobileNav follows account across devices.
-  // 1) Adopt server value (legacy relay = null does not overwrite local); record in lastPushed to avoid echoing back.
-  // 2) When local value changes while authenticated -> push {mobileNav}; seed with local value on first connect if server has none.
-  const lastPushedNav = useRef<PiMobileNavMode | null>(null)
-  /** Last adopted server value: only adopt on change so a freshly edited local value isn't reverted to a stale server value. */
-  const lastAdoptedNav = useRef<PiMobileNavMode | null>(null)
+  // A missing server preference leaves this device alone.
+  // Ordinary writes are initiated by the interaction setting, never by rendering a server update.
+  const { syncedMobileNav: syncedNav } = relay
+  const lastAdoptedNav = useRef<typeof syncedNav>(null)
   const localNavRef = useRef<PiMobileNavMode>(ui.prefs.mobileNav)
-  localNavRef.current = ui.prefs.mobileNav
-  const syncedNav = relay.syncedMobileNav
-  useEffect(() => {
+  useLayoutEffect(() => {
+    localNavRef.current = ui.prefs.mobileNav
+  }, [ui.prefs.mobileNav])
+  useLayoutEffect(() => {
     if (!syncedNav || syncedNav === lastAdoptedNav.current) return
     lastAdoptedNav.current = syncedNav
-    if (localNavRef.current === syncedNav) {
-      lastPushedNav.current = syncedNav
-      return
-    }
-    lastPushedNav.current = syncedNav
-    act.setPref("mobileNav", syncedNav)
+    if (localNavRef.current !== syncedNav.mode) act.setPref("mobileNav", syncedNav.mode)
   }, [syncedNav, act])
-  useEffect(() => {
-    if (!relay.authed) return
-    const value = ui.prefs.mobileNav
-    if (lastPushedNav.current === value) return
-    lastPushedNav.current = value
-    relay.pushMobileNav(value)
-  }, [relay.authed, relay.pushMobileNav, ui.prefs.mobileNav])
   // E5: device-report adoption dual-write. useRelay rewrites the legacy
   // key (pi_remote_style) itself when a report is adopted; the PiPrefs
   // copy belongs to usePiUiState, so the adopted values are applied
@@ -87,18 +81,10 @@ export default function PiApp() {
   // never reach direct readers of ui.prefs. Fields absent from an
   // adoption (their fold protected an in-flight push) are left alone.
   const adoptedSwitches = relay.adoptedSwitches
-  const localSwitchPrefsRef = useRef({
-    dialogRemoteAnswer: ui.prefs.dialogRemoteAnswer,
-    askUserEnabled: ui.prefs.askUserEnabled,
-    approvalGateEnabled: ui.prefs.approvalGateEnabled,
-    approvalGateTier: ui.prefs.approvalGateTier,
-  })
-  localSwitchPrefsRef.current = {
-    dialogRemoteAnswer: ui.prefs.dialogRemoteAnswer,
-    askUserEnabled: ui.prefs.askUserEnabled,
-    approvalGateEnabled: ui.prefs.approvalGateEnabled,
-    approvalGateTier: ui.prefs.approvalGateTier,
-  }
+  const localSwitchPrefsRef = useRef(ui.prefs)
+  useLayoutEffect(() => {
+    localSwitchPrefsRef.current = ui.prefs
+  }, [ui.prefs])
   useEffect(() => {
     if (!adoptedSwitches) return
     const local = localSwitchPrefsRef.current
@@ -137,6 +123,12 @@ export default function PiApp() {
       delete document.documentElement.dataset.piPlatform
     }
   }, [])
+  // Native callbacks should observe only committed state, including after a session switch.
+  const nativeState = { ui, pairEntry, isPhone: device.viewport === "phone", formFactor: formFactorState.formFactor, snapshot: formFactorState.snapshot, relay }
+  const androidStateRef = useRef(nativeState)
+  useLayoutEffect(() => {
+    androidStateRef.current = nativeState
+  })
   // iPadOS native UIKeyCommand shortcuts dispatched by PiBridgeViewController (`pi:native-shortcut`).
   useEffect(() => {
     if (!isIosNative() || typeof window === "undefined") return
@@ -193,22 +185,6 @@ export default function PiApp() {
     return () => window.removeEventListener("pi:native-shortcut", onShortcut)
   }, [act])
   // Native Android lifecycle: hardware/gesture back stack, foreground reconnect, and pi-remote:// deep links.
-  const androidStateRef = useRef({
-    ui,
-    pairEntry,
-    isPhone: device.viewport === "phone",
-    formFactor: formFactorState.formFactor,
-    snapshot: formFactorState.snapshot,
-    relay,
-  })
-  androidStateRef.current = {
-    ui,
-    pairEntry,
-    isPhone: device.viewport === "phone",
-    formFactor: formFactorState.formFactor,
-    snapshot: formFactorState.snapshot,
-    relay,
-  }
   useEffect(() => {
     if (!isAndroidNative() || typeof window === "undefined") return
     const onKeyDown = (event: KeyboardEvent) => {

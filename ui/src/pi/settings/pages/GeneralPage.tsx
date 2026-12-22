@@ -17,7 +17,7 @@ import { LANGUAGE_LABELS } from "../../../i18n/locale.ts"
 import { commandErrorText, usePrefsWriter, useSettingsPrefs } from "@/pi/containers/cShared"
 import { useNow } from "@/pi/hooks/useNow"
 import { serverDisplayName } from "@/pi/model/serverName"
-import { readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
+import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../SettingsContext"
@@ -96,9 +96,9 @@ const APPROVAL_TIER_OPTIONS = [
   { value: "list", label: t("Ask only about allowlisted tools") },
 ] as const satisfies readonly { value: PiApprovalGateTier; label: string }[]
 
-function serverAddress(): string {
+function serverAddress(relayUrl?: string): string {
   try {
-    const custom = readActiveRelayUrl()
+    const custom = relayUrl
     if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window !== "undefined" && window.location.host ? window.location.host : "—"
   } catch {
@@ -106,9 +106,9 @@ function serverAddress(): string {
   }
 }
 
-function hostname(): string {
+function hostname(relayUrl?: string): string {
   try {
-    const custom = readActiveRelayUrl()
+    const custom = relayUrl
     if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
@@ -144,7 +144,7 @@ export function GeneralPage() {
   const document = useSettingsDocument(relay)
   const writer = useSettingsWriter(relay)
   const connected = relay.authed && relay.browserOnline
-  const connectionText = connected ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname())}` : relay.browserOnline ? t("Not connected") : t("Browser offline")
+  const connectionText = connected ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}` : relay.browserOnline ? t("Not connected") : t("Browser offline")
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
 
   const writeHint = readOnlyHintOf(document, writer)
@@ -168,7 +168,7 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || readActiveRelayUrl())
+      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
       const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -370,7 +370,7 @@ export function GeneralPage() {
           </span>
         </SettingsRow>
         <SettingsRow title={t("Server address")}>
-          <span className="settings-value">{serverAddress()}</span>
+          <span className="settings-value">{serverAddress(relay.relayUrl)}</span>
         </SettingsRow>
         <SettingsActionBar
           title={t("Connection & pairing")}
@@ -385,6 +385,10 @@ export function GeneralPage() {
             }}
           />
           <SettingsActionButton title={t("Pair again")} onClick={act.openPairing} />
+          <SettingsActionButton title={t("Switch server")} label={t("Switch server")} onClick={() => {
+            p.act.closeSettings?.()
+            relay.logout()
+          }} />
         </SettingsActionBar>
       </SettingsGroup>
 

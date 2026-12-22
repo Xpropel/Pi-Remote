@@ -561,7 +561,9 @@ class FakeDatabase {
     return {}
   }
   transaction() {
-    return { error: null, onerror: null, objectStore: () => new FakeObjectStore(this) }
+    const tx = { error: null, onerror: null, objectStore: () => new FakeObjectStore(this) }
+    queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()))
+    return tx
   }
 }
 class FakeIDBFactory {
@@ -647,6 +649,50 @@ test("useRelay wiring: key auth is chosen in onopen and its failure never reache
   const keyBranch = source.slice(keyBranchStart, source.indexOf('tokenRef.current = ""', keyBranchStart))
   assert.ok(keyBranch.includes("keyAuthBlockedFpRef"), "key failure must block retries with the rejected key")
   assert.ok(!keyBranch.includes("safeStore.remove"), "key failure must not wipe the stored viewer token")
-  // The token wipe exists exactly twice: token-auth failure and logout.
-  assert.equal(source.split('safeStore.remove("pi_remote_viewer_token")').length - 1, 2)
+  // One centralized, endpoint-scoped wipe on token-auth failure and logout.
+  assert.equal(source.split("forgetLogin(").length - 1, 2)
+  assert.ok(!keyBranch.includes("forgetLogin("), "key rejection must not enter the token cleanup path")
+  assert.ok(source.includes("forgetLogin(connectingToken, false)"))
+  assert.ok(source.includes("forgetLogin(tokenRef.current, true)"))
+  assert.ok(!source.includes("pi_remote_viewer_token"), "only the migration code may touch the unscoped old key")
+})
+
+test("a verified local login checks the new socket before sending credentials and keeps remote servers compatible", async () => {
+  const { localViewerCheck, rememberLocalRelay } = await import("../ui/src/relay/localVerification.ts")
+  const { socketGreeting } = await import("../relay/readiness.js")
+  const memory = new Map()
+  const storage = { set: (key, value) => memory.set(key, value), get: key => memory.get(key) }
+  const url = "ws://127.0.0.1:7013/"
+  const viewerToken = "transient-check-test"
+  assert.equal(localViewerCheck(url, storage), null)
+  rememberLocalRelay(url, storage)
+  const check = localViewerCheck(url, storage)
+  assert.ok(check && !check.url.includes(viewerToken))
+  assert.ok(!JSON.stringify([...memory]).includes(viewerToken))
+  assert.equal(localViewerCheck("ws://127.0.0.1:7014/", storage), null)
+  const remote = "wss://example.invalid/"
+  rememberLocalRelay(remote, storage)
+  assert.equal(localViewerCheck(remote, storage), null)
+  const request = { url: check.url, socket: { localAddress: "127.0.0.1", remoteAddress: "127.0.0.1" } }
+  const reply = socketGreeting(request, "viewer", { viewerToken })
+  assert.equal(await check.verify(reply, viewerToken), true)
+  assert.equal(await check.verify(reply, "other-profile"), false)
+  assert.equal(await localViewerCheck(url, storage).verify(reply, viewerToken), false)
+  assert.equal(await check.verify({ type: "auth_result", ok: true }, viewerToken), false)
+})
+
+test("one browser can bind separate identities and stored content to different relay endpoints", async () => {
+  const { scopedIdentityStore, memoryIdentityStore } = await import("../ui/src/relay/viewerIdentity.ts")
+  const db = memoryIdentityStore()
+  const first = scopedIdentityStore(db, "wss://relay.test/home/")
+  const second = scopedIdentityStore(db, "wss://relay.test/cabin/")
+  await first.put("identity.v1", { viewerId: "A" })
+  await first.put("ack.v1", { label: "content A" })
+  assert.equal(await second.get("identity.v1"), undefined)
+  assert.equal(await second.get("ack.v1"), undefined)
+  await second.put("identity.v1", { viewerId: "B" })
+  await second.remove("ack.v1")
+  assert.equal((await first.get("identity.v1")).viewerId, "A")
+  assert.equal((await first.get("ack.v1")).label, "content A")
+  assert.equal((await second.get("identity.v1")).viewerId, "B")
 })

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { settingsAgentDir, settingsFilePath, settingsReadFile } from "./config-bridge";
 import { MAX_MANIFEST_BATCH, RemoteError } from "./constants";
 import { canonicalCwd, caseInsensitivePaths, clipFirstMessage, realDir } from "./diag";
 
@@ -41,6 +42,61 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
     out.push(resolved);
   }
   return out;
+}
+
+// A single explicit directory replaces Pi's encoded project directories.
+// Treat a project setting as local to that workspace, never as permission
+// to index an arbitrary path from a checkout.
+export function piSessionSources(bridge: any, env: any = process.env) {
+  const platform = bridge.platform || process.platform;
+  const root = path.join(settingsAgentDir(env), "sessions");
+  const forced = String(env.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  const global = forced || settingsReadFile(settingsFilePath(env)).settings.sessionDir;
+  if (global != null && typeof global !== "string") throw new Error("Invalid Pi session directory");
+  const projects: { cwd: string; dir?: string }[] = [];
+  const flat = new Map<string, Set<string> | null>();
+  const excluded = new Set<string>();
+  let incomplete = false;
+  const dirs = manifestProjectDirs(bridge.cwd, env, platform);
+  const canonical = (dir: string) => caseInsensitivePaths(platform) ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+  const inside = (dir: string, cwd: string) => {
+    const relative = path.relative(canonical(cwd), canonical(dir));
+    return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+  };
+  for (const cwd of dirs) {
+    try {
+      const local = path.join(cwd, ".pi", "settings.json");
+      const standard = path.join(root, "--" + cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+      let value = global;
+      if (!forced && fs.existsSync(local)) {
+        if (!inside(fs.realpathSync.native(local), cwd)) { incomplete = true; continue; }
+        value = settingsReadFile(local).settings.sessionDir ?? global;
+      }
+      if (value != null && typeof value !== "string") throw new Error("Invalid Pi session directory");
+      const absolute = value && (path.isAbsolute(value) || /^~(?:[\\/]|$)|^file:\/\//i.test(value));
+      let dir = value ? absolute ? settingsAgentDir({ PI_CODING_AGENT_DIR: value }) : path.resolve(cwd, value) : undefined;
+      const current = bridge.cwd && canonical(cwd) === canonical(bridge.cwd);
+      const actual = current ? bridge.ctx?.sessionManager?.getSessionDir?.() : undefined;
+      if (actual) dir = path.resolve(actual);
+      if (dir && canonical(dir) !== canonical(standard)) {
+        excluded.add(canonical(standard));
+        const shared = absolute && value === global && canonical(dir) === canonical(settingsAgentDir({ PI_CODING_AGENT_DIR: value }));
+        if (!shared && (!inside(dir, cwd) || (fs.existsSync(dir) && !inside(fs.realpathSync.native(dir), cwd)))) {
+          // The selected live Pi can still list its own files on request.
+          // Do not publish this external directory in the device library.
+          incomplete = true;
+          continue;
+        }
+        if (shared) flat.set(dir, null);
+        else {
+          if (!flat.has(dir)) flat.set(dir, new Set());
+          flat.get(dir)?.add(canonical(cwd));
+        }
+      }
+      projects.push({ cwd, dir });
+    } catch { incomplete = true; }
+  }
+  return { projects, flat, excluded, tree: global ? null : root, incomplete };
 }
 
 /** Normalize parent session path: SessionInfo uses parentSessionPath while headers/manifest rows use parentSession. */
@@ -151,9 +207,7 @@ export function buildSessionManifest(opts: any) {
 
 export function sessionIdFromPath(p: any) {
   const base = path.basename(String(p || "")).replace(/\.jsonl$/i, "");
-  const i = base.lastIndexOf("_");
-  if (i >= 0 && i < base.length - 1) return base.slice(i + 1);
-  return base;
+  return base.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
 }
 
 /** Read only the first header line of a session file to extract the session id. Falls back to the filename on failure. */
@@ -177,11 +231,11 @@ export function sessionIdFromFile(p: string) {
   return sessionIdFromPath(p);
 }
 
-export async function defaultSessionLister(cwd: string) {
+export async function defaultSessionLister(cwd: string, directory?: string) {
   const pkg: any = await import("@earendil-works/pi-coding-agent");
   const SM = pkg && (pkg.SessionManager || (pkg.default && pkg.default.SessionManager));
   if (!SM || typeof SM.list !== "function") return [];
-  return (await SM.list(cwd)) || [];
+  return (await SM.list(cwd, directory)) || [];
 }
 
 /** ================= File-level operations on unloaded sessions (no active room required) =================
@@ -258,6 +312,7 @@ export type SessionEntryMeta = {
 };
 
 export type SessionFileScan = {
+  stat: fs.Stats;
   header: any;
   size: number;
   entryCount: number;
@@ -394,6 +449,7 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   if (!header) throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   return {
     header,
+    stat: st,
     size: st.size,
     entryCount,
     messageCount,
@@ -403,6 +459,38 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
     byId,
     labels,
   };
+}
+
+// Append just one small rename entry. Opening without O_CREAT avoids
+// recreating a file removed by Pi between validation and the write.
+export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
+  const data = Buffer.from(line, "utf8");
+  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
+  let written = 0;
+  try {
+    const live = fs.fstatSync(fd);
+    if (live.dev !== stat.dev || live.ino !== stat.ino || live.size !== stat.size ||
+        live.mtimeMs !== stat.mtimeMs || live.ctimeMs !== stat.ctimeMs) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    written = fs.writeSync(fd, data, 0, data.length);
+    if (written !== data.length) throw new Error("Incomplete session name write");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    // On a short write or sync error undo only a verifiable suffix from
+    // this operation. Never truncate through another writer's append.
+    if (written > 0 && fs.fstatSync(fd).size === stat.size + written) {
+      const suffix = Buffer.alloc(written);
+      if (fs.readSync(fd, suffix, 0, written, stat.size) === written &&
+          suffix.equals(data.subarray(0, written)) && fs.fstatSync(fd).size === stat.size + written) {
+        fs.ftruncateSync(fd, stat.size);
+        fs.fsyncSync(fd);
+      }
+    }
+    throw error;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Write helper for large files: Node's writeSync may perform short writes, so loop until complete using a UTF-8 Buffer to avoid re-encoding. */

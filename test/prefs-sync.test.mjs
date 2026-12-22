@@ -11,6 +11,7 @@ import path from "node:path"
 import { createRequire } from "node:module"
 import WebSocket from "ws"
 import { startRelay } from "../relay/server.js"
+import { createMobileNavSync } from "../ui/src/relay/mobileNavSync.ts"
 import { authFrame } from "../ui/src/relay/protocol.ts"
 
 const require = createRequire(import.meta.url)
@@ -411,12 +412,240 @@ test("A-3 logging channel: relay/prefs.js routes failure warnings through log he
   assert.ok(!src.includes("console."), "prefs.js must not bypass relay log helper with console.*")
   assert.ok(src.includes('log("prefs fsync failed'), "fsync failure warning uses log helper")
 })
-test("P11: client syncs only mobileNav additively (legacy 5 appearance fields stay off); handshake cap unchanged", () => {
-  const relaySrc = fs.readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  // P11 re-enabled prefs-sync for {mobileNav} only; legacy appearance sync remains off
-  assert.match(relaySrc, /type: "prefs_set"/)
-  assert.match(relaySrc, /subset: \{ mobileNav: mode \}/)
-  assert.doesNotMatch(relaySrc, /@\/style\/prefs/)
-  assert.match(relaySrc, /mobileNavFromPrefsSubset/)
-  assert.ok(authFrame("t").caps.includes("prefs.sync"), "VIEWER_CAPS unchanged")
+const confirmCaps = [...CAPS, "prefs.confirm"]
+const owner = { relayId: "ws://localhost:7002/", accountId: "admin", loginId: "one" }
+function navClient(cache = new Map()) {
+  const frames = [], adopted = [], states = []
+  const client = createMobileNavSync({
+    get: key => cache.get(key),
+    set: (key, value) => { cache.set(key, value); return true },
+    remove: key => { cache.delete(key) },
+  }, mode => adopted.push(mode), state => states.push(state))
+  const login = (snapshot, identity = owner, caps = confirmCaps) => client.connect(identity, caps, snapshot, frame => { frames.push(frame); return true })
+  return { client, frames, states, adopted, cache, login }
+}
+
+test("viewer wires an explicit mobileNav edit only, with no account seed or retired fields", () => {
+  const source = fs.readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
+  assert.match(source, /pushMobileNav: navSync.choose/)
+  assert.doesNotMatch(source, /@\/style\/prefs/)
+  for (const cap of ["prefs.sync", "prefs.confirm"]) {
+    assert.ok(proto.caps[cap])
+    assert.ok(authFrame("t").caps.includes(cap))
+    assert.ok(RELAY_CAPS.includes(cap))
+  }
+  const { login, client, frames, adopted, cache } = navClient()
+  login(null)
+  assert.deepEqual([frames, adopted], [[], []])
+  assert.equal(client.choose("drawer"), true)
+  assert.equal(client.choose("bogus"), false)
+  assert.deepEqual(frames.map(f => [f.type, f.subset]), [["prefs_set", { mobileNav: "drawer" }]])
+  const receipt = { type: "prefs_saved", rev: 2, navRev: 1, subset: { mobileNav: "drawer", ...SUBSET_B } }
+  client.receive({ ...receipt, id: "foreign" })
+  assert.equal(cache.size, 1)
+  client.receive({ ...receipt, id: frames[0].id })
+  client.receive({ ...receipt, type: "prefs_changed", rev: 1, subset: { mobileNav: "list" } })
+  assert.deepEqual(adopted, ["drawer"])
+  assert.equal(cache.size, 0)
+  assert.equal(frames.length, 1)
+})
+
+test("temporary disk failures: closing the relay retries the latest preferences and inbox dismissal", async (t) => {
+  const dir = tmpDir()
+  const relay = await boot(dir)
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const caps = [...CAPS, "room.inbox"]
+  const { c } = await viewer(relay, caps)
+  const save = async (mobileNav) => {
+    c.send({ type: "prefs_set", subset: { mobileNav } })
+    return c.type("prefs_saved")
+  }
+  let stopped = false
+  try {
+    await save("list")
+    const key = "sched:retry"
+    relay.inbox.upsertScheduleError({ key, accountId: "admin", roomId: "r", at: Date.now() })
+    relay.inbox.drainChanges()
+    const rename = fs.renameSync
+    const block = t.mock.method(fs, "renameSync", (from, to) => {
+      if (["inbox.json", "prefs.json"].includes(path.basename(to))) throw new Error("temporary disk failure")
+      return rename(from, to)
+    })
+    c.send({ type: "inbox_dismiss", key })
+    await c.type("inbox_update", f => f.removed.includes(key))
+    const pending = await save("drawer")
+    const repeated = await save("drawer")
+    assert.equal(pending.rev, repeated.rev)
+    block.mock.restore()
+    c.close()
+    await relay.close()
+    stopped = true
+    const reopened = await boot(dir)
+    try {
+      const { c: next, auth } = await viewer(reopened, caps)
+      next.close()
+      assert.deepEqual([auth.prefs.subset.mobileNav, auth.prefs.rev, auth.inbox], ["drawer", pending.rev, []])
+      assert.equal(pending.persisted, false)
+      assert.equal(repeated.persisted, false)
+      const files = fs.readdirSync(path.join(dir, "accounts", safeKey("admin")))
+      assert.equal(files.some(name => name.endsWith(".tmp")), false)
+    } finally { await reopened.close() }
+  } finally {
+    if (!stopped) { c.close(); await relay.close() }
+  }
+})
+
+test("unreadable preferences never look like an empty profile, and a recovered revision is merged", t => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir,{force:true,recursive:true}))
+  const previous = new PrefsStore(dir)
+  previous.set("admin", SUBSET_A, 1000)
+  const file = path.join(dir,safeKey("admin"),"prefs.json")
+  const raw = fs.readFileSync(file,"utf8")
+  fs.writeFileSync(file,"{broken")
+  const notifications=[]
+  const reload = new PrefsStore(dir,(id,record)=>notifications.push([id,record.rev]))
+  assert.equal(reload.get("admin"),undefined)
+  assert.equal(reload.set("admin",{mobileNav:"drawer"}),null)
+  assert.equal(fs.readFileSync(file,"utf8"),"{broken")
+  fs.writeFileSync(file,raw)
+  reload.retryWrites()
+  assert.deepEqual(notifications,[["admin",1]])
+  const next = reload.set("admin",{mobileNav:"drawer"})
+  assert.equal(next.rev,2)
+  assert.deepEqual(next.subset,{...SUBSET_A,mobileNav:"drawer"})
+  assert.equal(new PrefsStore(dir).get("admin").rev,2)
+})
+
+test("offline replay checks navigation atomically, preserves legacy fields, and survives a relay restart", async t => {
+  const dir = tmpDir()
+  let relay = await boot(dir)
+  const clients = []
+  const connect = async (caps = confirmCaps) => {
+    const { c, auth } = await viewer(relay, caps)
+    clients.push(c)
+    return { c, prefs: auth.prefs }
+  }
+  t.after(async () => {
+    clients.forEach(c => c.close())
+    await relay.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const { c: phone } = await connect()
+  const { c: legacy } = await connect(CAPS)
+  const { c: desktop } = await connect()
+  const send = (c, id, mobileNav, expectedNavRev) => c.send({ type: "prefs_set", id, subset: { mobileNav }, expectedNavRev })
+  send(phone, "first", "drawer", 0)
+  const ack = await phone.type("prefs_saved")
+  assert.deepEqual([ack.id, ack.subset, ack.rev, ack.navRev, ack.navEdit], ["first", { mobileNav: "drawer" }, 1, 1, "first"])
+  assert.equal((await desktop.type("prefs_changed")).navEdit, "first")
+  assert.equal("navEdit" in await legacy.type("prefs_changed"), false)
+  legacy.send({ type: "prefs_set", subset: SUBSET_B, baseRev: 0 })
+  const legacyAck = await legacy.type("prefs_saved")
+  assert.equal(legacyAck.rev, 2)
+  assert.equal("subset" in legacyAck || "id" in legacyAck || "navRev" in legacyAck, false)
+  const change = await phone.type("prefs_changed")
+  assert.deepEqual([change.navRev, change.navEdit, change.subset], [1, "first", { ...SUBSET_B, mobileNav: "drawer" }])
+  send(phone, "second", "list", 1)
+  assert.equal((await phone.type("prefs_saved")).navRev, 3)
+  const file = path.join(dir, "accounts", safeKey("admin"), "prefs.json")
+  const current = fs.readFileSync(file, "utf8")
+  send(desktop, "old", "drawer", 1)
+  const conflict = await desktop.type("prefs_saved", f => f.id === "old")
+  assert.deepEqual([conflict.conflict, conflict.navEdit, conflict.navRev, conflict.subset], [true, "second", 3, { ...SUBSET_B, mobileNav: "list" }])
+  for (const value of [false, "3", null, -1, 1.1, 2**55]) {
+    send(phone, "bad", "drawer", value)
+    assert.equal((await phone.type("error", f => f.id === "bad")).code, "bad_args")
+  }
+  send(legacy, "stale", "drawer", 3)
+  assert.equal((await legacy.type("error")).code, "bad_args")
+  assert.equal(fs.readFileSync(file, "utf8"), current)
+  assert.equal(legacy.frames.filter(f => f.type === "prefs_changed").length, 2)
+  clients.forEach(c => c.close())
+  await relay.close()
+  relay = await boot(dir)
+  const restored = (await connect()).prefs
+  assert.deepEqual([restored.rev, restored.navRev, restored.navEdit, restored.subset.mobileNav], [3, 3, "second", "list"])
+  assert.equal("navRev" in (await connect(CAPS)).prefs, false)
+})
+
+test("queued choices belong to the authenticated relay, account and login, including after a page reload", () => {
+  const row = { rev: 4, navRev: 2, subset: { mobileNav: "list" } }
+  for (const [field, value] of [["loginId", "two"], ["relayId", "ws://localhost:7102/"], ["accountId", "other"]]) {
+    const { client, cache, login } = navClient()
+    login(row)
+    client.disconnect()
+    client.choose("drawer")
+    assert.equal(cache.size, 1)
+    const reload = navClient(cache)
+    reload.login(row, { ...owner, [field]: value })
+    assert.deepEqual(reload.frames, [])
+    assert.deepEqual(reload.adopted, ["list"])
+    assert.equal(cache.size, 0)
+  }
+  const { client, cache, login, frames } = navClient()
+  login(row)
+  client.choose("drawer")
+  client.choose("list")
+  assert.equal(frames.length, 1, "one in flight")
+  client.disconnect()
+  const next = navClient(cache)
+  next.login({ rev: 6, navRev: 5, navEdit: frames[0].id, subset: { mobileNav: "drawer", theme: "night" } })
+  assert.deepEqual(next.frames.map(f => [f.subset, f.expectedNavRev]), [[{ mobileNav: "list" }, 5]], "the previous lost receipt was ours")
+  next.client.reset()
+  assert.equal(cache.size, 0)
+  assert.equal(next.client.choose("drawer"), false, "after logout no upstream write")
+})
+
+test("a temporary read failure never seeds defaults. Recovery wins on conflict and keeps offline edits when applicable", () => {
+  const { client, frames, adopted, states, login } = navClient()
+  login(undefined)
+  client.choose("drawer")
+  assert.deepEqual(frames, [])
+  client.receive({ type: "prefs_changed", subset: { mobileNav: "list" }, navRev: 8, rev: 9 })
+  assert.deepEqual(frames, [])
+  assert.deepEqual(adopted, ["list"])
+  assert.equal(states.at(-1), "conflict")
+  client.disconnect()
+  client.choose("drawer")
+  login(undefined)
+  assert.equal(frames.length, 0)
+  client.receive({ type: "prefs_changed", subset: { mobileNav: "list", size: 16 }, navRev: 8, rev: 10 })
+  assert.equal(frames.length, 1)
+  assert.equal(frames[0].expectedNavRev, 8)
+  client.receive({ type: "prefs_saved", id: frames[0].id, conflict: true, subset: { mobileNav: "list" }, navRev: 12, rev: 12 })
+  assert.equal(states.at(-1), "conflict")
+  assert.equal(adopted.at(-1), "list")
+})
+
+test("temporary rate limits coalesce edits, erase stale timers on logout, and match only their own request", async () => {
+  const { client, frames, login } = navClient()
+  login(null)
+  client.choose("list")
+  assert.equal(client.rejected("other", "rate_limited"), false)
+  assert.equal(client.rejected(frames[0].id, "rate_limited"), true)
+  for (let i=0;i<39;i++) client.choose(i%2 === 0 ? "drawer" : "list")
+  assert.equal(frames.length, 1)
+  await sleep(455)
+  assert.deepEqual(frames.map(f => f.subset.mobileNav), ["list", "drawer"])
+  client.rejected(frames[1].id, "server_error")
+  client.reset()
+  await sleep(780)
+  assert.equal(frames.length, 2)
+})
+
+test("legacy receipts without ids still converge after peer changes. No automatic offline replay on legacy relays", () => {
+  const { client, frames, adopted, login } = navClient()
+  login(null, owner, CAPS)
+  client.choose("drawer")
+  client.receive({ type: "prefs_changed", rev: 1, subset: { mobileNav: "list" } })
+  client.receive({ type: "prefs_saved", rev: 2 })
+  assert.deepEqual(adopted, ["drawer"])
+  client.disconnect()
+  assert.equal(client.choose("list"), false)
+  login({ rev: 2, subset: { mobileNav: "drawer" } }, owner, CAPS)
+  assert.equal(frames.length, 1)
+  login(undefined, owner, [])
+  assert.equal(client.choose("drawer"), false)
+  assert.equal(frames.length, 1)
 })

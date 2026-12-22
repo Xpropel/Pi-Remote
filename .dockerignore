@@ -8,6 +8,14 @@ node_modules
 ui/node_modules
 ui/dist
 data
+backup
+**/backup
+deploy/docker/data
+*.tgz
+**/*.tgz
+*.tar.gz
+**/*.tar.gz
+web
 logs
 .env
 **/.env

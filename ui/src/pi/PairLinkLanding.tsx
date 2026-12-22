@@ -71,12 +71,12 @@ export function PairLinkLanding({
     setError(null)
     relay.lookupPairLink(code).then(
       (next) => {
-        if (!alive.current) return
+        if (!alive.current || ranLookup.current !== key) return
         setInfo(next)
         setPhase(pairLinkExpired(next.expiresAt, Date.now()) ? "expired" : "confirm")
       },
       (e) => {
-        if (!alive.current) return
+        if (!alive.current || ranLookup.current !== key) return
         const mapped = pairLinkError(e)
         if (mapped.kind === "invalid") setPhase("invalid")
         else if (mapped.kind === "expired") setPhase("expired")
@@ -259,7 +259,7 @@ export function PairLinkLanding({
           <section className="mt-4 flex flex-col gap-2">
             <div role="status" className="flex items-center gap-1.5 text-(length:--cw-text-lg) font-medium text-(--cw-text)">
               <Check aria-hidden size={18} strokeWidth={2} className="text-(--cw-green)" />{t("Linked")}</div>
-            <p className="m-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-text-2)">{t("“")}{deviceName}{t("” has received a device token and been added to your device list. The computer will save it automatically; it'll be ready to use when you return to your computer.")}</p>
+            <p className="m-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-text-2)">{t("“")}{deviceName}{t("” was added. Check the confirmation on that computer, then restart Pi to load the new credentials.")}</p>
             <PrimaryButton onClick={onShowDevices} className="mt-2">{t("View device list")}</PrimaryButton>
             <ATextButton onClick={onExit} className="self-center">{t("Done")}</ATextButton>
           </section>

@@ -206,7 +206,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   }
   const seen = new Set();
   const out = [];
-  // device.token: auth = auth method of the live window connection (null when offline), paired = has an active token
+  // device.token: auth = auth method of the live window connection (null when offline), paired = has an active device identity (key or token)
   const authOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn._state ? deviceRecord.conn._state.auth || "legacy" : null);
   // Connection window expiry: trustworthy only while the window is online (never fabricate while offline)
   const windowOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.windowExpiresAt != null && deviceRecord.windowExpiresAt !== "" && Number.isFinite(Number(deviceRecord.windowExpiresAt)) && Number(deviceRecord.windowExpiresAt) > 0 ? Number(deviceRecord.windowExpiresAt) : null);
@@ -272,15 +272,18 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
       paired: pairedOf(indexRow.id),
       features: featuresOf(deviceRecord),
       trash: trashOf(deviceRecord),
+      ...(deviceRecord?.libraryRev ? { libraryRev: deviceRecord.libraryRev } : {}),
       browseRoots: browseRootsOf(deviceRecord),
       latencyMs: latencyOf(deviceRecord),
       bridgeOnline: bridgeIds.has(String(indexRow.id)),
     };
     const keyFp = keyFpOf(indexRow);
-    if (keyFp) {
+    if (keyFp && !indexRow.keys.sign.revokedAt) {
+      entry.paired = true;
       entry.keyFp = keyFp;
       entry.keyAddedAt = keyAddedAtOf(indexRow);
     }
+    if (entry.paired && typeof indexRow.pairRef === "string" && indexRow.pairRef) entry.pairRef = indexRow.pairRef;
     out.push(entry);
   }
   for (const [deviceId, deviceRecord] of devices) {
@@ -300,6 +303,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
       paired: pairedOf(deviceId),
       features: featuresOf(deviceRecord),
       trash: trashOf(deviceRecord),
+      ...(deviceRecord?.libraryRev ? { libraryRev: deviceRecord.libraryRev } : {}),
       browseRoots: browseRootsOf(deviceRecord),
       latencyMs: latencyOf(deviceRecord),
       bridgeOnline: bridgeIds.has(String(deviceId)),

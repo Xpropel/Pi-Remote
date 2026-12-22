@@ -36,13 +36,17 @@ services:
       PI_REMOTE_PERSIST_TRANSCRIPTS: ${PI_REMOTE_PERSIST_TRANSCRIPTS:-}
       # Optional local-deployment QR output in container logs (set PI_REMOTE_QR=1
       # and/or PI_REMOTE_PUBLIC_URL=https://... in .env for temporary domains).
+      # Advertise the host mapping to QR tools without moving the container listener.
+      PI_REMOTE_VIEWER_BIND: ${PI_REMOTE_VIEWER_BIND:-0.0.0.0}
+      PI_REMOTE_PUBLISHED_VIEWER_PORT: ${PI_REMOTE_VIEWER_PORT:-7002}
       PI_REMOTE_QR: ${PI_REMOTE_QR:-}
       PI_REMOTE_PUBLIC_URL: ${PI_REMOTE_PUBLIC_URL:-}
       PI_REMOTE_QR_INCLUDE_TOKEN: ${PI_REMOTE_QR_INCLUDE_TOKEN:-}
       PI_REMOTE_NO_BROWSER: "1"
     ports:
-      # Viewer channel: web UI + viewer WebSocket + /healthz.
-      - "${PI_REMOTE_VIEWER_PORT:-7002}:7002"
+      # The new .env template publishes only on loopback. An older .env
+      # without a binding keeps its existing published host address.
+      - "${PI_REMOTE_VIEWER_BIND:+${PI_REMOTE_VIEWER_BIND}:}${PI_REMOTE_VIEWER_PORT:-7002}:7002"
       # Local (extension) channel: published on the host loopback only,
       # so it is not reachable from the network. Attach processes on the
       # same host and SSH tunnels work out of the box. If pi runs on a

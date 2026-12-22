@@ -14,12 +14,14 @@ import { t, tpl } from "../../i18n/index.ts"
 export function TaskPanelContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const tasks = relay.taskList
+  const progress = relay.taskProgress
+  const preview = progress ? tpl`Showing ${tasks.length} of ${progress.total} tasks` : undefined
   if (variant === "desktop") {
     if (ui.menu?.id !== PI_UI_IDS.tasks || tasks.length === 0) return null
-    return <PiTaskPanel tasks={tasks} />
+    return <PiTaskPanel tasks={tasks} progress={progress} preview={preview} />
   }
   if (ui.sheet?.id !== PI_UI_IDS.tasks) return null
-  const { done, total } = taskProgress(tasks)
+  const { done, total } = taskProgress(tasks, progress)
   return (
     <PiSheet
       title={t("Tasks")}
@@ -29,6 +31,7 @@ export function TaskPanelContainer(props: PiContainerProps) {
         if (!open) act.closeSheet()
       }}
     >
+      {preview && <p className="mx-3 mb-1 mt-0 text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">{preview}</p>}
       <PiTaskRows tasks={tasks} variant="phone" />
     </PiSheet>
   )

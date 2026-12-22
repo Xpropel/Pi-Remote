@@ -241,6 +241,65 @@ async function detectLanOrigin(viewerPort, deps = {}) {
   };
 }
 
+async function lanRunning(_port, cfg) {
+  const inspected = await require("../../relay/readiness").inspectRelay(cfg.localConfig || cfg);
+  return inspected.state === "ready" && inspected.webReady && inspected.lanReady;
+}
+
+// A container can see a private bridge address that the phone cannot use.
+// Keep the published mapping separate from the internal listener and tunnel.
+function publishedViewer(env = {}) {
+  const address = String(env.PI_REMOTE_VIEWER_BIND || "").trim();
+  if (!address) return null;
+  return { address, port: Number(env.PI_REMOTE_PUBLISHED_VIEWER_PORT || env.PI_REMOTE_VIEWER_PORT || 7002) };
+}
+
+async function lanForViewer(cfg, deps = {}, legacy = detectLanOrigin) {
+  const port = Number(cfg.viewerPort) || 7002;
+  const unavailable = hint => ({ address: "", origin: "", candidates: [], alternatives: [], hint });
+  const access = require("../../relay/access");
+  if (!cfg.personalAccess && cfg.publishedViewer) {
+    const { address, port: publishedPort } = cfg.publishedViewer;
+    if (!access.privateAddress(address) || !Number.isSafeInteger(publishedPort) || publishedPort < 1 || publishedPort > 65535) {
+      return unavailable("No private phone address configured. Set PI_REMOTE_VIEWER_BIND to the Docker host's private IPv4 address and restart Compose, or supply a viewer URL.");
+    }
+    const origin = 'http://' + address + ':' + publishedPort + '/';
+    return { address, origin, alternatives: [], candidates: [{ address, url: origin, origin }] };
+  }
+  const selected = access.viewerAddress(cfg, deps.networkInterfaces);
+  if (selected === null) return legacy(port, deps);
+  if (!selected) {
+    return unavailable(cfg.personalAccess && cfg.personalAccess !== "local"
+      ? "The selected LAN address is unavailable. Stop the relay and run npm run personal -- --lan to choose a new address."
+      : "This viewer is local only. To connect a phone, stop the relay and run npm run personal -- --lan on a trusted network.");
+  }
+  if (cfg.personalAccess && !await (deps.lanRunning || lanRunning)(port, cfg)) {
+    return unavailable("LAN access is not active. Start Pi and check the relay before generating a phone link.");
+  }
+  const origin = `http://${selected}:${port}/`;
+  return { address: selected, origin, alternatives: [], candidates: [{ address: selected, url: origin, origin }] };
+}
+
+// Only the explicitly selected LAN listener can be withdrawn at runtime.
+// Once withdrawn, never advertise it again without a fresh session.
+function watchLan(cfg, current, update, deps = {}) {
+  if (!cfg.personalAccess || !current.origin) return () => {};
+  let busy = false, stopped = false;
+  const stop = () => { stopped = true; clearInterval(timer); };
+  const timer = setInterval(async () => {
+    if (busy || stopped) return;
+    busy = true;
+    try {
+      const next = await lanForViewer(cfg, deps);
+      if (!stopped && !next.origin) { stop(); update(next); }
+    } catch {
+      if (!stopped) { stop(); update({ address: "", origin: "", alternatives: [], candidates: [], hint: "LAN status unavailable." }); }
+    } finally { busy = false; }
+  }, 2000);
+  timer.unref?.();
+  return stop;
+}
+
 function escapeHtml(value) {
   return String(value == null ? "" : value)
     .replace(/&/g, "&amp;")
@@ -286,6 +345,7 @@ function buildQrWindowStateJson(state) {
     hasJoinToken,
     lanUrl,
     lanCandidates: state.lanCandidates || [],
+    lanHint: state.lanHint || "",
     lanQrSvg: cachedQrSvg(state, "lan", lanUrl),
     lanJoinQrSvg: cachedQrSvg(state, "lanJoin", lanJoinUrl),
     lanAppQrSvg: cachedQrSvg(state, "lanApp", lanAppUrl),
@@ -554,8 +614,8 @@ function renderQrWindowPage(state, options = {}) {
       setQr('tqr', pickSvg(s, 'tunnel'));
     } else if (s.tunnelStatus === 'failed'){
       ts.textContent = 'Failed'; ts.className = 'alt waiting';
-      tu.textContent = s.tunnelError || 'Tunnel failed to start; the LAN URL still works'; tu.className = 'urlbox dim';
-      setQr('tqr', '', 'Tunnel unavailable; use the LAN QR code below');
+      tu.textContent = s.tunnelError || 'Tunnel failed to start'; tu.className = 'urlbox dim';
+      setQr('tqr', '', 'Tunnel unavailable');
     } else if (s.tunnelStatus === 'starting'){
       ts.textContent = 'Starting...'; ts.className = 'alt waiting';
       tu.textContent = 'Requesting temporary random domain from Cloudflare...'; tu.className = 'urlbox dim';
@@ -576,7 +636,8 @@ function renderQrWindowPage(state, options = {}) {
       el('lcand').textContent = (s.lanCandidates && s.lanCandidates.length)
         ? 'Alternatives if unreachable: ' + s.lanCandidates.join(', ') : '';
     } else {
-      el('lurl').textContent = 'No LAN address available (not connected to Wi-Fi or Ethernet?)';
+      el('lurl').textContent = s.lanHint || 'No LAN address available. Check Wi-Fi or Ethernet.';
+      el('lcand').textContent = '';
       el('lurl').className = 'urlbox dim';
       setQr('lqr', '', 'No LAN address available');
     }
@@ -814,16 +875,19 @@ async function startRelayLocalCompanion({
     }
   };
   if (cli.publicUrl) notifyPublicUrl(cli.publicUrl);
-  const lan = await detectLanOrigin(cfg.viewerPort, lanDeps);
+  const lan = await lanForViewer(cfg, lanDeps);
   const state = {
     deviceName: cfg.serverName || os.hostname() || "Pi-Remote Relay",
     serverName: cfg.serverName || "",
     platformLabel: platform === "darwin" ? "macOS" : platform === "win32" ? "Windows" : "Linux",
-    modeLabel: cli.tunnel ? "Local relay · Random public tunnel" : cli.publicUrl ? "Local relay · Custom public domain" : "Local relay · LAN",
+    modeLabel: cli.tunnel ? "Local relay · Random public tunnel" : cli.publicUrl ? "Local relay · Custom public domain" : lan.origin ? "Local relay · LAN" : "Local relay · This computer only",
     pageTitle: "Scan to Join Pi-Remote",
-    pageSubtitle: "Scan with your phone camera or Pi-Remote App \"Scan to fill\" to fill the server URL and token automatically.",
+    pageSubtitle: cli.urlOnlyQr || !cfg.viewerToken
+      ? "Scan the address, then enter the viewer token on your phone."
+      : "Scan with your phone camera or Pi-Remote App \"Scan to fill\" to fill the server URL and token automatically.",
     tunnelLabel: cli.publicUrl && !cli.tunnel ? "Public URL · Custom temporary domain" : "Public URL · Random temporary domain",
     lanUrl: lan.origin,
+    lanHint: lan.hint,
     lanCandidates: lan.alternatives,
     viewerToken: cli.urlOnlyQr ? "" : cfg.viewerToken || "",
     urlOnlyQr: !!cli.urlOnlyQr,
@@ -832,6 +896,14 @@ async function startRelayLocalCompanion({
       : { status: cli.tunnel ? "starting" : "off", url: "", error: "" },
   };
 
+  const stopWatching = watchLan(cfg, lan, next => {
+    state.lanUrl = "";
+    state.lanCandidates = [];
+    if (!cli.tunnel && !cli.publicUrl) state.modeLabel = "Local relay · This computer only";
+    state.lanHint = next.hint;
+    state._svgCache = {};
+    out("[relay] " + next.hint);
+  }, lanDeps);
   const win = await startQrWindowServer(state, { port: cli.qrPort || 0 });
   if (win) {
     out(`[relay] Local QR page: ${win.url} (127.0.0.1 only; switch between join / App link / URL only and copy)`);
@@ -866,7 +938,7 @@ async function startRelayLocalCompanion({
       terminalWidth,
     });
   } else if (!cli.tunnel && !cli.publicUrl) {
-    out(`[relay] No LAN IP detected: open http://127.0.0.1:${cfg.viewerPort}/ locally, or pass --tunnel / --public-url for remote access`);
+    out(lan.hint || `[relay] No LAN IP detected: open http://127.0.0.1:${cfg.viewerPort}/ locally, or pass --tunnel / --public-url for remote access`);
   }
 
   let tunnelHandle = null;
@@ -913,9 +985,9 @@ async function startRelayLocalCompanion({
             onExit: () => {
               if (stopped) return;
               if (state.tunnel.status === "ready") {
-                state.tunnel = { status: "failed", url: "", error: "Tunnel process exited; LAN URL still works" };
+                state.tunnel = { status: "failed", url: "", error: "Tunnel process exited" };
                 notifyPublicUrl("");
-                err("[relay] Cloudflare temporary tunnel exited; LAN URL still works");
+                err("[relay] Cloudflare temporary tunnel exited");
               }
             },
           });
@@ -948,6 +1020,7 @@ async function startRelayLocalCompanion({
         tunnelHandle = null;
         try { await handle.stop(); } catch {}
       }
+      stopWatching();
       if (win) win.close();
     },
   };
@@ -966,6 +1039,9 @@ module.exports = {
   rankLanCandidates,
   probeDefaultRouteAddress,
   detectLanOrigin,
+  publishedViewer,
+  lanForViewer,
+  watchLan,
   escapeHtml,
   buildQrWindowStateJson,
   resolveCopyLink,

@@ -18,8 +18,10 @@ const attach = require("../deploy/attach.cjs");
 
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-tmux-3a7d";
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
 const KIT_FILES = [
+  "relay/dirLock.js",
+  "relay/util.js",
   "deploy/attach.cjs",
   ...DEPLOY_LIB_FILES,
   "deploy/session-library.cjs",
@@ -238,8 +240,8 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const listed = await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && d.online), "device online");
   const dev = listed.devices.find((d) => d.id === env.PI_REMOTE_DEVICE_ID);
   // After identity key stage 1, pair registers the public key and invalidates the device token row
-  // (design §3.4), so the window authenticates with challenge-signature (auth="key") and paired=false.
-  assert.deepEqual([dev.name, dev.auth, dev.paired, dev.platform], ["Cloud Host", "key", false, attach.platformId(process.platform)]);
+  // (design §3.4). The active identity itself now qualifies as paired, without a device token.
+  assert.deepEqual([dev.name, dev.auth, dev.paired, dev.platform], ["Cloud Host", "key", true, attach.platformId(process.platform)]);
   assert.deepEqual(dev.projects, [app, weird]);
   const state = JSON.parse(fs.readFileSync(path.join(box.home, ".pi", "agent", "remote-attach.json"), "utf8"));
   assert.equal(state.deviceId, env.PI_REMOTE_DEVICE_ID);

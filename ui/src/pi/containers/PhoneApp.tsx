@@ -26,10 +26,10 @@ import {
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
-import { isNativeApp, readActiveRelayUrl } from "@/relay/relayEndpoint"
+import { isNativeApp } from "@/relay/relayEndpoint"
 import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { phonePageOf, type PiPhonePageKey } from "@/pi/model/phoneRoute"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { openSessionRow, sidebarRowForKey, sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSearchBody } from "@/pi/sidebar"
 import { PiLiveCapsule } from "@/components/pi/shell"
@@ -245,17 +245,12 @@ function CursorMobileShell({
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
   const selectSession = (key: string) => {
-    const at = key.indexOf("::")
-    if (at < 0) return
-    const deviceId = key.slice(0, at)
-    const id = key.slice(at + 2)
-    const listed = sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice).find((session) => session.id === id && session.deviceId === deviceId)
-    if (deviceId && deviceId !== relay.selectedDeviceId) relay.selectDevice(deviceId)
-    const openable = relay.rooms.some((room) => room.id === id && room.online)
-    if (openable) relay.selectRoom(id)
-    else if (listed) relay.selectListedSession(listed)
-    act.openSession()
-    act.setPhonePage("chat")
+    const row = sidebarRowForKey(relay.devices, relay.rooms, relay.sessionsByDevice, key)
+    if (!row) return
+    openSessionRow(relay, row, () => {
+      act.openSession()
+      act.setPhonePage("chat")
+    })
   }
   const selectBodyHit = (hitId: string) => {
     const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
@@ -289,7 +284,7 @@ function CursorMobileShell({
     },
     toggleArchive: (key) => {
       const archiving = !mobileSide.archives.includes(key)
-      mobileSide.toggleArchive(key)
+      mobileSide.toggleArchive(key, !archiving)
       if (archiving) relay.pushNotice({ level: "info", title: PI_SIDEBAR_COPY.archiveHint, dedupeKey: "sidebar.archive-local" })
     },
     toggleGroup: mobileSide.toggleGroup,
@@ -339,7 +334,7 @@ function CursorMobileShell({
     <>
       <div className="relative h-full" style={MOBILE_HOST_VARS}>
         <MobileNavShell
-          mode={isStatic ? ui.prefs.mobileNav : "list"}
+          mode={ui.prefs.mobileNav}
           data={mobileSide.data}
           actions={mobileActions}
           page={page === "chat" ? "session" : "list"}
@@ -500,7 +495,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
       confirm: row.confirm
         ? { ...row.confirm, busy: answering === row.key, onAllow: () => answer(row, "allow"), onDeny: () => answer(row, "deny") }
         : undefined,
-      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key) : undefined,
+      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key, row.entry.at) : undefined,
     })),
   }))
   return (
@@ -518,7 +513,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
 
 function PhoneConnectingStage({ p }: { p: PiContainerProps }) {
   const { relay } = p
-  const host = relayHostOf(relay.relayUrl || readActiveRelayUrl() || import.meta.env.VITE_RELAY_URL, location)
+  const host = relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location)
   return (
     <PiPhonePage
       page="list"

@@ -17,6 +17,7 @@ import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 import {
   CUSTOM_TOKEN_SENTINEL,
   formatTokenPresetLabel,
+  tokenPresetField,
   resolveModelContextOptions,
   resolveModelOutputOptions,
   type CatalogModelSpec,
@@ -284,7 +285,9 @@ export function SettingsModal({
   }, [open])
 
   if (!open || typeof document === "undefined") return null
-  const settingsRoot = document.querySelector<HTMLElement>("[data-pi-settings]")
+  // The standalone backdrop also carries settings styles. It cannot be
+  // its own portal target on the next keystroke.
+  const settingsRoot = document.querySelector<HTMLElement>("[data-pi-settings]:not(.settings-modal-backdrop)")
   const portalTarget = settingsRoot ?? document.body
   const fallbackAttrs = settingsRoot
     ? undefined
@@ -347,6 +350,7 @@ export interface ProviderConfigModalProps {
 }
 
 export function ProviderConfigModal({ open, initialProvider, onClose, onSave, onDelete }: ProviderConfigModalProps) {
+  const managedSignIn = initialProvider?.apiKeyHint === "OAuth"
   const isEdit = Boolean(initialProvider)
   const [id, setId] = useState("")
   const [name, setName] = useState("")
@@ -407,21 +411,21 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
     setError(null)
     setSaving(true)
     try {
-      await onSave(
-        buildUpsertProviderPayload({
-          isEdit,
-          inModelsJson: Boolean(initialProvider?.inModelsJson),
-          id: trimmedId,
-          name: trimmedName,
-          baseUrl: trimmedBaseUrl,
-          api,
-          apiTouched,
-          authHeader,
-          authHeaderTouched,
-          apiKey: trimmedKey,
-          clearApiKey,
-        }),
-      )
+      const payload = buildUpsertProviderPayload({
+        original: initialProvider,
+        isEdit,
+        inModelsJson: Boolean(initialProvider?.inModelsJson),
+        id: trimmedId,
+        name: trimmedName,
+        baseUrl: trimmedBaseUrl,
+        api,
+        apiTouched,
+        authHeader,
+        authHeaderTouched,
+        apiKey: trimmedKey,
+        clearApiKey,
+      })
+      if (Object.keys(payload).length > 1) await onSave(payload)
       onClose()
     } catch (err) {
       setError(errorMessageOf(err))
@@ -543,13 +547,14 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
                 if (e.target.value.trim()) setClearApiKey(false)
               }}
               placeholder={initialProvider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
-              disabled={busy}
+              disabled={busy || managedSignIn}
               autoComplete="new-password"
             />
+            {managedSignIn && <span className="settings-modal-hint">{t("Manage this sign-in in Pi on the computer. API key changes cannot replace it.")}</span>}
             {keyHintParts.length > 0 ? <span className="settings-modal-hint">{keyHintParts.join(" · ")}</span> : null}
           </label>
 
-          {initialProvider?.hasApiKey ? (
+          {initialProvider?.hasApiKey && !managedSignIn ? (
             <label className="settings-modal-check">
               <input
                 type="checkbox"
@@ -665,8 +670,6 @@ export function ModelConfigModal({
     const nextId = initialModel?.id ?? ""
     const initCw = typeof initialModel?.contextWindow === "number" ? initialModel.contextWindow : null
     const initMt = typeof initialModel?.maxTokens === "number" ? initialModel.maxTokens : null
-    const cwPlan = resolveModelContextOptions({ modelId: nextId, providerId, catalogModels, currentValue: initCw })
-    const mtPlan = resolveModelOutputOptions({ modelId: nextId, providerId, catalogModels, currentValue: initMt })
     setId(nextId)
     setName(initialModel?.name && initialModel.name !== initialModel.id ? initialModel.name : "")
     setApi(initialModel?.api ?? "")
@@ -674,52 +677,18 @@ export function ModelConfigModal({
     setReasoning(Boolean(initialModel?.reasoning))
     setSupportsImage(Array.isArray(initialModel?.input) ? initialModel.input.includes("image") : false)
     setContextWindow(initCw != null ? String(initCw) : "")
-    setContextCustomMode(Boolean(cwPlan.allowCustom && initCw != null && !cwPlan.options.some((o) => o.tokens === initCw)))
+    setContextCustomMode(false)
     setMaxTokens(initMt != null ? String(initMt) : "")
-    setOutputCustomMode(Boolean(mtPlan.allowCustom && initMt != null && !mtPlan.options.some((o) => o.tokens === initMt)))
+    setOutputCustomMode(false)
     setSaving(false)
     setDeleting(false)
     setConfirmDelete(false)
     setError(null)
   }, [open, initialModel, providerId])
 
-  // If the user changes the model ID while adding a new model and it matches an official cap,
-  // drop out of custom mode and ensure any selected preset remains within the official options.
-  useEffect(() => {
-    if (!open) return
-    if (!contextPlan.allowCustom) {
-      if (contextCustomMode) setContextCustomMode(false)
-      if (contextWindow && !contextPlan.options.some((o) => o.value === contextWindow)) {
-        setContextWindow(contextPlan.officialMax ? String(contextPlan.officialMax) : "")
-      }
-    }
-  }, [open, contextPlan, contextCustomMode, contextWindow])
-
-  useEffect(() => {
-    if (!open) return
-    if (!outputPlan.allowCustom) {
-      if (outputCustomMode) setOutputCustomMode(false)
-      if (maxTokens && !outputPlan.options.some((o) => o.value === maxTokens)) {
-        setMaxTokens(outputPlan.officialMax ? String(outputPlan.officialMax) : "")
-      }
-    }
-  }, [open, outputPlan, outputCustomMode, maxTokens])
-
-  const contextSelectValue = contextPlan.allowCustom && contextCustomMode
-    ? CUSTOM_TOKEN_SENTINEL
-    : contextPlan.options.some((o) => o.value === contextWindow)
-      ? contextWindow
-      : contextPlan.allowCustom && contextWindow
-        ? CUSTOM_TOKEN_SENTINEL
-        : ""
-
-  const outputSelectValue = outputPlan.allowCustom && outputCustomMode
-    ? CUSTOM_TOKEN_SENTINEL
-    : outputPlan.options.some((o) => o.value === maxTokens)
-      ? maxTokens
-      : outputPlan.allowCustom && maxTokens
-        ? CUSTOM_TOKEN_SENTINEL
-        : ""
+  const contextField = tokenPresetField(contextPlan, contextWindow, contextCustomMode)
+  const outputField = tokenPresetField(outputPlan, maxTokens, outputCustomMode)
+  const aboveReference = t("This value exceeds the reference limit. Check your provider’s settings before saving.")
 
   const contextHint =
     contextPlan.source === "pi-catalog" && contextPlan.officialMax
@@ -779,30 +748,19 @@ export function ModelConfigModal({
     setError(null)
     setSaving(true)
     try {
-      await onSave({
-        provider: providerId,
-        ...(isEdit && initialModel ? { originalId: initialModel.id } : {}),
-        model: {
-          id: trimmedId,
-          ...(isEdit
-            ? {
-                name: name.trim(),
-                api,
-                baseUrl: trimmedBaseUrl,
-                contextWindow: parsedCw ?? null,
-                maxTokens: parsedMt ?? null,
-              }
-            : {
-                ...(name.trim() ? { name: name.trim() } : {}),
-                ...(api ? { api } : {}),
-                ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
-                ...(parsedCw !== undefined ? { contextWindow: parsedCw } : {}),
-                ...(parsedMt !== undefined ? { maxTokens: parsedMt } : {}),
-              }),
-          reasoning,
-          input: inputModalities,
-        },
-      })
+      const original = isEdit ? initialModel : null
+      const initialName = original?.name && original.name !== original.id ? original.name : ""
+      const model: UpsertModelPayload["model"] = { id: trimmedId }
+      if (initialName !== name.trim()) model.name = name.trim()
+      if ((original?.api ?? "") !== api) model.api = api
+      if ((original?.baseUrl ?? "") !== trimmedBaseUrl) model.baseUrl = trimmedBaseUrl
+      if (original?.contextWindow !== parsedCw) model.contextWindow = parsedCw ?? null
+      if (original?.maxTokens !== parsedMt) model.maxTokens = parsedMt ?? null
+      if (!original || Boolean(original.reasoning) !== reasoning) model.reasoning = reasoning
+      if (!original || Boolean(original.input?.includes("image")) !== supportsImage) model.input = inputModalities
+      if (!original || original.id !== model.id || Object.keys(model).length > 1) {
+        await onSave({ provider: providerId, ...(original ? { originalId: original.id } : {}), model })
+      }
       onClose()
     } catch (err) {
       setError(errorMessageOf(err))
@@ -911,7 +869,7 @@ export function ModelConfigModal({
               <select
                 className="settings-modal-select"
                 data-settings-model-context-select=""
-                value={contextSelectValue}
+                value={contextField.value}
                 onChange={(e) => {
                   const next = e.target.value
                   if (next === CUSTOM_TOKEN_SENTINEL) {
@@ -923,13 +881,13 @@ export function ModelConfigModal({
                 }}
                 disabled={busy}
               >
-                {contextPlan.options.map((opt) => (
+                {contextField.options.map((opt) => (
                   <option key={opt.value || "default"} value={opt.value}>
                     {opt.label}
                   </option>
                 ))}
               </select>
-              {contextPlan.allowCustom && contextSelectValue === CUSTOM_TOKEN_SENTINEL ? (
+              {contextField.value === CUSTOM_TOKEN_SENTINEL ? (
                 <input
                   type="number"
                   min={1}
@@ -937,13 +895,14 @@ export function ModelConfigModal({
                   data-settings-model-context-custom=""
                   className="settings-modal-input settings-modal-mono"
                   value={contextWindow}
-                  onChange={(e) => setContextWindow(e.target.value)}
+                  onChange={(e) => { setContextCustomMode(true); setContextWindow(e.target.value) }}
                   placeholder={t("e.g. 128000")}
                   disabled={busy}
                 />
               ) : null}
               <span className="settings-modal-hint" data-settings-model-context-hint="">
                 {contextHint}
+                {contextField.aboveReference ? " " + aboveReference : null}
               </span>
             </label>
             <label className="settings-modal-field">
@@ -951,7 +910,7 @@ export function ModelConfigModal({
               <select
                 className="settings-modal-select"
                 data-settings-model-output-select=""
-                value={outputSelectValue}
+                value={outputField.value}
                 onChange={(e) => {
                   const next = e.target.value
                   if (next === CUSTOM_TOKEN_SENTINEL) {
@@ -963,13 +922,13 @@ export function ModelConfigModal({
                 }}
                 disabled={busy}
               >
-                {outputPlan.options.map((opt) => (
+                {outputField.options.map((opt) => (
                   <option key={opt.value || "default"} value={opt.value}>
                     {opt.label}
                   </option>
                 ))}
               </select>
-              {outputPlan.allowCustom && outputSelectValue === CUSTOM_TOKEN_SENTINEL ? (
+              {outputField.value === CUSTOM_TOKEN_SENTINEL ? (
                 <input
                   type="number"
                   min={1}
@@ -977,13 +936,14 @@ export function ModelConfigModal({
                   data-settings-model-output-custom=""
                   className="settings-modal-input settings-modal-mono"
                   value={maxTokens}
-                  onChange={(e) => setMaxTokens(e.target.value)}
+                  onChange={(e) => { setOutputCustomMode(true); setMaxTokens(e.target.value) }}
                   placeholder={t("e.g. 8192")}
                   disabled={busy}
                 />
               ) : null}
               <span className="settings-modal-hint" data-settings-model-output-hint="">
                 {outputHint}
+                {outputField.aboveReference ? " " + aboveReference : null}
               </span>
             </label>
           </div>

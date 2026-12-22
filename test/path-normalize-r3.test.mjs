@@ -417,3 +417,21 @@ test("relay: room_register and manifest ingest canonicalize cwd by platform; leg
   const page = await v.type("session_list", (f) => f.id === "g1")
   assert.deepEqual(Object.fromEntries(page.sessions.map((s) => [s.id, s.cwd])), { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:\\pi-e2e\\s7" })
 })
+
+test("activity on a different server cannot suppress a restored folder, even with identical device IDs", async t => {
+  const { missingFoldersOf } = await import("../ui/src/pi/model/folderExistence.ts")
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const missing = () => { throw Object.assign(new Error("gone"), { code: "fs_not_found" }) }
+  const found = async () => []
+  const probe = (fn, scope, name = "/trial") => probeFolderExistence("scope-device", name, fn, "linux", scope)
+  assert.equal(await probe(missing, "old"), "missing")
+  assert.equal(await probe(found, "new"), "exists")
+  now += 30_001
+  assert.equal(await probe(found, "old"), "exists")
+  assert.equal(await probe(() => { throw Error("offline") }, "retry"), null)
+  assert.equal(await probe(found, "retry"), "exists")
+  for (let i = 0; i < 800; i++) await probe(missing, "many", "/trial/" + i)
+  assert.equal(missingFoldersOf("scope-device", "many").size, 512)
+  assert.equal(missingFoldersOf("scope-device", "new").size, 0)
+})

@@ -268,3 +268,20 @@ test("--link window page regen after expiry: requests a fresh code in the same p
   ws2.push({ type: "pair_result", ok: true, deviceId: DEVICE_ID, deviceToken: DEVICE_TOKEN });
   assert.equal(await promise, 0);
 });
+
+test("--link keeps same-computer approval usable without showing an unreachable phone QR", async t => {
+  const { logs, promise } = startLink(t, { keeperFactory: () => ({
+    async ensureRelay() {}, origin: () => "http://127.0.0.1:7089/", lanInfo: () => ({ hint: "Local only" }),
+    setOnOriginChange() {}, async stop() {},
+  }) });
+  const ws = await firstWs();
+  await sentRequest(ws);
+  ws.push({ type: "pair_request_result", code: "K7Q4MX2P", expiresAt: Date.now() + 120000, checkDigits: "42" });
+  await until(() => logs.some(line => line.includes("K7Q4-MX2P")), "same-computer link");
+  const text = logs.join("\n");
+  assert.match(text, /same computer/);
+  assert.ok(text.includes("http://127.0.0.1:7089/#pair=K7Q4MX2P"));
+  assert.doesNotMatch(text, /█|Scan the QR/);
+  ws.push({ type: "pair_result", ok: true, accountId: "admin", deviceId: DEVICE_ID, deviceToken: DEVICE_TOKEN });
+  assert.equal(await promise, 0);
+});

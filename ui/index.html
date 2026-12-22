@@ -22,21 +22,12 @@
     <script>
       (function () {
         var SUPPORTED = ["en", "zh-CN", "ja", "ko", "es", "fr"];
-        var PREFIXES = [["zh", "zh-CN"], ["ja", "ja"], ["ko", "ko"], ["es", "es"], ["fr", "fr"], ["en", "en"]];
         var stored = null;
         try {
           var env = JSON.parse(window.localStorage.getItem("pi_remote_pi_settings_v2") || "null");
           if (env && env.v === 1 && env.prefs) stored = env.prefs.language;
         } catch (e) {}
-        var lang = null;
-        if (typeof stored === "string" && SUPPORTED.indexOf(stored) !== -1) lang = stored;
-        if (!lang) {
-          var nav = (typeof navigator === "object" && navigator && navigator.language ? navigator.language : "en").toLowerCase();
-          for (var i = 0; i < PREFIXES.length; i++) {
-            if (nav.indexOf(PREFIXES[i][0]) === 0) { lang = PREFIXES[i][1]; break; }
-          }
-        }
-        document.documentElement.lang = lang || "en";
+        document.documentElement.lang = SUPPORTED.indexOf(stored) !== -1 ? stored : "en";
       })();
     </script>
     <title>pi</title>
@@ -112,6 +103,47 @@
         });
       })();
     </script>
+    <script>
+      // This path must work before React or the translation chunks load.
+      (function () {
+        var copy = {
+          en: ["Pi-Remote couldn’t load. Check your connection and try again.", "Reload"],
+          "zh-CN": ["Pi-Remote 未能加载。请检查网络连接后重试。", "重新加载"],
+          ja: ["Pi-Remote を読み込めませんでした。接続を確認して再試行してください。", "再読み込み"],
+          ko: ["Pi-Remote를 불러오지 못했습니다. 연결을 확인한 후 다시 시도하세요.", "새로고침"],
+          es: ["No se pudo cargar Pi-Remote. Comprueba la conexión y vuelve a intentarlo.", "Volver a cargar"],
+          fr: ["Impossible de charger Pi-Remote. Vérifiez votre connexion et réessayez.", "Recharger"]
+        };
+        function showRecovery() {
+          var splash = document.getElementById("pi-boot-splash");
+          if (!splash || splash.dataset.failed) return;
+          var text = copy[document.documentElement.lang] || copy.en;
+          splash.dataset.failed = "true";
+          splash.removeAttribute("aria-hidden");
+          var issue = document.getElementById("pi-boot-issue");
+          issue.querySelector("p").textContent = text[0];
+          var button = issue.querySelector("button");
+          button.textContent = text[1];
+          button.addEventListener("click", function () { window.location.reload(); });
+          issue.hidden = false;
+        }
+        function failed() {
+          if (document.getElementById("pi-boot-splash")) showRecovery();
+          else document.addEventListener("DOMContentLoaded", showRecovery, { once: true });
+        }
+        function onError(event) {
+          if (event.target && event.target.tagName === "SCRIPT" && event.target.type === "module") failed();
+        }
+        var timeout = window.setTimeout(showRecovery, 30000);
+        window.addEventListener("error", onError, true);
+        window.addEventListener("pi-boot-error", failed);
+        window.addEventListener("pi-boot-ready", function () {
+          window.clearTimeout(timeout);
+          window.removeEventListener("error", onError, true);
+          window.removeEventListener("pi-boot-error", failed);
+        }, { once: true });
+      })();
+    </script>
     <style>
       html,
       body {
@@ -181,6 +213,26 @@
         font-weight: 600;
         letter-spacing: -0.02em;
       }
+      #pi-boot-splash[data-failed] .pi-boot-badge::before { animation: none; }
+      #pi-boot-issue {
+        max-width: 22rem;
+        padding: 0 1.5rem;
+        line-height: 1.5;
+        font-size: 0.9375rem;
+        text-align: center;
+      }
+      #pi-boot-issue p { margin: 0 0 1.375rem; }
+      #pi-boot-issue button {
+        min-height: 44px;
+        padding: 0.625rem 1.5rem;
+        font: inherit;
+        font-weight: 600;
+        border: 0;
+        border-radius: 0.75rem;
+        color: #fff;
+        background: #2258c1;
+        cursor: pointer;
+      }
       @keyframes piBootPulse {
         0% { transform: scale(0.96); opacity: 0.7; }
         70% { transform: scale(1.12); opacity: 0; }
@@ -199,6 +251,10 @@
           </div>
         </div>
         <div class="pi-boot-name">Pi-Remote</div>
+        <div id="pi-boot-issue" role="alert" hidden>
+          <p></p>
+          <button type="button"></button>
+        </div>
       </div>
     </div>
     <script type="module" src="/src/pi/main.tsx"></script>

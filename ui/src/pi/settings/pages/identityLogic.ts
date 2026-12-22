@@ -37,7 +37,7 @@ export const IDENTITY_ENABLE_INTRO =
 
 /** Mandatory warning shown in the enable confirmation step, before keys exist. */
 export const IDENTITY_UNRECOVERABLE_WARNING =
-  t("Think this through carefully: if all devices holding the content key are lost, this browser's site data is cleared, and you don't have a passphrase backup, your history will be permanently unrecoverable—the relay server and admin token can't restore it. The admin token can only restore access (re-pair or revoke); it cannot unlock the content key. So we strongly recommend creating a passphrase backup immediately after enabling this, and storing the backup file and passphrase separately.")
+  t("Losing all key copies without a passphrase backup makes history permanently unrecoverable. The admin token can't restore it because it cannot unlock the content key.")
 
 /** Strong backup prompt shown immediately after identity is enabled. */
 export const IDENTITY_BACKUP_RECOMMENDATION =
@@ -60,10 +60,10 @@ export const IDENTITY_PHASE_NOTE =
  * relay: the registration was refused or never completed, so this viewer
  * has no roster row -- it cannot key-auth, and no ACK delivery can ever
  * reach it. Registration is an admin operation: it needs the admin token
- * saved through the pairing dialog (the "Add device" flow on this page).
+ * entered here once, or saved through the pairing dialog.
  */
 export const IDENTITY_NOT_REGISTERED_TEXT =
-  t("This device's identity key has been generated, but registration with the relay service has not succeeded. You cannot sign in with the key or receive the content key (ACK) yet—please don't just wait; the ACK will never be delivered unless registration succeeds. Registration requires admin credentials: first save the admin token in the pairing dialog under “Add device” on this page, then click “Re-register” below. If all else fails, you can also click “Forget this device's identity” to clear this key pair and start over.")
+  t("Your local key is ready, but registration with the relay service has not succeeded. Enter the admin token here and choose Register again. Use Forget local identity only if you want to remove this key and start over.")
 
 /** One-line refusal reason for the not-registered state, from the core's lastError code. */
 export function registrationErrorTextOf(view: IdentityStateView): string {

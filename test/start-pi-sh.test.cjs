@@ -219,6 +219,8 @@ test("start-pi.sh: with PI_REMOTE_EXIT_FILE set, writes exit code for normal exi
     });
   try {
     fs.mkdirSync(deploy, { recursive: true });
+    fs.mkdirSync(path.join(deploy, "lib"));
+    fs.copyFileSync(path.join(path.dirname(SRC), "lib/launch-values.sh"), path.join(deploy, "lib/launch-values.sh"));
     fs.copyFileSync(SRC, path.join(deploy, "start-pi.sh"));
     const pi = path.join(root, "bin", "pi");
     fs.mkdirSync(path.dirname(pi), { recursive: true });
@@ -362,5 +364,99 @@ test("sync-extension.sh: copies to PI_CODING_AGENT_DIR/extensions and verifies; 
   } finally {
     try { fs.chmodSync(extDir, 0o755); } catch {}
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("managed launch keeps private credentials out of tmux argv and macOS scripts and binds the profile", { skip: process.platform === "win32" }, t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi launch ")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const launcher = require("../deploy/lib/attach-launch.cjs");
+  const output = path.join(dir, "observed");
+  const pi = path.join(dir, "fake pi");
+  const work = path.join(dir, "project A");
+  const profile = path.join(dir, "my profile");
+  fs.mkdirSync(work);
+  const env = { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: profile };
+  const temp = require("node:crypto").randomUUID();
+  const auth = { PI_REMOTE_TOKEN: temp + " x=y", PI_REMOTE_DEVICE_TOKEN: "other-" + temp };
+  const expected = { ...auth, PI_CODING_AGENT_DIR: profile, PI_REMOTE_PROJECTS: work,
+    PI_REMOTE_DEVICE_KEY_FILE: path.join(dir, "key"), PI_REMOTE_ATTACH_FILE: path.join(dir, "state") };
+  fs.writeFileSync(pi, "#!/usr/bin/env node\nconst expected=" + JSON.stringify(expected) +
+    ";require('fs').writeFileSync(" + JSON.stringify(output) + ", String(Object.keys(expected).every(k=>process.env[k]===expected[k])))\n", { mode: 0o700 });
+  for (const source of ["file", "process"]) {
+    const file = path.join(dir, "test.env");
+    fs.writeFileSync(file, ["PI_REMOTE_DEVICE_KEY_FILE=key", "PI_REMOTE_RELAY=ws://127.0.0.1:7001",
+      "PI_REMOTE_ATTACH_FILE=state", "PI_CODING_AGENT_DIR=old-profile", "PI_REMOTE_PROJECTS=project A",
+      "PI_REMOTE_PI_BIN=fake pi", ...(source === "file" ? Object.entries(auth).map(([k, v]) => k + "=" + v) : [])].join("\n"), { mode: 0o600 });
+    const childEnv = attach.piChildEnv(file, { ...env, ...(source === "process" ? auth : {}) });
+    for (const mode of ["tmux", "terminal"]) {
+      const spec = launcher.buildSpawnSpec({ cwd: work, childEnv, startPi: SRC, launcher: mode, platform: "darwin", exitHome: dir, scriptDir: dir });
+      assert.equal(JSON.stringify(spec.args).includes(temp), false);
+      assert.equal(!!spec.script?.text.includes(temp), false);
+      assert.equal(!!spec.envFile, source === "process");
+      launcher.stageLaunchValues(spec);
+      if (spec.envFile) assert.equal(fs.statSync(spec.envFile.path).mode & 0o777, 0o600);
+      const command = spec.args.slice(spec.args.indexOf("/usr/bin/env"));
+      if (spec.script) fs.writeFileSync(spec.script.path, spec.script.text, { mode: 0o700 });
+      const r = spec.script ? spawnSync("/bin/bash", [spec.script.path], { cwd: dir, env, encoding: "utf8" }) :
+        spawnSync(command[0], command.slice(1), { cwd: work, env, encoding: "utf8" });
+      assert.equal(r.status, 0);
+      assert.equal((r.stdout + r.stderr).includes(temp), false);
+      assert.equal(fs.readFileSync(output, "utf8"), "true");
+      fs.unlinkSync(output);
+      if (spec.envFile) assert.equal(fs.existsSync(spec.envFile.path), false);
+    }
+  }
+  const name = () => path.join(dir, "pi-remote-credentials-" + require("node:crypto").randomUUID() + ".tmp");
+  const orphan = name(), fresh = name(), manual = path.join(dir, "other.tmp");
+  for (const f of [orphan, fresh, manual]) fs.writeFileSync(f, "");
+  for (const f of [orphan, manual]) fs.utimesSync(f, 10, 10);
+  launcher.cleanLaunchValues(dir);
+  assert.ok(!fs.existsSync(orphan) && fs.existsSync(fresh) && fs.existsSync(manual));
+});
+
+test("wrapper-only signals reach the running Pi and supervised attach, including after a requested relaunch", {
+  skip: process.platform === "win32", timeout: 30000,
+}, async t => {
+  const { spawn } = require("node:child_process");
+  const { once } = require("node:events");
+  const { setTimeout: pause } = require("node:timers/promises");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-signals-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const probe = path.join(root, "test child");
+  fs.writeFileSync(probe, [
+    "#!/usr/bin/env node",
+    'const fs = require("node:fs");',
+    'if (process.env.RESTART && !fs.existsSync("once")) { fs.writeFileSync("once", "75"); process.exit(75); }',
+    'for (const name of ["SIGHUP", "SIGTERM"]) process.on(name, () => { fs.writeFileSync("done", name); process.exit(0); });',
+    'process.stdin.once("data", chunk => fs.writeFileSync("ready", chunk));',
+    'setInterval(() => {}, 1000);',
+  ].join("\n"), { mode: 0o700 });
+  for (const platform of ["pi", "linux", "darwin"]) {
+    const supervisor = platform !== "pi";
+    const signal = supervisor ? "SIGTERM" : "SIGHUP";
+    const args = supervisor ? [path.join(path.dirname(SRC), platform, "supervise-attach.sh"), probe] : [SRC];
+    const env = { HOME: root, PATH: process.env.PATH, PI_REMOTE_PI_ENV_FILE: path.join(root, "not-installed.env"),
+      PI_REMOTE_PI_BIN: probe, PI_REMOTE_EXIT_FILE: path.join(root, "status") };
+    if (supervisor) Object.assign(env, { RESTART: "1", PI_REMOTE_WINDOW_VALUES: "-" });
+    const launcher = spawn(supervisor ? "/bin/sh" : "/bin/bash", args, { env, cwd: root, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    const finish = once(launcher, "exit");
+    try {
+      launcher.stdin.write("input");
+      const begun = Date.now();
+      while (!fs.existsSync(path.join(root, "ready")) && Date.now() - begun < 6000) await pause(30);
+      assert.equal(fs.readFileSync(path.join(root, "ready"), "utf8"), "input");
+      if (supervisor) assert.equal(fs.readFileSync(path.join(root, "once"), "utf8"), "75");
+      launcher.kill(signal);
+      const timedOut = setTimeout(() => { try { process.kill(-launcher.pid, "SIGKILL"); } catch {} }, 4000);
+      const [code] = await finish.finally(() => clearTimeout(timedOut));
+      assert.equal(code, supervisor ? 143 : 129);
+      assert.equal(fs.readFileSync(path.join(root, "done"), "utf8"), signal);
+      if (!supervisor) assert.equal(fs.readFileSync(path.join(root, "status"), "utf8").trim(), "129");
+    } finally {
+      try { process.kill(-launcher.pid, "SIGKILL"); } catch { /* already finished */ }
+      await finish;
+      for (const name of ["once", "done", "ready", "status"]) fs.rmSync(path.join(root, name), { force: true });
+    }
   }
 });

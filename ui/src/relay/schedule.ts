@@ -10,7 +10,7 @@ import { translate as __piT, tpl } from "../i18n/index.ts"
 export type ScheduleSegment = "steer" | "follow_up"
 export type ScheduleKind = "once" | "every"
 export type ScheduleState = "armed" | "retired" | "failed"
-export type ScheduleRetireReason = "canceled" | "session_ended" | "expired" | "max_fires" | "missed" | "delivery_failed"
+export type ScheduleRetireReason = "canceled" | "session_ended" | "expired" | "max_fires" | "missed" | "delivery_failed" | "confirmed_late"
 
 export type ScheduleEntry = {
   id: string
@@ -42,11 +42,18 @@ export type ScheduleEntry = {
   createdAt: number
   stateAt: number
   lastFiredAt?: number
+  /** An unconfirmed delivery has timed out or was interrupted. */
+  deliveryUnknown?: boolean
+  /** The timer may be armed but paused until this run is settled. */
+  dispatching?: boolean
+  lastDelivery?: "delivered" | "canceled"
+  deliveryPending?: boolean
   lastError?: string
 }
 
 /** Params for schedule_create (roomId filled with current room by useRelay). */
 export type ScheduleCreateInput = {
+  creationKey?: string
   text: string
   segment: ScheduleSegment
   kind: ScheduleKind
@@ -59,7 +66,7 @@ export type ScheduleCreateInput = {
 const SEGMENTS: ReadonlySet<string> = new Set(["steer", "follow_up"])
 const KINDS: ReadonlySet<string> = new Set(["once", "every"])
 const STATES: ReadonlySet<string> = new Set(["armed", "retired", "failed"])
-const REASONS: ReadonlySet<string> = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed"])
+const REASONS: ReadonlySet<string> = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"])
 const ID_RE = /^sch_[a-z0-9]{8,32}$/
 const CID_RE = /^(sch_[a-z0-9]{8,32})_(\d{1,9})$/
 
@@ -92,7 +99,7 @@ function cleanEntry(raw: unknown): ScheduleEntry | null {
     // when it rode along, and always derive preview/hasText so display code
     // never has to care which generation produced the entry.
     ...(fullText ? { text: fullText } : {}),
-    textPreview: preview ?? (fullText ? Array.from(fullText).slice(0, 60).join("") : undefined),
+    textPreview: preview ?? (fullText ? Array.from(fullText.slice(0, 120)).slice(0, 60).join("") : undefined),
     hasText: typeof r.hasText === "boolean" ? r.hasText : !!fullText,
     segment: r.segment as ScheduleSegment,
     kind: r.kind as ScheduleKind,
@@ -114,6 +121,10 @@ function cleanEntry(raw: unknown): ScheduleEntry | null {
   }
   if (typeof r.maxFires === "number" && Number.isSafeInteger(r.maxFires) && r.maxFires >= 1) entry.maxFires = r.maxFires
   if (typeof r.retireReason === "string" && REASONS.has(r.retireReason)) entry.retireReason = r.retireReason as ScheduleRetireReason
+  if (entry.state === "failed" && r.deliveryUnknown === true) entry.deliveryUnknown = true
+  if (r.dispatching === true && entry.state === "armed") entry.dispatching = true
+  if (r.lastDelivery === "delivered" || r.lastDelivery === "canceled") entry.lastDelivery = r.lastDelivery
+  if (r.deliveryPending === true && (entry.state === "retired" || (entry.kind === "every" && entry.state === "armed"))) entry.deliveryPending = true
   const lastFiredAt = num(r.lastFiredAt)
   if (lastFiredAt != null) entry.lastFiredAt = lastFiredAt
   if (typeof r.lastError === "string" && r.lastError) entry.lastError = r.lastError
@@ -123,6 +134,15 @@ function cleanEntry(raw: unknown): ScheduleEntry | null {
 /** Row display text: the full body when it rode along (older relay), else the list preview. */
 export function scheduleDisplayText(entry: ScheduleEntry): string {
   return entry.text ?? entry.textPreview ?? ""
+}
+
+/** Once a run is at the host, stopping the timer only prevents future runs. */
+export function scheduleCancelAction(entry: ScheduleEntry) {
+  const preview = scheduleDisplayText(entry)
+  if (entry.kind === "every" && (entry.dispatching || entry.deliveryPending)) {
+    return { text: __piT("Stop timer"), label: tpl`Stop timer for ${preview}`, title: __piT("Stop timer") }
+  }
+  return { text: __piT("Cancel"), label: tpl`Cancel schedule: ${preview}`, title: __piT("Cancel schedule") }
 }
 
 /** schedule_text ack payload: the on-demand full body for one schedule ({ id, text }). */
@@ -185,6 +205,34 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0")
 }
 
+/** Canonical minute used by datetime-local. The input does not carry an offset. */
+export function toLocalInputValue(at: number): string {
+  const d = new Date(at)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+export function utcOffset(at: number): string {
+  const minutes = -new Date(at).getTimezoneOffset()
+  return `UTC${minutes < 0 ? "-" : "+"}${pad2(Math.floor(Math.abs(minutes) / 60))}:${pad2(Math.abs(minutes) % 60)}`
+}
+
+/** A local minute can have zero, one or two matching instants. Round-trip
+ * each candidate to reject gaps and include non-hour clock changes. */
+export function localScheduleTimes(value: string): number[] {
+  const local = new Date(value)
+  const anchor = local.getTime()
+  if (!Number.isFinite(anchor) || toLocalInputValue(anchor) !== value) return []
+  const offset = local.getTimezoneOffset()
+  const candidates = new Set([anchor])
+  for (const side of [-86400000, 86400000]) {
+    const other = new Date(anchor + side).getTimezoneOffset()
+    if (other === offset) continue
+    const at = anchor + (other - offset) * 60000
+    if (toLocalInputValue(at) === value) candidates.add(at)
+  }
+  return [...candidates].sort((left, right) => left - right)
+}
+
 export function formatClock(at: number): string {
   const d = new Date(at)
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
@@ -200,9 +248,13 @@ function startOfDay(t: number): number {
 export function formatDayTime(at: number, now: number): string {
   const day = startOfDay(at)
   const today = startOfDay(now)
-  const clock = formatClock(at)
+  const repeated = localScheduleTimes(toLocalInputValue(at)).length > 1
+  const clock = repeated ? `${formatClock(at)} ${utcOffset(at)}` : formatClock(at)
   if (day === today) return tpl`Today ${clock}`
-  if (day === today + 24 * 60 * 60 * 1000) return tpl`Tomorrow ${clock}`
+  // The next local date may be 23 or 25 hours away.
+  const tomorrow = new Date(today)
+  tomorrow.setDate(tomorrow.getDate() + 1)
+  if (day === startOfDay(tomorrow.getTime())) return tpl`Tomorrow ${clock}`
   const d = new Date(at)
   const md = tpl`${d.getMonth() + 1}/${d.getDate()}`
   return d.getFullYear() === new Date(now).getFullYear() ? tpl`${md} ${clock}` : tpl`${d.getFullYear()} ${md} ${clock}`
@@ -210,6 +262,8 @@ export function formatDayTime(at: number, now: number): string {
 
 export function formatInterval(intervalMs: number): string {
   const minutes = Math.round(intervalMs / 60000)
+  if (minutes === 1) return __piT("Every minute")
+  if (minutes === 60) return __piT("Every hour")
   if (minutes >= 60 && minutes % 60 === 0) return tpl`Every ${minutes / 60} hours`
   return tpl`Every ${minutes} minutes`
 }
@@ -225,24 +279,41 @@ const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
   expired: __piT("Expired"),
   max_fires: __piT("Completed"),
   missed: __piT("Invalidated · delivery window missed"),
+  confirmed_late: __piT("Delivery confirmed late. The schedule remains stopped."),
   delivery_failed: __piT("Delivery failed"),
 }
 
 /** Schedule card status line: armed reports cadence and next fire time; terminal states report outcome (§3.7 one-line format). */
 export function scheduleStatusLine(entry: ScheduleEntry, now: number): string {
   if (entry.state === "failed") {
+    if (entry.deliveryUnknown) return __piT("Delivery unconfirmed. Check the session before retrying.")
     return entry.lastError ? tpl`Delivery failed · ${localizeServerMessage(entry.lastError)}` : RETIRE_TEXT.delivery_failed
   }
   if (entry.state === "retired") {
+    if (entry.deliveryPending && entry.retireReason !== "max_fires") return __piT("Timer stopped. The last run may still be in the host queue.")
+    if (entry.deliveryPending) return __piT("Waiting for delivery confirmation")
+    if (entry.retireReason === "canceled" || entry.retireReason === "session_ended" || entry.retireReason === "expired") {
+      if (entry.lastDelivery === "delivered") return __piT("Timer stopped. The last message was delivered to Pi.")
+      if (entry.lastDelivery === "canceled") return __piT("Timer stopped. The last message was canceled in Pi.")
+    }
+    if (entry.kind === "once" && entry.lastDelivery === "delivered") return __piT("Delivered to Pi")
     const base = entry.retireReason ? RETIRE_TEXT[entry.retireReason] : __piT("Ended")
-    if (entry.retireReason === "max_fires" && entry.kind === "every") return tpl`Trigger limit reached · ${entry.firedCount} times total`
+    if (entry.retireReason === "max_fires" && entry.kind === "every") {
+      return entry.firedCount === 1 ? __piT("Trigger limit reached · 1 run") : tpl`Trigger limit reached · ${entry.firedCount} times total`
+    }
     return base
   }
+  if (entry.lastError) return localizeServerMessage(entry.lastError)
+  if (entry.dispatching) return entry.kind === "every"
+    ? __piT("Sent to Pi. Stopping the timer only stops future runs.")
+    : __piT("Sent to Pi. If still waiting, cancel it in the queue.")
+  if (entry.deliveryPending) return __piT("Waiting for delivery confirmation. Further runs are paused.")
   if (entry.kind === "once") {
     return tpl`⏰ ${formatDayTime(entry.at ?? entry.nextAt, now)} · once · ${SEGMENT_TEXT[entry.segment]}`
   }
   const parts = [`🔁 ${formatInterval(entry.intervalMs ?? 0)}`]
-  parts.push(entry.firedCount > 0 ? tpl`Triggered ${entry.firedCount} times` : __piT("Not triggered"))
+  if (entry.firedCount === 1) parts.push(__piT("Triggered once"))
+  else parts.push(entry.firedCount > 0 ? tpl`Triggered ${entry.firedCount} times` : __piT("Not triggered"))
   parts.push(tpl`Next ${formatDayTime(entry.nextAt, now)}`)
   return parts.join(" · ")
 }

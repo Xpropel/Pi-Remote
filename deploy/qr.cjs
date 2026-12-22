@@ -46,7 +46,7 @@ function parseEnvFileText(text) {
 function readJsonQuiet(file) {
   try {
     if (!file || !fs.existsSync(file)) return null;
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
@@ -65,9 +65,10 @@ function pidAlive(pid) {
 }
 
 /** Detect the temporary random domain from an active local `attach --tunnel` process (if present and alive). */
-function detectActiveLocalTunnelUrl(env = process.env) {
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  const state = readJsonQuiet(path.join(agentDir, "pi-remote-local.json"));
+function detectActiveLocalTunnelUrl(env = process.env, viewerPort) {
+  let state;
+  try { state = readJsonQuiet(require("../relay/access").keeperFile(env)); } catch { return ""; }
+  if (state?.viewerPort && viewerPort && Number(state.viewerPort) !== viewerPort) return "";
   if (!state || !state.tunnelUrl) return "";
   if (state.tunnelPid && !pidAlive(state.tunnelPid)) return "";
   return localQr.normalizeViewerOrigin(state.tunnelUrl);
@@ -75,11 +76,12 @@ function detectActiveLocalTunnelUrl(env = process.env) {
 
 /**
  * Read relay viewer config (viewerPort / localPort / viewerToken / serverName / publicUrl) from local/Docker/env sources.
- * Precedence: explicit CLI flags > explicit --env file > process env > relay/config.json > deploy/docker/.env.
+ * An explicit --env selects a complete profile. The Docker file is an
+ * automatic fallback only when there is no personal or environment profile.
  */
 function resolveQrConfig(cli = {}, options = {}) {
   const root = options.root || ROOT;
-  const env = options.env || process.env;
+  const env = cli.envFile ? {} : options.env || process.env;
   let explicitEnvVars = {};
   if (cli.envFile) {
     const resolved = path.resolve(cli.envFile);
@@ -88,9 +90,14 @@ function resolveQrConfig(cli = {}, options = {}) {
     }
     explicitEnvVars = parseEnvFileText(fs.readFileSync(resolved, "utf8"));
   }
-  const relayCfg = readJsonQuiet(path.join(root, "relay", "config.json")) || {};
+  const configPath = path.join(root, "relay", "config.json");
+  const hasRelay = !cli.envFile && fs.existsSync(configPath);
+  const relayCfg = hasRelay ? readJsonQuiet(configPath) || {} : {};
+  const envTarget = env.PI_REMOTE_VIEWER_TOKEN || env.PI_REMOTE_VIEWER_PORT ||
+    env.PI_REMOTE_VIEWER_HOST || env.PI_REMOTE_VIEWER_BIND || env.PI_REMOTE_PUBLIC_URL;
   const dockerEnvPath = path.join(root, "deploy", "docker", ".env");
-  const dockerEnvVars = !cli.envFile && fs.existsSync(dockerEnvPath)
+  const fallback = !cli.envFile && !hasRelay && !envTarget && fs.existsSync(dockerEnvPath);
+  const dockerEnvVars = fallback
     ? parseEnvFileText(fs.readFileSync(dockerEnvPath, "utf8"))
     : {};
 
@@ -135,10 +142,24 @@ function resolveQrConfig(cli = {}, options = {}) {
   const envPublicUrl = localQr.normalizeViewerOrigin(
     pick(explicitEnvVars.PI_REMOTE_PUBLIC_URL, env.PI_REMOTE_PUBLIC_URL, dockerEnvVars.PI_REMOTE_PUBLIC_URL),
   );
-  const activeTunnelUrl = !cli.url && !envPublicUrl && !cli.tunnel ? detectActiveLocalTunnelUrl(env) : "";
+  const qrEnv = { ...dockerEnvVars, ...env, ...explicitEnvVars };
+  const publishedViewer = localQr.publishedViewer(qrEnv);
+  if (publishedViewer && cli.viewerPort > 0) publishedViewer.port = viewerPort;
+  const activeTunnelUrl = !cli.envFile && !fallback && !publishedViewer && !cli.url && !envPublicUrl && !cli.tunnel
+    ? detectActiveLocalTunnelUrl(env, viewerPort) : "";
   const publicUrl = cli.url || envPublicUrl || activeTunnelUrl;
 
-  return { viewerPort, localPort, viewerToken, serverName, publicUrl };
+  const viewerHost = pick(explicitEnvVars.PI_REMOTE_VIEWER_HOST, env.PI_REMOTE_VIEWER_HOST,
+    relayCfg.viewerHost, dockerEnvVars.PI_REMOTE_VIEWER_HOST);
+  const personalAccess = relayCfg.personalAccess;
+  const result = { viewerPort, localPort, viewerToken, serverName, publicUrl,
+    ...(publishedViewer ? { publishedViewer } : {}),
+    ...(localQr.parseRelayCliArgs([], qrEnv).urlOnlyQr ? { urlOnlyQr: true } : {}),
+    ...(viewerHost ? { viewerHost } : {}), ...(personalAccess != null ? { personalAccess } : {}) };
+  if (personalAccess) Object.defineProperty(result, "localConfig", {
+    value: { ...relayCfg, viewerPort, localPort, viewerToken, viewerHost },
+  });
+  return result;
 }
 
 function parseQrCliArgs(argv = []) {
@@ -220,7 +241,7 @@ Options:
   --app                Use pi-remote:// app deep-link format for the terminal QR code
   --url-only           Include only the URL without the viewer token (safe for screen sharing / public display)
   --no-browser         Do not auto-open the browser in --tunnel / --web mode
-  --env <file>         Env file containing PI_REMOTE_VIEWER_TOKEN (e.g., deploy/docker/.env)
+  --env <file>         Use only this profile, including its viewer token and address (e.g., deploy/docker/.env)
   --port <port>        Relay viewer port (defaults to config or 7002)
   --qr-port <port>     Listen port for the local 127.0.0.1 QR page (defaults to a random free port)
   --name <name>        Server display name embedded in the app deep link
@@ -246,6 +267,7 @@ async function main(argv, options = {}) {
   let cfg;
   try {
     cfg = resolveQrConfig(cli, { root: options.root || ROOT, env: options.env || process.env });
+    if (cfg.urlOnlyQr) cli.urlOnly = true;
   } catch (e) {
     err("[qr] " + (e && e.message ? e.message : String(e)));
     return 1;
@@ -254,12 +276,7 @@ async function main(argv, options = {}) {
   // Resident mode (--tunnel or --web): reuse startRelayLocalCompanion and clean up on Ctrl-C.
   if (cli.tunnel || cli.web) {
     const companion = await localQr.startRelayLocalCompanion({
-      cfg: {
-        viewerPort: cfg.viewerPort,
-        localPort: cfg.localPort,
-        viewerToken: cfg.viewerToken,
-        serverName: cfg.serverName,
-      },
+      cfg,
       cli: {
         qr: true,
         tunnel: cli.tunnel,
@@ -302,7 +319,7 @@ async function main(argv, options = {}) {
   }
 
   // One-shot print mode: print QR code(s) to terminal and exit 0.
-  const lan = await localQr.detectLanOrigin(cfg.viewerPort, options.lanDeps);
+  const lan = await localQr.lanForViewer(cfg, options.lanDeps);
   const tokenForQr = cli.urlOnly ? "" : cfg.viewerToken;
   let shownAny = false;
   if (cfg.publicUrl) {
@@ -333,6 +350,7 @@ async function main(argv, options = {}) {
     shownAny = true;
   }
   if (!shownAny) {
+    if (lan.hint) { out("[qr] " + lan.hint); return 1; }
     out(`[qr] No usable LAN address detected and no public URL specified. Pass a temporary domain (node deploy/qr.cjs https://...) or add --tunnel to request a Cloudflare random domain.`);
     return 1;
   }

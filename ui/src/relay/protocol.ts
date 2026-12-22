@@ -13,28 +13,41 @@ export const PROTO = 4
  *  - room.dialogs: P9 A room waiting summaries (waiting/waitingPrompt and room_waiting frames);
  *  - room.activity: design D §2.3 room lastEvent summary for busy status phrases (falls back to "Running");
  *  - session.purge: P9 B server-copy purge after delete (broadcasts session_removed);
+ *  - prefs.confirm: correlate receipts and guard replay of offline navigation edits.
  *  - prefs.sync: R4-1 cross-device preference sync (prefs_set, prefs snapshot, prefs_changed/prefs_saved);
  *  - room.inbox: design D §1 global pending-answer inbox ledger (inbox snapshot, inbox_update, inbox_dismiss);
+ *  - room.storage: transcript and delivery receipt storage warnings in room lists.
  *  - room.schedule: design D §3 scheduled/heartbeat messages (schedules, schedule_update, schedule_create/cancel/list).
  *  Declarations must ship with implementation so relay capability gating never strips active features.
  *  room.label / sync.v3 / session.files / fs.browse are local / device-channel capabilities not declared by web. */
-export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.purge", "prefs.sync", "room.inbox", "room.schedule", "viewer.controllers"] as const
+export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.cleanup", "session.preview", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay"] as const
 
 export const CLIENT_VERSION = "4.0.0"
 
 export type Cap =
+  | "command.lookup"
   | "err.v4"
   | "msg.cid"
+  | "device.pair-status"
   | "device.token"
   | "dialog.respond"
   | "dialog.multiselect"
   | "room.attention"
   | "room.dialogs"
   | "room.activity"
+  | "session.preview"
+  | "session.cleanup"
   | "session.purge"
+  | "prefs.confirm"
   | "prefs.sync"
   | "room.inbox"
+  | "inbox.dismiss"
+  | "inbox.read"
+  | "room.storage"
+  | "schedule.stop"
   | "room.schedule"
+  | "schedule.createKey"
+  | "viewer.live-replay"
   | "viewer.controllers"
   | "crypto.auth"
   | "crypto.content"
@@ -44,7 +57,7 @@ export type Cap =
   | "health"
 
 /** Relay protocol version and capabilities from auth_result. Legacy relays without proto default to v3 / empty caps. */
-export type ServerInfo = { proto: number; caps: string[]; /** P11 identity row: optional relay display name (absent on legacy relays) */ serverName?: string }
+export type ServerInfo = { proto: number; caps: string[]; accountId?: string; /** P11 identity row: optional relay display name (absent on legacy relays) */ serverName?: string }
 
 export const V3_SERVER: ServerInfo = { proto: 3, caps: [] }
 
@@ -174,13 +187,14 @@ export function ackReportFrame(ackFp: string) {
   return { type: "ack_report", ackFp }
 }
 
-export function serverInfo(msg: { proto?: unknown; caps?: unknown; serverName?: unknown }): ServerInfo {
+export function serverInfo(msg: { proto?: unknown; caps?: unknown; serverName?: unknown; accountId?: unknown }): ServerInfo {
   const proto = typeof msg.proto === "number" && Number.isInteger(msg.proto) && msg.proto > 0 ? msg.proto : 3
   if (proto < 4) return V3_SERVER
   const caps = Array.isArray(msg.caps) ? msg.caps.filter((cap): cap is string => typeof cap === "string" && !!cap) : []
   const info: ServerInfo = { proto, caps: [...new Set(caps)] }
+  if (caps.includes("session.cleanup") && typeof msg.accountId === "string") info.accountId = msg.accountId
   // P11 additive: optional relay server display name (no user identity); absent on legacy relays
-  if (typeof msg.serverName === "string" && msg.serverName.trim()) info.serverName = msg.serverName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64)
+  if (typeof msg.serverName === "string" && msg.serverName.trim()) info.serverName = msg.serverName.replace(/[^\x20-\x7e\u0080-\uffff]/g, "").trim().slice(0, 64)
   return info
 }
 

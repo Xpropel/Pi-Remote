@@ -4,10 +4,10 @@ import * as crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { NAME_SCAN_FILES, PROTOCOL, RemoteError, relayUrlOf } from "./constants";
 import { attachDiagState, caseInsensitivePaths, deviceIdentity, log, readFdBytes, samePath } from "./diag";
-import { stopAttachWindow } from "./auto-online";
+import { setWindowControl, stopAttachWindow } from "./auto-online";
 import { msgText, shrinkEntryDeep } from "./event-projection";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
-import { SESSION_FILE_EXPORT_DEFAULT_BYTES, SESSION_FILE_EXPORT_MAX_BYTES, SESSION_FILE_TEXT_READ_MAX_BYTES, SESSION_INFO_NAME_MAX, activeSessionPathFromScan, fallbackConversationText, formatBytes, normalizeSessionEntry, pathFromScan, readAllSync, readSessionFileStrict, readSessionHeaderLine, scanSessionFile, sessionFileError, sessionParentPathOf, writeAllSync } from "./session-files";
+import { SESSION_FILE_EXPORT_DEFAULT_BYTES, SESSION_FILE_EXPORT_MAX_BYTES, SESSION_FILE_TEXT_READ_MAX_BYTES, SESSION_INFO_NAME_MAX, activeSessionPathFromScan, appendSessionInfo, fallbackConversationText, formatBytes, normalizeSessionEntry, pathFromScan, readAllSync, readSessionFileStrict, readSessionHeaderLine, scanSessionFile, sessionIdFromPath, sessionFileError, sessionParentPathOf, writeAllSync } from "./session-files";
 import type { SessionEntryMeta, SessionFileScan } from "./session-files";
 
 /** Rename an unloaded session: append a pi-semantic session_info entry to the target .jsonl file.
@@ -24,6 +24,9 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
 
   // Pure file implementation: streaming scan extracts only header/leaf/previous name/message count without loading the whole file or pi package.
   const scan = scanSessionFile(p, "Rename");
+  if (args.sessionId && args.sessionId !== scan.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   const headerId = String(scan.header.id);
   const cwd = String(scan.header.cwd || "");
   const previousName = scan.latestSessionName;
@@ -38,15 +41,10 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
   };
   // Append a newline first if the file doesn't end with one, avoiding concatenating onto the previous JSON line.
   const prefix = scan.endsWithNewline ? "" : "\n";
-  let fd: any = null;
   try {
-    fd = fs.openSync(p, "a");
-    writeAllSync(fd, prefix + JSON.stringify(entry) + "\n");
-    try { fs.fsyncSync(fd); } catch {}
+    appendSessionInfo(p, scan.stat, prefix + JSON.stringify(entry) + "\n");
   } catch (e: any) {
     throw sessionFileError(e, "Rename");
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
 
   // Immediate manifest update without waiting for SessionManager.list to rescan this directory.
@@ -96,6 +94,9 @@ export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
   }
 
   const info = readSessionFileStrict(p, "Export");
+  if (args.sessionId && args.sessionId !== info.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   let text = "";
   if (format === "jsonl") {
     text = info.text;
@@ -142,6 +143,9 @@ export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
 
   // Strictly scan source first so corrupt lines, missing headers, escapes, or permission errors fail cleanly before creating any file.
   const scan = scanSessionFile(p, "Fork", { entries: true });
+  if (args.sessionId && args.sessionId !== scan.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   let pathEntries: SessionEntryMeta[];
   let allowEmptyBefore = false;
   if (entryId) {
@@ -262,7 +266,7 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
   let created = false;
   try {
     srcFd = fs.openSync(sourcePath, "r");
-    outFd = fs.openSync(newFile, "wx");
+    outFd = fs.openSync(newFile, "wx", 0o600);
     created = true;
     writeAllSync(outFd, JSON.stringify(header) + "\n");
     let nextParent: string | null = null;
@@ -285,7 +289,7 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
       nextParent = meta.id;
     }
     for (const label of extraLabels) writeAllSync(outFd, JSON.stringify(label) + "\n");
-    try { fs.fsyncSync(outFd); } catch {}
+    fs.fsyncSync(outFd);
   } catch (e: any) {
     // Close handle before deleting partial file (open files cannot be unlinked on Windows).
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
@@ -360,9 +364,10 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
         if (!firstUser && e.message && e.message.role === "user") { const t = msgText(e.message).trim(); if (t) firstUser = t; }
       } else if (e.type === "session_info" && e.name) { name = String(e.name).trim(); }
     }
+    if (typeof id !== "string" || !id) return null;
     const self = p.replace(/\\/g, "/");
     return {
-      id: id || path.basename(p).replace(/\.jsonl$/, ""),
+      id,
       path: self,
       name: name || null,
       firstMessage: firstUser ? String(firstUser).slice(0, 80) : null,
@@ -390,9 +395,13 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
     const pkg: any = await import("@earendil-works/pi-coding-agent");
     if (pkg && pkg.SessionManager && typeof pkg.SessionManager.list === "function") {
       const dir = bridge.sessionDir();
-      // list() expects **project cwd** (not sessionDir); passing sessionDir returns empty
-      const list = (await pkg.SessionManager.list(bridge.cwd || process.cwd())) || [];
-      const cur0 = bridge.safeRead(() => (sm0 && sm0.getSessionFile ? String(sm0.getSessionFile()).replace(/\\/g, "/") : null), null);
+      // Pi takes the project first, then the actual storage directory.
+      // Omitting the latter can list another profile's default history.
+      const list = dir ? (await pkg.SessionManager.list(bridge.cwd || process.cwd(), dir)) || [] : [];
+      const cur0 = bridge.safeRead(() => {
+        const file = sm0?.getSessionFile?.();
+        return file ? path.resolve(file) : null;
+      }, null);
       const limit2 = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
       let out2: any[] = list.map((x: any) => ({
         id: x.id,
@@ -500,10 +509,10 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
     if (hit.stopped) truncated = true;
     // Count only fully scanned files (partially scanned files due to budget/deadline/error are excluded so scannedFiles matches truncated honestly)
     else scannedFiles++;
-    if (hit.matchCount > 0) {
+    if (hit.id && hit.matchCount > 0) {
       results.push({
         session: p.replace(/\\/g, "/"),
-        id: hit.id || path.basename(ent.name, ".jsonl"),
+        id: hit.id,
         title: hit.name || hit.firstMessage || hit.id || path.basename(ent.name, ".jsonl"),
         cwd: hit.cwd || "",
         mtime: ent.mtimeMs,
@@ -537,13 +546,17 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
   const handleLine = (line: string): boolean => {
     if (!line.trim()) return true;
     let e: any;
-    try { e = JSON.parse(line); } catch { return true; }
-    if (!e || typeof e !== "object") return true;
-    if (e.type === "session") {
-      if (typeof e.id === "string" && e.id) id = e.id;
+    try { e = JSON.parse(line); } catch { return !!id; }
+    if (!id) {
+      // A custom directory may also contain unrelated JSONL logs. Never
+      // include their message-shaped entries or infer a session from a name.
+      if (e?.type !== "session" || typeof e.id !== "string" || !e.id) return false;
+      id = e.id;
       if (typeof e.cwd === "string") cwd = e.cwd;
       return true;
     }
+    if (!e || typeof e !== "object") return true;
+    if (e.type === "session") { stopped = true; return false; }
     if (e.type === "session_info") {
       if (e.name) name = String(e.name).trim() || name;
       return true;
@@ -716,7 +729,7 @@ export function bridgeSessionDir(bridge: any): string | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
     const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
-    return dir && fs.existsSync(dir) ? String(dir) : null;
+    return dir && fs.existsSync(dir) ? path.resolve(dir) : null;
   } catch {
     return null;
   }
@@ -793,9 +806,23 @@ export function bridgeResolveSession(bridge: any, q: string): any {
   const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
   if (!dir || !fs.existsSync(dir)) return null;
   let names: string[] = [];
-  try { names = fs.readdirSync(dir).filter((f: string) => f.endsWith(".jsonl")); } catch { return null; }
-  const byName = names.find((f) => f.replace(/\.jsonl$/, "") === q || f === q || f.replace(/\.jsonl$/, "").endsWith("_" + q));
-  if (byName) return { path: path.join(dir, byName).replace(/\\/g, "/") };
+  try {
+    names = fs.readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
+      .map(entry => entry.name);
+  } catch { return null; }
+  const matches = names.filter(f => f.replace(/\.jsonl$/, "") === q || f === q || sessionIdFromPath(f) === q);
+  if (matches.length > 1) {
+    throw new RemoteError("session_switched", "More than one file has this session ID. Check the files on the device.");
+  }
+  if (matches.length === 1) {
+    const file = bridge.jailSessionPath(path.join(dir, matches[0]));
+    const header = readSessionHeaderLine(file, "Switch");
+    if (sessionIdFromPath(matches[0]) === q && header.id !== q) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    return { path: file.replace(/\\/g, "/") };
+  }
   // Name lookup: scan only the most recent NAME_SCAN_FILES sessions to avoid blocking the command channel.
   try {
     const ents = names
@@ -822,8 +849,11 @@ export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any 
       if (!hit) throw new RemoteError("not_found", "Session not found: " + p + " (use list_sessions for available sessions)");
       p = hit.path;
     }
-    // Always jail the resolved path inside sessionDir
-    return { sessionPath: bridge.jailSessionPath(p) };
+    const sessionPath = bridge.jailSessionPath(p);
+    if (a.sessionId && (a.sessionPath || a.path) && readSessionHeaderLine(sessionPath, "Switch").id !== a.sessionId) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    return { sessionPath };
   }
   if (kind === "fork") {
     let entryId = a.entryId ? String(a.entryId) : "";
@@ -1256,6 +1286,9 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       return { ok: true, status: connState, attach, device: idn, relay: relayUrlOf(process.env) };
     }
     if (kind === "online") {
+      if (bridge.autoProfile?.autoAttach && !setWindowControl(process.env, "open")) {
+        throw new Error("Could not resume this profile. Check your attach window and device settings.");
+      }
       bridge.autoStopped = false;
       bridge.autoAttachLastAt = 0;
       bridge.evaluateGate("manual-online");
@@ -1263,12 +1296,12 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       return { ok: true };
     }
     if (kind === "offline") {
-      bridge.autoStopped = true;
       const stopped = stopAttachWindow(process.env);
+      bridge.autoStopped = !stopped.stopped || process.env.PI_REMOTE_ALWAYS_ONLINE === "1";
       bridge.suspendConnection();
       bridge.notifySafe(
         cmdCtx,
-        stopped.stopped ? `Pi-Remote: disconnected and stopped background attach (pid=${stopped.pid})` : "Pi-Remote: current session is offline",
+        stopped.stopped ? "Pi-Remote paused. Use /pi-remote online to resume." : "This session is offline. Check the other attach window separately.",
         "info",
       );
       return { ok: true, stopped };

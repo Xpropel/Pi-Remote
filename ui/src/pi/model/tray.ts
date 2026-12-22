@@ -3,10 +3,10 @@
  * Uses only the minimal structural type below for outbox (P5.6 OutboxEntry satisfies it without importing outbox.ts).
  */
 import type { RemoteQueueItem } from "../../relay/remoteQueue.ts"
-import { t } from "../../i18n/index.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /** Minimal outbox entry view (structurally satisfied by lane-outbox OutboxEntry). `awaiting` = reached device, awaiting pi ack (B-3). */
-export type PiOutboxItemView = { cid: string; text: string; status: "queued" | "replaying" | "awaiting" | "failed"; handedAt?: number }
+export type PiOutboxItemView = { cid: string; text: string; status: "queued" | "replaying" | "awaiting" | "failed"; at?: number; handedAt?: number; error?: string; unknown?: boolean }
 
 /** Local terminal queue (`useRelay` queue: `queue_update` steering + followUp). Extracts text only regardless of item shape. */
 export type PiLocalQueue = { steering: readonly unknown[]; followUp: readonly unknown[] }
@@ -17,11 +17,12 @@ export type PiTrayItem = { kind: PiTrayKind; label: string; running?: boolean; a
 
 export type PiTrayInput = {
   /** relay.taskList */
+  taskProgress?: { total: number; completed: number }
   taskList?: readonly { status: string }[] | null
   /** active running subagents count or list */
   subagents?: number | readonly unknown[] | null
   /** relay.remoteQueue.items */
-  remoteQueue?: readonly Pick<RemoteQueueItem, "status">[] | null
+  remoteQueue?: readonly Pick<RemoteQueueItem, "status" | "cid">[] | null
   /** relay.queue */
   localQueue?: PiLocalQueue | null
   outbox?: readonly PiOutboxItemView[] | null
@@ -37,11 +38,36 @@ export type PiTrayInput = {
   deviceOnline: boolean
 }
 
-/** Queued count = remote pending + local steering/followUp + outbox; injected (and failed) remote items are excluded. */
-export function queueCountOf(input: Pick<PiTrayInput, "remoteQueue" | "localQueue" | "outbox">): number {
-  const remote = (input.remoteQueue ?? []).filter((x) => x.status === "pending").length
+type QueueInput = Pick<PiTrayInput, "remoteQueue" | "localQueue" | "outbox">
+
+// The durable outbox entry still owns recovery until a receipt arrives.
+// If Pi has already published a matching pending row, show the editable
+// host version once. Never merge by content, even for identical drafts.
+function visibleOutbox({ remoteQueue, outbox }: QueueInput) {
+  if (!outbox?.length) return []
+  const pending = new Set((remoteQueue ?? []).filter(item => item.status === "pending" && item.cid).map(item => item.cid))
+  return outbox.filter(entry => !pending.has(entry.cid))
+}
+
+function queueStats(input: QueueInput) {
+  const remote = (input.remoteQueue ?? []).filter(item => item.status === "pending").length
   const local = (input.localQueue?.steering.length ?? 0) + (input.localQueue?.followUp.length ?? 0)
-  return remote + local + (input.outbox?.length ?? 0)
+  const visible = visibleOutbox(input)
+  const review = visible.filter(item => item.status === "failed").length
+  return { total: remote + local + visible.length, review, localPending: visible.length > review }
+}
+
+export function queueCountOf(input: QueueInput): number {
+  return queueStats(input).total
+}
+
+export function queueSummary(total: number, review: number, scheduled: number, badge = false) {
+  const waiting = total - review - scheduled
+  return [
+    waiting > 0 && (badge ? tpl`Queued ${waiting}` : tpl`${waiting} waiting`),
+    review > 0 && tpl`Review ${review}`,
+    scheduled > 0 && tpl`Scheduled ${scheduled}`,
+  ].filter(Boolean).join(" · ")
 }
 
 /** Scheduled count = numeric non-negative value directly, or array entries with no `state` or `state === "armed"`. */
@@ -63,10 +89,10 @@ export function trayItemsOf(input: PiTrayInput): PiTrayItem[] {
   const items: PiTrayItem[] = []
   const tasks = input.taskList ?? []
   if (tasks.some((x) => x.status === "in_progress")) {
-    const done = tasks.filter((x) => x.status === "completed").length
+    const done = input.taskProgress?.completed ?? tasks.filter((x) => x.status === "completed").length
     items.push({
       kind: "tasks",
-      label: `Tasks ${done}/${tasks.length}`,
+      label: `Tasks ${done}/${input.taskProgress?.total ?? tasks.length}`,
       running: true,
       title: "Running tasks — click to view progress",
     })
@@ -80,16 +106,11 @@ export function trayItemsOf(input: PiTrayInput): PiTrayItem[] {
       title: "Running subagent — click to jump to live activity",
     })
   }
-  const queued = queueCountOf(input)
+  const { total: queued, review, localPending } = queueStats(input)
   const scheduled = scheduledCountOf(input)
   if (queued > 0 || scheduled > 0) {
-    const suffix = (input.outbox?.length ?? 0) > 0 && waitingForLink(input.linkOk, input.deviceOnline) ? " · Reconnecting" : ""
-    const label =
-      queued > 0 && scheduled > 0
-        ? `Queued ${queued} · Scheduled ${scheduled}${suffix}`
-        : queued > 0
-          ? `Queued ${queued}${suffix}`
-          : `Scheduled ${scheduled}`
+    const suffix = localPending && waitingForLink(input.linkOk, input.deviceOnline) ? " · " + t("Reconnecting") : ""
+    const label = queueSummary(queued + scheduled, review, scheduled, true) + suffix
     const title =
       queued > 0 && scheduled > 0
         ? "Queued and scheduled messages — click to edit, cancel, or send now"
@@ -146,8 +167,9 @@ export function queueSectionsOf(
   deviceOnline: boolean,
 ): PiQueueSection[] {
   const sections: PiQueueSection[] = []
-  if (outbox && outbox.length > 0) {
-    sections.push({ kind: "outbox", title: waitingForLink(linkOk, deviceOnline) ? t("Pending on this page · waiting to reconnect") : t("Pending on this page"), items: [...outbox] })
+  const visible = visibleOutbox({ remoteQueue, outbox })
+  if (visible.length > 0) {
+    sections.push({ kind: "outbox", title: waitingForLink(linkOk, deviceOnline) ? t("Pending on this page · waiting to reconnect") : t("Pending on this page"), items: visible })
   }
   const remote = (remoteQueue ?? []).filter((x) => x.status !== "injected")
   if (remote.length > 0) sections.push({ kind: "remote", title: t("Sent from web"), items: remote })

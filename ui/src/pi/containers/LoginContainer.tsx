@@ -3,16 +3,16 @@ import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard, PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell"
 import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
 import { PiPhonePage, PiUndoToast, usePiFrame, usePiStatic } from "@/components/pi/shared"
-import { relayHostOf } from "@/pi/model/boot"
+import { addressKey, changeRelayAddress, looksLikeViewerToken } from "@/relay/loginForm"
+import { rosterLimitText } from "@/relay/flowNotice"
+import { wsUrl } from "@/relay/relayHelpers"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import {
   isIosNative,
   isNativeApp,
   parseRelayInput,
-  readActiveRelayUrl,
   relayDisplayHostFromUrl,
-  saveServerProfile,
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
 import { nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
@@ -21,7 +21,7 @@ import { t, tpl } from "../../i18n/index.ts"
 
 /**
  * Login (plan section 7.1 login, lane a): PiLoginCard + relay.login / authError; "Connect" enables only when trimmed token is non-empty (design section 9.2).
- * auth -> auth_result; on failure relay clears local token (4003) and sets authError, shown in red under the input. Token stays in input and relay.login only, never logged.
+ * A successful token handshake binds the credential to its exact server. Rejection forgets only a matching credential.
  * Footnote relay URL precedence matches useRelay wsUrl (custom server > VITE_RELAY_URL > same origin > 127.0.0.1:7002).
  * Native Android app expands server picker and paste/QR actions by default; web stays minimal and expands on "Switch server".
  */
@@ -30,14 +30,12 @@ export function LoginContainer(props: PiContainerProps) {
   const frame = usePiFrame()
   const isStatic = usePiStatic()
   const native = isNativeApp()
-  const activeUrl = relay.relayUrl || readActiveRelayUrl()
-  const host = activeUrl
-    ? relayDisplayHostFromUrl(activeUrl)
-    : native
-      ? ""
-      : relayHostOf(import.meta.env.VITE_RELAY_URL, location)
+  const activeUrl = relay.customRelayUrl ?? relay.relayUrl ?? ""
+  const initialAddress = wsUrl(activeUrl)
   const [serverEditable, setServerEditable] = useState(() => native || !!activeUrl)
-  const [serverValue, setServerValue] = useState(() => activeUrl || (native ? "" : host))
+  const [serverValue, setServerValue] = useState(initialAddress)
+  const selected = serverEditable ? addressKey(serverValue) : initialAddress
+  const host = selected ? relayDisplayHostFromUrl(selected) : ""
   const [serverError, setServerError] = useState("")
   const [value, setValue] = useState("")
   const [qrChoiceOpen, setQrChoiceOpen] = useState(false)
@@ -59,7 +57,8 @@ export function LoginContainer(props: PiContainerProps) {
     relay.removeSavedServer?.(id)
     if (!found) return
     void nativeHapticWarn()
-    setDeletedServer(found)
+    if (addressKey(serverValue) === found.url) setValue("")
+    setDeletedServer({ ...found, token: undefined })
     if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
     undoTimerRef.current = window.setTimeout(() => {
       undoTimerRef.current = null
@@ -76,9 +75,10 @@ export function LoginContainer(props: PiContainerProps) {
     const restore = deletedServer
     setDeletedServer(null)
     void nativeHapticConfirm()
-    saveServerProfile({ url: restore.url, name: restore.name, token: restore.token })
+    relay.restoreSavedServer?.(restore)
     setServerValue(restore.url)
-    if (restore.token) setValue(restore.token)
+    setServerError("")
+    setValue("")
   }
 
   const handleChooseCamera = () => {
@@ -162,34 +162,53 @@ export function LoginContainer(props: PiContainerProps) {
   const applyScannedOrPasted = (raw: string, opts?: { autoSubmit?: boolean }) => {
     const text = raw.trim()
     if (!text) return
-    const parsed = parseRelayInput(text)
-    if (!("error" in parsed)) {
-      setServerEditable(true)
-      setServerValue(parsed.wsUrl)
-      setServerError("")
-      if (parsed.token) {
-        setValue(parsed.token)
-        if (opts?.autoSubmit && !isStatic) {
-          const switched = relay.switchServer?.(parsed.wsUrl, {
-            token: parsed.token,
-            ...(parsed.name ? { name: parsed.name } : {}),
-          })
-          if (switched && !switched.ok) {
-            setServerError(switched.error)
-            return
-          }
-          finishAfterLogin(parsed.token)
-        }
-      }
-      return
-    }
-    // Plain token pasted directly when server is already filled
-    if (text.length >= 16 && !/\s/.test(text) && !text.includes("://")) {
+    if (looksLikeViewerToken(text)) {
       setValue(text)
+      setServerError("")
       return
     }
-    setServerValue(text)
-    setServerError(parsed.error)
+    const parsed = parseRelayInput(text)
+    setServerEditable(true)
+    setValue("")
+    if ("error" in parsed) {
+      setServerError(parsed.error)
+      return
+    }
+    const form = changeRelayAddress("", "", text)
+    setServerValue(parsed.wsUrl)
+    setServerError(form.error)
+    if (!parsed.token) return
+    setValue(parsed.token)
+    if (opts?.autoSubmit && !isStatic) {
+      const switched = relay.switchServer?.(parsed.wsUrl, {
+        token: parsed.token,
+        ...(parsed.name ? { name: parsed.name } : {}),
+      })
+      if (switched && !switched.ok) {
+        setServerError(switched.error)
+        return
+      }
+      finishAfterLogin(parsed.token)
+    }
+  }
+
+  const handleAddress = (next: string) => {
+    if (next.length - serverValue.length > 1 && looksLikeViewerToken(next)) {
+      setValue(next.trim())
+      setServerError("")
+      return
+    }
+    const form = changeRelayAddress(serverValue, value, next)
+    setServerValue(form.address)
+    setValue(form.token)
+    setServerError(form.error)
+  }
+
+  const toggleEditor = () => {
+    if (serverEditable && selected !== initialAddress) setValue("")
+    setServerValue(initialAddress)
+    setServerError("")
+    setServerEditable(prev => !prev)
   }
 
   const handlePasteLink = () => {
@@ -217,7 +236,7 @@ export function LoginContainer(props: PiContainerProps) {
   const handlePickServer = (profile: RelayServerProfile) => {
     setServerValue(profile.url)
     setServerError("")
-    if (profile.token) setValue(profile.token)
+    setValue(profile.token || "")
   }
 
   const handleSubmit = () => {
@@ -251,21 +270,15 @@ export function LoginContainer(props: PiContainerProps) {
     <PiLoginCard
       variant={variant}
       relayHost={host}
-      state={relay.authError ? "error" : value.trim() ? "typing" : "empty"}
+      state={value.trim() ? "typing" : relay.authError ? "error" : "empty"}
       value={value}
-      onValueChange={setValue}
+      onValueChange={(next) => {
+        if (next.includes("://")) applyScannedOrPasted(next)
+        else { setValue(next); setServerError("") }
+      }}
       serverEditable={serverEditable}
       serverValue={serverValue}
-      onServerChange={(next) => {
-        setServerError("")
-        const parsed = parseRelayInput(next)
-        if (!("error" in parsed) && parsed.token && !value.trim()) {
-          setServerValue(parsed.wsUrl)
-          setValue(parsed.token)
-          return
-        }
-        setServerValue(next)
-      }}
+      onServerChange={handleAddress}
       serverError={serverError || undefined}
       savedServers={relay.savedServers}
       onPickServer={handlePickServer}
@@ -273,14 +286,9 @@ export function LoginContainer(props: PiContainerProps) {
       onPasteLink={handlePasteLink}
       onScanQr={() => setQrChoiceOpen(true)}
       scanningQr={qrDecoding}
-      onToggleServerEdit={native ? undefined : () => setServerEditable((prev) => !prev)}
+      onToggleServerEdit={native ? undefined : toggleEditor}
       onSubmit={handleSubmit}
-      // Relay's raw message (e.g. "invalid token") + action already taken (cleared saved token)
-      errorText={
-        relay.authError
-          ? tpl`${relay.authError}, ${native ? t("Cleared saved token on this device") : t("Cleared saved token in this browser")}`
-          : undefined
-      }
+      errorText={relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
     />
   )
   const qrChoiceSheet = (

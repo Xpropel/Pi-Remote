@@ -1,0 +1,404 @@
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const { safeKey } = require("./index");
+const { log } = require("./util");
+const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
+const { prepareHandoff } = require("./scheduleHandoff");
+const {
+  SCHEDULE_CONFIRM_MS, SAVE_ERROR, newScheduleId, scheduleCid, matchesTarget,
+  pastRetention, awaitingReceipt, decodeTable, persistOf, wireOf,
+} = require("./scheduleRecord");
+
+class ScheduleStore {
+  /** accountsDir matches InboxStore/PrefsStore: data/accounts/<safeKey(accountId)>/schedules.json. */
+  constructor(accountsDir, opts = {}) {
+    this.dir = accountsDir ? path.resolve(accountsDir) : null;
+    this._isDeleted = opts.isDeleted;
+    this._now = typeof opts.now === "function" ? opts.now : Date.now;
+    /** accountId -> Map<id, entry>, lazy-loaded */
+    this._accounts = new Map();
+    /** Dirty room keys `${accountId}|${roomId}` changed since last drain (used by rooms to broadcast schedule_update). */
+    this._dirtyRooms = new Set();
+    this._pendingReads = new Set();
+    this._pendingWrites = new Set();
+  }
+
+  _file(accountId) {
+    return this.dir ? path.join(this.dir, safeKey(accountId), "schedules.json") : null;
+  }
+
+  _load(accountId, preload) {
+    let bucket = this._accounts.get(accountId);
+    if (bucket) return bucket;
+    bucket = new Map();
+    const raw = preload ?? readMetadata(this._file(accountId), value => Array.isArray(value.entries) &&
+      (!value.accountId || value.accountId === accountId), this._pendingReads.has(accountId));
+    const decoded = raw && decodeTable(accountId, raw, this._file(accountId));
+    const removed = removedEntries(decoded, this._isDeleted);
+    if (raw === undefined || (raw && !decoded) || !removed) {
+      if (raw && !this._pendingReads.has(accountId)) log("invalid schedule records. No deliveries or writes until the table is readable:", this._file(accountId));
+      this._pendingReads.add(accountId);
+      return bucket; // transient view only, never cache or write over the unknown table
+    }
+    const recovered = this._pendingReads.delete(accountId);
+    this._accounts.set(accountId, bucket);
+    if (!raw) return bucket;
+    const now = this._now();
+    // Commit recovery before another batch can replace the ticket file.
+    if (raw.entries.some(item => item.handoff)) this._pendingWrites.add(accountId);
+    for (const entry of decoded) {
+      if (removed.has(entry)) {
+        this._pendingWrites.add(accountId);
+        continue;
+      }
+      // Terminal entries are kept 24h for display; prune expired ones on load to prevent unbounded growth.
+      if (pastRetention(entry, now)) {
+        this._pendingWrites.add(accountId);
+        continue;
+      }
+      // The relay can finish reading this table after a device has already
+      // returned. A past heartbeat still belongs to the offline interval.
+      if (entry.kind === "every" && entry.state === "armed" && !entry.deliveryPending && entry.nextAt < now) {
+        entry._missedOffline = true;
+      }
+      if (entry.deviceId && (entry._interrupted || entry.deliveryPending || entry._unconfirmedFire)) {
+        // A task may have been created many hours before the interrupted
+        // run. Count read retries from recovery, not from creation.
+        entry._checkReceiptUntil = now + SCHEDULE_CONFIRM_MS;
+      }
+      if (entry.state !== "armed") entry._restoreAlert = true;
+      bucket.set(entry.id, entry);
+      if (recovered) this._noteDirty(entry);
+    }
+    return bucket;
+  }
+
+  saved(accountId) {
+    return !this._pendingReads.has(accountId) && !this._pendingWrites.has(accountId);
+  }
+
+  unavailable(accountId) {
+    return this._pendingReads.has(accountId);
+  }
+
+  _persist(accountId, progress) {
+    const file = this._file(accountId);
+    if (!file) return true;
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return false;
+    const now = this._now();
+    this._pruneBucket(bucket, now);
+    const payload = { v: 1, accountId, entries: [...bucket.values()].map((entry) => {
+      const record = persistOf(entry);
+      // Only the store needs a retry key. Never include it in lists, updates or acks.
+      if (entry.creationKey) record.creationKey = entry.creationKey;
+      // Disk only. A crash or a failed post-dispatch write must not replay a
+      // prompt that may already have reached the host.
+      if (entry._unconfirmedFire) record.unconfirmedFire = entry._unconfirmedFire;
+      if (entry._canceledFire === entry.firedCount + 1) record.canceledBeforeAck = true;
+      if (entry.firedCount && entry._canceledFire === entry.firedCount) record.lastCanceled = true;
+      if (entry.firedCount && entry._confirmedFire === entry.firedCount) record.lastConfirmed = true;
+      if (entry._firing?.handoff) record.handoff = entry._firing.handoff;
+      if (entry._firing || entry._interrupted) record.inFlight = true;
+      return record;
+    }) };
+    try {
+      writeMetadata(file, payload, progress);
+    } catch (writeError) {
+      log("schedule table persist failed:", writeError.message);
+      return false;
+    }
+    if (this._pendingWrites.delete(accountId)) {
+      for (const entry of bucket.values()) {
+        delete entry._uncertainCreation;
+        if (!entry._cancelPending) continue;
+        delete entry._cancelPending;
+        this._noteDirty(entry);
+      }
+    }
+    return true;
+  }
+
+  _pruneBucket(bucket, now) {
+    let changed = false;
+    for (const [id, entry] of bucket) {
+      if (!pastRetention(entry, now)) continue;
+      bucket.delete(id);
+      this._noteDirty(entry);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /** Retention also applies when no further updates occur in this account. */
+  expireRetained(now) {
+    for (const [accountId, bucket] of this._accounts) {
+      if (this._pruneBucket(bucket, now)) this._pendingWrites.add(accountId);
+    }
+  }
+
+  get writePending() { return this._pendingWrites.size > 0; }
+  get readPending() { return this._pendingReads.size > 0; }
+
+  retryWrites() {
+    for (const accountId of this._pendingReads) this._load(accountId);
+    if (this._scanPending) this.primeAll();
+    for (const accountId of this._pendingWrites) this._persist(accountId);
+  }
+
+  /** Never hand a prompt to the extension without a durable dispatch marker. */
+  beginFire(entry, fireNo, now) {
+    return this.beginFires([{ entry, fireNo }], now);
+  }
+
+  /** All timers of one account share an atomic file. Mark a group that
+   * became due on the same tick in a single rewrite, before any send. */
+  beginFires(group, now, handoff = null) {
+    const accountId = group[0]?.entry.accountId;
+    if (!accountId || group.some(item => item.entry.accountId !== accountId || item.entry._firing)) return false;
+    for (const [index, { entry, fireNo }] of group.entries()) {
+      if (entry.lastError === SAVE_ERROR) delete entry.lastError;
+      entry._firing = { fireNo, cid: scheduleCid(entry, fireNo), at: now };
+      if (handoff) entry._firing.handoff = handoff.tickets[index];
+    }
+    const saved = this._persist(accountId);
+    for (const { entry } of group) {
+      if (!saved) {
+        entry._firing = null;
+        if (entry.lastError === SAVE_ERROR) continue;
+        entry.lastError = SAVE_ERROR;
+      }
+      this._noteDirty(entry);
+    }
+    return saved;
+  }
+
+  /** Prepare one account at a time. A failed ticket write or fsync
+   * blocks that command and the remaining group. The successful prefix
+   * keeps its dispatch markers and can still resolve independently. */
+  dispatchGroup(group, now, deliver) {
+    const accountId = group[0].entry.accountId;
+    const file = this._file(accountId);
+    let handoff;
+    let keep = false;
+    let index = 0;
+    try {
+      if (group.length > 1 && file) {
+        if (this._pendingWrites.has(accountId) && !this.saveUpdate(accountId)) return;
+        handoff = prepareHandoff(file, group.length);
+      }
+      if (!this.beginFires(group, now, handoff)) return;
+      for (; index < group.length; index++) {
+        const run = group[index];
+        if (!run.entry._firing) continue;
+        handoff?.spend(index);
+        delete run.entry._firing.handoff;
+        deliver(run);
+      }
+    } catch (error) {
+      log("scheduled group interrupted:", error?.code || "handoff failed");
+      for (const { entry } of group.slice(index)) {
+        if (entry._firing && !entry._firing.handoff) continue; // possibly sent
+        entry._firing = null;
+        if (entry.state !== "armed") continue;
+        entry.lastError = SAVE_ERROR;
+        this._noteDirty(entry);
+      }
+      if (handoff) keep = !this.saveUpdate(accountId);
+    } finally {
+      handoff?.close(keep);
+    }
+  }
+
+  _noteDirty(entry) {
+    this._dirtyRooms.add(`${entry.accountId}|${entry.roomId}`);
+  }
+
+  /** Drain room keys (accountId|roomId) modified since the previous broadcast flush. */
+  drainDirtyRooms() {
+    if (!this._dirtyRooms.size) return [];
+    const out = [...this._dirtyRooms];
+    this._dirtyRooms.clear();
+    return out;
+  }
+
+  /** Preload the primary account during wiring. */
+  prime(accountId) {
+    if (accountId) this._load(accountId);
+  }
+
+  /**
+   * Scan accountsDir and load every existing schedules.json: timers are relay-global, so every account's
+   * armed schedules must resume on restart without waiting for room activity (bucketed by payload.accountId).
+   */
+  primeAll() {
+    if (!this.dir) return;
+    const loaded = new Set([...this._accounts.keys(), ...this._pendingReads].map(safeKey));
+    let names;
+    try { names = fs.readdirSync(this.dir, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name); }
+    catch (error) { this._scanPending = error.code !== "ENOENT"; return; }
+    let pending = false;
+    for (const name of names) {
+      if (loaded.has(name)) continue;
+      const file = path.join(this.dir, name, "schedules.json");
+      const raw = readMetadata(file, value => Array.isArray(value.entries), this._scanPending);
+      if (raw === undefined) { pending = true; continue; }
+      if (!raw) continue;
+      const accountId = raw.accountId || raw.entries[0]?.accountId;
+      if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId, raw);
+    }
+    this._scanPending = pending;
+  }
+
+  _knownAccounts() {
+    return [...this._accounts.keys()];
+  }
+
+  /** Create an armed schedule (caller has already validated input and enforced limits). */
+  create(accountId, fields, now = this._now()) {
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return null;
+    const entry = {
+      id: newScheduleId(),
+      accountId,
+      roomId: fields.roomId,
+      deviceId: fields.deviceId || null,
+      text: fields.text,
+      segment: fields.segment,
+      kind: fields.kind,
+      nextAt: fields.nextAt,
+      firedCount: 0,
+      expireAt: fields.expireAt,
+      state: "armed",
+      createdAt: now,
+      stateAt: now,
+    };
+    if (fields.creationKey) entry.creationKey = fields.creationKey;
+    if (fields.kind === "once") entry.at = fields.at;
+    else entry.intervalMs = fields.intervalMs;
+    if (fields.maxFires) entry.maxFires = fields.maxFires;
+    bucket.set(entry.id, entry);
+    const commit = {};
+    if (!this._persist(accountId, commit)) {
+      bucket.delete(entry.id);
+      if (!commit.installed) return null;
+      // The rename happened but directory sync failed. Try to restore
+      // the previous table before reporting a failed creation. If even
+      // replacement fails, keep the visible timer and its original retry
+      // key. A second request may only reconcile this same timer.
+      const rollback = {};
+      if (this._persist(accountId, rollback)) return null;
+      this._pendingWrites.add(accountId);
+      if (rollback.installed) return null;
+      entry._uncertainCreation = true;
+      bucket.set(entry.id, entry);
+    }
+    this._noteDirty(entry);
+    return entry;
+  }
+
+  findCreation(accountId, key, now) {
+    for (const entry of this._load(accountId).values()) {
+      if (entry.creationKey === key && !pastRetention(entry, now)) return entry;
+    }
+    return null;
+  }
+
+  get(accountId, id) {
+    const entry = this._load(accountId).get(id);
+    return entry && !pastRetention(entry, this._now()) ? entry : null;
+  }
+
+  /** Look up a schedule across all loaded accounts (for remote_message_failed correlation / room retirement). */
+  findById(id) {
+    for (const accountId of this._knownAccounts()) {
+      const entry = this.get(accountId, id);
+      if (entry) return entry;
+    }
+    return null;
+  }
+
+  /** Drop all matching entries in one write. A late command callback must not restore a purged timer. */
+  purgeSessions(accountId, matches) {
+    const bucket = this._load(accountId);
+    let removed = 0;
+    for (const [id, entry] of bucket) {
+      if (!matches(entry)) continue;
+      entry._firing = null;
+      bucket.delete(id);
+      this._noteDirty(entry);
+      removed++;
+    }
+    if (removed && !this._persist(accountId)) this._pendingWrites.add(accountId);
+    return removed;
+  }
+
+  /** Persist state transition and mark the room dirty (all engine transitions go through here). */
+  update(entry, now = this._now(), writes = null) {
+    entry.stateAt = now;
+    this._noteDirty(entry);
+    if (writes) {
+      writes.add(entry.accountId);
+      return false; // not yet committed
+    }
+    return this.saveUpdate(entry.accountId);
+  }
+
+  saveUpdate(accountId) {
+    const saved = this._persist(accountId);
+    if (!saved) this._pendingWrites.add(accountId);
+    return saved;
+  }
+
+  /** Outbound room schedule list: all armed plus retained retired/failed entries (section 3.7), sorted by createdAt. */
+  listRoom(accountId, roomId, now = this._now()) {
+    const bucket = this._load(accountId);
+    const out = [];
+    for (const entry of bucket.values()) {
+      if (entry.roomId !== roomId) continue;
+      if (pastRetention(entry, now)) continue;
+      out.push(wireOf(entry));
+    }
+    out.sort((left, right) => left.createdAt - right.createdAt);
+    return out;
+  }
+
+  /** Pending final receipts need a deadline even after retirement. They do not count as armed. */
+  armedEntries(includePending = false, includeRecovery = false) {
+    const out = [];
+    for (const accountId of this._knownAccounts()) {
+      for (const entry of this._accounts.get(accountId).values()) {
+        if (entry.state === "armed" || (includePending && entry.deliveryPending) || (includeRecovery && (entry._checkReceiptUntil || entry._restoreAlert))) out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  armedCount(accountId, roomId = null) {
+    let armed = 0;
+    for (const entry of this._load(accountId).values()) {
+      if (entry.state !== "armed") continue;
+      if (roomId && entry.roomId !== roomId) continue;
+      armed += 1;
+    }
+    return armed;
+  }
+
+  keepsRoom(room, now = this._now()) {
+    for (const accountId of this._knownAccounts()) {
+      for (const entry of this._accounts.get(accountId).values()) {
+        if (entry.roomId !== room.id || pastRetention(entry, now)) continue;
+        if (entry.state === "armed" || (awaitingReceipt(entry) && matchesTarget(entry, room))) return true;
+      }
+    }
+    return false;
+  }
+
+  /** All armed entries for a room across accounts (used when retiring on session end). */
+  armedOfRoom(roomId) {
+    return this.armedEntries().filter((entry) => entry.roomId === roomId);
+  }
+}
+
+module.exports = { ScheduleStore };

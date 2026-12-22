@@ -12,14 +12,16 @@
  *   data/accounts/<accountId>/sessions/<deviceId>.jsonl
  *
  * Writes append; reads merge by id (newer updatedAt wins when both exist; ties/missing fall back to later row).
- * Merged maps are cached per file in memory: read once on first use, then served from memory; writes are write-through
+ * Merged maps are cached per file. Cold session maps are reloaded on demand. Writes are write-through
  * (append to disk first, then update cache). Migration merges must use the same write-through path so later compaction
- * never rewrites from a stale cache. Manual edits while running are ignored until restart. Cached rows are shared; treat as read-only.
+ * never rewrites from a stale cache. Stop the relay before manual edits. Cached rows are shared; treat as read-only.
  * full reconciliation: upsert present rows, clear active on missing rows, tombstone removed rows. Truncated frames skip clearing missing rows.
  */
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+
+const { ensureParent, syncParent } = require("./metadata");
 
 const DEFAULT_ACCOUNT = "admin";
 
@@ -61,10 +63,52 @@ function readMap(file) {
   return map;
 }
 
-function appendRows(file, rows) {
+// The directory lease gives the relay exclusive write ownership. Read one
+// final byte so an unterminated (including a torn UTF-8) row cannot consume
+// the next valid record. A failed batch must not become visible on restart.
+function appendRows(file, rows, invalidate, companion) {
   if (!rows.length) return;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+  ensureParent(file);
+  const fd = fs.openSync(file, "a+", 0o600);
+  try {
+    const { size, dev, ino } = fs.fstatSync(fd);
+    let separator = "";
+    if (size) {
+      const last = Buffer.alloc(1);
+      if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not verify the end of the index");
+      if (last[0] !== 10) separator = "\n";
+    }
+    const batch = Buffer.from(separator + rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    try {
+      fs.appendFileSync(file, batch, { mode: 0o600 });
+      const end = fs.statSync(file);
+      if (end.size !== size + batch.length || end.dev !== dev || end.ino !== ino) throw new Error("Incomplete index append");
+      fs.fsyncSync(fd);
+      if (!size) syncParent(file);
+      if (companion) companion();
+    } catch (error) {
+      // A partial batch may have one or more complete lines. Before
+      // rolling it back, prove that the extra bytes belong to this write.
+      try {
+        const added = fs.fstatSync(fd).size - size;
+        if (added < 0 || added > batch.length) throw new Error("Index length changed");
+        if (added) {
+          const suffix = Buffer.allocUnsafe(added);
+          if (fs.readSync(fd, suffix, 0, added, size) !== added || !suffix.equals(batch.subarray(0, added))) {
+            throw new Error("Index suffix changed");
+          }
+          fs.ftruncateSync(fd, size);
+          fs.fsyncSync(fd);
+        }
+      } catch (rollbackError) {
+        invalidate();
+        throw new Error("Index append and rollback sync failed", { cause: error });
+      }
+      throw error;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** fsync critical small files (token issuance/revocation must survive power loss so revocations don't revert). Warns on failure. */
@@ -86,13 +130,16 @@ const dirFsyncWarned = new Set();
 
 /** fsync directory: rename directory entries don't flush with file fsync, so power loss could resurrect
  *  deleted session rows. Platforms without directory fsync warn once and degrade to best-effort. */
-function fsyncDir(directoryPath) {
+function fsyncDir(directoryPath, strict = false) {
   let fd;
   try {
     fd = fs.openSync(directoryPath, "r");
     fs.fsyncSync(fd);
     return true;
   } catch (dirFsyncError) {
+    const unsupported = ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(dirFsyncError.code) ||
+      (process.platform === "win32" && ["EPERM", "EACCES"].includes(dirFsyncError.code));
+    if (strict && !unsupported) throw dirFsyncError;
     if (!dirFsyncWarned.has(directoryPath)) {
       dirFsyncWarned.add(directoryPath);
       console.warn("[index] directory fsync failed (directory durability degraded to best-effort):", directoryPath, dirFsyncError.message);
@@ -110,7 +157,7 @@ function fsyncDir(directoryPath) {
 const COMPACT_MIN_BYTES = 256 * 1024;
 const COMPACT_TOMBSTONE_KEEP_MS = 7 * 24 * 3600 * 1000;
 const COMPACT_MIN_INTERVAL_MS = 60 * 1000;
-const lastCompactAt = new Map();
+const HOT_SESSION_FILES = 64;
 
 // Queued one-shot full-file rewrites (deduped by file). Write paths only enqueue; stringify/write/rename/fsync
 // run after the current message turn so a 256KB+ rewrite never blocks synchronous token/roster writes.
@@ -140,11 +187,10 @@ function scheduleRewrite(file, run, failText = "[index] index compaction failed 
 const TOKEN_COMPACT_MIN_BYTES = 256 * 1024;
 const TOKEN_COMPACT_MIN_INTERVAL_MS = 60 * 1000;
 const TOKEN_REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
-const lastTokenCompactAt = new Map();
 
 /** Atomically rewrite a file from a map (tmp + fsync + rename + parent dir fsync), ignoring size thresholds.
  *  Shared by _compactIfLarge, token compaction, and forgetSession (P9 B). Cleans up temp file on failure. */
-function rewriteFromMap(file, map) {
+function rewriteFromMap(file, map, strict = false) {
   const rows = [...map.values()];
   const body = rows.length ? rows.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -153,14 +199,14 @@ function rewriteFromMap(file, map) {
     fs.writeFileSync(temporaryFile, body, { mode: 0o600 });
     try { fs.chmodSync(temporaryFile, 0o600); } catch {}
     // Flush temp file contents before rename so power loss never leaves an empty/truncated target (L-3).
-    fsyncFile(temporaryFile);
+    if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
     fs.renameSync(temporaryFile, file);
   } catch (writeError) {
     try { fs.unlinkSync(temporaryFile); } catch {}
     throw writeError;
   }
   // fsync the parent dir after rename so power loss can't resurrect the pre-forgetSession file.
-  fsyncDir(path.dirname(file));
+  fsyncDir(path.dirname(file), strict);
   return rows.length;
 }
 
@@ -235,8 +281,24 @@ class AccountIndex {
     this.tokenCache = new Map();
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
+    this.hotSessions = new Set();
+    this.lastCompactAt = new Map();
+    this.lastTokenCompactAt = new Map();
     fs.mkdirSync(this.dir, { recursive: true });
     this._migrateLegacyNames();
+  }
+
+  // The owner calls this after the last queued rewrite and before
+  // handing off the directory. Retain no rosters in closed instances.
+  release() {
+    this.fileCache.clear();
+    this.hotSessions.clear();
+    this.tokenCache.clear();
+    this.lastManifestAt.clear();
+    this.lastCompactAt.clear();
+    this.lastTokenCompactAt.clear();
+    const prefix = this.dir + path.sep;
+    for (const dir of dirFsyncWarned) if (dir === this.dir || dir.startsWith(prefix)) dirFsyncWarned.delete(dir);
   }
 
   /** Cached merged map for a file. Non-ENOENT read errors propagate without caching. */
@@ -246,6 +308,18 @@ class AccountIndex {
       map = readMap(file);
       this.fileCache.set(file, map);
     }
+    // Only evict session indexes. Live credentials and the per-device
+    // ordering fence have separate lifetimes. A cache miss is bounded
+    // just like a hit, including probes for devices without a manifest.
+    if (path.basename(path.dirname(file)) === "sessions") {
+      this.hotSessions.delete(file);
+      this.hotSessions.add(file);
+      if (this.hotSessions.size > HOT_SESSION_FILES) {
+        const oldest = this.hotSessions.values().next().value;
+        this.hotSessions.delete(oldest);
+        this.fileCache.delete(oldest);
+      }
+    }
     return map;
   }
 
@@ -253,10 +327,24 @@ class AccountIndex {
   _append(file, rows) {
     const map = this._map(file);
     if (rows.length) {
-      appendRows(file, rows);
+      appendRows(file, rows, () => {
+        this.fileCache.delete(file);
+        this.hotSessions.delete(file);
+      });
       for (const row of rows) map.set(row.id, row);
     }
     this._compactIfLarge(file);
+  }
+
+  /** Roster credential changes are infrequent. Commit a private, fsynced
+   * snapshot before publishing it to the in-memory roster. Ordinary device
+   * activity still uses the append path. */
+  _commitRoster(file, row) {
+    const map = this._map(file);
+    const next = new Map(map);
+    next.set(row.id, row);
+    rewriteFromMap(file, next);
+    map.set(row.id, row);
   }
 
   /** Compaction is post-append housekeeping; failures must never report the write as failed (audit relay mid-14).
@@ -265,9 +353,9 @@ class AccountIndex {
     let size = 0;
     try { size = fs.statSync(file).size; } catch { return; }
     if (size < COMPACT_MIN_BYTES) return;
-    const last = lastCompactAt.get(file) || 0;
+    const last = this.lastCompactAt.get(file) || 0;
     if (Date.now() - last < COMPACT_MIN_INTERVAL_MS) return;
-    lastCompactAt.set(file, Date.now());
+    this.lastCompactAt.set(file, Date.now());
     scheduleRewrite(file, () => {
       const map = this._map(file);
       const now = Date.now();
@@ -284,7 +372,10 @@ class AccountIndex {
   _forgetDir(directoryPath) {
     const prefix = directoryPath + path.sep;
     for (const file of this.fileCache.keys()) {
-      if (file.startsWith(prefix)) this.fileCache.delete(file);
+      if (file.startsWith(prefix)) {
+        this.fileCache.delete(file);
+        this.hotSessions.delete(file);
+      }
     }
   }
 
@@ -396,24 +487,31 @@ class AccountIndex {
   }
 
   /** Look up which account owns a given deviceId (used by device_register / session_manifest binding). */
-  findDevice(deviceId) {
+  accountIds() {
+    return [...this._map(path.join(this.dir, "index.jsonl")).values()]
+      .filter(row => row?.kind === "account" && row.id).map(row => row.id);
+  }
+
+  findDevice(deviceId, { strict = false } = {}) {
     if (typeof deviceId !== "string" || !deviceId.trim()) return null;
     const id = deviceId.trim();
     let accounts = [];
     try {
-      accounts = [...this._map(path.join(this.dir, "index.jsonl")).values()].filter((row) => row && row.kind === "account" && row.id);
-    } catch {
+      accounts = this.accountIds();
+    } catch (error) {
+      if (strict) throw error;
       return null;
     }
-    for (const account of accounts) {
+    for (const accountId of accounts) {
       // Skip unreadable account rosters instead of failing the entire reverse lookup.
       let row = null;
       try {
-        row = this.getDeviceRow(account.id, id);
+        row = this.getDeviceRow(accountId, id);
       } catch (rosterError) {
-        console.error("[index] findDevice failed to read account roster:", account.id, rosterError.message);
+        if (strict) throw rosterError;
+        console.error("[index] findDevice failed to read account roster:", accountId, rosterError.message);
       }
-      if (row) return { accountId: account.id, row };
+      if (row) return { accountId, row };
     }
     return null;
   }
@@ -476,7 +574,11 @@ class AccountIndex {
     const file = this._devicesFile(accountId);
     const prev = this._map(file).get(id) || {};
     // Clamp untrusted client timestamps to server now so future dates can't pin rows or evade stale checks.
-    const updatedAt = Math.min(num(device.updatedAt, now), now);
+    // Explicit reports keep their stale-write guard. Server-issued changes
+    // (notably revocation) remain authoritative across wall-clock rollback.
+    const updatedAt = device.updatedAt == null
+      ? Math.max(now, num(prev.updatedAt, 0))
+      : Math.min(num(device.updatedAt, now), now);
     if (Number.isFinite(Number(prev.updatedAt)) && updatedAt < Number(prev.updatedAt)) {
       return { ok: true, stale: true, row: prev };
     }
@@ -512,7 +614,12 @@ class AccountIndex {
     else if (prev.keys != null) row.keys = prev.keys;
     if (Array.isArray(device.prevKeyFps)) row.prevKeyFps = device.prevKeyFps;
     else if (Array.isArray(prev.prevKeyFps)) row.prevKeyFps = prev.prevKeyFps;
-    if (!sameJson(prev, row)) this._append(file, [row]);
+    const pairRef = device.pairRef === undefined ? prev.pairRef : device.pairRef;
+    if (typeof pairRef === "string" && pairRef) row.pairRef = pairRef;
+    if (!sameJson(prev, row)) {
+      if (device.keys != null || device.pairRef !== undefined || (row.pairedAt && !prev.pairedAt)) this._commitRoster(file, row);
+      else this._append(file, [row]);
+    }
     return { ok: true, stale: false, row };
   }
 
@@ -543,7 +650,11 @@ class AccountIndex {
     const id = viewer.viewerId.trim();
     const file = this._viewersFile(accountId);
     const prev = this._map(file).get(id) || {};
-    const updatedAt = Math.min(num(viewer.updatedAt, now), now);
+    // Explicit reports keep their stale-write guard. Server-issued changes
+    // (notably revocation) remain authoritative across wall-clock rollback.
+    const updatedAt = viewer.updatedAt == null
+      ? Math.max(now, num(prev.updatedAt, 0))
+      : Math.min(num(viewer.updatedAt, now), now);
     if (Number.isFinite(Number(prev.updatedAt)) && updatedAt < Number(prev.updatedAt)) {
       return { ok: true, stale: true, row: prev };
     }
@@ -556,7 +667,7 @@ class AccountIndex {
       createdAt: num(prev.createdAt, 0) > 0 ? num(prev.createdAt, 0) : now,
       updatedAt,
     };
-    if (!sameJson(prev, row)) this._append(file, [row]);
+    if (!sameJson(prev, row)) this._commitRoster(file, row);
     return { ok: true, stale: false, row };
   }
 
@@ -601,14 +712,18 @@ class AccountIndex {
     return map;
   }
 
-  /** Write to disk before updating cache so memory never leads disk; fsync tokens/revocations so power loss can't resurrect revoked tokens. */
-  _writeTokens(accountId, rows) {
-    if (!rows.length) return;
+  /** Pairing and revocation must not acknowledge an unsynced record. The
+   * data-directory lock gives this process exclusive access. On a short
+   * write, sync error, or failed companion roster write, restore the exact
+   * previous length before another operation can append to a partial row. */
+  _writeTokens(accountId, rows, commitRoster) {
+    if (!rows.length) {
+      if (commitRoster) commitRoster();
+      return;
+    }
     const file = this._tokensFile(accountId);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
-    fsyncFile(file);
     const map = this._tokens(accountId);
+    appendRows(file, rows, () => this.tokenCache.delete(this._accountId(accountId)), commitRoster);
     for (const row of rows) map.set(row.hash, row);
     this._compactTokensIfLarge(accountId);
   }
@@ -623,9 +738,9 @@ class AccountIndex {
     let size = 0;
     try { size = fs.statSync(file).size; } catch { return false; }
     if (size < TOKEN_COMPACT_MIN_BYTES) return false;
-    const last = lastTokenCompactAt.get(file) || 0;
+    const last = this.lastTokenCompactAt.get(file) || 0;
     if (Date.now() - last < TOKEN_COMPACT_MIN_INTERVAL_MS) return false;
-    lastTokenCompactAt.set(file, Date.now());
+    this.lastTokenCompactAt.set(file, Date.now());
     return scheduleRewrite(file, () => {
       const map = this._tokens(accountId);
       const now = Date.now();
@@ -666,23 +781,23 @@ class AccountIndex {
   }
 
   /** Revoke all active tokens for a device; returns number revoked */
-  revokeDeviceTokens(accountId, deviceId, now = Date.now()) {
+  revokeDeviceTokens(accountId, deviceId, now = Date.now(), commitRoster) {
     const rows = [];
     for (const row of this._tokens(accountId).values()) {
       if (row.deviceId === deviceId && !row.revokedAt) rows.push({ ...row, revokedAt: now });
     }
-    this._writeTokens(accountId, rows);
+    this._writeTokens(accountId, rows, commitRoster);
     return rows.length;
   }
 
   /** Issue a new device token (hash = sha256 hex) and revoke any prior tokens for the same device */
-  issueDeviceToken(accountId, deviceId, hash, now = Date.now()) {
+  issueDeviceToken(accountId, deviceId, hash, now = Date.now(), commitRoster) {
     const rows = [];
     for (const row of this._tokens(accountId).values()) {
       if (row.deviceId === deviceId && !row.revokedAt) rows.push({ ...row, revokedAt: now });
     }
     rows.push({ kind: "token", deviceId, hash, createdAt: now });
-    this._writeTokens(accountId, rows);
+    this._writeTokens(accountId, rows, commitRoster);
     return { revoked: rows.length - 1 };
   }
 
@@ -746,6 +861,10 @@ class AccountIndex {
       active,
       deleted: !!deleted,
     };
+    // The same Pi id can return from Trash. Only the relay owns this
+    // generation marker. Never take it from device or viewer metadata.
+    const clearedAt = previous.deleted ? Math.trunc(previous.updatedAt) : previous.clearedAt;
+    if (Number.isSafeInteger(clearedAt) && clearedAt > 0) row.clearedAt = clearedAt;
     if (lastModel) row.lastModel = lastModel;
     if (lastThinkingLevel) row.lastThinkingLevel = lastThinkingLevel;
     // Plaintext rows keep their exact legacy shape: the envelope field is
@@ -783,9 +902,11 @@ class AccountIndex {
     // deviceScope (P9 B): sent only on full non-truncated attach manifests. Rows under root missing from this frame
     // are tombstoned (mirroring deletions/moves on the device); rows outside root are left untouched.
     const scope = deviceScope || (manifest.deviceScope && typeof manifest.deviceScope === "object" ? manifest.deviceScope : null);
-    const scopeRoot = scope && typeof scope.root === "string" ? scope.root : "";
+    const scopeRoot = full && !truncated && scope && typeof scope.root === "string" ? scope.root : "";
     const scopePlatform = scope && typeof scope.platform === "string" ? scope.platform : "";
     const lines = [];
+    let libraryChanged = false;
+    const restoredIds = [];
     const tombstoned = [];
     let skipped = 0;
     const seen = new Set();
@@ -796,7 +917,13 @@ class AccountIndex {
         skipped += 1;
         return;
       }
-      if (!sameJson(prev || {}, row)) lines.push(row);
+      if (!sameJson(prev || {}, row)) {
+        lines.push(row);
+        // Refresh file actions and titles on peers without reloading the
+        // library for every size, timestamp or streaming count update.
+        if (!row.deleted && (!prev || prev.deleted || prev.path !== row.path || prev.name !== row.name ||
+            prev.cwd !== row.cwd || !!prev.firstMessage !== !!row.firstMessage)) libraryChanged = true;
+      }
       map.set(id, row);
     };
 
@@ -810,10 +937,19 @@ class AccountIndex {
       const prev = map.get(id);
       const rowAt = Math.min(num(reportedSession.updatedAt, frameAt || nowAt), nowAt);
       const row = this._sessionFrom(prev, reportedSession, { deleted: false, updatedAt: rowAt });
-      // Device is authoritative: sessions reappearing in a deviceScope frame (e.g., restored from trash)
-      // override any prior tombstone by bumping updatedAt past it.
-      if (scopeRoot && prev && prev.deleted) row.updatedAt = Math.max(row.updatedAt, num(prev.updatedAt, 0) + 1);
+      if (prev?.deleted) {
+        // A late partial manifest can have a newer clock than a confirmed
+        // deletion. Require the device to report an actual file discovery
+        // under its session root or an active room to reclaim its own row.
+        const restored = !!(scopeRoot && pathUnderRoot(scopeRoot, row.path, scopePlatform));
+        if (manifest.allowRestore && !manifest.allowRestore(row, restored)) {
+          skipped += 1;
+          continue;
+        }
+        if (restored || manifest.allowRestore) row.updatedAt = Math.max(row.updatedAt, num(prev.updatedAt, 0) + 1);
+      }
       take(id, row, prev);
+      if (prev?.deleted && map.get(id) === row) restoredIds.push(id);
     }
 
     for (const raw of removed) {
@@ -822,6 +958,7 @@ class AccountIndex {
       seen.add(id);
       const prev = map.get(id);
       if (prev && prev.deleted) continue;
+      if (manifest.canRemove && !manifest.canRemove(id)) continue;
       // Use frame timestamp for tombstones; drop if existing row is newer
       if (prev && frameAt < num(prev.updatedAt, 0)) {
         skipped += 1;
@@ -839,6 +976,7 @@ class AccountIndex {
       if (scopeRoot) {
         for (const [id, prev] of map) {
           if (seen.has(id) || !prev || prev.deleted) continue;
+          if (manifest.canRemove && !manifest.canRemove(id)) continue;
           if (!pathUnderRoot(scopeRoot, prev.path, scopePlatform)) continue;
           if (frameAt < num(prev.updatedAt, 0)) {
             skipped += 1;
@@ -868,12 +1006,19 @@ class AccountIndex {
     }
 
     try {
+      // Host removals must be recoverable before even the first index
+      // append. Otherwise a crash here leaves a tombstone that suppresses
+      // the next discovery, and the older body is never collected.
+      if (tombstoned.length && manifest.beforeRemove?.(tombstoned) === false) {
+        return { ok: false, reason: "cleanup_unavailable" };
+      }
       this._append(file, lines);
     } catch (appendError) {
       return { ok: false, reason: "write_failed", error: appendError.message };
     }
     if (frameAt >= prevFrameAt) this.lastManifestAt.set(memKey, frameAt);
-    return { ok: true, stale: false, written: lines.length, skipped, tombstoned };
+    const restored = restoredIds.filter(id => !map.get(id)?.deleted);
+    return { ok: true, stale: false, written: lines.length, skipped, tombstoned, ...(libraryChanged ? { libraryChanged } : {}), ...(restored.length ? { restored } : {}) };
   }
 
   /**
@@ -881,23 +1026,33 @@ class AccountIndex {
    * with no name, preview, path, or cwd. Atomically rewrites + fsyncs the file. Idempotent.
    */
   forgetSession(accountId, deviceId, sessionId, at = Date.now()) {
+    return this.forgetSessions(accountId, deviceId, [sessionId], at);
+  }
+
+  /** Compact the device index once per removal batch, including same-millisecond
+   * tombstones appended by applyManifest: older rows may still contain previews. */
+  forgetSessions(accountId, deviceId, sessionIds, at = Date.now()) {
     const account = typeof accountId === "string" ? accountId.trim() : "";
     const device = typeof deviceId === "string" ? deviceId.trim() : "";
-    const id = typeof sessionId === "string" ? sessionId.trim() : "";
-    if (!account || !device || !id) return false;
+    if (!account || !device || !Array.isArray(sessionIds) || !sessionIds.length) return false;
     const file = this._sessionsFile(account, device);
     const current = this._map(file);
-    const prev = current.get(id);
-    const prevAt = num(prev && prev.updatedAt, 0);
-    const updatedAt = Math.max(num(at, Date.now()), prevAt);
-    // P2-3: short-circuit only when the existing row is already a minimal tombstone (legacy rows may carry metadata).
-    if (isMinimalTombstone(prev) && prevAt >= updatedAt) return true;
-    const map = new Map(current);
-    map.set(id, { kind: "session", id, deleted: true, updatedAt });
+    const timestamp = num(at, Date.now());
+    let map;
+    for (const raw of sessionIds) {
+      const id = typeof raw === "string" ? raw.trim() : "";
+      if (!id) return false;
+      const prev = current.get(id);
+      const prevAt = num(prev && prev.updatedAt, 0);
+      if (isMinimalTombstone(prev) && prevAt > timestamp) continue;
+      if (!map) map = new Map(current);
+      map.set(id, { kind: "session", id, deleted: true, updatedAt: Math.max(timestamp, prevAt) });
+    }
+    if (!map) return true;
     try {
-      rewriteFromMap(file, map);
+      rewriteFromMap(file, map, true);
     } catch (tombstoneError) {
-      console.warn("[index] failed to persist session tombstone:", id, tombstoneError.message);
+      console.warn("[index] failed to persist session tombstones:", tombstoneError.message);
       return false;
     }
     this.fileCache.set(file, map);

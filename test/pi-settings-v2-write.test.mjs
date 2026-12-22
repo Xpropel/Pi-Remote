@@ -794,3 +794,55 @@ test("extensionsLogic: splitCommandArgs and formatCommandArgs quote/escape round
   assert.deepEqual(extensionsLogic.splitCommandArgs(formatted), parsed)
   assert.equal(extensionsLogic.formatCommandArgs([]), "")
 })
+
+test("settings commands are bound to the selected computer, relay and session", async () => {
+  const calls = []
+  const A = { id: "A", online: true }, B = { id: "B", online: true }
+  const relay = {
+    authed: true, browserOnline: true, online: true, selectedDeviceId: "B",
+    roomId: "one", rooms: [{ id: "one", deviceId: "A" }], devices: [A, B],
+    runCommand: async (command, args, room) => calls.push(["room", room]),
+    runDeviceCommand: async device => calls.push(["device", device]),
+  }
+  for (const state of [
+    { devices: [A, { ...B, online: false }] }, { devices: [A] }, { runDeviceCommand: undefined },
+    { roomId: null, selectedDeviceId: null }, { settingsSession: { id: "old", current: () => false } },
+  ]) {
+    const changed = { ...relay, ...state }
+    assert.equal(write.settingsCommandsReady(changed, "settings_set"),false)
+    await assert.rejects(write.settingsRunCommand(changed, "settings_set"), { code: "device_offline" })
+  }
+  assert.deepEqual(calls, [])
+  await write.settingsRunCommand(relay, "get_models_config")
+  await write.settingsRunCommand({ ...relay, selectedDeviceId: "A" }, "get_settings")
+  await write.settingsRunCommand({ ...relay, devices: [B,A], online: false, selectedDeviceId: null }, "get_settings")
+  assert.deepEqual(calls, [["device","B"],["room","one"],["device","A"]])
+  const A1 = { ...relay, sidebarOwner: { relayId: "ws://first/", accountId: "admin" } }
+  const A2 = { ...relay, sidebarOwner: { relayId: "ws://second/", accountId: "admin" } }
+  const other = { ...relay, sidebarOwner: { relayId: "ws://first/", accountId: "different" } }
+  assert.equal(new Set([A1, A2, other].map(r => write.settingsTargetOf(r))).size, 3)
+})
+
+test("a saved setting that needs no restart is reconciled on a new authoritative read", () => {
+  const key = write.settingsOverlayTargetKey({ relayId: "ws://test/", accountId: "admin", deviceId: "A" })
+  const update = { hideThinkingBlock: true }
+  const saved = write.recordSettingsOverlayApplied({}, key, update, { restartRequired: false })
+  const restored = write.settingsOverlayBookOf(write.settingsOverlayEnvelopeOf(saved))
+  assert.equal(restored[key].restartRequired,false)
+  assert.deepEqual(write.settingsOverlayAppliedOf(restored,key),update)
+  const reconciled = write.reconcileSettingsOverlay({ book: restored, target: key, data: { settings: { hideThinkingBlock: false } } })
+  assert.deepEqual(reconciled.book,{})
+})
+
+test("provider and model receipts distinguish an edit, an unconfirmed save, and a failed live refresh", async () => {
+  const m = await import("../ui/src/pi/settings/pages/modelData.ts")
+  const original = { id: "example", name: "Example", baseUrl: "http://127.0.0.1:1/", api: "openai-completions" }
+  const form = { ...original, original, inModelsJson: true, isEdit: true, authHeader: true,
+    authHeaderTouched: false, apiTouched: false, apiKey: "test-value", clearApiKey: false }
+  assert.deepEqual(m.buildUpsertProviderPayload(form), { id: "example", apiKey: "test-value" })
+  assert.deepEqual(m.buildUpsertProviderPayload({ ...form, apiKey: "", name: "Renamed" }), { id: "example", name: "Renamed" })
+  assert.match(m.modelChangeWarning(undefined), /confirm/)
+  assert.match(m.modelChangeWarning({ ok: true, refreshError: "private path" }), /could not reload/)
+  assert.match(m.modelChangeWarning({ ok: true, restartRequired: true }), /Restart Pi/)
+  assert.equal(m.modelChangeWarning({ ok: true, refreshed: true }), "")
+})

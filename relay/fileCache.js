@@ -116,6 +116,11 @@ class EphemeralFileCache {
     /** aliasFullKey -> primaryKey */
     this.aliases = new Map();
     this.totalBytes = 0;
+    // Results can arrive out of order on different sockets. Order reads by
+    // dispatch, and host invalidations/prefetches by receipt on the relay.
+    this._revision = 0;
+    this._discardedThrough = 0;
+    this._changes = new Map();
 
     const sweepInterval = options.sweepIntervalMs === 0
       ? 0
@@ -135,6 +140,29 @@ class EphemeralFileCache {
     return `${scopeKey}\0${pathKey}`;
   }
 
+  /** A read may discover its canonical path only in the host's response. */
+  beginRead(scope, path) {
+    const revision = ++this._revision;
+    return (file) => this.put(scope, { path, file }, revision);
+  }
+
+  _recordChange(key, revision) {
+    this._changes.delete(key);
+    this._changes.set(key, { revision, expiresAt: this.now() + this.ttlMs });
+    this._pruneChanges();
+  }
+
+  _pruneChanges() {
+    // Bound metadata even for invalidations of uncached files. Once we forget
+    // a path, skip older backfills rather than risk reviving a stale file.
+    const now = this.now();
+    for (const [key, change] of this._changes) {
+      if (this._changes.size <= 4 * this.maxItems && change.expiresAt > now) break;
+      this._discardedThrough = Math.max(this._discardedThrough, change.revision);
+      this._changes.delete(key);
+    }
+  }
+
   _deleteEntry(entry) {
     if (!entry) return false;
     if (!this.entries.delete(entry.primaryKey)) return false;
@@ -147,6 +175,7 @@ class EphemeralFileCache {
 
   /** Remove expired entries (free memory once past the 5-minute TTL). */
   sweep() {
+    this._pruneChanges();
     const now = this.now();
     let removed = 0;
     for (const entry of [...this.entries.values()]) {
@@ -161,7 +190,7 @@ class EphemeralFileCache {
    * Write a temporary cache entry with fixed TTL ttlMs (default 5 minutes).
    * Returns true on success; false when oversized, invalid, or missing scope.
    */
-  put(scope, { path: requestedPath, resolvedPath, file } = {}) {
+  put(scope, { path: requestedPath, resolvedPath, file } = {}, revision = ++this._revision) {
     const scopeKey = scopeKeyOf(scope);
     if (!scopeKey) return false;
     const cleaned = cleanCachedFilePayload(file);
@@ -176,6 +205,12 @@ class EphemeralFileCache {
     const reqKey = normalizeCachePath(requestedPath, scope);
 
     const primaryKey = this._fullKey(scopeKey, canonicalKey);
+    const aliases = new Set([primaryKey]);
+    if (reqKey && reqKey !== canonicalKey) aliases.add(this._fullKey(scopeKey, reqKey));
+    if (revision <= this._discardedThrough || this._changes.get(scopeKey)?.revision >= revision) return false;
+    for (const key of aliases) {
+      if (this._changes.get(key)?.revision >= revision) return false;
+    }
     // Replace existing entry (refreshing the 5-minute TTL)
     const existing = this.entries.get(primaryKey);
     if (existing) this._deleteEntry(existing);
@@ -189,10 +224,6 @@ class EphemeralFileCache {
     if (this.totalBytes + cleaned.bytes > this.maxBytes) return false;
 
     const now = this.now();
-    const aliases = new Set([primaryKey]);
-    if (reqKey && reqKey !== canonicalKey) {
-      aliases.add(this._fullKey(scopeKey, reqKey));
-    }
     const entry = {
       primaryKey,
       scopeKey,
@@ -208,6 +239,7 @@ class EphemeralFileCache {
     this.totalBytes += cleaned.bytes;
     for (const aliasKey of aliases) {
       this.aliases.set(aliasKey, primaryKey);
+      this._recordChange(aliasKey, revision);
     }
     return true;
   }
@@ -250,8 +282,10 @@ class EphemeralFileCache {
   invalidate(scope, paths) {
     const scopeKey = scopeKeyOf(scope);
     if (!scopeKey) return 0;
+    const revision = ++this._revision;
     let removed = 0;
     if (!Array.isArray(paths) || paths.length === 0) {
+      this._recordChange(scopeKey, revision);
       for (const entry of [...this.entries.values()]) {
         if (entry.scopeKey === scopeKey && this._deleteEntry(entry)) removed += 1;
       }
@@ -263,6 +297,12 @@ class EphemeralFileCache {
       const lookupKey = this._fullKey(scopeKey, pathKey);
       const primaryKey = this.aliases.get(lookupKey) || lookupKey;
       const entry = this.entries.get(primaryKey);
+      this._recordChange(lookupKey, revision);
+      if (entry) {
+        for (const aliasKey of entry.aliases) {
+          if (aliasKey !== lookupKey && this.aliases.get(aliasKey) === primaryKey) this._recordChange(aliasKey, revision);
+        }
+      }
       if (entry && this._deleteEntry(entry)) removed += 1;
     }
     return removed;
@@ -284,6 +324,8 @@ class EphemeralFileCache {
     }
     this.entries.clear();
     this.aliases.clear();
+    this._changes.clear();
+    this._discardedThrough = this._revision;
     this.totalBytes = 0;
   }
 }

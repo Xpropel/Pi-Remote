@@ -123,6 +123,8 @@ function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
   if (!sanitized) return false;
   const sealed = isSealedArchive(sanitized);
   const recipients = [...rooms.viewers].filter((viewer) => {
+    if (hasCap(viewer, "session.preview") &&
+        (viewer._preview?.deviceId !== deviceId || viewer._preview.id !== sanitized.id)) return false;
     if (sealed && !hasCap(viewer, "crypto.content")) return false;
     if (accountId && viewer && viewer._state && viewer._state.accountId && viewer._state.accountId !== accountId) return false;
     return true;
@@ -131,14 +133,89 @@ function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
   return true;
 }
 
+function warmLegacy(device, config) {
+  const socket = device?.conn;
+  if (!hasCap(socket, "session.preview") || socket._legacyPreviews) return;
+  socket._legacyPreviews = true;
+  send(socket, { type: "session_preview", deviceId: device.id, legacy: true }, config);
+}
+
+// Outstanding preview reads live only on the originating device socket.
+// A fresh manifest supersedes a slow read. Requests for the same version
+// share one host operation, even if several browsers select it together.
+function fetchPreview(device, sessionId, config) {
+  const socket = device.conn;
+  if (!device.online || !hasCap(socket, "session.preview")) return;
+  const pending = socket._previewRequests ??= new Map();
+  const at = Date.now();
+  const prior = pending.get(sessionId);
+  if (prior && at - prior.at < 10000) return;
+  const previewId = String(socket._nextPreview = (socket._nextPreview || 0) + 1);
+  if (!send(socket, { type: "session_preview", deviceId: device.id, sessionId, previewId }, config)) return;
+  pending.delete(sessionId);
+  pending.set(sessionId, { previewId, at });
+  if (pending.size > 256) pending.delete(pending.keys().next().value);
+}
+
+function acceptPreview(socket, id, frame) {
+  if (frame.previewId === undefined) return true; // legacy push or local edit
+  const requests = socket._previewRequests;
+  if (!requests || requests.get(id)?.previewId !== frame.previewId) return false;
+  requests.delete(id);
+  return true;
+}
+
+function requestPreview(socket, frame, { devices, rooms, index, accountId, config }) {
+  if (!hasCap(socket, "session.preview")) return;
+  socket._preview = null;
+  const { deviceId, sessionId: id } = frame;
+  if (typeof deviceId !== "string" || !deviceId || typeof id !== "string" || !id || id.length > 200) return;
+  const device = devices.get(deviceId);
+  if (!device || device.accountId !== accountId || rooms.cleanup?.unavailable ||
+      rooms.cleanup?.has(accountId, deviceId, id)) return;
+  let row;
+  try { row = index.getSession(accountId, deviceId, id); }
+  catch { return; }
+  if (row?.deleted) return;
+  const cached = device.archives?.get(id);
+  if (!row && !cached) return;
+  socket._preview = { deviceId, id };
+  if (cached) {
+    if (!isSealedArchive(cached) || hasCap(socket, "crypto.content")) {
+      send(socket, { type: "session_archive", deviceId, session: cached }, config);
+    }
+    return;
+  }
+  fetchPreview(device, id, config);
+}
+
+// Once the host changes its directory, invalidate old copies and refresh
+// only previews actually displayed. Multiple readers share one host query.
+function refreshPreviews(device, rooms, entries, config) {
+  if (!device || !Array.isArray(entries) || !hasCap(device.conn, "session.preview")) return;
+  const viewing = new Set();
+  for (const viewer of rooms.viewers) {
+    if (viewer._preview?.deviceId === device.id) viewing.add(viewer._preview.id);
+  }
+  for (const id of new Set(entries.map(row => row?.id))) {
+    if (!id) continue;
+    device.archives?.delete(id);
+    device.conn._previewRequests?.delete(id);
+    if (viewing.has(id) && !rooms.cleanup?.has(device.accountId, device.id, id)) fetchPreview(device, id, config);
+  }
+}
+
 /** Deliver already-fetched transcripts to newly connected viewers, yielding to the event loop per frame so auth_result is not blocked. */
 function replaySessionArchives(socket, devices, config, accountId) {
+  if (hasCap(socket, "session.preview")) return;
   const canSealed = hasCap(socket, "crypto.content");
   const targetAccount = accountId || (socket && socket._state && socket._state.accountId) || "";
   const frames = [];
   for (const deviceRecord of devices.values()) {
-    if (!deviceRecord || !deviceRecord.archives || !deviceRecord.id) continue;
+    if (!deviceRecord || !deviceRecord.id) continue;
     if (targetAccount && deviceRecord.accountId && deviceRecord.accountId !== targetAccount) continue;
+    warmLegacy(deviceRecord, config);
+    if (!deviceRecord.archives) continue;
     for (const session of deviceRecord.archives.values()) {
       if (isSealedArchive(session) && !canSealed) continue;
       frames.push({ type: "session_archive", deviceId: deviceRecord.id, session });
@@ -149,7 +226,13 @@ function replaySessionArchives(socket, devices, config, accountId) {
     if (!socket || socket.readyState !== 1) return;
     const frame = frames[frameIndex++];
     if (!frame) return;
-    send(socket, frame, config);
+    // A removal, replacement or device disconnect can happen between
+    // collection and delivery, including while this replay is yielding.
+    const current = devices.get(frame.deviceId);
+    if (current?.archives?.get(frame.session.id) === frame.session &&
+        (!targetAccount || !current.accountId || current.accountId === targetAccount)) {
+      send(socket, frame, config);
+    }
     if (frameIndex < frames.length) setImmediate(step);
   };
   if (frames.length) setImmediate(step);
@@ -162,5 +245,9 @@ module.exports = {
   sanitizeArchive,
   storeSessionArchive,
   broadcastSessionArchive,
+  acceptPreview,
+  warmLegacy,
+  refreshPreviews,
+  requestPreview,
   replaySessionArchives,
 };

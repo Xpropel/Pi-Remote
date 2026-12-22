@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
-const { EventEmitter } = require("node:events");
+const { EventEmitter, once } = require("node:events");
 const { spawn } = require("node:child_process");
 const attach = require("../deploy/attach.cjs");
 const setup = require("../deploy/setup.cjs");
@@ -113,23 +113,12 @@ const marker = process.env.STUB_MARKER || "";
 if (marker) fs.appendFileSync(marker, "start\\n");
 if (process.env.STUB_STDERR) console.error(process.env.STUB_STDERR);
 const delay = Number(process.env.STUB_DELAY_MS || 0);
-const dieAfter = Number(process.env.STUB_DIE_AFTER_MS || 0);
-const dieOnceFile = process.env.STUB_DIE_ONCE_FILE || "";
 setTimeout(() => {
   const server = http.createServer((req, res) => {
     if (req.url === "/healthz") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}"); return; }
     res.writeHead(404); res.end();
   });
-  server.listen(cfg.viewerPort, "127.0.0.1", () => {
-    if (dieAfter > 0) {
-      let shouldDie = true;
-      if (dieOnceFile) {
-        if (fs.existsSync(dieOnceFile)) shouldDie = false;
-        else fs.writeFileSync(dieOnceFile, "1");
-      }
-      if (shouldDie) setTimeout(() => process.exit(3), dieAfter);
-    }
-  });
+  server.listen(cfg.viewerPort, "127.0.0.1");
 }, delay);
 `;
 
@@ -144,7 +133,7 @@ async function freePort() {
   });
 }
 
-async function keeperFixture(t, stubEnv = {}) {
+async function keeperFixture(t, stubEnv = {}, out = () => {}) {
   const root = tmpDir();
   const viewerPort = await freePort();
   const localPort = await freePort();
@@ -153,13 +142,22 @@ async function keeperFixture(t, stubEnv = {}) {
   const config = { localPort, viewerPort, localToken: "x".repeat(20), viewerToken: "y".repeat(20), adminToken: "z".repeat(20) };
   fs.writeFileSync(path.join(root, "relay", "config.json"), JSON.stringify(config));
   const stateFile = path.join(root, "keeper-state.json");
+  const children = [];
   const marker = path.join(root, "marker.log");
   const keeper = attach.createLocalKeeper({
     root,
     config,
     relay: `ws://127.0.0.1:${localPort}`,
     stateFile,
-    out: () => {},
+    out,
+    spawnImpl(...args) {
+      const child = spawn(...args);
+      children.push(child);
+      return child;
+    },
+    // This lifecycle fixture intentionally implements only a stub viewer.
+    // The strict two-port path is exercised separately with full relays.
+    healthz: port => attach.httpHealthz(port, 500),
     env: { ...process.env, STUB_MARKER: marker, ...stubEnv },
     lanDeps: { defaultRouteAddress: "", networkInterfaces: () => ({}) },
   });
@@ -167,7 +165,7 @@ async function keeperFixture(t, stubEnv = {}) {
     await keeper.stop().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { root, config, viewerPort, localPort, stateFile, marker, keeper };
+  return { root, config, viewerPort, localPort, stateFile, marker, keeper, children };
 }
 
 test("keeper order: ensureRelay waits until relay is ready; state records pid; stop shuts relay down", async (t) => {
@@ -205,17 +203,33 @@ test("keeper: reuses healthy external relay without killing it on stop", async (
 });
 
 test("keeper: restarts crashed owned relay with backoff and recovers health", async (t) => {
-  // Relative die-once file lands inside fixture root so the second launch stays up
-  const { keeper, viewerPort, marker } = await keeperFixture(t, {
-    STUB_DIE_AFTER_MS: "400",
-    STUB_DIE_ONCE_FILE: "die-once.flag",
+  let restored;
+  const recovery = new Promise(resolve => { restored = resolve; });
+  const { keeper, viewerPort, marker, stateFile, children } = await keeperFixture(t, {}, line => {
+    if (line === "Local relay recovered") restored();
   });
   const ensured = await keeper.ensureRelay();
   assert.equal(ensured.owned, true);
   assert.equal(await attach.httpHealthz(viewerPort, 800), true);
-  // First instance exits on its own; wait until dead then wait for restart recovery
+  // Start the failure only after readiness was actually observed. A wall
+  // clock deadline in the child made the test race slow CI scheduling.
+  const first = children[0];
+  assert.equal(first.pid, JSON.parse(fs.readFileSync(stateFile, "utf8")).relayPid);
+  const exited = once(first, "exit");
+  assert.equal(first.kill("SIGKILL"), true);
+  await exited;
   await until(async () => !(await attach.httpHealthz(viewerPort, 400)), "first relay crash", 6000);
-  await until(() => attach.httpHealthz(viewerPort, 600), "relay recovered after restart", 12000);
+  // No polling loop should be needed to keep the owner alive between
+  // receiving the exit and starting its replacement.
+  let deadline;
+  const overdue = new Promise((_, reject) => {
+    deadline = setTimeout(() => reject(new Error("no relay recovery")), 12000);
+    deadline.unref();
+  });
+  try { await Promise.race([recovery, overdue]); }
+  finally { clearTimeout(deadline); }
+  assert.ok(await attach.httpHealthz(viewerPort, 600));
+  assert.notEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).relayPid, first.pid);
   const starts = fs.readFileSync(marker, "utf8").trim().split("\n").length;
   assert.ok(starts >= 2, `should start at least twice (actual ${starts})`);
   await keeper.stop();
@@ -413,62 +427,79 @@ class FakeWS extends EventEmitter {
   }
 }
 
-test("--link: swaps to tunnel origin once ready and re-displays the same pairing code", async (t) => {
-  FakeWS.reset();
-  const dir = tmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const envPath = path.join(dir, ".env");
-  fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:17001\nPI_REMOTE_DEVICE_NAME=Test Machine\n", { mode: 0o600 });
-  const outLines = [];
-  let originCb = null;
-  const fakeKeeper = {
-    _origin: "http://192.168.1.10:7002/",
-    async ensureRelay() {
-      return { owned: true, healthy: true };
-    },
-    origin() {
-      return this._origin;
-    },
-    setOnOriginChange(fn) {
-      originCb = fn;
-    },
-    async startTunnel() {
-      setTimeout(() => {
-        this._origin = "https://abc-def.trycloudflare.com/";
-        if (originCb) originCb();
-      }, 30);
-      return { status: "starting", url: "" };
-    },
-    async stop() {},
-  };
-  const args = attach.parseArgs(["--link", "--tunnel"]);
-  const linkPromise = attach.linkMain(args, envPath, {
-    env: {},
-    platform: "darwin",
-    WebSocketImpl: FakeWS,
-    writeOut: (l) => outLines.push(l),
-    writeErr: (l) => outLines.push(l),
-    timeoutMs: 3000,
-    bindSignals: false,
-    linkWindow: false,
-    doneLingerMs: 0,
-    regenGraceMs: 0,
-    terminalWidth: 200,
-    keeperFactory: () => fakeKeeper,
-    root: dir,
+for (const first of ["pairing code", "tunnel"]) {
+  test("--link: uses the latest address for one pairing code, first event is " + first, async (t) => {
+    FakeWS.reset();
+    const dir = tmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const envPath = path.join(dir, ".env");
+    fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:17001\nPI_REMOTE_DEVICE_NAME=Test Machine\n", { mode: 0o600 });
+    const outLines = [];
+    let originCb = null, tunnelStarted = false;
+    const fakeKeeper = {
+      _origin: "http://192.168.1.10:7002/",
+      async ensureRelay() {
+        return { owned: true, healthy: true };
+      },
+      origin() {
+        return this._origin;
+      },
+      setOnOriginChange(fn) {
+        originCb = fn;
+      },
+      async startTunnel() {
+        tunnelStarted = true;
+        return { status: "starting", url: "" };
+      },
+      async stop() {},
+    };
+    const args = attach.parseArgs(["--link", "--tunnel"]);
+    const linkPromise = attach.linkMain(args, envPath, {
+      env: {},
+      platform: "darwin",
+      WebSocketImpl: FakeWS,
+      writeOut: (l) => outLines.push(l),
+      writeErr: (l) => outLines.push(l),
+      timeoutMs: 3000,
+      bindSignals: false,
+      linkWindow: false,
+      doneLingerMs: 0,
+      regenGraceMs: 0,
+      terminalWidth: 200,
+      keeperFactory: () => fakeKeeper,
+      root: dir,
+    });
+    const ws = await until(() => FakeWS.instances[0], "link WS opened");
+    // Either result can arrive first. Drive the callbacks explicitly so
+    // slow CI machines do not decide which path the test covers.
+    const publishTunnel = () => {
+      assert.ok(tunnelStarted && originCb);
+      fakeKeeper._origin = "https://abc-def.trycloudflare.com/";
+      originCb();
+    };
+    const showsLan = () => outLines.some(l => l.includes("http://192.168.1.10:7002/#pair=ABCD1234"));
+    const showsTunnel = () => outLines.some(l => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234"));
+    try {
+      await until(() => ws.sent.find(f => f.type === "pair_request"), "pair_request sent");
+      if (first === "tunnel") publishTunnel();
+      ws.push({ type: "pair_request_result", code: "ABCD1234", expiresAt: Date.now() + 600000, checkDigits: "42" });
+      assert.equal(showsLan(), first === "pairing code");
+      assert.equal(showsTunnel(), first === "tunnel");
+      if (first === "pairing code") publishTunnel();
+      assert.ok(showsTunnel(), "the tunnel address must use the same code");
+      assert.equal(ws.sent.filter(f => f.type === "pair_request").length, 1);
+      ws.push({ type: "pair_result", ok: true, deviceId: "dev-1", deviceToken: "dev-token-1234567890" });
+      assert.equal(await linkPromise, 0);
+      const envText = fs.readFileSync(envPath, "utf8");
+      assert.match(envText, /PI_REMOTE_DEVICE_ID=dev-1/);
+      assert.match(envText, /PI_REMOTE_DEVICE_TOKEN=dev-token-1234567890/);
+    } finally {
+      // A failed assertion must not leave a ten-minute link attempt alive.
+      ws.close();
+      await linkPromise;
+    }
   });
-  const ws = await until(() => FakeWS.instances[0], "link WS opened");
-  await until(() => ws.sent.find((f) => f.type === "pair_request"), "pair_request sent");
-  ws.push({ type: "pair_request_result", code: "ABCD1234", expiresAt: Date.now() + 600000, checkDigits: "42" });
-  await until(() => outLines.some((l) => l.includes("http://192.168.1.10:7002/#pair=ABCD1234")), "LAN URL shown first");
-  await until(() => outLines.some((l) => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234")), "tunnel URL shown for same code");
-  ws.push({ type: "pair_result", ok: true, deviceId: "dev-1", deviceToken: "dev-token-1234567890" });
-  const code = await linkPromise;
-  assert.equal(code, 0);
-  const envText = fs.readFileSync(envPath, "utf8");
-  assert.match(envText, /PI_REMOTE_DEVICE_ID=dev-1/);
-  assert.match(envText, /PI_REMOTE_DEVICE_TOKEN=dev-token-1234567890/);
-});
+}
 
 /* ---------------- --share ---------------- */
 
@@ -600,7 +631,150 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
   });
   const text = rows.join("\n");
   assert.match(text, /Serverless mode/);
-  assert.match(text, /Local relay.*healthz OK/);
+  assert.match(text, /Local relay.*Device and viewer listeners verified/);
   assert.match(text, /cloudflared/);
   assert.match(text, /Tunnel target anomaly/);
+});
+
+test("keeper checks both channels of a real relay, rejects another install and preserves a healthy external service", async t => {
+  const { startRelay } = require("../relay/server.js");
+  const { inspectRelay } = require("../relay/readiness.js");
+  const root = rootWithConfig(t, null);
+  const web = path.join(root, "web");
+  fs.mkdirSync(path.join(web, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(web, "index.html"), '<script type="module" src="/assets/app.js"></script>');
+  const entry = path.join(web, "assets/app.js");
+  fs.writeFileSync(entry, "export default 5;");
+  const cfg = { localHost: "127.0.0.1", viewerHost: "127.0.0.1", localPort: 0, viewerPort: 0, personalAccess: "local",
+    dataDir: path.join(root, "data/rooms"), accountsDir: path.join(root, "data/accounts"), webRoot: web,
+    localToken: "local-check-test-001", viewerToken: "viewer-check-test-001", adminToken: "admin-check-test-001", quiet: true };
+  const first = await startRelay(cfg);
+  const other = await startRelay({ ...cfg, dataDir: path.join(root, "other"), accountsDir: path.join(root, "other-accounts") });
+  const config = { ...cfg, localPort: first.localPort, viewerPort: first.viewerPort };
+  let attempts = 0;
+  const create = config => attach.createLocalKeeper({ config, root, stateFile: path.join(root, "keeper.json"),
+    out() {}, spawnImpl() { attempts++; throw new Error("unexpected spawn"); } });
+  try {
+    for (const diff of [{ localPort: other.localPort }, { viewerPort: other.viewerPort }, { localToken: "changed-private-local" },
+      { viewerToken: "changed-private-viewer" }, { accountId: "another" }, { dataDir: path.join(root, "other") }]) {
+      const keeper = create({ ...config, ...diff });
+      await assert.rejects(keeper.ensureRelay(), e => e.code === "PORT_CONFLICT" && !/changed-private/.test(e.message));
+      await keeper.stop();
+    }
+    const keeper = create(config);
+    const results = await Promise.all(Array.from({ length: 12 }, () => keeper.ensureRelay()));
+    assert(results.every(r => r.healthy && r.webReady && !r.owned));
+    assert.equal(attempts, 0);
+    fs.writeFileSync(entry, "");
+    assert.equal((await inspectRelay(config, { root })).webReady, false);
+    fs.rmSync(entry);
+    assert.equal((await inspectRelay(config, { root })).webReady, false);
+    await keeper.stop();
+    assert.equal((await inspectRelay(config, { root })).state, "ready");
+    const url = "http://127.0.0.1:" + config.viewerPort + "/.well-known/pi-remote/ready";
+    assert.equal((await fetch(url)).status, 404);
+    const response = await fetch(url, { headers: { Origin: "http://localhost", "X-Pi-Remote-Check": "1".repeat(40) } });
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get("access-control-allow-origin"), null);
+  } finally { await Promise.all([first.close(), other.close()]); }
+  assert.equal((await inspectRelay(config, { root })).state, "offline");
+});
+
+test("a partial response, an unrelated HTTP 200 or one occupied port cannot claim the local installation", async t => {
+  const root = rootWithConfig(t);
+  const received = [];
+  const server = http.createServer((req, res) => {
+    received.push(JSON.stringify(req.headers));
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write('{"ignored":"private-body-value"');
+  });
+  const port = await freePort();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const config = { localPort: port, viewerPort: server.address().port, localToken: "fixture-local-credential",
+    viewerToken: "fixture-viewer-credential", adminToken: "fixture-admin-credential" };
+  const keeper = attach.createLocalKeeper({ root, config, stateFile: path.join(root, "keeper.json"), probeTimeoutMs: 120,
+    spawnImpl() { assert.fail("no spare listener should start"); } });
+  try {
+    await assert.rejects(keeper.ensureRelay(), e => e.code === "PORT_CONFLICT" && /timeout/.test(e.message) && !/private-body/.test(e.message));
+    assert.equal(received.length, 1);
+    assert(!received[0].includes("credential"));
+    assert(server.listening);
+  } finally { await keeper.stop(); server.closeAllConnections(); server.close(); }
+});
+
+test("stale keeper records cannot stop a separately launched process or a similarly named file", {
+  skip: process.platform !== "linux",
+}, async t => {
+  const root = rootWithConfig(t);
+  const stateFile = path.join(root, "owner.json");
+  const entry = path.join(root, "relay/server.js");
+  for (const [suffix, relayOwned, relayBirth] of [[".backup", true, ""], ["", false, ""], ["", true, "stale"]]) {
+    fs.writeFileSync(entry + suffix, "console.log('ready'); setInterval(() => {}, 1000);");
+    const child = spawn(process.execPath, [entry + suffix], { stdio: ["ignore", "pipe", "ignore"] });
+    const exit = new Promise(resolve => child.once("exit", resolve));
+    const keeper = attach.createLocalKeeper({ root, config: { localPort: 7001, viewerPort: 7002, viewerHost: "127.0.0.1" },
+      stateFile, out() {}, healthz: async () => true });
+    try {
+      await new Promise(resolve => child.stdout.once("data", resolve));
+      fs.writeFileSync(stateFile, JSON.stringify({ root, ownerPid: 2147483637, relayPid: child.pid, relayOwned, relayBirth }));
+      await keeper.ensureRelay();
+      assert.equal(child.exitCode, null);
+      assert.equal(child.signalCode, null);
+    } finally {
+      await keeper.stop();
+      child.kill("SIGTERM");
+      await exit;
+    }
+  }
+});
+
+test("stopping during restart backoff cancels the pending restart and prevents further launches", async t => {
+  let observed;
+  const backoff = new Promise(resolve => { observed = resolve; });
+  const { keeper, children, stateFile, viewerPort } = await keeperFixture(t, {}, line => {
+    if (line.includes("restarting in")) observed();
+  });
+  await keeper.ensureRelay();
+  assert.equal(children[0].kill("SIGKILL"), true);
+  await backoff;
+  const first = keeper.stop();
+  assert.equal(keeper.stop(), first);
+  await first;
+  await assert.rejects(keeper.ensureRelay(), /stopped/);
+  assert.equal(fs.existsSync(stateFile), false);
+  assert.equal(await attach.httpHealthz(viewerPort, 250), false);
+  assert.equal(children.length, 1);
+});
+
+test("opening and closing a share twice uses one lifecycle and ignores stale callbacks", async t => {
+  const root = tmpDir();
+  const stateFile = path.join(root, "state.json");
+  let lookups = 0, starts = 0, stops = 0, changes = 0, callbacks, finish;
+  const keeper = attach.createLocalKeeper({
+    root, stateFile, out: () => {}, onOriginChange: () => { changes++; },
+    resolveCloudflared: async () => { lookups++; return { bin: "mock" }; },
+    tunnelStartImpl(o) {
+      starts++;
+      callbacks = o;
+      return {
+        args: [], child: () => null, ready: Promise.resolve(),
+        stop: () => { stops++; return new Promise(resolve => { finish = resolve; }); },
+      };
+    },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await Promise.all([keeper.startTunnel(), keeper.startTunnel()]);
+  assert.deepEqual([lookups, starts], [1, 1]);
+  const first = keeper.stop();
+  assert.equal(keeper.stop(), first);
+  await until(() => finish, "shutdown started");
+  finish();
+  await first;
+  callbacks.onUrl("https://fixture.invalid");
+  callbacks.onReady("https://fixture.invalid");
+  await keeper.startTunnel();
+  assert.deepEqual([lookups, starts, stops, changes], [1, 1, 1, 0]);
+  assert.equal(fs.existsSync(stateFile), false);
+  assert.equal(keeper.tunnelUrl(), "");
+  assert.equal(keeper.tunnelState().status, "off");
 });

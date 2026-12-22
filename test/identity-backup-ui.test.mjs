@@ -165,9 +165,9 @@ test("not-registered copy: states the refusal reason and the admin-token recover
   assert.equal(registrationErrorTextOf(waiting), "", "the reason line only renders in the not-registered state")
   assert.match(IDENTITY_NOT_REGISTERED_TEXT, /registration with the relay service has not succeeded/)
   assert.match(IDENTITY_NOT_REGISTERED_TEXT, /admin token/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Add device/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Re-register/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Forget this device's identity/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Enter the admin token here/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Register again/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Forget local identity only if/)
 })
 
 test("identity state shaping: backup status text follows the phase", () => {

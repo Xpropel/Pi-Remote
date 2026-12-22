@@ -17,7 +17,7 @@
  */
 const fs = require("node:fs");
 const os = require("node:os");
-const path = require("node:path");
+const { keeperFile, viewerAddress } = require("./access");
 const crypto = require("node:crypto");
 const { hasCap, send } = require("./wire");
 
@@ -206,9 +206,8 @@ function pidAlive(pid) {
 /** Probe the active ephemeral tunnel URL for local serverless `attach --tunnel` mode (verifying PID liveness). */
 function readActiveLocalTunnelUrl(viewerPort, deps = {}) {
   const env = deps.env || process.env;
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  const file = deps.keeperStateFile || path.join(agentDir, "pi-remote-local.json");
   try {
+    const file = deps.keeperStateFile || keeperFile(env);
     if (!fs.existsSync(file)) return "";
     const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!parsed || !parsed.tunnelUrl) return "";
@@ -260,7 +259,11 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const cfgPublic = normalizeAccessOrigin(config && config.publicUrl);
   const keeperTunnel = !livePublic && !cfgPublic ? readActiveLocalTunnelUrl(viewerPort, deps) : "";
   const publicUrl = livePublic || cfgPublic || keeperTunnel || "";
-  const lanUrls = detectLanUrls(viewerPort, deps);
+  const selected = viewerAddress(config, deps.networkInterfaces);
+  // Personal LAN access is advertised only after the additional listener is live.
+  const bound = !config?.personalAccess || relayContext?.lanAddress === selected;
+  const lanUrls = selected === null ? detectLanUrls(viewerPort, deps) :
+    selected && bound ? [`http://${selected}:${viewerPort}/`] : [];
   const serverName = cleanShortText((config && config.serverName) || "", 64);
   return { publicUrl, lanUrls, viewerPort, serverName };
 }

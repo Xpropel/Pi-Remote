@@ -96,6 +96,10 @@ export function takePairLinkFromLocation(loc?: LocationLike, hist?: HistoryLike)
   return result
 }
 
+export function releasePairLink(): void {
+  takenEntry = undefined
+}
+
 /** `pair_lookup` response: non-secret metadata only; `checkDigits` is the relay-issued 2-digit check code (displayed verbatim, never computed). */
 export type PairLookupInfo = {
   name: string
@@ -117,7 +121,7 @@ export function parsePairLookup(data: unknown): PairLookupInfo {
   const rec = data && typeof data === "object" ? (data as Record<string, unknown>) : {}
   const expiresAt = typeof rec.expiresAt === "number" && Number.isFinite(rec.expiresAt) ? rec.expiresAt : 0
   const checkDigits = typeof rec.checkDigits === "string" ? rec.checkDigits.trim() : ""
-  if (!expiresAt || !checkDigits) throw new RelayError("server_error", t("Incomplete server response. Please try again."))
+  if (!(expiresAt > 0) || !/^\d{2}$/.test(checkDigits)) throw new RelayError("server_error", t("Incomplete server response. Please try again."))
   const keyFp = typeof rec.keyFp === "string" && rec.keyFp ? rec.keyFp : ""
   const boxPub = typeof rec.boxPub === "string" && rec.boxPub ? rec.boxPub : ""
   return {

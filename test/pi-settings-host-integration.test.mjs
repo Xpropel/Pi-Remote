@@ -225,7 +225,7 @@ test("browser-reserved shortcuts notify once per combo", () => {
 })
 
 test("archive/pin persist in local store and sync across sidebar instances in the same tab", () => {
-  assert.match(code.host, /useSidebarLocalState\(relay\.serverName \|\| "local", relay\.selectedDeviceId \?\? ""\)/)
+  assert.match(code.host, /useSidebarLocalState\(relay\.serverName \|\| "local", relay\.selectedDeviceId \?\? "", relay\.sidebarOwner\)/)
   assert.match(code.host, /sidebar\.togglePin\(key\)/)
   assert.match(code.host, /sidebar\.toggleArchive\(key\)/)
   assert.match(code.sidebarLocal, /const localListeners = new Set/)

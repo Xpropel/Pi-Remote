@@ -1,9 +1,10 @@
 // AUTO-GENERATED from extension/src/*.ts by scripts/build-extension.mjs — DO NOT EDIT DIRECTLY.
+// Pi-Remote supports session.launch
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { spawnSync, spawn } from "node:child_process";
+import * as os from "node:os";
 import * as crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
@@ -86,28 +87,42 @@ const PROTOCOL = {
   "minProto": 3,
   "caps": {
     "err.v4": "All failures carry a code: ack.code / error.code / command_result.code are required",
-    "msg.cid": "Remote messages carry a client id (cid): echo, delivery, and failure events correlate by cid",
+    "command.lookup": "An authenticated viewer may set lookupOnly:true on command retries. Return a cached result or join a matching pending command, fail with result_unknown on a miss and never forward a new command to the host.",
+    "msg.receipts": "Local channel. For a terminal remote_message_delivered, remote_message_failed or remote_message_canceled event with a valid cid, the relay replies message_receipt{room,cid,eventType} after saving the terminal receipt. A temporary write failure postpones acknowledgement. Until acknowledged, the extension retains only terminal metadata (up to 200 for 10 minutes). After authentication and same-room registration it can resend these metadata-only events with receiptReplay:true. Known finals are acknowledged without another live event. Prompts and commands are never replayed by this mechanism.",
+    "msg.cid": "Remote messages carry a client id (cid): echo, delivery, failure and explicit queue cancellation (remote_message_canceled) correlate by cid. Snapshot finalFrames also accept disposition canceled. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to subscribed msg.cid viewers. While previous outcomes cannot be read, a message with cid and no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
     "device.token": "Device token: pairing code exchanges for a deviceToken; local channel authenticates per device",
+    "device.pair-status": "For viewers declaring this capability pair_create returns a random pairRef independent of the secret code. Regenerating with replacePairRef retires the matching unused manual code only. The device roster includes pairRef for an active pairing so dialogs can correlate their own request across reconnects. paired includes unrevoked device keys and device tokens. An online key connection has auth=key.",
     "device.qr-link": "QR device linking (device-initiated, phone-approved): pre-auth frame pair_request{device:{id?,name,platform},deviceToken?} on the local channel generates a pairing code in the same table and TTL as pair_create and binds the entry to the requesting connection (entry extended with pending{ws,device,deviceToken?}; disconnecting deletes the code), replying pair_request_result{ok,code,expiresAt,checkDigits} (failure codes: bad_args/rate_limited); pair_lookup{code} on the viewer channel returns pair_lookup_result{name,platform,expiresAt,checkDigits,keyFp?,boxPub?} only for pending entries, returning error{code:pair_invalid|pair_expired} for missing/expired/non-pending codes while counting failures toward source-based pairing rate limits; pair_approve{code,adminToken} passes the admin gate first (same gate as pair_create) and issues via the exact same path as the pair frame (stores token hash only, upsertDevice, deletes code, kicks old token connections, broadcasts roster), sending pair_result{ok,accountId,deviceId,deviceToken} along the pending connection and closing it, and replying ack{ok,data:{deviceId,name}} to the approver; if issuance is rejected (e.g., re-pairing with a pending legacy deviceToken failing checkDeviceToken), replies device_mismatch, sends pair_result{ok:false} to the waiting connection, and deletes the code; if the waiting connection is already closed, replies ack failure code:offline and deletes the code. checkDigits is a 2-digit string deterministically derived by the relay via sha256 over the bare code (pairing.pairCheckDigits) and shown on both terminal and confirmation page for human verification against mis-approval (display clients only render, never compute); on successful pair_lookup, the relay sends pair_claimed along the pending connection to notify the waiting end that it is being processed (sent once per entry; the waiting end does not rely on it for the main flow)",
     "room.label": "local channel supports lightweight room_label rename frames",
-    "room.attention": "Attention recovery channel (R3-1): relay tracks per-room turn summary lastTurnEnd{kind:done|error,at} (outcome normalization shares the same source as the out-of-page notifier: settles on agent_settled using the last terminal assistant message before settlement; aborted is not recorded; cleared when a new turn activity signal arrives); room_list entries include lastTurnEnd (null when there is no unread settlement); on summary change, broadcasts room_attention{room,lastTurnEnd|null} to device-level viewer connections (whitelisted fields only: room and kind/at, never message text or titles); any viewer subscribing to a room clears its summary and broadcasts null (single-user multi-device rule: read on one client marks read on all). UI RoomTurnTracker remains the real-time edge engine; this channel only seeds recovery across refreshes/reconnects and merges with existing tracker records per room (first-seen wins)",
-    "prefs.sync": "Cross-device theme preference sync (R4-1): syncs only the five shared appearance fields {theme, chrome, font, size, mono} (faces/color are internal skin details; completionSound/queueSend are per-device behavior and excluded). Frames: prefs_set{subset, baseRev} (viewer->relay) / prefs_saved{rev, updatedAt} (relay->sender receipt) / prefs_changed{subset, rev, updatedAt} (relay->other viewers on the same account, not echoed to sender); auth_result adds snapshot field prefs{subset, rev, updatedAt} | null. Conflict rule is LWW: relay maintains a per-account monotonic rev and resolves by arrival order (client clocks are ignored); a stale baseRev is not rejected, but the sender must align locally to the returned rev. Per-account relay storage (in-memory plus small file persistence, degrading to memory-only if disk writes fail). Viewers that do not declare prefs.sync never receive prefs_changed and auth_result omits prefs (only new surface is stripped)",
-    "sync.v3": "local channel supports room_registered / sync / snapshot{mode:append} alignment",
+    "room.attention": "Attention recovery channel (R3-1): relay tracks per-room turn summary lastTurnEnd{kind:done|error,at} (outcome normalization shares the same source as the out-of-page notifier: settles on agent_settled using the last terminal assistant message before settlement; aborted is not recorded; cleared when a new turn activity signal arrives); room_list entries include lastTurnEnd (null when there is no unread settlement); on summary change, broadcasts room_attention{room,lastTurnEnd|null} to device-level viewer connections (whitelisted fields only: room and kind/at, never message text or titles); clients with inbox.read clear the exact visible result, legacy viewers clear on subscribe. Reading on one client marks the turn read on all. UI RoomTurnTracker remains the real-time edge engine; this channel only seeds recovery across refreshes/reconnects and merges with existing tracker records per room (first-seen wins)",
+    "prefs.sync": "Cross-device preference sync (R4-1): syncs mobileNav and the five legacy shared appearance fields {theme, chrome, font, size, mono} (faces/color are internal skin details; completionSound/queueSend are per-device behavior and excluded). Frames: prefs_set{subset, baseRev} (viewer->relay) / prefs_saved{rev, updatedAt, persisted?:false} (relay->sender receipt, persisted:false indicates a pending disk retry) / prefs_changed{subset, rev, updatedAt} (relay->other viewers on the same account, not echoed to sender); auth_result adds snapshot field prefs{subset, rev, updatedAt} | null. Conflict rule is LWW: relay maintains a per-account monotonic rev and resolves by arrival order (client clocks are ignored); a stale baseRev is not rejected, but the sender must align locally to the returned rev. Per-account relay storage (in-memory plus small file persistence, retrying the latest in-memory revision after temporary disk failures). Viewers that do not declare prefs.sync never receive prefs_changed and auth_result omits prefs (only new surface is stripped)",
+    "prefs.confirm": "With prefs.sync, include id (1-64 ASCII letters, digits, _ or -) in prefs_set. Its prefs_saved receipt echoes id and the current subset. Receipts, snapshots and changes include navRev (revision of the last mobileNav change, 0 when absent) and optional navEdit (correlation id of that change). On an offline retry of mobileNav alone, expectedNavRev requires that revision. A mismatch returns the current snapshot with conflict:true without writing or broadcasting. Ordinary writes retain arrival order. No snapshot during temporary read failure. Recovery emits prefs_changed, including an empty snapshot if the file is absent.",
+    "sync.v3": "Local channel supports room_registered / sync / snapshot{mode:append} alignment. A room_registered with historyIncomplete:true requests a fresh full snapshot for the in-memory view even when end anchors match.",
     "health": "viewer port exposes GET /healthz",
     "dialog.respond": "Dialog response (O2, takeover semantics): takeover engages when dialogRemoteAnswer is on AND at least one viewer is online in the room (if either is false, falls back to O1 passthrough on the host dialog, fail-open). Frames: dialog_open{...,answerable:true} (present on takeover) / dialog_answer{dialogId,action:allow|submit|deny,value?,values?,note?} (viewer->relay->bridge, first answer wins: first arrival resolves, late arrivals get dialog_gone; values is only for kind=multiselect and mutually exclusive with value, see dialog.multiselect) / dialog_close{dialogId,outcome,reason:answered|denied|timeout|aborted,note?} (broadcast to all clients after resolution to dismiss) / dialog_gate{hasViewers} (relay->bridge: pushed when room viewer count toggles 0<-> >0, resent on bridge reconnect) / dialog_answer_switch{enabled} (UI->relay->bridge: switch update held in bridge memory only, defaults to off on restart, re-sent by relay on bridge reconnect from stored value) / dialog_answer_result{aid,dialogId,ok,code?} (bridge->relay->answering viewer receipt channel) / dialog_claim{dialogId} (optional intent hint: lets other clients show answering state without conferring answer authority; flow not implemented in phase 1). Deny reason is broadcast on the frame for UI display only and is not returned to the model (outside the resolve value domain). Co-routed switch frames (UI->relay->bridge: relay stores current value and re-sends on bridge reconnect; bridge holds in memory only and resets to default on restart): ask_user_switch{enabled} (G1 ask_user tool toggle) / approval_gate_switch{enabled,tier?,tools?} (G2 tool execution approval gate: tier in high-risk|all-non-readonly|list, tools is an allowlist array of tool names, adopted by the bridge only when valid).",
     "dialog.multiselect": "Multiselect dialog (G3, additive to dialog.respond): dialog_open.kind adds multiselect with options (reusing dialogOptionsMax/dialogOptionChars limits) and minSelect?/maxSelect? (defaulting to minSelect=1 and maxSelect=options length, clamped when framed by the bridge); answers reuse dialog_answer with values?: string[] (mutually exclusive with value), where the bridge strips forged values against the options table, deduplicates, and checks min/maxSelect, returning bad_args without settling the dialog on failure (card stays open for correction and resubmission). answerable is sent only to viewers declaring both dialog.respond and dialog.multiselect: clients without this cap receive a read-only card with answerable stripped (A-6 gating across live, replay, and waiting summary surfaces), and their dialog_answer for multiselect slots always returns dialog_gone. Bridge producer is the ask_user tool directly (not ctx.ui, since pi has no multiselect dialog); when gating fails or control returns to the host, falls back to sequential confirm prompts using the existing dialog kinds. Older bridges never emit multiselect frames and remain compatible. No new limits added (reuses dialog* entries)",
     "dialog.observe": "Dialog observation frames (O1): dialog_open{dialogId,kind,title,options,message,placeholder,prefill,timeout,startedAt} / dialog_close{dialogId,outcome}; extension UI state frames ext_status{statuses,widgets,title,working,tap,switches} and ext_notify{message,level}. switches carries the device's authoritative switch state {dialogRemoteAnswer, approvalGate{enabled,tier}, askUserEnabled}: switches are owned by the device, so viewers do not push local saved values on connect/join and instead adopt switches first, sending updates only on explicit user changes (dialog_answer_switch / approval_gate_switch / ask_user_switch); the bridge resends a full snapshot on switch changes and after room registration (post room_registered), and the relay preserves it during cache replay; when relay cache is empty and the room is online, the relay may send ext_status_request{room} to the bridge (throttled per room; legacy bridges ignore unknown frames with no behavior change). Truncation follows the dialog*/extNotify*/widget*/status* entries in limits. Sealed form (enc room with device declaring crypto.dialog): dialog_open text fields are carried in textEnc/titleEnc envelopes (plaintext fields omitted), ext_notify message is carried in messageEnc, and ui_prompt_start / ui_prompt_end title is carried in titleEnc; see crypto.dialog",
     "room.activity": "Recent room event summary (design D section 2.3): relay tracks lastEvent{type,toolName?,at} per room alongside the local event exit (recording only whitelisted types turn_start/agent_start/message_update/tool_execution_start/compaction_start; toolName keeps only tool name metadata with no body or arguments; cleared when agent_settled fires); room_list entries include lastEvent (null when none) only for connections declaring this cap, stripped by roomsViewFor for legacy clients; no new broadcast frame is introduced, as lastEvent piggybacks on room_list (refreshed on busy/roster broadcasts). The UI derives busy status phrases from it, separate from lastTurnEnd (room.attention): lastEvent tracks in-progress activity, lastTurnEnd tracks unread settlement",
     "room.dialogs": "Room waiting summary (P9 A): room_list entries (including auth_result.rooms and list_rooms replies) include waiting[] and waitingPrompt for connections declaring this cap; waiting holds only dialogId/kind/title/startedAt/timeout/answerable (no options/message/prefill) and is always empty for offline rooms; waitingPrompt is the legacy single-slot ui_prompt fallback meaningful only when waiting is empty; on summary change, broadcasts room_waiting{room,waiting,waitingPrompt} to device-level viewer connections (full state per frame, not filtered by subscription, same audience as room_attention)",
-    "room.inbox": "Global pending inbox ledger (design D section 1): relay maintains a per-account ledger storing metadata only (key/roomId/deviceId/kind/subkind/dialogKind/title<=120/answerable/at, never options/message/prefill bodies; persisted to data/accounts/<safeKey>/inbox.json so unread items survive relay restarts); three sources = dialog lifecycle / ui_prompt fallback (only when no dialog entry exists) / turn settlement (same source as lastTurnEnd); frames: auth_result and room_list attach inbox: InboxEntry[] (full pending snapshot) for connections declaring this cap, ledger changes broadcast inbox_update{upserts, removed} to device-level viewer connections (same audience as room_waiting, not subscription-filtered), and inbox_dismiss{key} (viewer->relay local command) clears only done/error entries while rejecting waiting entries; undeclared clients never receive new fields or frames (zero change to existing surface). During recovery, waiting entries not reconfirmed by room replay transition to gone(stale), while unread turn entries survive restarts",
-    "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,text,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed,createdAt,stateAt,lastFiredAt?,lastError?}; firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / session end (retired by clearSessionState and room eviction) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (defaults to createdAt+24h, retires silently without inbox entry); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
+    "inbox.read": "Clients with room.inbox, inbox.dismiss and inbox.read keep unread results across subscriptions. After showing the current turn, inbox_dismiss with seenIn equal to the subscribed room ID acknowledges only the exact turn key and timestamp. A background reconnect, home screen, or request for a different room does not mark the turn read. Older clients retain mark-on-subscribe.",
+    "inbox.dismiss": "Alongside room.inbox, clients with this capability send inbox_dismiss with id, key and expectedAt matching the reminder. The relay acknowledges after saving removal or if the item is already absent. A newer reminder stays visible (queue_conflict), waiting items require answers (queue_locked), and failed writes keep the item available for retry (server_error).",
+    "room.inbox": "Global pending inbox ledger (design D section 1): relay maintains a per-account ledger storing metadata only (key/roomId/deviceId/kind/subkind/dialogKind/title<=120/answerable/at, never options/message/prefill bodies; persisted to data/accounts/<safeKey>/inbox.json so unread items survive relay restarts); sources include dialog lifecycle, ui_prompt fallback, questions, schedule alerts and turn settlements. User-only, empty and aborted turns do not count as completed; frames: auth_result and room_list attach inbox: InboxEntry[] (full pending snapshot) for connections declaring this cap, ledger changes broadcast inbox_update{upserts, removed} to device-level viewer connections (same audience as room_waiting, not subscription-filtered), and inbox_dismiss{key} (viewer->relay local command) clears only done/error entries while rejecting waiting entries; undeclared clients never receive new fields or frames (zero change to existing surface). During recovery, waiting entries not reconfirmed by room replay transition to gone(stale), while unread turn entries survive restarts",
+    "schedule.stop": "Viewers declaring schedule.stop can stop future intervals during dispatch. A repeated schedule_cancel for a retained canceled timer returns its stored status. The current run can remain deliveryPending and must be canceled separately in the host queue. A dispatched one-shot cannot be withdrawn with schedule_cancel. Schedule entries expose dispatching while the host has not acknowledged, and lastDelivery delivered or canceled after a terminal receipt.",
+    "schedule.createKey": "The relay accepts an optional creationKey (1-64 ASCII letters, digits, _ or -) on schedule_create. While the schedule is retained, an identical retry on the same account, device and room returns its current status, even after relay restart or cancellation. Different targets or settings for the same account and key are rejected. The key is persisted with the schedule and omitted from all viewer responses.",
+    "room.storage": "Viewers requesting this capability receive writePending:true on room list entries when a transcript append or file sync needs a retry. A writePending entry may also carry writeConflict:true when an active transcript was removed or replaced. Never send a local path as the reason. Successful recovery clears both flags. A room with unreadable history has historyIncomplete:true in the roster and snapshot. Existing transcript files are preserved, new content is kept only in memory, and incremental history requests receive a truncated full view. Existing dropped and fileCapped fields still describe lost records and capacity limits. The optional receiptState is pending while delivery receipts need a write retry and unavailable while stored receipts cannot be verified. It clears after recovery and is independent of transcript storage.",
+    "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,creationKey?,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,textPreview,hasText,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed|confirmed_late,createdAt,stateAt,lastFiredAt?,lastError?,deliveryPending?:true,deliveryUnknown?:true}. A failed create or cancel write returns server_error. A failed cancellation pauses dispatch locally while the relay retries persistence. A queued or started prompt may set deliveryPending until injection is confirmed. While armed, no additional copies are dispatched. If a tick was missed while pending, the interval restarts one interval after confirmation or explicit cancellation of the queued run. A retired timer never restarts. Stopping the timer does not withdraw a prompt already in the host queue. A matching remote_message_delivered clears the flag and a matching remote_message_failed marks the entry failed. A prompt still awaiting a receipt after 10 minutes stops the timer and reports deliveryUnknown. A later matching confirmation corrects its count and clears the alert without restarting stopped intervals. A firing interrupted before its outcome is saved is not automatically repeated. Firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / explicit session end or branch reset (a temporary disconnect, idle sweep or relay restart does not end a device-bound schedule) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (API default createdAt+24h. The UI sets an explicit one-time deadline one millisecond past the grace interval. The earlier of the missed window or explicit expiry determines the result after a long outage); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
+    "session.resync": "Local channel. On a session index read or write failure, the relay asks the authenticated source to refresh with session_resync{deviceId,resyncId}. The host observes current metadata and echoes the 32 character lowercase hexadecimal resyncId on the final session_manifest page with full:true. Any failed page invalidates that request. Normal truncation and removal rules still apply. The relay coalesces failures and backs off until a matching complete report or disconnection.",
+    "session.launch": "On a new directory launch the device may return a temporary launchId with the start result. A matching Pi extension echoes it on its first session registration and reconnects. Online room entries carry this ID in memory only. Match device, directory, launchId and any reported room ID before sending a first message. A start result can also include tmuxSession for the user to inspect a prompt on the host. Validate the name before showing a local attach command. The name alone never confirms readiness.",
+    "session.preview": "Preview one unloaded session by deviceId and sessionId without launching Pi. A new selection replaces the previous one. The device resolves only paths from its own scanned library. The existing session_archive frame carries the result.",
+    "session.cleanup": "Viewers may check up to 200 identifiers on one device with session_check after reconnect. A confirmed removal returns session_removed to that viewer. A restored session carries a relay-owned clearedAt generation in session_generations, room headers and directory rows. Queued commands bind expectedClearedAt before replay. Pending cleanup never implies success. The relay announces verified restorations with session_restored.",
     "session.purge": "Post-delete server copy purge (P9 B): once the device confirms deletion succeeded, the relay removes all copies of that session (offline room in roster, in-memory and on-disk transcripts, session store content, leaving only a minimal tombstone in the index) and broadcasts session_removed{deviceId,ids} to all online viewers declaring this cap",
     "session.files": "Device-level session file commands (P9 B, declared by attach): attach can execute delete_session by sessionId across the device's entire session root directory, returning data{status:deleted|already_deleted,method:trash|unlink|null} on success",
     "session.file_ops": "Device-level unloaded session file ops (declared by attach): rename_session_file / export_session_file / fork_session_file can reach the device connection directly when no extension room is active or no room for the target project is online",
-    "fs.browse": "Device folder browsing (P9 C, declared by attach): attach can execute list_dirs{path?,showHidden?}, returning only directory names inside allowed roots (no files and no file contents), with data{root,path,parent,entries,truncated} on success",
-    "device.ops": "System operations (declared by attach, routed per device by relay): device-level commands get_pi_update_info (read-only, returns {currentVersion,latestVersion,installMethod,canUpdate}) and harness_restart / update_pi / restart_host / update_components (mutating, fire-and-track: commands return only acceptance {accepted:true,operationId} or an error code, while progress and outcome are observed via operationStatus on get_host_diag, which also reports piInstallMethod / supervised / launchedPiCount); these commands are addressed by deviceId and routed straight to the device connection (attach), work with no active session, and never route through a room; relay advertising this cap in auth_result.caps indicates routing/allowlist/timeouts are ready, while per-device availability is indicated by device.ops in room_list.devices[].features (intersection of attach declarations), which drives whether the UI displays the system ops section",
+    "fs.browse": "Device folder browsing (P9 C, declared by attach): attach can execute list_dirs{path?,showHidden?,after?}, returning directory names inside allowed roots with data{root,path,parent,entries,truncated,nextAfter?}. Each page is capped at dirListMax. When nextAfter is present, request the same path and showHidden value with after set to that last name. Earlier clients and devices retain first-page behavior.",
+    "device.ops": "On devices advertising device.ops, get_pi_update_info and get_operation_status are read-only. harness_restart, update_pi, restart_host and update_components are addressed to deviceId and return acceptance only. When operationStatusById is true, pass the returned operationId to get_operation_status and match both ID and kind. operationUnavailable means the outcome is unknown. For update_pi send expectedVersion to confirm a specific release. A change is refused with update_version_changed. A completed installation can report installedVersion and result {restarted, failed} separately from the overall status. Use supervised and launchedPiCount from the update-info reply when a room supplies the diagnostic reply.",
     "agent.state": "agent_state full-snapshot event capability bit (reserved for subagent pill: protocol and channel ready ahead of any producer)",
     "usage.activity.v1": "Usage activity aggregation (P10): extension reads local pi session jsonl read-only, aggregates daily tokens/messages/sessions, model distribution, active/streak days, and peaks (local-timezone day buckets, role=user basis, excluding cost), and reports usage_snapshot{deviceId,requestId,snapshot} over the local channel; relay validates and caches per account+device, serving viewer usage_get{deviceId,requestId,force} -> usage_snapshot{available,reason?,snapshot?,receivedAt?,stale?}; snapshots carry aggregate counts only (no bodies, titles, cwds, or costs). Legacy compatibility: relays without this cap return unknown_type for usage_get (UI empty state), legacy extensions ignore or return unknown_type for usage_refresh (relay degrades to unsupported/timeout), and new relays never proactively send usage frames to viewers without this cap",
+    "viewer.live-replay": "After skipping streaming updates for a slow viewer, send a bounded room_event.live_preview to replace only the current live assistant content and replay cached tool progress. Existing full and incremental snapshots are unchanged. A partial flag marks an incomplete preview. Oversized snapshots omit older whole records and set transportLimited and truncated. A limited snapshot always replaces the transcript. An oversized command response reports result_unknown when the device may have completed the operation.",
     "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
     "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\" and viewerId to auth_result; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; signer is named by adminBy (defaults to the connection's bound viewerId; viewer_revoke's viewerId is the revocation target, not the signer), and a key-bound connection may only sign as itself; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
     "crypto.content": "End-to-end content encryption (encryption foundation, design A section 4.1 middle tier b; phase 3 implemented across relay storage/gating/migration; depends on crypto.auth): message bodies and remote echoes in enc rooms use envelopes -- message envelope {enc:1, role, h, ct} (AES-256-GCM under a per-room RCK, ct=base64(nonce12||ciphertext||tag16); RCK is wrapped by account master key ACK, rckWrap ships with room meta and snapshot keyInfo and is stored as an opaque blob up to wrappedKeyMaxBytes), where h is 64-char lowercase hex HMAC-SHA256(RCK, canonical body) used by the relay without keys for anchor checks (firstHash/lastHash/tailHashes) and remote replacement (same h supersedes earlier FIFO entry); on-disk records: msg row {k:\"msg\", seq, enc:1, role, h, ct} (coexisting with plaintext {k:\"msg\", seq, m}, discriminated per row), remote row {k:\"remote\", seq, enc:1, at, cid?, h, ct}, viewer->device message frame {type:\"message\", room, enc:1, ct, h, cid?} (cid still gated by msg.cid), device->relay remote event flat form {type:\"remote_message\", enc:1, h, ct, cid?, at?}; room meta carries enc/ackFp/rckWrap (ackFp is the first 8 bytes of ACK SHA-256 in hex, length contentKeyFpChars), and reset preserves enc so rooms cannot be washed back to plaintext; checkpoints/manifests carry encMeta{enc,ackFp,rckWrap} and enc pending{seq, enc:1, h, ct, cid?} (plaintext pending remains {seq, text, cid?}), and index.json top level carries enc/ackFp/rckWrap; snapshot frames include enc:1 and keyInfo{ackFp, rckWrap} only for connections declaring this cap (snapshot messages are envelope JSON strings); room_list/auth_result.rooms include enc:0|1 only for declaring connections, and room_registered includes enc:0|1; version gate: viewers without this cap subscribing to an enc room receive error code=crypto_required (retryable:false) with no snapshot, extension writes without this cap and plaintext writes from capable connections (non-envelope message_end / remote_message / plaintext snapshot) are each rejected with crypto_required without hitting disk, and existing incapable viewers are evicted on the same frame when a room becomes encrypted (by register declaration or migration); sending an enc envelope message into a plaintext room returns bad_args; body search (search_session_bodies) hitting an enc room fails ack with code=unsupported and data{unsupported:true, reason:\"room_encrypted\", roomId} instead of silently omitting it; migration (design section 5): device sends {type:\"snapshot\", room, migration:{msgCount, lastHash}, messages:[envelopes...]} declaring enc on the same frame (flat enc:1/ackFp/rckWrap or nested enc object, both accepted; same for room_register), and relay validates the trailer in memory (candidate count and last h) before touching disk: mismatch replies migration_result{ok:false, reason:\"trailer_mismatch\"} preserving both generations for retry; another live writer (busy or different local socket) replies reason:\"live_writer\"; only after passing verification does relay drop the plaintext generation (reset subset: truncate active file, remove sealed segments/manifest/checkpoint) and seed the envelope generation, replying migration_result{ok:true, msgCount, lastHash}; relay config cryptoPlaintextRooms (config.json, default \"allow\"): \"readonly\" rejects new plaintext room writes (event records and snapshot seeds, returning code=unsupported), \"deny\" rejects both reads and writes in plaintext rooms (subscriptions return unsupported); enc rooms are unaffected; relay sees only metadata such as seq/role/timestamps/byte sizes/toolmeta; dialog prompts and ext_notify remain plaintext in this tier until crypto.dialog seals them in enc rooms; image budget rewriting is automatically skipped for enc records (no readable image inside ct, and rewriting would break h anchors); relay never holds ACK/RCK",
@@ -226,6 +241,10 @@ const PROTOCOL = {
       "message": "This device has no running sessions. Start or create one first.",
       "retryable": false
     },
+    "cleanup_pending": {
+      "message": "The session was removed on the host. Relay cleanup is pending and will retry automatically.",
+      "retryable": false
+    },
     "session_not_found": {
       "message": "This session does not exist on this device",
       "retryable": false
@@ -252,6 +271,10 @@ const PROTOCOL = {
     },
     "device_revoked": {
       "message": "This device has been revoked. Please pair again.",
+      "retryable": false
+    },
+    "profile_mismatch": {
+      "message": "This device belongs to a different personal profile. Check the relay account on this computer.",
       "retryable": false
     },
     "device_mismatch": {
@@ -382,7 +405,7 @@ export const EXT_VERSION = "4.0.0";
 /** Capabilities declared by this extension (keys of protocol/v4.json caps).
  *  dialog.observe: declared only because O1 observation frames (dialog_open/close, ext_status, ext_notify) are live;
  *  dialog.respond: declared only because O2 takeover (beginDialog/noteDialogAnswer) is implemented. */
-export const CLIENT_CAPS = ["err.v4", "msg.cid", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
+export const CLIENT_CAPS = ["err.v4", "msg.cid", "msg.receipts", "session.resync", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
 
 /** Failure of a remote command or injection: code comes from PROTOCOL.errors (unknown codes become internal). */
 export class RemoteError extends Error {
@@ -473,6 +496,7 @@ export const BODY_EVENT_TYPES = new Set([
   "turn_end",
   "entry_appended",
   "queue_update",
+  "task_list_state",
   "remote_queue_state",
   "compaction_end",
   "session_compact",
@@ -634,16 +658,99 @@ export function platformId(platform: string = process.platform): string {
   return String(platform || "unknown");
 }
 
+// ================ [source: extension/src/diagnostic-log.ts] ================
+// Shared by the standalone Pi extension and the background attach process.
+// Keep this file valid JavaScript for the dependency-free CLI build.
+export const LOCAL_LOG_FLAGS = (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+
+export function regularPrivateLog(file = "") {
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  return !st || (st.isFile() && st.nlink === 1);
+}
+
+/** Open for append and restrict access before deciding whether to rotate.
+ * Recheck the observed file identity at rotation time. Another Pi instance
+ * may have renamed it already. Never truncate or reopen a linked file. */
+export function appendPrivateLog(file = "", line = "", limit = 0) {
+  for (let pass = 0; pass < 2; pass++) {
+    if (!regularPrivateLog(file)) return;
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | LOCAL_LOG_FLAGS;
+    const fd = fs.openSync(file, flags, 0o600);
+    let st;
+    try {
+      st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1) return;
+      if (process.platform !== "win32" && (st.mode & 0o077)) fs.fchmodSync(fd, 0o600);
+      if (st.size + Buffer.byteLength(line) <= limit) {
+        fs.writeFileSync(fd, line, "utf8");
+        return;
+      }
+    } finally { fs.closeSync(fd); }
+    if (pass || !regularPrivateLog(file + ".old")) return;
+    const current = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!current || current.dev !== st.dev || current.ino !== st.ino) continue;
+    if (!current.isFile() || current.nlink !== 1) return;
+    fs.renameSync(file, file + ".old");
+  }
+}
+
+// ================ [source: extension/src/diagnostic-text.ts] ================
+/** Plain-text diagnostics only. Exporters separately allowlist non-secret
+ * values, so a malformed entry or unrecognized token is never shared.
+ * Keep this dependency-free and valid JavaScript. The build publishes this
+ * pure function for the standalone web and attach installations. */
+export function redactDiagnosticText(input = "", mask = "***", values = [""]) {
+  if (!input) return "";
+  if (input.length > 64 * 1024) return "[oversized diagnostic entry omitted]";
+  let text = input;
+  for (const secret of values) {
+    if (secret.length >= 4) text = text.split(secret).join(mask);
+  }
+  // Remove full links with embedded authentication, including nested app
+  // links and escaped query strings. Ordinary URLs and host:port survive.
+  text = text.replace(/(?:https?|wss?|pi-remote):\/\/[^\s<>"']+/gi, raw => {
+    if (!/[?#@%]/.test(raw)) return raw;
+    if (/^pi-remote:/i.test(raw)) return mask;
+    try {
+      const url = new URL(raw);
+      return url.origin + (url.pathname === "/" ? "/" : "/…");
+    } catch { return mask; }
+  });
+  // A cookie header can contain multiple fields with unrecognized names.
+  // Do not try to split on semicolons or commas inside a header value.
+  text = text.replace(/\b((?:set-)?cookie["']?[ \t]*[:=][ \t]*)[^\r\n]+/gi, (_all, name) => name + mask);
+  text = text.replace(/\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*)("[^\r\n]*|'[^\r\n]*)/gi, (_all, name) => name + mask);
+  // Match authorization before assignments. Masking just the word
+  // "Bearer" would expose the credential that immediately follows it.
+  text = text.replace(/\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?(?:(?:bearer|basic|token)[ \t]+)?)[^\s,"';]+/gi, (_all, header) => header + mask);
+  text = text.replace(/\b((?:bearer|basic)[ \t]+)[A-Za-z0-9._~+/=-]{6,}/gi, (_all, scheme) => scheme + mask);
+  // Quoted values may contain whitespace and escaped characters. If a
+  // value runs off the end of the line discard the rest of that line.
+  text = text.replace(
+    /\b((?:[a-z0-9_-]{1,64}[_-])?(?:token|secret|password|passwd|passphrase|api[_-]?(?:key|secret)|authorization[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?key|(?:auth|device|local|admin|relay|viewer|refresh|access|id)[_-]?token|pair(?:ing)?[_-]?code|cookie|set-cookie|jwt|priv|content[_-]?key)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s"',;&]+)/gi,
+    (_all, name, value) => {
+      const quote = /^["']/.test(value) ? value[0] : "";
+      return name + quote + mask + quote;
+    },
+  );
+  return text
+    .replace(/([?#&](?:t|token|pair|key|access[_-]?token)=)[^&\s#]+/gi, (_all, prefix) => prefix + mask)
+    .replace(/(--pair(?:=|[ \t]+))(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[a-z0-9]{4}[ \t]+[a-z0-9]{4}\b|\S+)/gi, (_all, prefix) => prefix + mask)
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, mask)
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9._-]{8,}/gi, mask);
+}
+
 // ================ [source: extension/src/diag.ts] ================
 /** Write logs to a file instead of stdout: console.log corrupts the TUI, and stdout is the protocol channel in rpc/json mode
  *  where a stray log line breaks client parsing. Also mirrors to stderr when PI_REMOTE_DEBUG=1. */
-export const LOG_FILE = process.env.PI_REMOTE_LOG || path.join(os.homedir(), ".pi", "agent", "pi-remote-sync.log");
+export const LOG_FILE = process.env.PI_REMOTE_LOG || path.join(settingsAgentDir(), "pi-remote-sync.log");
 
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 
 export const LOG_CHECK_EVERY = 200;
 
-let logCalls = 0;
+const LOG_TAIL_JSON_BYTES = 48 * 1024;
+const LOG_LINE_BYTES = 8 * 1024;
 
 /* ---------------- Diagnostics (get_host_diag): recent error ring + redacted log tail ---------------- */
 /** Maximum recent errors returned by get_host_diag; kept in memory only, never written to disk. */
@@ -663,25 +770,11 @@ export const diagRecentErrors: Array<{ at: number; message: string; code?: strin
  * also masks key=value pairs and Bearer/JWT/sk- patterns. Prefer over-redacting over leaking secrets.
  */
 export function redactDiagText(input: any): string {
-  let s = String(input == null ? "" : input);
-  // Replace live secret env values first (longest first so shorter prefixes do not leave tails behind).
-  const secrets = [process.env.PI_REMOTE_TOKEN, process.env.PI_REMOTE_DEVICE_TOKEN, process.env.PI_REMOTE_ADMIN_TOKEN]
-    .map((v) => String(v || ""))
-    .filter((v) => v.length >= 4)
-    .sort((a, b) => b.length - a.length);
-  for (const secret of secrets) s = s.split(secret).join("***");
-  // key=value / key: value / JSON fields: token/secret/password/apiKey/authorization, etc.
-  s = s.replace(
-    /\b(token|secret|password|passwd|api[_-]?key|api[_-]?secret|authorization|auth[_-]?token|device[_-]?token|local[_-]?token|admin[_-]?token|relay[_-]?token|viewer[_-]?token|refresh[_-]?token|access[_-]?token)\b(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]+)/gi,
-    "$1$2***",
-  );
-  // Tokens in URL query strings.
-  s = s.replace(/([?&](?:token|access[_-]?token|device[_-]?token)=)[^&\s#]+/gi, "$1***");
-  // HTTP Authorization headers and common provider API keys.
-  s = s.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***");
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "***");
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "***");
-  return s;
+  const values = [
+    process.env.PI_REMOTE_TOKEN, process.env.PI_REMOTE_DEVICE_TOKEN, process.env.PI_REMOTE_ADMIN_TOKEN,
+    process.env.PI_REMOTE_VIEWER_TOKEN, process.env.PI_REMOTE_LOCAL_TOKEN,
+  ].map(v => String(v || "")).filter(v => v.length >= 4).sort((a, b) => b.length - a.length);
+  return redactDiagnosticText(String(input ?? ""), "***", values);
 }
 
 /** Record a diagnostic error (redacted, then truncated); code is optional (protocol code for command failures). */
@@ -690,7 +783,7 @@ export function recordDiagError(message: any, code?: string): void {
     const text = redactDiagText(message).slice(0, 500);
     if (!text) return;
     const entry: { at: number; message: string; code?: string } = { at: Date.now(), message: text };
-    if (code) entry.code = String(code);
+    if (code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code)) entry.code = String(code);
     diagRecentErrors.push(entry);
     if (diagRecentErrors.length > DIAG_ERROR_MAX) diagRecentErrors.splice(0, diagRecentErrors.length - DIAG_ERROR_MAX);
   } catch {}
@@ -702,7 +795,9 @@ const DIAG_ERROR_RE = /(?:error|fail(?:ed|ure)?|exception|timeout|timed?\s*out|d
 
 export function log(...args: any[]) {
   try {
-    const text = args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(" ");
+    const raw = args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(" ");
+    const safe = redactDiagText(raw);
+    const text = Buffer.byteLength(safe) > LOG_LINE_BYTES ? "[oversized diagnostic entry omitted]" : safe;
     // Record into the diagnostic ring before appending so disk/permission write errors are still observable.
     if (DIAG_ERROR_RE.test(text)) {
       let code: string | undefined;
@@ -716,26 +811,22 @@ export function log(...args: any[]) {
     }
     const line = `${new Date().toISOString()} [pi-remote] ${text}\n`;
     if (process.env.PI_REMOTE_DEBUG === "1") process.stderr.write(line);
-    // Check file size every 200 lines and rotate to .old past 5 MB to prevent unbounded growth.
-    if (++logCalls % LOG_CHECK_EVERY === 0) {
-      try {
-        if (fs.statSync(LOG_FILE).size > LOG_ROTATE_BYTES) fs.renameSync(LOG_FILE, LOG_FILE + ".old");
-      } catch {}
-    }
-    fs.appendFileSync(LOG_FILE, line);
+    appendPrivateLog(LOG_FILE, line, LOG_ROTATE_BYTES);
   } catch {}
 }
 
 /** Read only this extension's own log (defaults to LOG_FILE; callers may pass .old). Returns [] on any error. */
 function tailLogFile(file: string, limit: number): string[] {
   try {
-    const st = fs.statSync(file);
-    if (!st.isFile() || st.size <= 0) return [];
-    const len = Math.min(st.size, LOG_TAIL_MAX_BYTES);
-    const start = st.size - len;
-    const fd = fs.openSync(file, "r");
+    if (!regularPrivateLog(file)) return [];
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | LOCAL_LOG_FLAGS);
     let buf: Buffer;
+    let start = 0;
     try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1 || st.size <= 0) return [];
+      const len = Math.min(st.size, LOG_TAIL_MAX_BYTES);
+      start = st.size - len;
       let off = 0;
       const raw = Buffer.alloc(len);
       while (off < len) {
@@ -766,9 +857,17 @@ export function readLogTail(file: string = LOG_FILE, limit: number = LOG_TAIL_LI
   const cap = Math.max(0, Math.min(1000, Number(limit) || 0));
   if (!cap) return [];
   const current = tailLogFile(file, cap);
-  if (current.length >= cap) return current;
-  const older = tailLogFile(file + ".old", cap - current.length);
-  return older.concat(current).slice(-cap);
+  const lines = current.length >= cap ? current : tailLogFile(file + ".old", cap - current.length).concat(current);
+  // Budget serialized bytes, including escapes and multibyte characters.
+  let used = 2;
+  let index = lines.length;
+  while (index > 0) {
+    const bytes = Buffer.byteLength(JSON.stringify(lines[index - 1])) + 1;
+    if (used + bytes > LOG_TAIL_JSON_BYTES) break;
+    used += bytes;
+    index--;
+  }
+  return lines.slice(index);
 }
 
 /** Windows and macOS (default APFS) paths are case-insensitive; Linux is case-sensitive. */
@@ -790,7 +889,7 @@ function pathApiFor(platform: string = process.platform): any {
 /** Resolve absolute path; on local POSIX also resolve symlinks (pi gets cwd from getcwd(), and /tmp on macOS is /private/tmp). */
 export function realDir(p: any, platform: string = process.platform): string {
   let resolved = pathApiFor(platform).resolve(String(p));
-  if (platform === process.platform && platform !== "win32") {
+  if (platform === process.platform) {
     try { resolved = fs.realpathSync.native(resolved); } catch {}
   }
   return resolved;
@@ -857,24 +956,32 @@ function runTrash(trash: string, target: string, platform: string, environ: any)
 
 /**
  * Delete a session file the same way pi does (P9 §4.2; mirrored in deploy/attach.cjs):
- * try `trash` first (prefixing `--` when the filename starts with `-`), then fall back to unlink.
+ * Do not fall back to a permanent deletion after a failed Trash move.
  */
 export function deleteLikePi(
   file: string,
   platform: string = process.platform,
   environ: any = process.env,
+  requireTrash = false,
 ): { ok: boolean; method?: "trash" | "unlink"; error?: string } {
   const target = String(file || "");
   const trash = findTrashCommand(platform, environ);
   if (trash) {
-    let r: any = null;
+    let moved = false;
     try {
-      r = runTrash(trash, target, platform, environ);
-    } catch (e: any) {
-      r = { error: e };
+      const result = runTrash(trash, target, platform, environ);
+      moved = result?.status === 0 && !result.error;
+    } catch {}
+    // Some command shims report success even when the move failed.
+    // Only ENOENT confirms absence. A permission error does not.
+    try { fs.lstatSync(target); }
+    catch (error: any) {
+      if (error.code === "ENOENT" && moved) return { ok: true, method: "trash" };
     }
-    if (r && !r.error && (r.status === 0 || !fs.existsSync(target))) return { ok: true, method: "trash" };
   }
+  if (trash || requireTrash) return {
+    ok: false, error: "Could not confirm the move to Trash. Check the file on the device.",
+  };
   try {
     fs.unlinkSync(target);
     return { ok: true, method: "unlink" };
@@ -899,7 +1006,7 @@ export function deviceIdentity(env: any = process.env, platform: string = proces
 export function attachStatePath(env: any = process.env) {
   const override = env && env.PI_REMOTE_ATTACH_FILE;
   if (override && String(override).trim()) return path.resolve(String(override).trim());
-  return path.join(os.homedir(), ".pi", "agent", "remote-attach.json");
+  return path.join(settingsAgentDir(env), "remote-attach.json");
 }
 
 /**
@@ -907,18 +1014,25 @@ export function attachStatePath(env: any = process.env) {
  * Always allowed when PI_REMOTE_ALWAYS_ONLINE=1. Valid indefinitely if expiresAt is absent;
  * denied if expiresAt is expired, JSON is invalid, or deviceId does not match .env.
  */
-/** Whether a process is alive: signal 0 probes without sending a signal; EPERM means it exists without permission. */
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+/** Linux process start ticks distinguish a reused PID and a zombie. */
+export function piProcessIdentity(pid: number) {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return !!(e && e.code === "EPERM");
-  }
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/);
+    return { stopped: /^[ZX]$/.test(fields[0]), birth: /^\d+$/.test(fields[19]) ? fields[19] : "" };
+  } catch { return null; }
 }
 
-export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pid: number) => boolean = pidAlive) {
+export function pidAlive(pid: number, birth?: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); }
+  catch (e: any) { if (e?.code !== "EPERM") return false; }
+  const info = piProcessIdentity(pid);
+  return !info?.stopped && !(birth && info?.birth && info.birth !== birth);
+}
+
+export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pid: number, birth?: string) => boolean = pidAlive) {
   const environ = env || process.env;
   if (String(environ.PI_REMOTE_ALWAYS_ONLINE || "") === "1") return { ok: true, reason: "always" };
   if (raw == null || raw === "") return { ok: false, reason: "missing" };
@@ -937,9 +1051,11 @@ export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pi
   const want = String(environ.PI_REMOTE_DEVICE_ID || "").trim();
   const got = String(state.deviceId || "").trim();
   if (!want || got !== want) return { ok: false, reason: "device" };
+  if (state.windowId && (environ.PI_REMOTE_RELAY && environ.PI_REMOTE_RELAY !== state.relay ||
+      environ.PI_REMOTE_ACCOUNT && environ.PI_REMOTE_ACCOUNT !== state.accountId)) return { ok: false, reason: "profile" };
   // If the attach window process was force-killed (Task Manager / power loss) without deleting the state file,
   // treat the window as closed once pid is gone instead of staying open until expiresAt. Legacy files without pid keep old behavior.
-  if (state.pid != null && state.pid !== "" && !alive(Number(state.pid))) return { ok: false, reason: "dead" };
+  if (state.pid != null && state.pid !== "" && !alive(Number(state.pid), state.birth)) return { ok: false, reason: "dead" };
   return { ok: true, reason: "open", state };
 }
 
@@ -947,7 +1063,27 @@ export function clipFirstMessage(value: any) {
   if (value == null || value === "") return null;
   const text = String(value);
   if (!text) return null;
-  return text.length > FIRST_MESSAGE_MAX ? text.slice(0, FIRST_MESSAGE_MAX) : text;
+  if (text.length <= FIRST_MESSAGE_MAX) return text;
+  // A substring can retain the original prompt in the local index for
+  // the lifetime of the Pi process. Copy only a complete Unicode prefix.
+  let end = FIRST_MESSAGE_MAX;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+  return Buffer.from(text.slice(0, end), "utf8").toString("utf8");
+}
+
+// Same record as deploy/lib/window-control.cjs, available in the standalone
+// extension without importing code from a user-configured checkout.
+export function readWindowControl(file: string, env: any, fsImpl: any = fs) {
+  try {
+    const record = JSON.parse(fsImpl.readFileSync(file + ".control.json", "utf8"));
+    if (record?.v !== 1 || !["closed", "paused", "open"].includes(record.mode) || !Number.isSafeInteger(record.at)) {
+      return { mode: "invalid" };
+    }
+    if (record.deviceId && record.deviceId !== env.PI_REMOTE_DEVICE_ID) return null;
+    return record;
+  } catch (error: any) {
+    return error?.code === "ENOENT" ? null : { mode: "invalid" };
+  }
 }
 
 export function readAttachWindow(file: string, env: any, now: number) {
@@ -957,7 +1093,13 @@ export function readAttachWindow(file: string, env: any, now: number) {
   } catch {
     raw = null;
   }
-  return evaluateAttachWindow(raw, env, now);
+  const verdict = evaluateAttachWindow(raw, env, now);
+  if (!verdict.ok || !verdict.state?.windowId) return verdict;
+  const intent = readWindowControl(file, env || process.env);
+  if (intent && intent.mode !== "open") {
+    return { ok: false, reason: "paused", state: verdict.state };
+  }
+  return verdict;
 }
 
 export function attachWindowOpen(file: string, env: any, now: number) {
@@ -1370,9 +1512,7 @@ export interface AutoOnlineProfile {
 }
 
 export function agentDirOf(env: any = process.env, home: string = os.homedir()): string {
-  const custom = env && typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (custom) return path.resolve(custom);
-  return path.join(home, ".pi", "agent");
+  return settingsAgentDir(env, home);
 }
 
 export function autoProfilePath(env: any = process.env, home: string = os.homedir()): string {
@@ -1426,7 +1566,7 @@ export function readAutoProfileFile(
   const file = autoProfilePath(env, home);
   try {
     const raw = fsImpl.readFileSync(file, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return { path: file, data: parsed };
     }
@@ -1515,8 +1655,14 @@ export function hydrateAutoEnv(
       const vars = parseSimpleEnv(fsImpl.readFileSync(envFile, "utf8"));
       const envDir = path.dirname(envFile);
       for (const [key, val] of Object.entries(vars)) {
+        if (["PI_REMOTE_LAUNCH_ID", "PI_REMOTE_LAUNCH_VALUES", "PI_REMOTE_PROFILE_BOUND", "PI_REMOTE_PID_FILE", "PI_REMOTE_EXIT_FILE", "PI_REMOTE_HIDDEN_SESSION"].includes(key)) continue;
         if (!key.startsWith("PI_REMOTE_")) continue;
         if (!val) continue;
+        if (key === "PI_REMOTE_PROJECTS" && (!env[key]?.trim() || env[key] === val)) {
+          env[key] = profileDirectories(val, process.platform, home, envDir).join(";");
+          hydrated = true;
+          continue;
+        }
         if (typeof env[key] === "string" && env[key].trim() !== "") continue;
         if (key === "PI_REMOTE_DEVICE_KEY_FILE" || key === "PI_REMOTE_ATTACH_FILE") {
           env[key] = path.resolve(envDir, val);
@@ -1590,18 +1736,17 @@ export function refreshDeviceIdFromEnvFile(
   return "";
 }
 
-function tryAcquireAutoAttachLock(lockFile: string, now: number, fsImpl: any = fs, alive: (pid: number) => boolean = pidAlive): boolean {
+function tryAcquireAutoAttachLock(lockFile: string, now: number, id: string, fsImpl: any = fs, alive: (pid: number) => boolean = pidAlive): boolean {
   try {
     fsImpl.mkdirSync(path.dirname(lockFile), { recursive: true });
   } catch {}
   const tryCreate = () => {
-    const payload = JSON.stringify({ pid: process.pid, at: now });
-    const fd = fsImpl.openSync(lockFile, "wx", 0o600);
+    const payload = JSON.stringify({ pid: process.pid, at: now, id });
+    const tmp = lockFile + "." + id + ".tmp";
     try {
-      fsImpl.writeSync(fd, payload, null, "utf8");
-    } finally {
-      try { fsImpl.closeSync(fd); } catch {}
-    }
+      fsImpl.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
+      fsImpl.linkSync(tmp, lockFile);
+    } finally { try { fsImpl.unlinkSync(tmp); } catch {} }
     return true;
   };
   try {
@@ -1612,12 +1757,13 @@ function tryAcquireAutoAttachLock(lockFile: string, now: number, fsImpl: any = f
   // Check whether the existing lock is stale (expired or owner dead).
   try {
     const raw = fsImpl.readFileSync(lockFile, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     const at = Number(parsed && parsed.at);
     const ownerPid = Number(parsed && parsed.pid);
     const staleByTime = !Number.isFinite(at) || now - at > AUTO_ATTACH_LOCK_STALE_MS;
     const staleByPid = Number.isInteger(ownerPid) && ownerPid > 0 && !alive(ownerPid);
-    if (!staleByTime && !staleByPid) return false;
+    if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return false;
+    if (fsImpl.readFileSync(lockFile, "utf8") !== raw) return false;
     try { fsImpl.unlinkSync(lockFile); } catch {}
     return tryCreate();
   } catch {
@@ -1670,14 +1816,30 @@ export function maybeSpawnAutoAttach(opts: {
     return { spawned: false, reason: "already_open" };
   }
 
+  const begun = Math.round(Date.now() - process.uptime() * 1000);
+  const intent = readWindowControl(attachFile, env, fsImpl);
+  if (intent && intent.mode !== "open" && !(intent.mode === "closed" && begun > intent.at)) {
+    return { spawned: false, reason: "paused" };
+  }
+  try {
+    const owner = JSON.parse(fsImpl.readFileSync(attachFile + ".owner", "utf8"));
+    if (owner && pidAlive(Number(owner.pid), owner.birth)) return { spawned: false, reason: "locked" };
+  } catch {}
+  const id = crypto.randomUUID();
   const lockFile = attachFile + AUTO_ATTACH_LOCK_SUFFIX;
-  if (!tryAcquireAutoAttachLock(lockFile, now, fsImpl, alive)) {
+  if (!tryAcquireAutoAttachLock(lockFile, now, id, fsImpl, alive)) {
     return { spawned: false, reason: "locked" };
   }
 
+  const release = () => {
+    try {
+      if (JSON.parse(fsImpl.readFileSync(lockFile, "utf8")).id === id) fsImpl.unlinkSync(lockFile);
+    } catch {}
+  };
   try {
     // Re-check after acquiring lock in case another process just wrote remote-attach.json.
     if (attachWindowOpen(attachFile, env, now)) {
+      release();
       return { spawned: false, reason: "already_open" };
     }
     const args = [profile.attachScript, "--env", profile.envFile, "--allow-remote", "--auto-background"];
@@ -1687,9 +1849,16 @@ export function maybeSpawnAutoAttach(opts: {
     const childEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(env)) {
       if (v === undefined || v === null) continue;
-      if (k === "PI_REMOTE_PID_FILE" || k === "PI_REMOTE_CLOSE_ON_EXIT") continue;
+      if (["PI_REMOTE_PID_FILE", "PI_REMOTE_EXIT_FILE", "PI_REMOTE_SUPERVISED", "PI_REMOTE_WINDOW_VALUES", "PI_REMOTE_LAUNCH_VALUES",
+        "PI_REMOTE_HIDDEN_SESSION", "PI_REMOTE_HIDDEN_LOG_FILE", "PI_REMOTE_CLOSE_ON_EXIT", "PI_REMOTE_LAUNCH_ID"].includes(k)) continue;
       childEnv[k] = String(v);
     }
+    if (childEnv.PI_CODING_AGENT_DIR) childEnv.PI_CODING_AGENT_DIR = agentDirOf(env);
+    if (childEnv.PI_CODING_AGENT_SESSION_DIR) {
+      childEnv.PI_CODING_AGENT_SESSION_DIR = settingsAgentDir({ PI_CODING_AGENT_DIR: childEnv.PI_CODING_AGENT_SESSION_DIR });
+    }
+    childEnv.PI_REMOTE_AUTOSTART_ID = id;
+    childEnv.PI_REMOTE_AUTOSTART_AT = String(begun);
     const nodeBin = resolveNodeExecutable(opts.execPath);
     const child = spawnImpl(nodeBin, args, {
       detached: true,
@@ -1697,43 +1866,48 @@ export function maybeSpawnAutoAttach(opts: {
       windowsHide: true,
       env: childEnv,
     });
+    if (child && typeof child.once === "function") {
+      child.once("error", () => { release(); log("Background attach could not be started. Check the Node executable."); });
+      child.once("exit", release);
+    }
     if (child && typeof child.unref === "function") child.unref();
     const pid = child && typeof child.pid === "number" ? child.pid : undefined;
     log("No active attach window detected; silently started background attach" + (pid ? ` (pid=${pid})` : ""));
     return { spawned: true, reason: "spawned", pid };
   } catch (e: any) {
-    try { fsImpl.unlinkSync(lockFile); } catch {}
+    release();
     log("Failed to auto-start background attach:", e?.message || String(e));
     return { spawned: false, reason: "spawn_error" };
   }
 }
 
-/** Cleanly stop the currently active attach window (used by `/pi-remote offline`). */
-export function stopAttachWindow(
-  env: any = process.env,
-  opts: { fsImpl?: any; killImpl?: (pid: number, sig?: string | number) => void; alive?: (pid: number) => boolean } = {},
-): { stopped: boolean; reason: string; pid?: number } {
-  const fsImpl = opts.fsImpl || fs;
-  const alive = opts.alive || pidAlive;
-  const killImpl = opts.killImpl || ((pid: number, sig?: any) => process.kill(pid, sig));
-  const attachFile = attachStatePath(env);
-  let state: any = null;
+/** Local-only user intent. The owning launcher acknowledges through its
+ * watcher and performs graceful shutdown. Never signal an unverified PID. */
+export function setWindowControl(env: any, mode: "paused" | "open", fsImpl: any = fs) {
+  const file = attachStatePath(env);
+  const deviceId = String(env.PI_REMOTE_DEVICE_ID || "").trim();
+  if (!deviceId) return false;
+  const control = readWindowControl(file, env, fsImpl);
+  if (control?.mode === "invalid") return false;
   try {
-    state = JSON.parse(fsImpl.readFileSync(attachFile, "utf8"));
-  } catch {
-    return { stopped: false, reason: "missing" };
-  }
-  const pid = Number(state && state.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) {
-    try { fsImpl.unlinkSync(attachFile); } catch {}
-    return { stopped: false, reason: "not_running" };
-  }
+    const state = JSON.parse(fsImpl.readFileSync(file, "utf8"));
+    if (state.deviceId !== deviceId || (env.PI_REMOTE_RELAY && env.PI_REMOTE_RELAY !== state.relay)) return false;
+    if (mode === "paused" && !state.windowId && pidAlive(Number(state.pid))) return false;
+  } catch (error: any) { if (error?.code !== "ENOENT") return false; }
+  const id = crypto.randomUUID();
+  const tmp = file + "." + id + ".tmp";
   try {
-    killImpl(pid, "SIGTERM");
-    return { stopped: true, reason: "signaled", pid };
-  } catch (e: any) {
-    return { stopped: false, reason: e?.message || "kill_failed", pid };
-  }
+    fsImpl.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fsImpl.writeFileSync(tmp, JSON.stringify({ v: 1, id, mode, deviceId, at: Date.now() }), { flag: "wx", mode: 0o600, flush: true });
+    fsImpl.renameSync(tmp, file + ".control.json");
+    return true;
+  } catch { return false; }
+  finally { try { fsImpl.unlinkSync(tmp); } catch {} }
+}
+
+export function stopAttachWindow(env: any = process.env, opts: { fsImpl?: any } = {}): { stopped: boolean; reason: string; pid?: number } {
+  const paused = setWindowControl(env, "paused", opts.fsImpl || fs);
+  return { stopped: paused, reason: paused ? "paused" : "not_verified" };
 }
 
 // ================ [source: extension/src/file-prefetch.ts] ================
@@ -2691,6 +2865,13 @@ export function makeObserveMethod(ui: any, orig: any, name: string): any {
 }
 
 // ================ [source: extension/src/event-projection.ts] ================
+/** Never forward credentials attached to model endpoints. The runtime
+ * keeps the original value. Model metadata is display-only. */
+export function displayModelEndpoint(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value || /[?#@]/.test(value)) return undefined;
+  return value;
+}
+
 /** Official wire shape of a pi Model object (rpc-commands.md §Model object) plus modelId alias
  *  (existing contract is {provider, modelId, name}; the alias supports both conventions). */
 export function toModel(m: any): any {
@@ -2700,7 +2881,7 @@ export function toModel(m: any): any {
     name: m.name,
     api: m.api,
     provider: m.provider,
-    baseUrl: m.baseUrl,
+    baseUrl: displayModelEndpoint(m.baseUrl),
     reasoning: m.reasoning,
     input: m.input,
     contextWindow: m.contextWindow,
@@ -3211,6 +3392,9 @@ export function projectEvent(event: any): any {
   if (!event || typeof event !== "object") return event;
   const t = event.type;
   switch (t) {
+    case "model_select":
+      // Registry objects can carry live headers and provider credentials.
+      return { type: t, model: toModel(event.model), previousModel: toModel(event.previousModel), source: event.source };
     case "message_update":
       return stripPartial(event);
     case "message_start":
@@ -3438,6 +3622,9 @@ export type RemoteQueueItem = {
   injectedAt?: number;
   error?: string;
   code?: string;
+  /** The user's choice must still hold when a queued turn reaches Pi.
+   * Never copied into remote_queue_state. */
+  expectedSelection?: unknown;
   /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
    *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;
@@ -3451,7 +3638,7 @@ export const REMOTE_QUEUE_TERMINAL_MAX = 10;
 
 export const REMOTE_QUEUE_SOURCE = "web";
 
-/** Per-item wire text cap: 20 pending + 10 terminal x 4000 fits inside relay's 256 KB replay budget.
+/** Character preview cap. The relay may shorten replay previews further to fit its byte budget.
  *  Injection and memory retain full text; truncation carries truncated/textLen so UI fetches full text before editing. */
 const REMOTE_QUEUE_WIRE_TEXT_MAX = 4000;
 
@@ -3493,7 +3680,7 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
     id: item.id,
     segment: item.segment,
     source: item.source,
-    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX) : item.text,
+    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX).replace(/[\uD800-\uDBFF]$/, "") : item.text,
     textHash: remoteQueueTextHash(item.text),
     images: remoteQueueImageMeta(item.images),
     status: item.status,
@@ -3511,7 +3698,7 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
   return out;
 }
 
-/** Normalized text fingerprint for remote delivery confirmation (whitespace collapsed, first 500 chars). */
+/** Compatibility helper for short previews only. Never settle a delivery using this truncated key. */
 export function deliveryKey(s: string): string {
   return String(s || "").trim().replace(/\s+/g, " ").slice(0, 500);
 }
@@ -4372,6 +4559,61 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
   return out;
 }
 
+// A single explicit directory replaces Pi's encoded project directories.
+// Treat a project setting as local to that workspace, never as permission
+// to index an arbitrary path from a checkout.
+export function piSessionSources(bridge: any, env: any = process.env) {
+  const platform = bridge.platform || process.platform;
+  const root = path.join(settingsAgentDir(env), "sessions");
+  const forced = String(env.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  const global = forced || settingsReadFile(settingsFilePath(env)).settings.sessionDir;
+  if (global != null && typeof global !== "string") throw new Error("Invalid Pi session directory");
+  const projects: { cwd: string; dir?: string }[] = [];
+  const flat = new Map<string, Set<string> | null>();
+  const excluded = new Set<string>();
+  let incomplete = false;
+  const dirs = manifestProjectDirs(bridge.cwd, env, platform);
+  const canonical = (dir: string) => caseInsensitivePaths(platform) ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+  const inside = (dir: string, cwd: string) => {
+    const relative = path.relative(canonical(cwd), canonical(dir));
+    return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+  };
+  for (const cwd of dirs) {
+    try {
+      const local = path.join(cwd, ".pi", "settings.json");
+      const standard = path.join(root, "--" + cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+      let value = global;
+      if (!forced && fs.existsSync(local)) {
+        if (!inside(fs.realpathSync.native(local), cwd)) { incomplete = true; continue; }
+        value = settingsReadFile(local).settings.sessionDir ?? global;
+      }
+      if (value != null && typeof value !== "string") throw new Error("Invalid Pi session directory");
+      const absolute = value && (path.isAbsolute(value) || /^~(?:[\\/]|$)|^file:\/\//i.test(value));
+      let dir = value ? absolute ? settingsAgentDir({ PI_CODING_AGENT_DIR: value }) : path.resolve(cwd, value) : undefined;
+      const current = bridge.cwd && canonical(cwd) === canonical(bridge.cwd);
+      const actual = current ? bridge.ctx?.sessionManager?.getSessionDir?.() : undefined;
+      if (actual) dir = path.resolve(actual);
+      if (dir && canonical(dir) !== canonical(standard)) {
+        excluded.add(canonical(standard));
+        const shared = absolute && value === global && canonical(dir) === canonical(settingsAgentDir({ PI_CODING_AGENT_DIR: value }));
+        if (!shared && (!inside(dir, cwd) || (fs.existsSync(dir) && !inside(fs.realpathSync.native(dir), cwd)))) {
+          // The selected live Pi can still list its own files on request.
+          // Do not publish this external directory in the device library.
+          incomplete = true;
+          continue;
+        }
+        if (shared) flat.set(dir, null);
+        else {
+          if (!flat.has(dir)) flat.set(dir, new Set());
+          flat.get(dir)?.add(canonical(cwd));
+        }
+      }
+      projects.push({ cwd, dir });
+    } catch { incomplete = true; }
+  }
+  return { projects, flat, excluded, tree: global ? null : root, incomplete };
+}
+
 /** Normalize parent session path: SessionInfo uses parentSessionPath while headers/manifest rows use parentSession. */
 export function sessionParentPathOf(raw: any): string | null {
   const value = raw && (raw.parentSession ?? raw.parentSessionPath);
@@ -4480,9 +4722,7 @@ export function buildSessionManifest(opts: any) {
 
 export function sessionIdFromPath(p: any) {
   const base = path.basename(String(p || "")).replace(/\.jsonl$/i, "");
-  const i = base.lastIndexOf("_");
-  if (i >= 0 && i < base.length - 1) return base.slice(i + 1);
-  return base;
+  return base.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
 }
 
 /** Read only the first header line of a session file to extract the session id. Falls back to the filename on failure. */
@@ -4506,11 +4746,11 @@ export function sessionIdFromFile(p: string) {
   return sessionIdFromPath(p);
 }
 
-export async function defaultSessionLister(cwd: string) {
+export async function defaultSessionLister(cwd: string, directory?: string) {
   const pkg: any = await import("@earendil-works/pi-coding-agent");
   const SM = pkg && (pkg.SessionManager || (pkg.default && pkg.default.SessionManager));
   if (!SM || typeof SM.list !== "function") return [];
-  return (await SM.list(cwd)) || [];
+  return (await SM.list(cwd, directory)) || [];
 }
 
 /** ================= File-level operations on unloaded sessions (no active room required) =================
@@ -4587,6 +4827,7 @@ export type SessionEntryMeta = {
 };
 
 export type SessionFileScan = {
+  stat: fs.Stats;
   header: any;
   size: number;
   entryCount: number;
@@ -4723,6 +4964,7 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   if (!header) throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   return {
     header,
+    stat: st,
     size: st.size,
     entryCount,
     messageCount,
@@ -4732,6 +4974,38 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
     byId,
     labels,
   };
+}
+
+// Append just one small rename entry. Opening without O_CREAT avoids
+// recreating a file removed by Pi between validation and the write.
+export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
+  const data = Buffer.from(line, "utf8");
+  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
+  let written = 0;
+  try {
+    const live = fs.fstatSync(fd);
+    if (live.dev !== stat.dev || live.ino !== stat.ino || live.size !== stat.size ||
+        live.mtimeMs !== stat.mtimeMs || live.ctimeMs !== stat.ctimeMs) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    written = fs.writeSync(fd, data, 0, data.length);
+    if (written !== data.length) throw new Error("Incomplete session name write");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    // On a short write or sync error undo only a verifiable suffix from
+    // this operation. Never truncate through another writer's append.
+    if (written > 0 && fs.fstatSync(fd).size === stat.size + written) {
+      const suffix = Buffer.alloc(written);
+      if (fs.readSync(fd, suffix, 0, written, stat.size) === written &&
+          suffix.equals(data.subarray(0, written)) && fs.fstatSync(fd).size === stat.size + written) {
+        fs.ftruncateSync(fd, stat.size);
+        fs.fsyncSync(fd);
+      }
+    }
+    throw error;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Write helper for large files: Node's writeSync may perform short writes, so loop until complete using a UTF-8 Buffer to avoid re-encoding. */
@@ -4862,6 +5136,441 @@ export function fallbackConversationText(entries: any[]): string {
   return parts.join("\n\n");
 }
 
+// ================ [source: extension/src/config-providers.ts] ================
+/** Provider access shared by the generated extension and attach kit.
+ * This module stays valid JavaScript for the standalone Node build. */
+function profileDictionary(value) {
+  return value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function checkProfileShape(data, label, ErrorType) {
+  const key = label === "models.json" ? "providers" : label === "mcp.json" ? "mcpServers" : "";
+  if (!key || data[key] === undefined) return;
+  const entries = data[key];
+  const invalid = () => new ErrorType("internal", "Unexpected configuration format. Check the file on the computer before editing.");
+  if (!profileDictionary(entries)) throw invalid();
+  for (const entry of Object.values(entries)) {
+    if (!profileDictionary(entry)) throw invalid();
+    if (key !== "providers" || entry.models === undefined) continue;
+    if (!Array.isArray(entry.models)) throw invalid();
+    const ids = new Set();
+    for (const model of entry.models) {
+      if (!profileDictionary(model) || typeof model.id !== "string" || !model.id || ids.has(model.id)) throw invalid();
+      ids.add(model.id);
+    }
+  }
+}
+
+export function checkProfileRename(exists, taken, ErrorType) {
+  if (!exists) throw new ErrorType("not_found", "The item has changed or was deleted. Reload the list and try again.");
+  if (taken) throw new ErrorType("bad_args", "This name or ID is already in use. Choose a different one.");
+}
+
+/** Stored credentials take priority in Pi. A command belongs to the local
+ * operator and is never executed by model discovery or created remotely. */
+export function profileKeyInfo(cfg, auth, mask) {
+  if (auth?.type === "oauth") return { hasApiKey: true, apiKeyHint: "OAuth", apiKeySource: "auth.json" };
+  if (auth?.type === "api_key") return mask(auth.key, "auth.json");
+  return mask(cfg.apiKey, "models.json");
+}
+
+function profileOrigin(value) {
+  if (!value) return "";
+  try { return new URL(value).origin; } catch { return ""; }
+}
+
+export function saveProfileProvider(options) {
+  const { tx, id, args, modelsPath, authPath, validateUrl, validateId, builtin, ErrorType } = options;
+  const models = tx.read(modelsPath, "models.json").data;
+  const auth = tx.read(authPath, "auth.json").data;
+  const providers = { ...models.providers };
+  const existing = Object.hasOwn(providers, id) ? providers[id] : null;
+  const credential = Object.hasOwn(auth, id) ? auth[id] : null;
+  const entry = { ...existing };
+  const clear = args.clearApiKey === true;
+  const key = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
+  const invalid = message => new ErrorType("bad_args", message);
+  if ((args.apiKey != null && typeof args.apiKey !== "string") || key.length > 2000 || /[\u0000-\u001f\u007f]/.test(key) || (key && clear)) {
+    throw invalid("Invalid API Key format");
+  }
+  if (key.startsWith("!")) throw invalid("Configure command-based keys directly on the computer.");
+  if ((key || clear) && credential && credential.type !== "api_key") {
+    throw invalid("Manage this sign-in in Pi on the computer. API key changes cannot replace it.");
+  }
+  const has = field => Object.hasOwn(args, field);
+  for (const field of ["name", "baseUrl", "api"]) {
+    if (!has(field)) continue;
+    if (typeof args[field] !== "string" && args[field] !== null) throw invalid("Invalid provider configuration format");
+    const value = args[field]?.trim();
+    if (!value) delete entry[field];
+    else if (field === "baseUrl") entry[field] = validateUrl(value, "baseUrl");
+    else if (field === "api") entry[field] = validateId(value, "API protocol", 80);
+    else entry[field] = validateId(value, "Provider name", 120);
+  }
+  if (has("authHeader")) {
+    if (typeof args.authHeader === "boolean") entry.authHeader = args.authHeader;
+    else if (args.authHeader === null) delete entry.authHeader;
+    else throw invalid("Invalid provider configuration format");
+  }
+  const priorOrigin = profileOrigin(existing?.baseUrl || builtin?.baseUrl);
+  const newOrigin = profileOrigin(entry.baseUrl || builtin?.baseUrl);
+  if (has("baseUrl") && priorOrigin !== newOrigin) {
+    const headers = Object.keys(entry.headers || {}).length || entry.models?.some(model => Object.keys(model.headers || {}).length);
+    if (headers || (!(key || clear) && (entry.apiKey || credential))) {
+      throw invalid("The provider address changed. Use a new provider or review its credentials and headers on the computer.");
+    }
+  }
+
+  // Key-only changes to a built-in provider go to auth.json. For an existing
+  // stored key, update that entry and remove a shadowed models.json copy.
+  const inModels = !!(existing || entry.baseUrl || entry.api || entry.name || has("authHeader") || args.storage === "models");
+  const inAuth = !!credential || !inModels;
+  if (!inModels && !key && !clear) throw invalid("Please provide a Base URL or API Key");
+  if (inModels) {
+    if (clear || (key && inAuth)) delete entry.apiKey;
+    else if (key) entry.apiKey = key;
+    if (!existing || JSON.stringify(existing) !== JSON.stringify(entry)) {
+      tx.write(modelsPath, { ...models, providers: { ...providers, [id]: entry } });
+    }
+  }
+  if (inAuth && (key || clear)) {
+    const updated = { ...auth };
+    if (clear) delete updated[id];
+    else updated[id] = { ...credential, type: "api_key", key };
+    tx.write(authPath, updated);
+  }
+  return { ok: true, id };
+}
+
+/** Pi supports $NAME, braced variables and escaped $ / ! characters.
+ * Resolution here is confined to the supplied environment. Never run a
+ * configured command or quietly switch to an unrelated fallback key. */
+function profileSettingValue(raw, env, ErrorType) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const text = raw.trim();
+  const fail = () => new ErrorType("bad_args", "A configured key or header could not be resolved. Check the environment on the computer.");
+  if (text.startsWith("!")) throw new ErrorType("bad_args", "Model discovery cannot run a command. Add models manually or use an environment variable.");
+  const value = text.replace(/\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, literal, braced, bare) => {
+    if (literal) return literal;
+    const name = braced ?? bare;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return match;
+    const replacement = env && Object.hasOwn(env, name) ? env[name] : undefined;
+    if (typeof replacement !== "string" || !replacement.trim()) throw fail();
+    return replacement;
+  });
+  if (/[\u0000-\u001f\u007f]/.test(value)) throw fail();
+  return value.trim();
+}
+
+export function profileDiscoveryAccess({ cfg, authEntry, args, builtin, baseUrl, env, ErrorType }) {
+  const configured = profileOrigin(cfg.baseUrl || builtin?.baseUrl);
+  const origin = profileOrigin(baseUrl);
+  const moved = origin !== configured && (configured || authEntry || cfg.apiKey || cfg.headers);
+  if (moved) throw new ErrorType("bad_args", "The provider address changed. Use a new provider or review its credentials and headers on the computer.");
+  const override = typeof args.apiKey === "string" && args.apiKey.trim();
+  let apiKey = "";
+  if (override) apiKey = profileSettingValue(override, env, ErrorType);
+  else if (authEntry?.type === "api_key") {
+    // Credential-local environment values take precedence for this key.
+    const vars = profileDictionary(authEntry.env) ? { ...env, ...authEntry.env } : env;
+    apiKey = profileSettingValue(authEntry.key, vars, ErrorType);
+    if (!apiKey) throw new ErrorType("bad_args", "A configured key or header could not be resolved. Check the environment on the computer.");
+  } else if (authEntry?.type === "oauth") {
+    if (!authEntry.access || (Number.isFinite(authEntry.expires) && authEntry.expires <= Date.now())) {
+      throw new ErrorType("auth_failed", "Sign in again in Pi on the computer, then retry.");
+    }
+    apiKey = authEntry.access;
+  } else if (cfg.apiKey) apiKey = profileSettingValue(cfg.apiKey, env, ErrorType);
+  else if (builtin?.envVars && origin === profileOrigin(builtin.baseUrl)) {
+    for (const name of builtin.envVars) {
+      if (typeof env?.[name] === "string" && env[name].trim()) { apiKey = env[name].trim(); break; }
+    }
+  }
+  const customHeaders = {};
+  if (profileDictionary(cfg.headers)) {
+    for (const [key, raw] of Object.entries(cfg.headers)) {
+      if (["__proto__", "constructor", "prototype"].includes(key) || typeof raw !== "string") continue;
+      const value = profileSettingValue(raw, env, ErrorType);
+      if (value) customHeaders[key] = value;
+    }
+  }
+  return { apiKey, customHeaders };
+}
+
+export async function fetchProfileList(fetcher, candidate, signal, ErrorType) {
+  const configured = new URL(candidate.url);
+  let endpoint = configured;
+  for (let redirect = 0; redirect <= 3; redirect++) {
+    const res = await fetcher(endpoint.href, { method: "GET", headers: candidate.headers, signal, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    try { await res.body?.cancel(); } catch { /* finished */ }
+    const location = res.headers?.get?.("location");
+    if (!location) break;
+    endpoint = new URL(location, endpoint);
+    if (endpoint.origin !== configured.origin || endpoint.username || endpoint.password) break;
+  }
+  throw new ErrorType("bad_args", "Model list redirected to a different address or too many times. Check the provider URL.");
+}
+
+// ================ [source: extension/src/config-io.ts] ================
+/**
+ * Shared by the Pi extension and the standalone attach kit. Keep this file
+ * valid JavaScript. build-extension.mjs generates deploy/lib/config-io.cjs.
+ * All operations are synchronous. The caller must not run any asynchronous
+ * work, providers, commands or network calls while holding a profile lock.
+ */
+
+const PROFILE_FILE_LIMIT = 1024 * 1024;
+
+function profileIoError(ErrorType, message, error = null) {
+  const code = error && typeof error.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : "";
+  return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
+}
+
+function profileBytes(file, label, io, ErrorType) {
+  let st;
+  try {
+    st = io.lstatSync(file);
+  } catch (e) {
+    if (e?.code === "ENOENT") return null;
+    throw profileIoError(ErrorType, "Failed to read " + label, e);
+  }
+  if (st.isSymbolicLink()) throw profileIoError(ErrorType, label + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
+  if (!st.isFile()) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
+  if (st.size > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
+  let bytes;
+  try {
+    bytes = io.readFileSync(file);
+  } catch (e) {
+    throw profileIoError(ErrorType, "Failed to read " + label, e);
+  }
+  if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + bytes.length + " bytes); write bridge skipped writing");
+  return bytes;
+}
+
+function profileDocument(bytes, label, ErrorType) {
+  if (bytes === null) return { data: {}, existed: false };
+  let data;
+  try {
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    data = body.trim() ? JSON.parse(body) : {};
+  } catch {
+    throw profileIoError(ErrorType, "Existing " + label + " is not valid JSON; skipped writing to avoid corrupting the original file");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw profileIoError(ErrorType, "Top-level value of existing " + label + " is not an object; skipped writing to avoid corrupting the original file");
+  }
+  return { data, existed: true };
+}
+
+export function readProfileDocument(file, label, io, ErrorType) {
+  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType);
+  return profileDocument(bytes, label, ErrorType);
+}
+
+// Pi uses proper-lockfile's directory convention for settings.json and
+// auth.json. Use the same primitive without shipping another dependency.
+// Empty directories only. A replaced lock never belongs to this writer.
+function ownsProfileLock(lock, io) {
+  try {
+    const st = io.lstatSync(lock.name);
+    return st.isDirectory() && st.ino === lock.ino && st.dev === lock.dev &&
+      st.birthtimeMs === lock.birthtimeMs && st.mtimeMs === lock.mtimeMs;
+  } catch { return false; }
+}
+
+function acquireProfileLock(file, io, ErrorType, start) {
+  const name = file + ".lock";
+  const busy = () => profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
+  try {
+    io.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  } catch (e) { throw profileIoError(ErrorType, "Failed to create settings directory", e); }
+  const timer = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      io.mkdirSync(name, { mode: 0o700 });
+      const st = io.lstatSync(name);
+      if (!st.isDirectory()) throw busy();
+      return { name, ino: st.ino, dev: st.dev, birthtimeMs: st.birthtimeMs, mtimeMs: st.mtimeMs };
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw profileIoError(ErrorType, "Could not lock the Pi configuration", e);
+      // Use the longest stale period used by Pi's own auth writer. Always
+      // recheck identity. Never follow a link or recursively remove content.
+      if (performance.now() - start >= 300) throw busy();
+      try {
+        const st = io.lstatSync(name);
+        if (!st.isDirectory()) throw busy();
+        if (st.mtimeMs < Date.now() - 30000 && ownsProfileLock({ name, ...st }, io)) {
+          io.rmdirSync(name);
+          continue;
+        }
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw busy();
+      }
+      Atomics.wait(timer, 0, 0, 4 + (process.pid % 5));
+    }
+  }
+}
+
+function stageProfileFile(file, bytes, io, ErrorType) {
+  const tmp = path.join(path.dirname(file), "." + path.basename(file) + ".tmp-" + process.pid + "-" + crypto.randomBytes(8).toString("hex"));
+  let fd = null;
+  let created = false;
+  try {
+    fd = io.openSync(tmp, "wx", 0o600);
+    created = true;
+    io.writeFileSync(fd, bytes);
+    if (io.fstatSync(fd).size !== bytes.length) throw new Error("Short write");
+    io.fsyncSync(fd);
+    io.closeSync(fd);
+    fd = null;
+    io.chmodSync(tmp, 0o600);
+    return tmp;
+  } catch (e) {
+    if (fd !== null) { try { io.closeSync(fd); } catch {} }
+    if (created) { try { io.unlinkSync(tmp); } catch {} }
+    throw profileIoError(ErrorType, "Failed to write settings; original file was not modified", e);
+  }
+}
+
+function syncProfileDirectory(file, io) {
+  let fd;
+  try {
+    fd = io.openSync(path.dirname(file), "r");
+    io.fsyncSync(fd);
+  } catch (e) {
+    if (!["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(e?.code) &&
+        !(process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.code))) throw e;
+  } finally { if (fd !== undefined) io.closeSync(fd); }
+}
+
+function publishProfileFiles(originals, updates, locks, io, ErrorType) {
+  const staged = new Map();
+  const published = [];
+  const verify = (file, expected) => {
+    if (!ownsProfileLock(locks.get(file), io)) throw profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
+    const bytes = profileBytes(file, "configuration file", io, ErrorType);
+    if (bytes === null ? expected !== null : !expected || !bytes.equals(expected)) {
+      throw profileIoError(ErrorType, "Configuration changed during this edit. Reload it and try again.");
+    }
+  };
+  try {
+    for (const [file, bytes] of updates) staged.set(file, stageProfileFile(file, bytes, io, ErrorType));
+    for (const [file, bytes] of originals) verify(file, bytes);
+    for (const [file, tmp] of staged) {
+      if (published.length) verify(file, originals.get(file));
+      io.renameSync(tmp, file);
+      staged.delete(file);
+      published.push(file);
+    }
+    for (const file of published) verify(file, updates.get(file));
+  } catch (err) {
+    // Two-file provider edits can fail on the second rename. Restore only
+    // bytes that are still ours. Never undo another program's later edit.
+    let restored = true;
+    for (const file of published.reverse()) {
+      try {
+        verify(file, updates.get(file));
+        const prior = originals.get(file);
+        if (prior === null) io.unlinkSync(file);
+        else {
+          const tmp = stageProfileFile(file, prior, io, ErrorType);
+          staged.set(file, tmp);
+          verify(file, updates.get(file));
+          io.renameSync(tmp, file);
+          staged.delete(file);
+        }
+        syncProfileDirectory(file, io);
+      } catch { restored = false; }
+    }
+    if (!restored) throw new ErrorType("result_unknown", "Configuration may be partially saved. Check the files on the computer before retrying.");
+    if (err instanceof ErrorType) throw err;
+    throw profileIoError(ErrorType, "Failed to write settings; original file was not modified", err);
+  } finally {
+    for (const tmp of staged.values()) { try { io.unlinkSync(tmp); } catch {} }
+  }
+  if (published.length) {
+    try { syncProfileDirectory(published[0], io); }
+    catch { throw new ErrorType("result_unknown", "Configuration saved. Disk synchronization could not be confirmed."); }
+  }
+}
+
+/** Lock before reading, in one order for all callers. Stage every output
+ * before publishing any. Paths and raw bytes must stay inside the host. */
+export function editProfileFiles(files, io, ErrorType, change) {
+  const locks = new Map();
+  const originals = new Map();
+  const updates = new Map();
+  try {
+    const start = performance.now();
+    for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType, start));
+    const read = (file, label) => {
+      if (!locks.has(file)) throw profileIoError(ErrorType, "Configuration file is not locked");
+      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType));
+      const doc = profileDocument(originals.get(file), label, ErrorType);
+      checkProfileShape(doc.data, label, ErrorType);
+      return doc;
+    };
+    const write = (file, data) => {
+      if (!originals.has(file)) read(file, "configuration file");
+      const bytes = Buffer.from(JSON.stringify(data, null, 2) + "\n");
+      if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, "Configuration would exceed the 1 MiB file limit.");
+      updates.set(file, bytes);
+      return { bytes: bytes.length };
+    };
+    const result = change({ read, write });
+    if (result && typeof result.then === "function") throw profileIoError(ErrorType, "Configuration change must be synchronous");
+    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType);
+    return result;
+  } finally {
+    for (const lock of [...locks.values()].reverse()) {
+      if (ownsProfileLock(lock, io)) { try { io.rmdirSync(lock.name); } catch {} }
+    }
+  }
+}
+
+/** Share the environment rules between a running extension and attach. */
+export function profileRuntimeOverrides(env) {
+  const value = String(env?.PI_REMOTE_IDLE_TIMEOUT_MINUTES ?? "").trim();
+  const minutes = value ? Number(value) : NaN;
+  const launcher = String(env?.PI_REMOTE_LAUNCHER || "").trim().toLowerCase();
+  return {
+    idleTimeoutMinutes: Number.isSafeInteger(minutes) && minutes >= 0 && minutes <= 1440 ? minutes : undefined,
+    launcher: ["hidden", "terminal", "console", "tmux"].includes(launcher) ? launcher : undefined,
+  };
+}
+
+export function checkRuntimePatch(flat, env, ErrorType) {
+  const override = profileRuntimeOverrides(env);
+  if ((override.launcher && Object.hasOwn(flat, "piRemote.launcher")) ||
+      (override.idleTimeoutMinutes !== undefined && Object.hasOwn(flat, "piRemote.idleTimeoutMinutes"))) {
+    throw new ErrorType("bad_args", "The computer environment controls this setting. Change the override on the computer first.");
+  }
+}
+
+/** A file-defined project path is relative to that file, independent of
+ * which project the user's terminal was in when it started Pi. */
+export function profileDirectories(raw, platform, home, base) {
+  const api = platform === "win32" ? path.win32 : path.posix;
+  const seen = new Set();
+  const directories = [];
+  for (const part of String(raw || "").split(";")) {
+    const item = part.trim();
+    if (!item || /[\x00-\x1f\x7f]/.test(item)) continue;
+    const relativeHome = item.startsWith("~/") || (platform === "win32" && item.startsWith("~\\"));
+    const absolute = item === "~" ? home : relativeHome ? api.join(home, item.slice(2)) : api.resolve(base, item);
+    // The project list crosses process boundaries as a semicolon-separated
+    // value. Never turn a literal semicolon in the base into two roots.
+    if (!absolute || absolute.includes(";")) continue;
+    const key = platform === "win32" || platform === "darwin" ? absolute.toLowerCase() : absolute;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    directories.push(absolute);
+  }
+  return directories;
+}
+
 // ================ [source: extension/src/config-bridge.ts] ================
 /* ================= Settings write bridge (settings_set) =================
  *
@@ -4898,7 +5607,6 @@ const SETTINGS_NESTED_FIELDS: Record<string, Set<string>> = {
 
 const SETTINGS_PATCH_MAX_FIELDS = 32;
 
-const SETTINGS_FILE_MAX_BYTES = 1024 * 1024;
 
 const SETTINGS_STRING_MAX = 200;
 
@@ -4953,12 +5661,6 @@ export function authFilePath(env: any = process.env, home: string = os.homedir()
 
 export function mcpFilePath(env: any = process.env, home: string = os.homedir()): string {
   return path.join(settingsAgentDir(env, home), "mcp.json");
-}
-
-/** On I/O failure return only the error code, never raw fs paths. */
-function settingsIoFailure(action: string, e: any): never {
-  const code = e && typeof e.code === "string" && /^[A-Z0-9_]+$/.test(e.code) ? e.code : "";
-  throw new RemoteError("internal", action + (code ? " (" + code + ")" : ""));
 }
 
 function settingsBadArg(field: string, detail: string): never {
@@ -5181,38 +5883,7 @@ export function settingsPatchFromArgs(args: any): any {
 }
 
 export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "settings.json", fsImpl: any = fs): { data: any; existed: boolean } {
-  let st: any;
-  try {
-    st = fsImpl.lstatSync(filePath);
-  } catch (e: any) {
-    if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
-  }
-  if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new RemoteError("internal", fileLabel + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
-  }
-  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " is not a regular file; write bridge skipped writing");
-  if (Number(st.size) > SETTINGS_FILE_MAX_BYTES) {
-    throw new RemoteError("internal", fileLabel + " is too large (" + st.size + " bytes); write bridge skipped writing");
-  }
-  let text: string;
-  try {
-    text = fsImpl.readFileSync(filePath, "utf8");
-  } catch (e: any) {
-    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
-  }
-  const body = String(text || "").replace(/^\uFEFF/, "");
-  if (!body.trim()) return { data: {}, existed: true };
-  let parsed: any;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    throw new RemoteError("internal", "Existing " + fileLabel + " is not valid JSON; skipped writing to avoid corrupting the original file");
-  }
-  if (!settingsIsObject(parsed)) {
-    throw new RemoteError("internal", "Top-level value of existing " + fileLabel + " is not an object; skipped writing to avoid corrupting the original file");
-  }
-  return { data: parsed, existed: true };
+  return readProfileDocument(filePath, fileLabel, fsImpl, RemoteError);
 }
 
 /** Read existing global settings (missing or empty -> {}). Rejects invalid JSON, non-objects, symlinks, and special files. */
@@ -5245,52 +5916,24 @@ export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
   return next;
 }
 
-/** Atomic write: same-dir random .tmp (wx, 0600) -> write -> fsync -> close -> chmod 0600 -> rename.
- *  Cleans up tmp on failure leaving the original intact. Best-effort directory fsync (ignored on Windows). */
+/** Standalone replace. Read-modify-write commands use one lock around the whole edit. */
 export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any = fs): { bytes: number } {
-  const dir = path.dirname(filePath);
-  const json = JSON.stringify(settings, null, 2) + "\n";
-  try {
-    fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch (e: any) {
-    settingsIoFailure("Failed to create settings directory", e);
-  }
-  const tmp = path.join(dir, "." + path.basename(filePath) + ".tmp-" + process.pid + "-" + crypto.randomBytes(6).toString("hex"));
-  let fd: any = null;
-  try {
-    fd = fsImpl.openSync(tmp, "wx", 0o600);
-    fsImpl.writeFileSync(fd, json, "utf8");
-    fsImpl.fsyncSync(fd);
-    fsImpl.closeSync(fd);
-    fd = null;
-    // umask may relax openSync's 0600; explicit chmod guarantees final mode 0600.
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, filePath);
-  } catch (e: any) {
-    if (fd !== null) {
-      try { fsImpl.closeSync(fd); } catch {}
-    }
-    try { fsImpl.unlinkSync(tmp); } catch {}
-    if (e instanceof RemoteError) throw e;
-    settingsIoFailure("Failed to write settings; original file was not modified", e);
-  }
-  try {
-    const dfd = fsImpl.openSync(dir, "r");
-    try { fsImpl.fsyncSync(dfd); } finally { fsImpl.closeSync(dfd); }
-  } catch {}
-  return { bytes: Buffer.byteLength(json, "utf8") };
+  return editProfileFiles([filePath], fsImpl, RemoteError, tx => tx.write(filePath, settings));
 }
 
 /** Read -> validate -> merge -> atomic write. Returns flattened applied map without paths or full settings. */
 export function settingsWritePatch(filePath: string, rawPatch: any, options: { fs?: any } = {}): { applied: Record<string, any>; existed: boolean; bytes: number } {
   const fsImpl = options.fs || fs;
   const patch = validateSettingsPatch(rawPatch);
-  const current = settingsReadFile(filePath, fsImpl);
-  const next = settingsApplyPatch(current.settings, patch);
-  const info = settingsAtomicWrite(filePath, next, fsImpl);
-  const applied: Record<string, any> = {};
-  for (const key of Object.keys(patch)) applied[key] = patch[key];
-  return { applied, existed: current.existed, bytes: info.bytes };
+  checkRuntimePatch(patch, process.env, RemoteError);
+  return editProfileFiles([filePath], fsImpl, RemoteError, tx => {
+    const current = tx.read(filePath, "settings.json");
+    const next = settingsApplyPatch(current.data, patch);
+    const info = tx.write(filePath, next);
+    const applied: Record<string, any> = {};
+    for (const key of Object.keys(patch)) applied[key] = patch[key];
+    return { applied, existed: current.existed, bytes: info.bytes };
+  });
 }
 
 /* ================= Model/Provider and MCP config read/write (models.json / auth.json / mcp.json) ================= */
@@ -5355,7 +5998,7 @@ function redactModelConfigEntry(m: any): any {
   const out: any = { id: String(m.id || "") };
   if (typeof m.name === "string" && m.name) out.name = m.name;
   if (typeof m.api === "string" && m.api) out.api = m.api;
-  if (typeof m.baseUrl === "string" && m.baseUrl) out.baseUrl = m.baseUrl;
+  if (typeof m.baseUrl === "string" && m.baseUrl && !/[?#@]/.test(m.baseUrl)) out.baseUrl = m.baseUrl;
   if (typeof m.reasoning === "boolean") out.reasoning = m.reasoning;
   if (Array.isArray(m.input)) out.input = m.input.filter((x: any) => typeof x === "string");
   if (typeof m.contextWindow === "number") out.contextWindow = m.contextWindow;
@@ -5375,13 +6018,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
     if (SETTINGS_FORBIDDEN_KEYS.has(id)) continue;
     const cfg = settingsIsObject(rawProviders[id]) ? rawProviders[id] : {};
     const authEntry = settingsIsObject(authData[id]) ? authData[id] : null;
-    const keyInfo = typeof cfg.apiKey === "string" && cfg.apiKey.trim()
-      ? maskApiKeyInfo(cfg.apiKey, "models.json")
-      : authEntry && authEntry.type === "api_key" && typeof authEntry.key === "string"
-        ? maskApiKeyInfo(authEntry.key, "auth.json")
-        : authEntry && authEntry.type === "oauth"
-          ? { hasApiKey: true, apiKeyHint: "OAuth", apiKeySource: "auth.json" as const }
-          : { hasApiKey: false, apiKeySource: "none" as const };
+    const keyInfo = profileKeyInfo(cfg, authEntry, maskApiKeyInfo);
     const row: any = {
       id,
       inModelsJson: Object.prototype.hasOwnProperty.call(rawProviders, id),
@@ -5392,7 +6029,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
       models: Array.isArray(cfg.models) ? cfg.models.filter((m: any) => settingsIsObject(m) && typeof m.id === "string").map(redactModelConfigEntry) : [],
     };
     if (typeof cfg.name === "string" && cfg.name) row.name = cfg.name;
-    if (typeof cfg.baseUrl === "string" && cfg.baseUrl) row.baseUrl = cfg.baseUrl;
+    if (typeof cfg.baseUrl === "string" && cfg.baseUrl && !/[?#@]/.test(cfg.baseUrl)) row.baseUrl = cfg.baseUrl;
     if (typeof cfg.api === "string" && cfg.api) row.api = cfg.api;
     if (typeof cfg.authHeader === "boolean") row.authHeader = cfg.authHeader;
     if (settingsIsObject(cfg.headers)) row.headerKeys = Object.keys(cfg.headers);
@@ -5406,70 +6043,10 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const authRead = safeReadJsonObjectFile(authPath, "auth.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existing = settingsIsObject(providers[id]) ? { ...providers[id] } : null;
-
-  const hasName = Object.prototype.hasOwnProperty.call(args, "name");
-  const hasBaseUrl = Object.prototype.hasOwnProperty.call(args, "baseUrl");
-  const hasApi = Object.prototype.hasOwnProperty.call(args, "api");
-  const hasAuthHeader = Object.prototype.hasOwnProperty.call(args, "authHeader");
-  const clearApiKey = args.clearApiKey === true;
-  const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
-  if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new RemoteError("bad_args", "Invalid API Key format");
-  }
-
-  const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? safeHttpUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API protocol", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider name", 120) : "") : undefined;
-
-  const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
-
-  if (writeToModelsJson) {
-    const entry: any = existing ? { ...existing } : {};
-    if (hasName) {
-      if (nextName) entry.name = nextName;
-      else delete entry.name;
-    }
-    if (hasBaseUrl) {
-      if (nextBaseUrl) entry.baseUrl = nextBaseUrl;
-      else delete entry.baseUrl;
-    }
-    if (hasApi) {
-      if (nextApi) entry.api = nextApi;
-      else delete entry.api;
-    }
-    if (hasAuthHeader) {
-      if (typeof args.authHeader === "boolean") entry.authHeader = args.authHeader;
-      else delete entry.authHeader;
-    }
-    if (clearApiKey) delete entry.apiKey;
-    else if (rawApiKey) entry.apiKey = rawApiKey;
-    providers[id] = entry;
-    modelsData.providers = providers;
-    settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-
-    if (clearApiKey && settingsIsObject(authRead.data[id])) {
-      const nextAuth = { ...authRead.data };
-      delete nextAuth[id];
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    }
-  } else {
-    const nextAuth: any = { ...authRead.data };
-    if (clearApiKey) {
-      delete nextAuth[id];
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    } else if (rawApiKey) {
-      nextAuth[id] = { type: "api_key", key: rawApiKey };
-      settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    } else {
-      throw new RemoteError("bad_args", "Please provide a Base URL or API Key");
-    }
-  }
-  return { ok: true, id };
+  return editProfileFiles([modelsPath, authPath], fsImpl, RemoteError, tx => saveProfileProvider({
+    tx, id, args, modelsPath, authPath, validateUrl: safeHttpUrl, validateId: safeConfigId,
+    builtin: BUILTIN_PROVIDER_DEFAULTS[id.toLowerCase()], ErrorType: RemoteError,
+  }));
 }
 
 export function deleteModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string; deleted: boolean } {
@@ -5477,22 +6054,24 @@ export function deleteModelProviderConfig(args: any, env: any = process.env, hom
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const authRead = safeReadJsonObjectFile(authPath, "auth.json", fsImpl);
-  let deleted = false;
-  if (settingsIsObject(modelsRead.data.providers) && Object.prototype.hasOwnProperty.call(modelsRead.data.providers, id)) {
-    const nextProviders = { ...modelsRead.data.providers };
-    delete nextProviders[id];
-    settingsAtomicWrite(modelsPath, { ...modelsRead.data, providers: nextProviders }, fsImpl);
-    deleted = true;
-  }
-  if (Object.prototype.hasOwnProperty.call(authRead.data, id)) {
-    const nextAuth = { ...authRead.data };
-    delete nextAuth[id];
-    settingsAtomicWrite(authPath, nextAuth, fsImpl);
-    deleted = true;
-  }
-  return { ok: true, id, deleted };
+  return editProfileFiles([modelsPath, authPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const authRead = tx.read(authPath, "auth.json");
+    let deleted = false;
+    if (settingsIsObject(modelsRead.data.providers) && Object.prototype.hasOwnProperty.call(modelsRead.data.providers, id)) {
+      const nextProviders = { ...modelsRead.data.providers };
+      delete nextProviders[id];
+      tx.write(modelsPath, { ...modelsRead.data, providers: nextProviders });
+      deleted = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(authRead.data, id)) {
+      const nextAuth = { ...authRead.data };
+      delete nextAuth[id];
+      tx.write(authPath, nextAuth);
+      deleted = true;
+    }
+    return { ok: true, id, deleted };
+  });
 }
 
 function validateModelDefinitionInput(raw: any): any {
@@ -5527,35 +6106,40 @@ export function upsertProviderModelConfig(args: any, env: any = process.env, hom
   const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "Original model ID", 160) : model.id;
 
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const modelsData: any = { ...modelsRead.data };
+    const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
 
-  const idx = list.findIndex((m: any) => m && m.id === originalId);
-  if (idx >= 0) {
-    const rawM = settingsIsObject(args.model) ? args.model : {};
-    const merged: any = { ...list[idx], ...model };
-    if (Object.prototype.hasOwnProperty.call(rawM, "name") && !model.name) delete merged.name;
-    if (Object.prototype.hasOwnProperty.call(rawM, "api") && !model.api) delete merged.api;
-    if (Object.prototype.hasOwnProperty.call(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
-    if (Object.prototype.hasOwnProperty.call(rawM, "input") && !model.input) delete merged.input;
-    if (Object.prototype.hasOwnProperty.call(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) {
-      delete merged.contextWindow;
+    const idx = list.findIndex((m: any) => m && m.id === originalId);
+    if (originalId !== model.id) {
+      checkProfileRename(idx >= 0, list.some((m: any) => m.id === model.id), RemoteError);
     }
-    if (Object.prototype.hasOwnProperty.call(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) {
-      delete merged.maxTokens;
+    if (idx >= 0) {
+      const rawM = settingsIsObject(args.model) ? args.model : {};
+      const merged: any = { ...list[idx], ...model };
+      if (Object.prototype.hasOwnProperty.call(rawM, "name") && !model.name) delete merged.name;
+      if (Object.prototype.hasOwnProperty.call(rawM, "api") && !model.api) delete merged.api;
+      if (Object.prototype.hasOwnProperty.call(rawM, "baseUrl") && !model.baseUrl) delete merged.baseUrl;
+      if (Object.prototype.hasOwnProperty.call(rawM, "input") && !model.input) delete merged.input;
+      if (Object.prototype.hasOwnProperty.call(rawM, "contextWindow") && (rawM.contextWindow === null || rawM.contextWindow === "")) {
+        delete merged.contextWindow;
+      }
+      if (Object.prototype.hasOwnProperty.call(rawM, "maxTokens") && (rawM.maxTokens === null || rawM.maxTokens === "")) {
+        delete merged.maxTokens;
+      }
+      list[idx] = merged;
+    } else {
+      list.push(model);
     }
-    list[idx] = merged;
-  } else {
-    list.push(model);
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-  return { ok: true, provider, modelId: model.id };
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, modelId: model.id };
+  });
 }
 
 export function upsertProviderModelsConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; added: number; existing: number; total: number } {
@@ -5573,39 +6157,41 @@ export function upsertProviderModelsConfig(args: any, env: any = process.env, ho
     incoming.push(validated);
   }
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const modelsData: any = { ...modelsRead.data };
-  const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
-  const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
-  const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < list.length; i += 1) {
-    if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
-  }
-  let added = 0;
-  let existing = 0;
-  for (const model of incoming) {
-    const idx = indexById.get(model.id);
-    if (idx !== undefined) {
-      existing += 1;
-      const cur: any = { ...list[idx] };
-      if (!cur.name && model.name) cur.name = model.name;
-      if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
-      if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
-      if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
-      if (!cur.input && model.input) cur.input = model.input;
-      list[idx] = cur;
-    } else {
-      indexById.set(model.id, list.length);
-      list.push(model);
-      added += 1;
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const modelsData: any = { ...modelsRead.data };
+    const providers: any = settingsIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
+    const existingProvider = settingsIsObject(providers[provider]) ? { ...providers[provider] } : {};
+    const list: any[] = Array.isArray(existingProvider.models) ? existingProvider.models.map((m: any) => ({ ...m })) : [];
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && typeof list[i].id === "string") indexById.set(list[i].id, i);
     }
-  }
-  existingProvider.models = list;
-  providers[provider] = existingProvider;
-  modelsData.providers = providers;
-  settingsAtomicWrite(modelsPath, modelsData, fsImpl);
-  return { ok: true, provider, added, existing, total: list.length };
+    let added = 0;
+    let existing = 0;
+    for (const model of incoming) {
+      const idx = indexById.get(model.id);
+      if (idx !== undefined) {
+        existing += 1;
+        const cur: any = { ...list[idx] };
+        if (!cur.name && model.name) cur.name = model.name;
+        if (cur.contextWindow === undefined && model.contextWindow !== undefined) cur.contextWindow = model.contextWindow;
+        if (cur.maxTokens === undefined && model.maxTokens !== undefined) cur.maxTokens = model.maxTokens;
+        if (cur.reasoning === undefined && model.reasoning !== undefined) cur.reasoning = model.reasoning;
+        if (!cur.input && model.input) cur.input = model.input;
+        list[idx] = cur;
+      } else {
+        indexById.set(model.id, list.length);
+        list.push(model);
+        added += 1;
+      }
+    }
+    existingProvider.models = list;
+    providers[provider] = existingProvider;
+    modelsData.providers = providers;
+    tx.write(modelsPath, modelsData);
+    return { ok: true, provider, added, existing, total: list.length };
+  });
 }
 
 export const BUILTIN_PROVIDER_DEFAULTS: Record<string, { baseUrl: string; api: string; envVars: string[] }> = {
@@ -5627,17 +6213,6 @@ export const BUILTIN_PROVIDER_DEFAULTS: Record<string, { baseUrl: string; api: s
 const EXT_FETCH_MODELS_MAX_BYTES = 4 * 1024 * 1024;
 const EXT_FETCH_MODELS_MAX_ITEMS = 500;
 const EXT_FETCH_MODELS_TIMEOUT_MS = 12000;
-
-function resolveHostSecretValue(raw: any, env: any): string {
-  if (typeof raw !== "string") return "";
-  const text = raw.trim();
-  if (!text || text.startsWith("!")) return "";
-  if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
-    const val = env && env[text.slice(1)];
-    return typeof val === "string" ? val.trim() : "";
-  }
-  return text;
-}
 
 function positiveSafeInt(value: any, max: number): number | undefined {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > max) return undefined;
@@ -5780,40 +6355,15 @@ export async function fetchProviderModelsConfig(
       ? "anthropic-messages"
       : "openai-compatible";
 
-  let apiKey = "";
-  if (typeof args.apiKey === "string" && args.apiKey.trim()) {
-    apiKey = resolveHostSecretValue(args.apiKey, env);
-  }
-  if (!apiKey && typeof cfg.apiKey === "string" && cfg.apiKey.trim()) {
-    apiKey = resolveHostSecretValue(cfg.apiKey, env);
-  }
-  if (!apiKey && authEntry) {
-    if (authEntry.type === "api_key" && typeof authEntry.key === "string") apiKey = resolveHostSecretValue(authEntry.key, env);
-    else if (authEntry.type === "oauth" && typeof authEntry.access === "string") apiKey = resolveHostSecretValue(authEntry.access, env);
-  }
-  if (!apiKey && builtin && Array.isArray(builtin.envVars)) {
-    for (const envName of builtin.envVars) {
-      if (env && typeof env[envName] === "string" && env[envName].trim()) {
-        apiKey = env[envName].trim();
-        break;
-      }
-    }
-  }
+  const { apiKey, customHeaders } = profileDiscoveryAccess({
+    cfg, authEntry, args, builtin, baseUrl, env, ErrorType: RemoteError,
+  });
 
   const useAuthHeader = typeof args.authHeader === "boolean"
     ? args.authHeader
     : typeof cfg.authHeader === "boolean"
       ? cfg.authHeader
       : true;
-
-  const customHeaders: Record<string, string> = {};
-  if (settingsIsObject(cfg.headers)) {
-    for (const [k, v] of Object.entries(cfg.headers)) {
-      if (SETTINGS_FORBIDDEN_KEYS.has(k) || typeof v !== "string") continue;
-      const resolved = resolveHostSecretValue(v, env);
-      if (resolved) customHeaders[k] = resolved;
-    }
-  }
 
   const candidates: Array<{ url: string; headers: Record<string, string>; protocol: string; retryOnAuthError?: boolean }> = [];
   if (protocol === "google-generative-ai") {
@@ -5868,9 +6418,10 @@ export async function fetchProviderModelsConfig(
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs || EXT_FETCH_MODELS_TIMEOUT_MS);
     let res: any;
     try {
-      res = await fetchImpl(cand.url, { method: "GET", headers: cand.headers, signal: ac.signal });
+      res = await fetchProfileList(fetchImpl, cand, ac.signal, RemoteError);
     } catch (e: any) {
       clearTimeout(timer);
+      if (e instanceof RemoteError) throw e;
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
         ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
@@ -5920,6 +6471,9 @@ export async function fetchProviderModelsConfig(
       };
     } finally {
       clearTimeout(timer);
+      if (res?.body && !res.bodyUsed) {
+        try { await res.body.cancel(); } catch { /* response was already closed */ }
+      }
     }
   }
   if (lastStatus === 401 || lastStatus === 403) {
@@ -5936,17 +6490,19 @@ export function deleteProviderModelConfig(args: any, env: any = process.env, hom
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const modelId = safeConfigId(args.modelId, "Model ID", 160);
   const modelsPath = modelsFilePath(env, home);
-  const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
-  const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
-  if (!providers || !settingsIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
-    return { ok: true, provider, modelId, deleted: false };
-  }
-  const before = providers[provider].models;
-  const after = before.filter((m: any) => !m || m.id !== modelId);
-  if (after.length === before.length) return { ok: true, provider, modelId, deleted: false };
-  const nextProviders = { ...providers, [provider]: { ...providers[provider], models: after } };
-  settingsAtomicWrite(modelsPath, { ...modelsRead.data, providers: nextProviders }, fsImpl);
-  return { ok: true, provider, modelId, deleted: true };
+  return editProfileFiles([modelsPath], fsImpl, RemoteError, tx => {
+    const modelsRead = tx.read(modelsPath, "models.json");
+    const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
+    if (!providers || !settingsIsObject(providers[provider]) || !Array.isArray(providers[provider].models)) {
+      return { ok: true, provider, modelId, deleted: false };
+    }
+    const before = providers[provider].models;
+    const after = before.filter((m: any) => !m || m.id !== modelId);
+    if (after.length === before.length) return { ok: true, provider, modelId, deleted: false };
+    const nextProviders = { ...providers, [provider]: { ...providers[provider], models: after } };
+    tx.write(modelsPath, { ...modelsRead.data, providers: nextProviders });
+    return { ok: true, provider, modelId, deleted: true };
+  });
 }
 
 function validateStringMap(raw: any, label: string): Record<string, string> {
@@ -6012,86 +6568,91 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
     ? safeConfigId(args.originalName, "Original MCP name", 120)
     : name;
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  const root: any = { ...read.data };
-  const servers: any = settingsIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
-  const existing = settingsIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
-
-  let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
-  if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
-
-  const nextEntry: any = { ...existing, transport };
-  if (transport === "stdio") {
-    const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
-    if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
-      throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    const root: any = { ...read.data };
+    const servers: any = settingsIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
+    if (originalName !== name) {
+      checkProfileRename(Object.hasOwn(servers, originalName), Object.hasOwn(servers, name), RemoteError);
     }
-    nextEntry.command = cmdRaw.trim();
-    if (Object.prototype.hasOwnProperty.call(args, "args")) {
-      if (Array.isArray(args.args)) {
-        nextEntry.args = args.args.slice(0, 64).map((a: any) => {
-          if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
-            throw new RemoteError("bad_args", "Invalid MCP args entry");
-          }
-          return a;
-        });
-      } else if (args.args == null) {
-        delete nextEntry.args;
+    const existing = settingsIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
+
+    let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
+    if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
+    if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
+
+    const nextEntry: any = { ...existing, transport };
+    if (transport === "stdio") {
+      const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
+      if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
+        throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
+      }
+      nextEntry.command = cmdRaw.trim();
+      if (Object.prototype.hasOwnProperty.call(args, "args")) {
+        if (Array.isArray(args.args)) {
+          nextEntry.args = args.args.slice(0, 64).map((a: any) => {
+            if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
+              throw new RemoteError("bad_args", "Invalid MCP args entry");
+            }
+            return a;
+          });
+        } else if (args.args == null) {
+          delete nextEntry.args;
+        } else {
+          throw new RemoteError("bad_args", "MCP args must be an array of strings");
+        }
+      }
+      delete nextEntry.url;
+    } else {
+      const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
+      nextEntry.url = safeHttpUrl(urlRaw, "MCP URL");
+      delete nextEntry.command;
+      delete nextEntry.args;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
+      if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
+      nextEntry.enabled = args.enabled;
+    } else if (nextEntry.enabled === undefined) {
+      nextEntry.enabled = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
+      const exp = String(args.exposure || "").trim();
+      if (exp) {
+        if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
+        nextEntry.exposure = exp;
       } else {
-        throw new RemoteError("bad_args", "MCP args must be an array of strings");
+        delete nextEntry.exposure;
       }
     }
-    delete nextEntry.url;
-  } else {
-    const urlRaw = Object.prototype.hasOwnProperty.call(args, "url") ? args.url : existing.url;
-    nextEntry.url = safeHttpUrl(urlRaw, "MCP URL");
-    delete nextEntry.command;
-    delete nextEntry.args;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
-    nextEntry.enabled = args.enabled;
-  } else if (nextEntry.enabled === undefined) {
-    nextEntry.enabled = true;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
-    const exp = String(args.exposure || "").trim();
-    if (exp) {
-      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
-      nextEntry.exposure = exp;
-    } else {
-      delete nextEntry.exposure;
+    if (Object.prototype.hasOwnProperty.call(args, "description")) {
+      const desc = typeof args.description === "string" ? args.description.trim() : "";
+      if (desc) nextEntry.description = desc.slice(0, 500);
+      else delete nextEntry.description;
     }
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "description")) {
-    const desc = typeof args.description === "string" ? args.description.trim() : "";
-    if (desc) nextEntry.description = desc.slice(0, 500);
-    else delete nextEntry.description;
-  }
-  if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
-    if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
-    else {
-      const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
-      nextEntry.timeout = t;
+    if (Object.prototype.hasOwnProperty.call(args, "timeout")) {
+      if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
+      else {
+        const t = Number(args.timeout);
+        if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
+        nextEntry.timeout = t;
+      }
     }
-  }
-  if (args.clearEnv === true) delete nextEntry.env;
-  else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) {
-    nextEntry.env = validateStringMap(args.env, "MCP env");
-  }
-  if (args.clearHeaders === true) delete nextEntry.headers;
-  else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) {
-    nextEntry.headers = validateStringMap(args.headers, "MCP headers");
-  }
+    if (args.clearEnv === true) delete nextEntry.env;
+    else if (Object.prototype.hasOwnProperty.call(args, "env") && args.env != null) {
+      nextEntry.env = validateStringMap(args.env, "MCP env");
+    }
+    if (args.clearHeaders === true) delete nextEntry.headers;
+    else if (Object.prototype.hasOwnProperty.call(args, "headers") && args.headers != null) {
+      nextEntry.headers = validateStringMap(args.headers, "MCP headers");
+    }
 
-  if (originalName !== name) delete servers[originalName];
-  servers[name] = nextEntry;
-  root.mcpServers = servers;
-  settingsAtomicWrite(mcpPath, root, fsImpl);
-  return { ok: true, name };
+    if (originalName !== name) delete servers[originalName];
+    servers[name] = nextEntry;
+    root.mcpServers = servers;
+    tx.write(mcpPath, root);
+    return { ok: true, name };
+  });
 }
 
 export function toggleMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; enabled: boolean } {
@@ -6099,28 +6660,32 @@ export function toggleMcpServerConfig(args: any, env: any = process.env, home: s
   const name = safeConfigId(args.name, "MCP name", 120);
   if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
-  if (!settingsIsObject(servers[name])) {
-    throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
-  }
-  servers[name] = { ...servers[name], enabled: args.enabled };
-  settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
-  return { ok: true, name, enabled: args.enabled };
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
+    if (!settingsIsObject(servers[name])) {
+      throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
+    }
+    servers[name] = { ...servers[name], enabled: args.enabled };
+    tx.write(mcpPath, { ...read.data, mcpServers: servers });
+    return { ok: true, name, enabled: args.enabled };
+  });
 }
 
 export function deleteMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; deleted: boolean } {
   if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server requires an object argument");
   const name = safeConfigId(args.name, "MCP name", 120);
   const mcpPath = mcpFilePath(env, home);
-  const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
-  if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {
-    return { ok: true, name, deleted: false };
-  }
-  const servers = { ...read.data.mcpServers };
-  delete servers[name];
-  settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
-  return { ok: true, name, deleted: true };
+  return editProfileFiles([mcpPath], fsImpl, RemoteError, tx => {
+    const read = tx.read(mcpPath, "mcp.json");
+    if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {
+      return { ok: true, name, deleted: false };
+    }
+    const servers = { ...read.data.mcpServers };
+    delete servers[name];
+    tx.write(mcpPath, { ...read.data, mcpServers: servers });
+    return { ok: true, name, deleted: true };
+  });
 }
 
 // ================ [source: extension/src/usage-scanner.ts] ================
@@ -6128,16 +6693,16 @@ export function deleteMcpServerConfig(args: any, env: any = process.env, home: s
  * P10 Usage Activity Aggregation (usage.activity.v1)
  *
  * Data source: local pi session logs at `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`
- * (one file per session).
+ * or a configured, flat Pi session directory (one file per session).
  * Read-only, aggregate counts only: never reads/sends cost, body text, titles, or cwd.
  * The relay caches the aggregated snapshot (see p10-usage-data-plan.md).
- * Incremental cache: `<agentDir>/usage-days.json` (keyed by file mtime+size; timezone/version change triggers full rescan).
+ * Incremental cache: `<agentDir>/usage-days.json` (file identity, revision and timezone).
  * Single-file extension install -> types mirrored in ui/src/pi/usage/types.ts, guarded by test/usage-contract.test.mjs.
  * ============================================================================================== */
 
 export const USAGE_ACTIVITY_VERSION = "usage.activity.v1";
 
-export const USAGE_CACHE_VERSION = 1;
+export const USAGE_CACHE_VERSION = 2;
 
 export const USAGE_DAYS_MAX = 400;
 
@@ -6313,14 +6878,43 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
 
 /** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
  *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
-async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
+async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null): Promise<UsageContributionResult | null> {
   const agg = usageAggregator(timezone);
   let errors = 0;
   let lines = 0;
   let pending = "";
-  const feed = (line: string): void => {
-    if (!line) return;
-    try { agg.push(JSON.parse(line)); } catch { errors += 1; }
+  // Do not assemble a multi-megabyte base64 image just to read the usage
+  // fields after it. Drop only whole interior chunks of an unused JSON
+  // string. Keep all quotes, escapes, control characters and line ends so
+  // JSON.parse still checks the structure and numeric fields unchanged.
+  let insidePayload = false;
+  let tail = "";
+  const continueLine = (part: string) => {
+    if (insidePayload && !/["\\\u0000-\u001f]/.test(part)) return;
+    const end = tail + part;
+    insidePayload = /"(?:data|text|thinking|content)"\s*:\s*"[^"\\\u0000-\u001f]*$/.test(end);
+    tail = end.slice(-128);
+    pending += part;
+  };
+  // Preserve legacy headerless logs in Pi's private default directory.
+  // In shared directories require the Pi header before reading any messages.
+  let header = owners === undefined;
+  const feed = (line: string): boolean => {
+    if (!line.trim()) return true;
+    try {
+      const row = JSON.parse(line);
+      if (!header) {
+        if (row?.type !== "session" || typeof row.id !== "string" || !row.id ||
+            typeof row.cwd !== "string" || !path.isAbsolute(row.cwd)) return false;
+        if (owners && !owners.has(usageCanonical(row.cwd))) return false;
+        header = true;
+      }
+      agg.push(row);
+    } catch {
+      if (!header) return false;
+      errors += 1;
+    }
+    return true;
   };
   const stream = fs.createReadStream(file);
   const decoder = new StringDecoder("utf8");
@@ -6329,9 +6923,11 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
       let rest: string = decoder.write(chunk as Buffer);
       for (;;) {
         const nl = rest.indexOf("\n");
-        if (nl < 0) { pending += rest; break; }
-        feed(pending + rest.slice(0, nl));
+        if (nl < 0) { continueLine(rest); break; }
+        if (!feed(pending + rest.slice(0, nl))) return null;
         pending = "";
+        insidePayload = false;
+        tail = "";
         rest = rest.slice(nl + 1);
         lines += 1;
         if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
@@ -6339,7 +6935,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
     }
     // End of file: flush decoder remainder + final line with no trailing newline.
     pending += decoder.end();
-    feed(pending);
+    if (!feed(pending) || !header) return null;
   } finally {
     try { stream.destroy(); } catch {}
   }
@@ -6363,73 +6959,120 @@ const usageMergeContribution = (into: UsageContribution, from: UsageContribution
 
 /** Sessions root directory (matches pi: overridable via PI_CODING_AGENT_DIR) */
 export function usageSessionsRoot(env: any = process.env): string {
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "sessions");
+  const custom = String(env?.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  if (custom) return settingsAgentDir({ PI_CODING_AGENT_DIR: custom });
+  return path.join(settingsAgentDir(env), "sessions");
 }
 
 export function usageCachePath(env: any = process.env): string {
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "usage-days.json");
+  return path.join(settingsAgentDir(env), "usage-days.json");
 }
 
-function usageWalkJsonl(root: string, maxFiles: number): { files: string[]; truncated: boolean } {
-  const files: string[] = [];
-  let truncated = false;
-  // Mark truncated only if another .jsonl actually remains after hitting maxFiles;
-  // the old code falsely marked truncated whenever any non-jsonl entry remained in the directory.
-  const walk = (dir: string): boolean => {
-    let entries: any[] = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
-    for (const entry of entries) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (walk(p)) return true;
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        if (files.length >= maxFiles) { truncated = true; return true; }
-        files.push(p);
-      }
-    }
-    return false;
+type UsageSources = Pick<ReturnType<typeof piSessionSources>, "tree" | "flat" | "excluded" | "incomplete">;
+type UsageFile = { path: string; stat: fs.Stats; owners?: Set<string> | null };
+const usageCanonical = (file: string) => caseInsensitivePaths(process.platform) ? path.resolve(file).toLowerCase() : path.resolve(file);
+const usageRevision = (st: fs.Stats) => [st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size].join("/");
+
+// Directory order tends to put the oldest sessions first. Keep the latest
+// files even after hitting the cap, with a bounded working set.
+async function usageWalkJsonl(sources: UsageSources, limit: number) {
+  const files: UsageFile[] = [];
+  const flat = new Set([...sources.flat.keys()].map(usageCanonical));
+  let truncated = sources.incomplete;
+  let skipped = 0;
+  const trim = () => {
+    if (files.length <= limit) return;
+    truncated = true;
+    files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || a.path.localeCompare(b.path));
+    files.length = limit;
   };
-  walk(root);
-  return { files, truncated };
+  let slice = performance.now();
+  const walk = async (dir: string, owners?: Set<string> | null): Promise<void> => {
+    try {
+      for await (const entry of await fs.promises.opendir(dir)) {
+        if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory() && owners === undefined) {
+          const key = usageCanonical(file);
+          if (!sources.excluded.has(key) && !flat.has(key)) await walk(file);
+        } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+          try {
+            const stat = fs.lstatSync(file);
+            if (stat.isFile()) files.push({ path: file, stat, owners });
+            else { truncated = true; skipped++; }
+          } catch { truncated = true; skipped++; }
+          if (files.length >= limit * 2) trim();
+        }
+      }
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") { truncated = true; skipped++; }
+    }
+  };
+  if (sources.tree && !flat.has(usageCanonical(sources.tree))) await walk(sources.tree);
+  for (const [dir, owners] of sources.flat) await walk(dir, owners);
+  trim();
+  return { files, truncated, skipped };
 }
 
+type UsageCacheEntry = UsageContribution & { revision: string; size: number; errors: number };
 type UsageCacheFileShape = {
   v: number;
   generatedAt: number;
   timezone: UsageTimezoneShape;
-  files: Record<string, { mtimeMs: number; size: number; days: UsageContribution["days"]; models: UsageContribution["models"] }>;
+  files: Record<string, UsageCacheEntry>;
 };
+
+function validUsageEntry(record: UsageCacheEntry): boolean {
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  if (!record || !count(record.errors) || !record.days || !record.models ||
+      typeof record.days !== "object" || typeof record.models !== "object") return false;
+  for (const [day, row] of Object.entries(record.days)) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(day) || !row?.messages || !row.tokens ||
+        ![row.sessions, row.messages.user, row.messages.assistant, row.tokens.total,
+          row.tokens.input, row.tokens.output, row.tokens.cacheRead, row.tokens.cacheWrite].every(count)) return false;
+  }
+  for (const [day, totals] of Object.entries(record.models)) {
+    if (!Object.hasOwn(record.days, day) || !totals || typeof totals !== "object" ||
+        Object.entries(totals).some(([key, value]) => !key.includes("/") || !count(value))) return false;
+  }
+  return true;
+}
 
 function usageReadCache(cachePath: string, timezone: UsageTimezoneShape): UsageCacheFileShape | null {
   try {
+    const stat = fs.lstatSync(cachePath);
+    if (!stat.isFile() || stat.size > USAGE_CACHE_MAX_BYTES) return null;
     const raw = JSON.parse(fs.readFileSync(cachePath, "utf8"));
     if (!raw || raw.v !== USAGE_CACHE_VERSION) return null;
     if (!raw.timezone || raw.timezone.id !== timezone.id || Number(raw.timezone.offsetMinutes) !== timezone.offsetMinutes) return null;
-    if (!raw.files || typeof raw.files !== "object") return null;
+    if (!raw.files || typeof raw.files !== "object" || Array.isArray(raw.files)) return null;
     if (Object.keys(raw.files).length > USAGE_CACHE_MAX_FILES) return null;
     return raw as UsageCacheFileShape;
   } catch { return null; }
 }
 
+// Keep expensive files first within both limits. An oversized entry
+// should not evict the entire cache or make the next refresh reject it.
 function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
+  const tmp = cachePath + "." + crypto.randomUUID() + ".tmp";
   try {
-    const json = JSON.stringify(cache);
-    if (Buffer.byteLength(json, "utf8") > USAGE_CACHE_MAX_BYTES) {
-      // If too large, write only an empty shell (forces full rescan next time) to prevent unbounded cache growth.
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      const slim = { v: USAGE_CACHE_VERSION, generatedAt: cache.generatedAt, timezone: cache.timezone, files: {} as any };
-      const tmp = `${cachePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(slim), { encoding: "utf8", mode: 0o600 });
-      fs.renameSync(tmp, cachePath);
-      return;
+    const files: UsageCacheFileShape["files"] = {};
+    const output = { ...cache, files };
+    let bytes = Buffer.byteLength(JSON.stringify(output));
+    let count = 0;
+    const entries = Object.entries(cache.files).sort((a, b) => b[1].size - a[1].size);
+    for (const [key, record] of entries) {
+      const length = Buffer.byteLength(JSON.stringify(record)) + key.length + 4;
+      if (bytes + length > USAGE_CACHE_MAX_BYTES) continue;
+      files[key] = record;
+      bytes += length;
+      if (++count === USAGE_CACHE_MAX_FILES) break;
     }
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    const tmp = `${cachePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, json, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(output), { encoding: "utf8", mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, cachePath);
-  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.message); } catch {} }
+  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.code); } catch {} }
+  finally { try { fs.unlinkSync(tmp); } catch {} }
 }
 
 /**
@@ -6522,43 +7165,47 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const timezone = options.timezone || usageTimezone();
   const root = String(options.sessionRoot || usageSessionsRoot());
   const cachePath = String(options.cachePath || usageCachePath());
-  const maxFiles = Number(options.maxFiles) || USAGE_MAX_FILES;
+  const maxFiles = Math.min(USAGE_MAX_FILES, Math.max(1, Math.floor(Number(options.maxFiles) || USAGE_MAX_FILES)));
   const maxFileBytes = Number(options.maxFileBytes) || USAGE_MAX_FILE_BYTES;
   const useCache = options.useCache !== false;
   const started = Date.now();
   const merged: UsageContribution = { days: {}, models: {} };
-  const filesMeta: Record<string, any> = {};
+  const filesMeta: UsageCacheFileShape["files"] = {};
   let files = 0, parsedFiles = 0, cacheHitFiles = 0, skippedFiles = 0, errors = 0, truncated = false;
   try {
-    const walk = usageWalkJsonl(root, maxFiles);
+    const sources: UsageSources = options.sources || { tree: root, flat: new Map(), excluded: new Set(), incomplete: false };
+    const walk = await usageWalkJsonl(sources, maxFiles);
     truncated = walk.truncated;
+    skippedFiles = walk.skipped;
     files = walk.files.length;
     const cache = useCache ? usageReadCache(cachePath, timezone) : null;
     const cacheHit = !!cache;
-    for (const file of walk.files) {
-      const rel = path.relative(root, file);
-      let st: any;
-      try { st = fs.statSync(file); } catch { skippedFiles += 1; continue; }
-      if (!st.isFile()) continue;
-      // Still skip files above maxFileBytes (so one refresh cannot stall on huge files),
-      // but honestly set coverage.truncated instead of silently dropping the session.
-      if (st.size > maxFileBytes) { skippedFiles += 1; truncated = true; continue; }
-      const cached = cache && cache.files[rel];
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        cacheHitFiles += 1;
-        usageMergeContribution(merged, { days: cached.days, models: cached.models });
-        filesMeta[rel] = { mtimeMs: st.mtimeMs, size: st.size, days: cached.days, models: cached.models };
+    let slice = performance.now();
+    for (const { path: file, stat, owners } of walk.files) {
+      if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+      if (stat.size > maxFileBytes) { skippedFiles++; truncated = true; continue; }
+      // The path and folder policy remain local. Changing a root or the
+      // authorized projects must not reuse another directory's statistics.
+      const key = crypto.createHash("sha256").update(JSON.stringify([file, owners ? [...owners].sort() : owners === null])).digest("hex");
+      const revision = usageRevision(stat);
+      const cached = cache?.files[key];
+      if (cached && cached.revision === revision && validUsageEntry(cached)) {
+        cacheHitFiles++;
+        errors += cached.errors;
+        usageMergeContribution(merged, cached);
+        filesMeta[key] = cached;
         continue;
       }
-      parsedFiles += 1;
-      let parsed: any;
+      let parsed;
       try {
-        // Streaming parse avoids readFileSync of large files into a single string + rows array.
-        parsed = await usageContributionOfFile(file, timezone);
-      } catch { skippedFiles += 1; continue; }
+        parsed = await usageContributionOfFile(file, timezone, owners);
+        if (!parsed) { files--; continue; }
+        if (usageRevision(fs.lstatSync(file)) !== revision) { skippedFiles++; truncated = true; continue; }
+      } catch { skippedFiles++; truncated = true; continue; }
+      parsedFiles++;
       errors += parsed.errors;
       usageMergeContribution(merged, parsed.contribution);
-      filesMeta[rel] = { mtimeMs: st.mtimeMs, size: st.size, days: parsed.contribution.days, models: parsed.contribution.models };
+      filesMeta[key] = { revision, size: stat.size, errors: parsed.errors, ...parsed.contribution };
     }
     if (useCache) {
       usageWriteCache(cachePath, { v: USAGE_CACHE_VERSION, generatedAt: now, timezone, files: filesMeta });
@@ -8130,11 +8777,15 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
   }
+  // Validate the entire change before publishing either field. A rejected
+  // combined update must not relax a previously active restriction.
+  let scope = bridge.approvalScope;
+  let allowlist = bridge.approvalCommandAllowlist;
   if (args.scope !== undefined) {
     if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
       throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
     }
-    bridge.approvalScope = args.scope as ApprovalPolicyScope;
+    scope = args.scope as ApprovalPolicyScope;
   }
   if (args.allowlist !== undefined) {
     if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
@@ -8152,8 +8803,10 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
         out.push(text);
       }
     }
-    bridge.approvalCommandAllowlist = out;
+    allowlist = out;
   }
+  bridge.approvalScope = scope;
+  bridge.approvalCommandAllowlist = allowlist;
   log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
   return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }
@@ -8839,10 +9492,8 @@ export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   return bridge.ensureRoomKey(roomId);
 }
 
-/** Room crypto bookkeeping on room_registered. Returns true when it
- *  started a migration (the caller then skips the normal syncSnapshot:
- *  bumpEpoch already queued a fresh registration whose reply drives the
- *  encrypted seed). */
+/** A pending migration owns snapshot delivery until the relay verifies it.
+ *  Returning true prevents regular seed/append from replacing the old history. */
 export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   const room = bridge.roomId;
   if (!room) return false;
@@ -8878,45 +9529,29 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
       bridge.closeActiveShell("room_encrypted");
     }
   }
-  const n = Number(msg.msgCount) || 0;
+  const pending = bridge.migrationPending?.roomId === room;
   if (relayEnc) {
+    // If the reply was lost, reconnect can see the committed generation.
+    // Reconcile its real anchors normally instead of migrating it again.
     bridge.plainHistoryRooms.delete(room);
+    if (pending) {
+      bridge.migrationPending = null;
+      bridge.migrationTrailerSent = false;
+    }
     return false;
   }
-  if (!bridge.contentReady()) return false;
-  if (n > 0) {
-    // The relay holds plaintext history for this room. Any key material
-    // created speculatively at register time must NOT seal live traffic
-    // into the plaintext generation: drop it (its wrap persists in the
-    // key file, and migration re-adopts the very same RCK for the
-    // encrypted generation it seeds).
-    bridge.roomKeyCache.delete(room);
+  if (!bridge.contentReady()) return pending;
+  if (Number(msg.msgCount) > 0 || pending) {
+    if (!pending) bridge.roomKeyCache.delete(room);
     bridge.plainHistoryRooms.add(room);
-    return bridge.maybeMigrateRoom(room);
-  }
-  // n === 0 with a pending migration: the relay now holds (part of) the
-  // encrypted generation. Once its count reaches the migrated count,
-  // re-offer the verification trailer once per connection via a full
-  // snapshot (seedOrMerge makes the duplicate content a no-op).
-  if (bridge.migrationPending && bridge.migrationPending.roomId === room && !bridge.migrationTrailerSent) {
-    if (n === bridge.migrationPending.msgCount) {
-      log("Migration verification re-offer: relay encrypted generation count matches migration ledger (", n, "items); resending snapshot with verification trailer");
-      bridge.pushSnapshot("migration-verify");
-      return true;
-    }
+    return bridge.maybeMigrateRoom(room) || pending;
   }
   return false;
 }
 
-/** Migrate the live room's plaintext history to an encrypted generation
- *  (design section 5): seal the full local mirror, seed it as a new
- *  generation through the existing epoch/seedOrMerge channel, and attach
- *  the verification trailer (msgCount + lastHash, where lastHash is the
- *  last record's h). The relay deletes the plaintext generation only
- *  after its own verification passes. Refuses to run while the room has
- *  live write traffic -- mixing a generation swap with a live stream
- *  would interleave plaintext and encrypted records. Re-entrant: an
- *  interrupted migration simply re-runs on the next idle registration. */
+/** Offer the full local mirror as one verified replacement. No branch change
+ *  occurs: a new epoch would reset the relay before the snapshot arrived.
+ *  Defer during live writes and retry a failed offer on the next idle probe. */
 export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
   if (room !== bridge.roomId) {
     // The relay binds one room per local socket, so a non-live room
@@ -8926,7 +9561,7 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     log("Room", room, "has plaintext history pending migration; it will migrate when that session's pi next connects");
     return false;
   }
-  if (bridge.migrationPending && bridge.migrationPending.roomId === room) return false;
+  if (bridge.migrationPending?.roomId === room && bridge.migrationTrailerSent) return true;
   if (!bridge.contentReady()) {
     log("Room", room, "has plaintext history, but no ACK is held or relay did not declare crypto.content; skipping migration this round");
     return false;
@@ -8936,27 +9571,21 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     return false;
   }
   const L = bridge.mirror();
-  if (!L) {
-    log("Room", room, "migration skipped: local mirror unavailable");
-    return false;
+  if (!L?.length) {
+    log("Room", room, "migration deferred: no local history available");
+    return true; // Never replace a nonempty generation with an empty mirror.
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
     log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
-  const envs = L.map((m) => sealBody(entry.rck, shrinkImagesWithBudget(m)));
-  const lastHash = envs.length ? envs[envs.length - 1].h : "";
-  bridge.migrationPending = { roomId: room, msgCount: envs.length, lastHash };
+  bridge.migrationPending = { roomId: room };
   bridge.migrationTrailerSent = false;
   if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  log(
-    "Starting plaintext history migration for room", room + ":", envs.length,
-    "items will be encrypted into a new generation (msgCount " + envs.length + ", lastHash " + lastHash + "); plaintext generation is kept until relay verification passes",
-  );
-  bridge.bumpEpoch("crypto-migration");
+  bridge.pushSnapshot("migration", L);
   return true;
 }
 
@@ -9149,6 +9778,16 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       return null;
     case "shell_output":
       return ev.enc === 1 && typeof ev.ct === "string" && ev.data === undefined ? ev : null;
+    case "task_list_state": {
+      // Task titles, activeForm and tool-provided IDs may contain private
+      // prompt content. Only expose ordinal numbers and coarse state.
+      if (!Array.isArray(ev.tasks)) return null;
+      const tasks = ev.tasks.map((task: any, index: number) => ({
+        id: String(index + 1), content: `Task ${index + 1}`,
+        status: task?.status === "completed" || task?.status === "in_progress" ? task.status : "pending",
+      }));
+      return { type: "task_list_state", tasks, redacted: true };
+    }
     case "remote_queue_state": {
       const items = Array.isArray(ev.items)
         ? ev.items.map((it: any) => {
@@ -9202,6 +9841,315 @@ export function bridgeIsRoomEncrypted(bridge: any, roomId: string | null): boole
   return !!(bridge.encEntry(roomId) || bridge.relayEncRooms.has(roomId) || bridge.keyStaleRooms.has(roomId));
 }
 
+// ================ [source: extension/src/bridge-manifest.ts] ================
+/** First bind after connect sends full manifest; subsequent session_start/switches send incremental updates. */
+export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId: any) {
+  if (!deviceIdentity().deviceId) return;
+  if (!bridge.connected || !bridge.roomId) return;
+  if (!bridge.manifestArmed) {
+    bridge.manifestArmed = true;
+    bridge.enqueueManifest({ full: true });
+    return;
+  }
+  if (changed) bridge.enqueueManifest({ ids: [previousId, bridge.roomId].filter(Boolean) });
+  else bridge.enqueueManifest({ ids: [bridge.roomId] });
+}
+
+/** agent_settled: report active session updatedAt/messageCount, throttled to at least 60s. */
+export function bridgeNoteManifestActivity(bridge: any) {
+  if (!deviceIdentity().deviceId || !bridge.connected || !bridge.roomId) return;
+  const now = Date.now();
+  if (bridge.lastActivityManifestAt && now - bridge.lastActivityManifestAt < MANIFEST_THROTTLE_MS) return;
+  bridge.lastActivityManifestAt = now;
+  bridge.enqueueManifest({ activity: true, ids: [bridge.roomId] });
+}
+
+export function bridgeEnqueueManifest(bridge: any, partial: any) {
+  if (!deviceIdentity().deviceId) return;
+  // The manifest is a business frame: enqueued before auth_result ok it
+  // would flush (~40ms later) into a still-unauthenticated connection.
+  // onAuthSuccess enqueues a full manifest, which supersedes any
+  // partial accumulated here, so dropping the partial loses nothing.
+  if (!bridge.connected || !bridge.authed || bridge.closing) return;
+  const cur = bridge.pendingManifest || { full: false, ids: new Set<string>(), removed: new Set<string>(), activity: false, rows: [] as any[] };
+  if (partial && partial.full) cur.full = true;
+  if (partial?.full && partial.resyncId) cur.resyncId = partial.resyncId;
+  if (partial && partial.activity) cur.activity = true;
+  for (const id of (partial && partial.ids) || []) if (id) cur.ids.add(String(id));
+  for (const id of (partial && partial.removed) || []) if (id) cur.removed.add(String(id));
+  // File-level ops (rename/cold fork) may touch dirs SessionManager.list doesn't scan: include freshly written rows directly.
+  for (const row of (partial && partial.rows) || []) if (row && row.id) cur.rows.push(row);
+  bridge.pendingManifest = cur;
+  if (bridge.manifestTimer) return;
+  bridge.manifestTimer = setTimeout(() => {
+    bridge.manifestTimer = null;
+    void bridge.flushManifest();
+  }, MANIFEST_COALESCE_MS);
+  if (bridge.manifestTimer.unref) bridge.manifestTimer.unref();
+}
+
+export async function bridgeCollectSessions(bridge: any) {
+  const { projects } = piSessionSources(bridge);
+  if (!projects.length) return null;
+  const lister = bridge.sessionLister || defaultSessionLister;
+  const merged = new Map<string, any>();
+  let ok = false;
+  for (const { cwd, dir } of projects) {
+    try {
+      const list = (await lister(cwd, dir)) || [];
+      ok = true;
+      for (const raw of list) {
+        if (!raw || raw.deleted) continue;
+        const row = normalizeSessionEntry(raw, cwd, bridge.platform);
+        if (!row || !row.id) continue;
+        const prev = merged.get(row.id);
+        if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
+      }
+    } catch (e: any) {
+      log("SessionManager.list failed:", cwd, e?.message);
+    }
+  }
+  if (!ok) return null;
+  return [...merged.values()];
+}
+
+export function bridgeLiveMessageCount(bridge: any) {
+  try {
+    const sm = bridge.ctx && bridge.ctx.sessionManager;
+    if (sm && typeof sm.getBranch === "function") return extractMessages(sm.getBranch() || []).length;
+  } catch {}
+  return null;
+}
+
+export function bridgeSyntheticSession(bridge: any, id: any) {
+  const sid = String(id || "");
+  if (!sid) return null;
+  const cached = bridge.indexCache.get(sid);
+  if (cached && sid !== String(bridge.roomId)) return cached;
+  // Do not synthesize missing inactive sessions (avoid overwriting accurate relay rows with messageCount:0 / now).
+  if (sid !== String(bridge.roomId)) return cached || null;
+  let file = "";
+  try {
+    const sm = bridge.ctx && bridge.ctx.sessionManager;
+    if (sm && typeof sm.getSessionFile === "function") file = String(sm.getSessionFile() || "");
+    if (file && !path.win32.isAbsolute(file) && !path.isAbsolute(file)) file = path.resolve(file);
+  } catch {}
+  return normalizeSessionEntry({
+    id: sid,
+    path: file,
+    name: bridge.sessionName,
+    cwd: bridge.cwd,
+    messageCount: bridge.liveMessageCount() || 0,
+    updatedAt: Date.now(),
+  }, bridge.cwd || "", bridge.platform);
+}
+
+/** File mtime is the baseline. Advance updatedAt to now only when name, count, path, active flag, or cwd changed. */
+export function bridgeStampSession(bridge: any, row: any) {
+  const id = String(row.id);
+  const fileAt = Number(row.updatedAt) || 0;
+  const prev = bridge.sentStamp.get(id);
+  // Determine active from roomId because row.active isn't stamped until buildSessionManifest runs.
+  const active = !!row.active || String(id) === String(bridge.roomId);
+  const changed = !prev || prev.name !== row.name || prev.messageCount !== row.messageCount || prev.path !== row.path || prev.active !== active || prev.cwd !== row.cwd;
+  const updatedAt = changed ? Math.max(fileAt, prev ? prev.at + 1 : fileAt) : Math.max(fileAt, prev ? prev.at : 0);
+  bridge.sentStamp.set(id, { at: updatedAt, name: row.name, messageCount: row.messageCount, path: row.path, active, cwd: row.cwd });
+  return { ...row, updatedAt };
+}
+
+// Pi's list() streams every entry of every transcript. A settled turn
+// already has its own in-memory entries. Use the same session header
+// and count message entries, including branches, as Pi's listing does.
+function liveManifestRow(bridge: any, id: string) {
+  const sm = bridge.ctx?.sessionManager;
+  if (String(bridge.roomId) !== id || !sm?.getEntries) return null;
+  try {
+    const header = sm.getHeader?.();
+    if (header?.id !== id) return null;
+    const file = sm.getSessionFile?.();
+    const full = file ? path.resolve(file) : "";
+    const stat = full ? fs.statSync(full, { throwIfNoEntry: false }) : undefined;
+    let count = 0;
+    let firstMessage = "";
+    for (const entry of sm.getEntries()) {
+      if (entry?.type !== "message") continue;
+      count++;
+      if (!firstMessage && entry.message?.role === "user") firstMessage = msgText(entry.message);
+    }
+    return normalizeSessionEntry({
+      id, path: full, cwd: header.cwd || bridge.cwd, parentSession: header.parentSession,
+      name: sm.getSessionName?.() ?? bridge.sessionName, firstMessage, messageCount: count,
+      sizeBytes: stat?.size ?? 0, createdAt: header.timestamp,
+      updatedAt: stat?.mtimeMs ?? bridge.indexCache.get(id)?.updatedAt ?? header.timestamp,
+    }, bridge.cwd, bridge.platform);
+  } catch { return null; }
+}
+
+// Only keep metadata for rooms a viewer could have received, plus a
+// second page of recent changes. A deletion also drops its timestamp.
+function rememberManifest(bridge: any, frame: any) {
+  const current = new Set(frame.sessions.map((row: any) => row.id));
+  const removed = new Set(frame.removed);
+  for (const row of frame.sessions) {
+    bridge.indexCache.delete(row.id);
+    bridge.indexCache.set(row.id, { ...row });
+  }
+  for (const table of [bridge.indexCache, bridge.sentStamp]) {
+    for (const id of table.keys()) {
+      if (removed.has(id) || (frame.full && !current.has(id))) table.delete(id);
+    }
+    if (table.size <= 2 * MAX_MANIFEST_BATCH) continue;
+    for (const id of table.keys()) {
+      if (!current.has(id)) table.delete(id);
+      if (table.size <= 2 * MAX_MANIFEST_BATCH) break;
+    }
+  }
+}
+
+export async function bridgeFlushManifest(bridge: any) {
+  // A flush timer armed while authenticated can fire inside the next
+  // connection's pre-auth window: hold the pending job (do not consume
+  // it) and retry on the coalesce cadence until auth completes. While
+  // fully disconnected there is no retry loop -- the job stays pending
+  // and the post-auth enqueue in onAuthSuccess re-arms the flush.
+  if (!bridge.authed || !bridge.connected) {
+    if (bridge.connected && bridge.pendingManifest && !bridge.closing && !bridge.manifestTimer) {
+      bridge.manifestTimer = setTimeout(() => {
+        bridge.manifestTimer = null;
+        void bridge.flushManifest();
+      }, MANIFEST_COALESCE_MS);
+      if (bridge.manifestTimer.unref) bridge.manifestTimer.unref();
+    }
+    return;
+  }
+  const active = bridge.manifestFlight;
+  if (active && active.socket === bridge.ws && active.gen === bridge.gen) return active.promise;
+  const flight = { socket: bridge.ws, gen: bridge.gen, promise: Promise.resolve() };
+  bridge.manifestFlight = flight;
+  flight.promise = (async () => {
+    try {
+      while (bridge.pendingManifest && bridge.manifestFlight === flight && bridge.ws === flight.socket &&
+             bridge.gen === flight.gen && bridge.connected && bridge.authed && !bridge.closing) {
+        await publishManifestJob(bridge);
+      }
+    } finally {
+      if (bridge.manifestFlight === flight) bridge.manifestFlight = null;
+    }
+  })();
+  return flight.promise;
+}
+
+async function publishManifestJob(bridge: any) {
+  const job = bridge.pendingManifest;
+  bridge.pendingManifest = null;
+  if (!job || bridge.closing) return;
+  const idn = deviceIdentity();
+  if (!idn.deviceId) return;
+  try {
+    const socket = bridge.ws, generation = bridge.gen;
+    const extra = new Map<string, any>();
+    for (const raw of job.rows || []) {
+      const row = normalizeSessionEntry(raw, bridge.cwd, bridge.platform);
+      if (!row) continue;
+      extra.set(row.id, row);
+    }
+    let needList = !!job.full;
+    if (!needList) {
+      for (const id of job.ids) {
+        if (job.removed.has(id) || extra.has(id)) continue;
+        const live = liveManifestRow(bridge, id);
+        if (live) extra.set(id, live);
+        else { needList = true; break; }
+      }
+    }
+    const listed = needList ? await bridge.collectSessions() : [];
+    if (!bridge.authed || !bridge.connected || bridge.closing || socket !== bridge.ws || generation !== bridge.gen) return;
+    if (listed == null && job.full && !extra.size) {
+      if (!bridge._manifestSkipLogged) {
+        bridge._manifestSkipLogged = true;
+        log("Failed to read session list; skipping full manifest report");
+      }
+      return;
+    }
+    // A slow list can finish after a later removal, rename or activity
+    // update. Leave those IDs to the pending job. This partial view must
+    // not be interpreted as a complete reconciliation.
+    const next = bridge.pendingManifest;
+    const superseded = new Set([...(next?.ids || []), ...(next?.removed || [])]);
+    if (next && job.resyncId && superseded.size) {
+      next.full = true;
+      next.resyncId ??= job.resyncId;
+    }
+    const byId = new Map<string, any>();
+    for (const row of listed || []) byId.set(row.id, row);
+    for (const [id, row] of extra) byId.set(id, row);
+    let sessions: any[] = [];
+    for (const id of job.full ? byId.keys() : job.ids) {
+      if (job.removed.has(id) || superseded.has(id)) continue;
+      const row = byId.get(id) || bridge.indexCache.get(id) || bridge.syntheticSession(id);
+      if (row) sessions.push({ ...row });
+    }
+    if (bridge.nameDirty && bridge.roomId && sessions.some(row => String(row.id) === String(bridge.roomId))) {
+      const current = String(bridge.roomId);
+      sessions = sessions.map((s) => (String(s.id) === current ? { ...s, name: bridge.sessionName } : s));
+      bridge.nameDirty = false;
+    }
+    if (bridge.roomId) {
+      const current = String(bridge.roomId);
+      const curModel = bridge.ctx && bridge.ctx.model ? bridge.ctx.model : null;
+      const curModelId = curModel ? String(curModel.modelId || curModel.id || "").trim() : "";
+      const curProvider = curModel && typeof curModel.provider === "string" ? curModel.provider.trim() : "";
+      const curName = curModel && typeof curModel.name === "string" ? curModel.name.trim() : "";
+      const curThinking = bridge.pi && typeof bridge.pi.getThinkingLevel === "function"
+        ? String(bridge.safeRead(() => bridge.pi.getThinkingLevel(), "") || "").trim()
+        : "";
+      if (curModelId || curThinking) {
+        const lastModel = curModelId
+          ? { ...(curProvider ? { provider: curProvider } : {}), modelId: curModelId, ...(curName ? { name: curName } : {}) }
+          : undefined;
+        sessions = sessions.map((s) =>
+          String(s.id) === current
+            ? { ...s, ...(lastModel ? { lastModel } : {}), ...(curThinking ? { lastThinkingLevel: curThinking } : {}) }
+            : s,
+        );
+      }
+    }
+    sessions = sessions.map((s) => bridge.stampSession(s));
+    const frame = buildSessionManifest({
+      accountId: idn.accountId,
+      deviceId: idn.deviceId,
+      sessions,
+      activeId: bridge.roomId,
+      full: !!job.full,
+      removed: [...job.removed],
+      now: Date.now(),
+    });
+    if (job.full && (superseded.size || listed == null)) frame.truncated = true;
+    else if (job.full && job.resyncId) frame.resyncId = job.resyncId;
+    rememberManifest(bridge, frame);
+    // Phase 3 (design section 4.1): a session row's firstMessage is a
+    // body slice, so once content encryption is ready it travels as an
+    // ACK-level envelope (firstMessageEnc) and the plaintext preview is
+    // dropped from the frame; the viewer decrypts it for the list.
+    // Without full content readiness the manifest keeps its legacy
+    // shape byte for byte.
+    if (bridge.contentReady()) {
+      const ack = bridge.accountAck();
+      if (ack) {
+        for (const row of frame.sessions) {
+          if (row && typeof row.firstMessage === "string" && row.firstMessage) {
+            row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
+            row.firstMessage = null;
+          }
+        }
+      }
+    }
+    bridge.send(frame, { essential: true });
+  } catch (e: any) {
+    log("Session manifest report failed:", e?.message);
+  }
+}
+
 // ================ [source: extension/src/bridge-sync.ts] ================
 export function bridgeRoomPayload(bridge: any) {
   const idn = deviceIdentity(process.env, bridge.platform);
@@ -9218,19 +10166,20 @@ export function bridgeRoomPayload(bridge: any) {
     deviceName: idn.deviceName,
     platform: idn.platform,
   };
+  if (bridge.launchId && bridge.roomId) {
+    bridge.launchRoomId ??= bridge.roomId;
+    if (bridge.launchRoomId === bridge.roomId) room.launchId = bridge.launchId;
+    else bridge.launchId = "";
+  }
   if (idn.deviceId) room.deviceId = idn.deviceId;
   const piVersion = currentPiVersion();
   if (piVersion) room.piVersion = piVersion;
   // Phase 3 (tier b): room content meta rides the registration frame --
   // room.enc / room.ackFp / room.rckWrap, mirroring the store meta
-  // record's fields (design section 5). Key material is created lazily
-  // for rooms with no known plaintext history; a room already known to
-  // hold plaintext history only gains meta through migration (its key
-  // entry is created by maybeMigrateRoom and picked up here from the
-  // cache). Without content readiness nothing is added at all.
-  if (bridge.contentReady() && bridge.roomId) {
-    let entry = bridge.roomKeyCache.get(bridge.roomId);
-    if (!entry && !bridge.plainHistoryRooms.has(bridge.roomId)) entry = bridge.ensureRoomKey(bridge.roomId);
+  // record's fields (design section 5). Keep a migration's proposed
+  // metadata out of registration, including retries after a lost reply.
+  if (bridge.contentReady() && bridge.roomId && !bridge.plainHistoryRooms.has(bridge.roomId)) {
+    const entry = bridge.ensureRoomKey(bridge.roomId);
     if (entry) {
       room.enc = 1;
       room.ackFp = entry.ackFp;
@@ -9377,6 +10326,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.clearSessionContextDirty();
     }
     if (changed) {
+      // Release omitted images and their queued events under the old
+      // room ID. The incoming context will publish its own usage below.
+      if (bridge.pendingImageAddress) {
+        bridge.pendingImageAddress.afterUsage = false;
+        bridge.finishImageAddress(null);
+      }
       bridge.flushPending();
       // Pending deliveries belong to the old session; fail them so a longer prefix match in the new session can't falsely confirm them
       if (bridge.roomId) bridge.abandonDeliveries("Target session changed; message was not injected");
@@ -9389,6 +10344,8 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
       // only ever refers to the room it was started for.
+      bridge.startedUserMessages.length = 0;
+      bridge.pendingMessageReceipts.clear();
       bridge.pendingRemoteEchoes = [];
       if (bridge.migrationPending && bridge.migrationPending.roomId !== String(id)) bridge.migrationPending = null;
     }
@@ -9413,229 +10370,6 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
   } catch (e: any) {
     // sessionManager getter throws directly when runtime is stale (assertActive)
     log("Failed to bind session (runtime may be stale; ignored):", e?.message);
-  }
-}
-
-/** First bind after connect sends full manifest; subsequent session_start/switches send incremental updates. */
-export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId: any) {
-  if (!deviceIdentity().deviceId) return;
-  if (!bridge.connected || !bridge.roomId) return;
-  if (!bridge.manifestArmed) {
-    bridge.manifestArmed = true;
-    bridge.enqueueManifest({ full: true });
-    return;
-  }
-  if (changed) bridge.enqueueManifest({ ids: [previousId, bridge.roomId].filter(Boolean) });
-  else bridge.enqueueManifest({ ids: [bridge.roomId] });
-}
-
-/** agent_settled: report active session updatedAt/messageCount, throttled to at least 60s. */
-export function bridgeNoteManifestActivity(bridge: any) {
-  if (!deviceIdentity().deviceId || !bridge.connected || !bridge.roomId) return;
-  const now = Date.now();
-  if (bridge.lastActivityManifestAt && now - bridge.lastActivityManifestAt < MANIFEST_THROTTLE_MS) return;
-  bridge.lastActivityManifestAt = now;
-  bridge.enqueueManifest({ activity: true, ids: [bridge.roomId] });
-}
-
-export function bridgeEnqueueManifest(bridge: any, partial: any) {
-  if (!deviceIdentity().deviceId) return;
-  // The manifest is a business frame: enqueued before auth_result ok it
-  // would flush (~40ms later) into a still-unauthenticated connection.
-  // onAuthSuccess enqueues a full manifest, which supersedes any
-  // partial accumulated here, so dropping the partial loses nothing.
-  if (!bridge.connected || !bridge.authed || bridge.closing) return;
-  const cur = bridge.pendingManifest || { full: false, ids: new Set<string>(), removed: new Set<string>(), activity: false, rows: [] as any[] };
-  if (partial && partial.full) cur.full = true;
-  if (partial && partial.activity) cur.activity = true;
-  for (const id of (partial && partial.ids) || []) if (id) cur.ids.add(String(id));
-  for (const id of (partial && partial.removed) || []) if (id) cur.removed.add(String(id));
-  // File-level ops (rename/cold fork) may touch dirs SessionManager.list doesn't scan: include freshly written rows directly.
-  for (const row of (partial && partial.rows) || []) if (row && row.id) cur.rows.push(row);
-  bridge.pendingManifest = cur;
-  if (bridge.manifestTimer) return;
-  bridge.manifestTimer = setTimeout(() => {
-    bridge.manifestTimer = null;
-    void bridge.flushManifest();
-  }, MANIFEST_COALESCE_MS);
-  if (bridge.manifestTimer.unref) bridge.manifestTimer.unref();
-}
-
-export async function bridgeCollectSessions(bridge: any) {
-  const dirs = manifestProjectDirs(bridge.cwd, process.env, bridge.platform);
-  if (!dirs.length) return null;
-  const lister = bridge.sessionLister || defaultSessionLister;
-  const merged = new Map<string, any>();
-  let ok = false;
-  for (const cwd of dirs) {
-    try {
-      const list = (await lister(cwd)) || [];
-      ok = true;
-      for (const raw of list) {
-        if (!raw || raw.deleted) continue;
-        const row = normalizeSessionEntry(raw, cwd, bridge.platform);
-        if (!row || !row.id) continue;
-        const prev = merged.get(row.id);
-        if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
-      }
-    } catch (e: any) {
-      log("SessionManager.list failed:", cwd, e?.message);
-    }
-  }
-  if (!ok) return null;
-  return [...merged.values()];
-}
-
-export function bridgeLiveMessageCount(bridge: any) {
-  try {
-    const sm = bridge.ctx && bridge.ctx.sessionManager;
-    if (sm && typeof sm.getBranch === "function") return extractMessages(sm.getBranch() || []).length;
-  } catch {}
-  return null;
-}
-
-export function bridgeSyntheticSession(bridge: any, id: any) {
-  const sid = String(id || "");
-  if (!sid) return null;
-  const cached = bridge.indexCache.get(sid);
-  if (cached && sid !== String(bridge.roomId)) return cached;
-  // Do not synthesize missing inactive sessions (avoid overwriting accurate relay rows with messageCount:0 / now).
-  if (sid !== String(bridge.roomId)) return cached || null;
-  let file = "";
-  try {
-    const sm = bridge.ctx && bridge.ctx.sessionManager;
-    if (sm && typeof sm.getSessionFile === "function") file = String(sm.getSessionFile() || "");
-  } catch {}
-  return normalizeSessionEntry({
-    id: sid,
-    path: file,
-    name: bridge.sessionName,
-    cwd: bridge.cwd,
-    messageCount: bridge.liveMessageCount() || 0,
-    updatedAt: Date.now(),
-  }, bridge.cwd || "", bridge.platform);
-}
-
-/** File mtime is the baseline. Advance updatedAt to now only when name, count, path, active flag, or cwd changed. */
-export function bridgeStampSession(bridge: any, row: any) {
-  const id = String(row.id);
-  const fileAt = Number(row.updatedAt) || 0;
-  const prev = bridge.sentStamp.get(id);
-  // Determine active from roomId because row.active isn't stamped until buildSessionManifest runs.
-  const active = !!row.active || String(id) === String(bridge.roomId);
-  const changed = !prev || prev.name !== row.name || prev.messageCount !== row.messageCount || prev.path !== row.path || prev.active !== active || prev.cwd !== row.cwd;
-  const updatedAt = changed ? Math.max(fileAt, prev ? prev.at + 1 : fileAt) : Math.max(fileAt, prev ? prev.at : 0);
-  bridge.sentStamp.set(id, { at: updatedAt, name: row.name, messageCount: row.messageCount, path: row.path, active, cwd: row.cwd });
-  return { ...row, updatedAt };
-}
-
-export async function bridgeFlushManifest(bridge: any) {
-  // A flush timer armed while authenticated can fire inside the next
-  // connection's pre-auth window: hold the pending job (do not consume
-  // it) and retry on the coalesce cadence until auth completes. While
-  // fully disconnected there is no retry loop -- the job stays pending
-  // and the post-auth enqueue in onAuthSuccess re-arms the flush.
-  if (!bridge.authed || !bridge.connected) {
-    if (bridge.connected && bridge.pendingManifest && !bridge.closing && !bridge.manifestTimer) {
-      bridge.manifestTimer = setTimeout(() => {
-        bridge.manifestTimer = null;
-        void bridge.flushManifest();
-      }, MANIFEST_COALESCE_MS);
-      if (bridge.manifestTimer.unref) bridge.manifestTimer.unref();
-    }
-    return;
-  }
-  const job = bridge.pendingManifest;
-  bridge.pendingManifest = null;
-  if (!job || bridge.closing) return;
-  const idn = deviceIdentity();
-  if (!idn.deviceId) return;
-  try {
-    const extra = new Map<string, any>();
-    for (const raw of job.rows || []) {
-      const row = normalizeSessionEntry(raw, bridge.cwd, bridge.platform);
-      if (!row) continue;
-      extra.set(row.id, row);
-      bridge.indexCache.set(row.id, row);
-    }
-    const listed = await bridge.collectSessions();
-    if (listed == null && job.full && !extra.size) {
-      if (!bridge._manifestSkipLogged) {
-        bridge._manifestSkipLogged = true;
-        log("Failed to read session list; skipping full manifest report");
-      }
-      return;
-    }
-    if (listed) {
-      for (const row of listed) bridge.indexCache.set(row.id, row);
-    }
-    let sessions: any[] = [];
-    if (job.full) {
-      sessions = [...(listed || [])];
-      const seen = new Set(sessions.map((s: any) => String(s.id)));
-      for (const [id, row] of extra) if (!seen.has(id)) sessions.push(row);
-    } else {
-      for (const id of job.ids) {
-        const fromList = (listed || []).find((s: any) => s.id === id);
-        const row = fromList || extra.get(id) || bridge.indexCache.get(id) || bridge.syntheticSession(id);
-        if (row) sessions.push({ ...row });
-      }
-    }
-    if (bridge.nameDirty && bridge.roomId) {
-      const current = String(bridge.roomId);
-      sessions = sessions.map((s) => (String(s.id) === current ? { ...s, name: bridge.sessionName } : s));
-      bridge.nameDirty = false;
-    }
-    if (bridge.roomId) {
-      const current = String(bridge.roomId);
-      const curModel = bridge.ctx && bridge.ctx.model ? bridge.ctx.model : null;
-      const curModelId = curModel ? String(curModel.modelId || curModel.id || "").trim() : "";
-      const curProvider = curModel && typeof curModel.provider === "string" ? curModel.provider.trim() : "";
-      const curName = curModel && typeof curModel.name === "string" ? curModel.name.trim() : "";
-      const curThinking = bridge.pi && typeof bridge.pi.getThinkingLevel === "function"
-        ? String(bridge.safeRead(() => bridge.pi.getThinkingLevel(), "") || "").trim()
-        : "";
-      if (curModelId || curThinking) {
-        const lastModel = curModelId
-          ? { ...(curProvider ? { provider: curProvider } : {}), modelId: curModelId, ...(curName ? { name: curName } : {}) }
-          : undefined;
-        sessions = sessions.map((s) =>
-          String(s.id) === current
-            ? { ...s, ...(lastModel ? { lastModel } : {}), ...(curThinking ? { lastThinkingLevel: curThinking } : {}) }
-            : s,
-        );
-      }
-    }
-    sessions = sessions.map((s) => bridge.stampSession(s));
-    const frame = buildSessionManifest({
-      accountId: idn.accountId,
-      deviceId: idn.deviceId,
-      sessions,
-      activeId: bridge.roomId,
-      full: !!job.full,
-      removed: [...job.removed],
-      now: Date.now(),
-    });
-    // Phase 3 (design section 4.1): a session row's firstMessage is a
-    // body slice, so once content encryption is ready it travels as an
-    // ACK-level envelope (firstMessageEnc) and the plaintext preview is
-    // dropped from the frame; the viewer decrypts it for the list.
-    // Without full content readiness the manifest keeps its legacy
-    // shape byte for byte.
-    if (bridge.contentReady()) {
-      const ack = bridge.accountAck();
-      if (ack) {
-        for (const row of frame.sessions) {
-          if (row && typeof row.firstMessage === "string" && row.firstMessage) {
-            row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
-            row.firstMessage = null;
-          }
-        }
-      }
-    }
-    bridge.send(frame, { essential: true });
-  } catch (e: any) {
-    log("Session manifest report failed:", e?.message);
   }
 }
 
@@ -9716,7 +10450,9 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
       tailHashes: info.tailHs ?? info.tailHashes,
     };
     const n = norm.msgCount;
-    if (n === 0) {
+    // Even matching end anchors cannot verify a damaged middle record.
+    // A full replay restores the live view without replacing suspect files.
+    if (n === 0 || info.historyIncomplete === true) {
       if (L.length) bridge.pushSnapshot("seed", L);
       return;
     }
@@ -9813,6 +10549,8 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // adds its verification trailer (msgCount + lastHash of the sealed
     // generation) so the relay can verify before deleting plaintext.
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
+    const migrating = bridge.migrationPending?.roomId === room;
+    if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
     if (enc) {
       if (bridge.encWriteRejected) {
         log("Error: relay rejected encrypted write for this room with crypto_required; snapshot withheld (will not fall back to plaintext)");
@@ -9820,25 +10558,23 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
       }
       const envs = L.map((m) => sealBody(enc.rck, shrinkImagesWithBudget(m)));
       const extra: any = { enc: 1 };
-      const migrating = !!(bridge.migrationPending && bridge.migrationPending.roomId === room);
       if (migrating) {
-        extra.migration = { msgCount: envs.length, lastHash: envs.length ? envs[envs.length - 1].h : "" };
-        bridge.migrationTrailerSent = true;
+        extra.ackFp = enc.ackFp;
+        extra.rckWrap = enc.rckWrap;
+        extra.migration = { msgCount: envs.length, lastHash: envs[envs.length - 1].h };
+        bridge.migrationPending = { roomId: room, ...extra.migration };
       }
-      const out = bridge.serializeSnapshot(envs, extra, true, room, true);
-      if (!out) return;
-      if (out.dropped) {
-        log("Encrypted snapshot exceeded budget; dropped", out.dropped, "oldest items,", envs.length - out.dropped, "remaining");
-        // A truncated seed cannot carry a truthful full-history trailer:
-        // if the relay verified against it and deleted the plaintext
-        // generation, the dropped head would be lost. The trailer was
-        // already serialized into this frame, so mark the migration as
-        // not-verifiable from this seed instead -- the relay sees a
-        // trailer whose msgCount exceeds the records in hand and must
-        // keep both generations (its verify step compares counts).
-        if (migrating) log("Warning: migration seed was truncated; trailer msgCount exceeds items in this frame, so relay should keep both generations and not delete plaintext");
+      // Only ordinary snapshots may drop older items. Never submit an
+      // incomplete generation as a verified replacement.
+      const out = bridge.serializeSnapshot(envs, extra, !migrating, room, true);
+      if (!out) {
+        if (migrating) log("Migration exceeds snapshot budget; keeping previous history:", room);
+        return;
       }
-      bridge.sendRaw(out.json, { essential: true }, "snapshot");
+      if (out.dropped) log("Encrypted snapshot exceeded budget; dropped", out.dropped, "oldest items");
+      const sent = bridge.sendRaw(out.json, { essential: true }, "snapshot");
+      if (migrating) bridge.migrationTrailerSent = sent;
+      if (!sent) return;
       log("Pushed full encrypted snapshot (", reason, "):", envs.length - out.dropped, "items");
       return;
     }
@@ -9903,7 +10639,7 @@ function isRetryableErrorMessage(msg: string): boolean {
 
 function readPiRetrySettings(cwd: string | null): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
   const defaults = { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60000 };
-  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const agentDir = settingsAgentDir();
   const files = [path.join(agentDir, "settings.json")];
   if (cwd) files.push(path.join(cwd, ".pi", "settings.json"));
   let out = { ...defaults };
@@ -9922,32 +10658,29 @@ function readPiRetrySettings(cwd: string | null): { enabled: boolean; maxRetries
   return out;
 }
 
-export const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
+export const DEFAULT_IDLE_TIMEOUT_MINUTES = 0;
 export const IDLE_TIMEOUT_MAX_MINUTES = 1440;
 
 /** Effective pi-remote host settings from env override > global settings.json > defaults. */
-export function effectivePiRemoteSettings(env: any = process.env, home: string = os.homedir()): { idleTimeoutMinutes: number; launcher: string } {
+export function effectivePiRemoteSettings(env: any = process.env, home: string = os.homedir()): { idleTimeoutMinutes: number; launcher: string; idleTimeoutLocked?: boolean; launcherLocked?: boolean } {
   let saved: any = {};
   try {
     const file = settingsFilePath(env, home);
     const data = settingsReadFile(file).settings;
     if (data && data.piRemote && typeof data.piRemote === "object" && !Array.isArray(data.piRemote)) saved = data.piRemote;
   } catch {}
-  const envIdleRaw = env && env.PI_REMOTE_IDLE_TIMEOUT_MINUTES !== undefined ? String(env.PI_REMOTE_IDLE_TIMEOUT_MINUTES).trim() : "";
-  const envIdle = envIdleRaw !== "" ? Number(envIdleRaw) : NaN;
-  const idleTimeoutMinutes = Number.isSafeInteger(envIdle) && envIdle >= 0 && envIdle <= IDLE_TIMEOUT_MAX_MINUTES
-    ? envIdle
-    : Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= IDLE_TIMEOUT_MAX_MINUTES
-      ? saved.idleTimeoutMinutes
-      : DEFAULT_IDLE_TIMEOUT_MINUTES;
-  const envLauncher = env && typeof env.PI_REMOTE_LAUNCHER === "string" ? env.PI_REMOTE_LAUNCHER.trim().toLowerCase() : "";
+  const override = profileRuntimeOverrides(env);
+  const idleTimeoutMinutes = override.idleTimeoutMinutes ??
+    (Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= IDLE_TIMEOUT_MAX_MINUTES
+      ? saved.idleTimeoutMinutes : DEFAULT_IDLE_TIMEOUT_MINUTES);
   const savedLauncher = typeof saved.launcher === "string" ? saved.launcher.trim().toLowerCase() : "";
-  const launcher = ["hidden", "tmux", "terminal", "console"].includes(envLauncher)
-    ? envLauncher
-    : ["hidden", "tmux", "terminal", "console"].includes(savedLauncher)
-      ? savedLauncher
-      : "hidden";
-  return { idleTimeoutMinutes, launcher };
+  const launcher = override.launcher ??
+    (["hidden", "tmux", "terminal", "console"].includes(savedLauncher) ? savedLauncher : "hidden");
+  return {
+    idleTimeoutMinutes, launcher,
+    ...(override.idleTimeoutMinutes !== undefined ? { idleTimeoutLocked: true } : {}),
+    ...(override.launcher ? { launcherLocked: true } : {}),
+  };
 }
 
 /** Auto-kill applies only to background/remote-launched sessions (or explicit PI_REMOTE_IDLE_AUTO_KILL=1 opt-in). */
@@ -10127,6 +10860,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   }
   if (translate && bridge.translateCompactionHook(event)) return;
   const t = event.type;
+  if (t === "agent_settled" && event.aborted === true) bridge.noteTurnStopped("local");
   if (t === "before_agent_start" || t === "agent_start") bridge.turnStopped = false;
   // dialog tap self-check/self-heal inspects raw event kind before projection
   if (t === "ui_prompt_start") { try { bridge.noteUiPromptSignal(event); } catch {} }
@@ -10160,6 +10894,15 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
     try { bridgeInvalidateFileCacheForTool(bridge, event); } catch {}
   }
   else if (t === "entry_appended") bridge.pushTaskListFromEntry(event.entry);
+  else if (t === "turn_start") {
+    // Pi 1.10 sends entry_appended to RPC listeners but not to extension
+    // hooks. A plan appended in agent_start is already the leaf here.
+    // Read only that leaf, never a whole history on each tool round.
+    try {
+      const sm = bridge.ctx?.sessionManager;
+      if (typeof sm?.getLeafEntry === "function") bridge.pushTaskListFromEntry(sm.getLeafEntry());
+    } catch { /* a switching session can invalidate the previous context */ }
+  }
   // Asynchronously prefetch small files referenced in assistant replies to the relay's 5-min temporary cache
   if (t === "message_end" && event.message && event.message.role === "assistant") {
     try { bridgePrefetchMessageFiles(bridge, event.message); } catch {}
@@ -10264,7 +11007,7 @@ export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
   bridge.usageQueue = bridge.usageQueue.then(async () => {
     let snapshot: any = null;
     try {
-      const result = await usageScanSnapshot({ deviceId: deviceId || undefined });
+      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge) });
       snapshot = result && result.snapshot;
     } catch (e: any) {
       log("Usage refresh failed (returning empty snapshot):", e?.message);
@@ -10317,6 +11060,11 @@ export function bridgeHandle(bridge: any, msg: any) {
         return;
       }
       bridge.authFailed = true;
+      if (msg.code === "profile_mismatch") {
+        log("Check the configured personal relay account before restarting Pi.");
+        try { bridge.ws?.close(4001, "profile mismatch"); } catch {}
+        return;
+      }
       const hint = msg.code === "device_revoked" || msg.code === "device_mismatch"
         ? "(stopped reconnecting: generate a pairing code on the web, run attach --pair on this host, then restart pi)"
         : "(stopped reconnecting: fix PI_REMOTE_TOKEN in .env or re-pair, then restart pi)";
@@ -10370,11 +11118,14 @@ export function bridgeHandle(bridge: any, msg: any) {
     // the migration may be re-entered; nothing is silently dropped here.
     const room = typeof msg.room === "string" ? msg.room : "";
     if (bridge.migrationPending && room === bridge.migrationPending.roomId) {
+      bridge.migrationTrailerSent = false;
       if (msg.ok) {
         log("Room", room, "migration completed: relay verified msgCount/lastHash and deleted plaintext generation");
         bridge.plainHistoryRooms.delete(room);
         bridge.relayEncRooms.add(room);
+        const needsSync = bridge.migrationPending.needsSync;
         bridge.migrationPending = null;
+        if (needsSync) bridge.scheduleProbe(0);
         if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
           bridge.closeActiveShell("room_encrypted");
         }
@@ -10394,6 +11145,12 @@ export function bridgeHandle(bridge: any, msg: any) {
       // version gate + section 7 error vocabulary).
       bridge.encWriteRejected = true;
       log("Error: relay rejected encrypted room operation with crypto_required (", msg.message || "", "); stopping body sends on this connection (no plaintext fallback)");
+    }
+    if (msg.code === "profile_mismatch") {
+      bridge.authFailed = true;
+      log("This device belongs to a different personal profile. Check the configured relay account before restarting Pi.");
+      try { bridge.ws?.close(4001, "profile mismatch"); } catch {}
+      return;
     }
     if (msg.code === "device_mismatch") log("Relay rejected frame mismatched with device token:", msg.message || "");
     // key_mismatch is a reconciliation warning (design section 3.5), not an
@@ -10420,17 +11177,27 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.noteKeyMismatch(typeof msg.message === "string" ? msg.message : "");
     return;
   }
+  if (msg.type === "session_resync") {
+    if (bridge.authed && bridge.relayCaps?.has("session.resync") && msg.deviceId === deviceIdentity().deviceId &&
+        typeof msg.resyncId === "string" && /^[a-f0-9]{32}$/.test(msg.resyncId)) {
+      bridge.enqueueManifest({ full: true, resyncId: msg.resyncId });
+    }
+    return;
+  }
+  if (msg.type === "message_receipt") {
+    if (!bridge.authed || !bridge.relayCaps?.has("msg.receipts") || msg.room !== bridge.roomId) return;
+    const cid = validCid(msg.cid);
+    if (cid && bridge.pendingMessageReceipts.get(cid)?.type === msg.eventType) bridge.pendingMessageReceipts.delete(cid);
+    return;
+  }
   if (msg.type === "room_registered") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
     bridge.relayV3 = true;
     bridge.confirmedRoom = bridge.roomId;
     if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
-    // Phase 3: adopt a relay-carried RCK wrap / detect plaintext history
-    // and start migration. When migration starts it bumps the epoch and
-    // queues a fresh registration, so the normal alignment below must
-    // not ALSO run against this (pre-migration) reply.
-    if (bridge.noteRoomCrypto(msg)) return;
-    bridge.syncSnapshot(msg);
+    // A migration offer replaces regular alignment until the relay verifies it.
+    if (!bridge.noteRoomCrypto(msg)) bridge.syncSnapshot(msg);
+    replayMessageReceipts(bridge);
     // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
     // so they follow the snapshot frame and aren't wiped by relay alignment.
     bridge.republishLocalDialogs();
@@ -10581,32 +11348,79 @@ export function bridgeHandle(bridge: any, msg: any) {
       log("Ignoring abort for other session:", msg.room, "!=", bridge.roomId);
       return;
     }
-    try {
-      if (typeof bridge.ctx?.abort === "function") {
-        bridge.noteTurnStopped("remote");
-        const snap = bridge.captureAbortQueue();
-        const after = () => {
-          bridge.handBackAbortedQueue(snap);
-          bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
-        };
-        const r = bridge.ctx.abort();
-        if (r && typeof r.then === "function") r.then(after, (e: any) => log("abort error:", e?.message));
-        else after();
-        log("Executed abort");
-      } else {
-        log("Current ctx has no abort capability");
-      }
-    } catch (e: any) {
-      log("abort failed:", e?.message);
-    }
+    // Share the queue barrier and session checks with command-based stops.
+    void bridge.cmdAbort().catch((e: any) => log("abort failed:", e?.message));
     return;
   }
 }
 
 // ================ [source: extension/src/bridge-queue.ts] ================
 /* ---------- Remote message injection ---------- */
+const STOP_IN_PROGRESS = "A stop request is in progress. Wait for the host before sending another message.";
+const ACCEPTED_CID_TTL_MS = 10 * 60 * 1000;
+const ACCEPTED_CID_LIMIT = 256;
+
+function rememberAcceptedCid(bridge: any, cid?: string | null) {
+  if (!cid || !bridge.roomId) return;
+  const seen: Map<string, number> = bridge.acceptedMessageCids;
+  const key = bridge.roomId + "\0" + cid;
+  seen.delete(key);
+  seen.set(key, performance.now());
+  if (seen.size > ACCEPTED_CID_LIMIT) seen.delete(seen.keys().next().value!);
+}
+
+const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
+const MESSAGE_FINAL_LIMIT = 200;
+
+function receiptScope(bridge: any) {
+  const { accountId, deviceId } = deviceIdentity();
+  return JSON.stringify([accountId, deviceId, bridge.roomId, bridge.gen]);
+}
+
+/** Only terminal metadata is recoverable. In particular, never cache a failure's
+ * free-form error, body text, attachment data or the original event object. */
+export function rememberMessageReceipt(bridge: any, event: any): string | undefined {
+  if (!MESSAGE_FINAL_TYPES.has(event?.type)) return;
+  const cid = validCid(event.cid);
+  if (!cid) return;
+  const pending = bridge.pendingMessageReceipts;
+  pending.delete(cid);
+  // Elapsed time in this process is independent of wall-clock corrections.
+  // Keep the calendar timestamp only for the outgoing event.
+  pending.set(cid, { type: event.type, scope: receiptScope(bridge), at: Date.now(), observed: performance.now() });
+  if (pending.size > MESSAGE_FINAL_LIMIT) pending.delete(pending.keys().next().value);
+  return cid;
+}
+
+export function replayMessageReceipts(bridge: any) {
+  const pending = bridge.pendingMessageReceipts;
+  if (!bridge.authed || !pending.size) return;
+  const scope = receiptScope(bridge);
+  const now = performance.now();
+  for (const [cid, receipt] of pending) {
+    if (receipt.scope !== scope || now - receipt.observed >= ACCEPTED_CID_TTL_MS) {
+      pending.delete(cid);
+      continue;
+    }
+    const event = { type: receipt.type, cid, at: receipt.at };
+    const sent = bridge.send({ type: "event", room: bridge.roomId, receiptReplay: true, event }, { essential: true });
+    if (!sent) break;
+    if (!bridge.relayCaps?.has("msg.receipts")) pending.delete(cid);
+  }
+}
+
+function alreadyAcceptedCid(bridge: any, cid?: string) {
+  if (!cid || !bridge.roomId) return false;
+  // Both lists belong to the current session. A long turn can outlive the recent-ID window.
+  if (bridge.remoteQueue.some((item) => item.cid === cid && item.status === "pending")) return true;
+  if (bridge.pendingDeliveries.some((entry) => entry.room === bridge.roomId && entry.cid === cid)) return true;
+  const at = bridge.acceptedMessageCids.get(bridge.roomId + "\0" + cid);
+  return at !== undefined && performance.now() - at < ACCEPTED_CID_TTL_MS;
+}
+
 /** Catch cases pi cannot reject synchronously and only surfaces later (compacting and missing model always throw) */
 export function bridgeCannotPrompt(bridge: any): RemoteError | null {
+  if (bridge.pendingStop) return new RemoteError("busy", STOP_IN_PROGRESS);
   if (!bridge.pi) return new RemoteError("not_ready", "Extension is not ready");
   if (bridge.compacting) return new RemoteError("compacting", "pi is compacting context; message was not injected (resend after compaction finishes)");
   try {
@@ -10644,7 +11458,7 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
  * - deliverAs only takes effect when pi is busy and is ignored when idle (starts a new turn) -> **always pass steer**,
  *   avoiding "check busy -> state flips -> already processing" races.
  * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
- *   So delivery must be observed: watchDelivery waits for the user message to actually appear (message_start/before_agent_start).
+ *   So delivery must be observed: watchDelivery waits for the user message to actually appear (user message_start or an end-only fallback).
  * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
  *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
  *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
@@ -10662,7 +11476,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
   // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
-  // Image-only messages have no text fingerprint (deliveryMatches returns false for empty keys), so skip watch
+  // Image-only messages lack a text identity, so skip watch
   // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
   const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
   // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
@@ -10671,6 +11485,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   if (expand) sendOptions.expandPromptTemplates = true;
   try {
     const r = bridge.pi.sendUserMessage(content, sendOptions);
+    rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
@@ -10702,8 +11517,7 @@ export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
 }
 
 export function bridgeDropDelivery(bridge: any, text: string): boolean {
-  const k = deliveryKey(text);
-  const i = bridge.pendingDeliveries.findIndex((p) => p.key === k);
+  const i = bridge.pendingDeliveries.findIndex((p) => p.text === text);
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
   bridge.pendingDeliveries.splice(i, 1);
@@ -10711,7 +11525,7 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
 }
 
 export async function bridgeInject(bridge: any, text: string, cid?: string) {
-  if (!text) return;
+  if (!text || alreadyAcceptedCid(bridge, cid)) return;
   try {
     // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
     if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
@@ -10728,7 +11542,7 @@ export async function bridgeInject(bridge: any, text: string, cid?: string) {
 }
 
 export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): any {
-  const entry: any = { text, key: deliveryKey(text), at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
+  const entry: any = { text, at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
     // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
@@ -10769,17 +11583,36 @@ export function bridgeAbandonDeliveries(bridge: any, error: string) {
   }
 }
 
-/** Confirm delivery once the user message enters pi (turn start / queue consume).
- *  pi user messages carry no cid, so match by text; FIFO when identical messages are pending. */
+/** Use the full body, including significant internal whitespace. The relay
+ * uses the same exact-match / appended-image rule when retiring an echo. */
+function matchesDeliveryText(expected: string, seen: string) {
+  return !!expected && !!seen && remoteEchoMatchesText(expected.trim(), seen.trim());
+}
+
+/** Only a user message confirms delivery. before_agent_start can still be aborted.
+ * Pi emits a start and end for one user entry. Remember bounded start identities
+ * so the end cannot acknowledge the next copy, even if another send intervenes. */
 export function bridgeTrackDelivery(bridge: any, event: any) {
-  if (!bridge.pendingDeliveries.length) return;
-  const t = event.type;
-  let seen: string | null = null;
-  if ((t === "message_start" || t === "message_end") && event.message && event.message.role === "user") seen = msgText(event.message);
-  else if (t === "before_agent_start" && typeof event.prompt === "string") seen = event.prompt;
-  if (seen === null) return;
-  const k = deliveryKey(seen);
-  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && deliveryMatches(p.key, k));
+  const { type, message } = event;
+  if ((type !== "message_start" && type !== "message_end") || message?.role !== "user") return;
+  const seen = msgText(message);
+  if (!seen) return;
+  const now = Date.now();
+  const starts = bridge.startedUserMessages;
+  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
+  const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
+  const digest = crypto.createHash("sha256").update(seen).digest("hex");
+  if (type === "message_start") {
+    starts.push({ stamp, digest, at: now });
+    if (starts.length > 50) starts.shift();
+  } else {
+    const index = starts.findIndex(start => start.digest === digest && (stamp == null || start.stamp == null || start.stamp === stamp));
+    if (index >= 0) {
+      starts.splice(index, 1);
+      return;
+    }
+  }
+  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, seen));
   if (i < 0) return;
   const hit = bridge.pendingDeliveries[i];
   clearTimeout(hit.timer);
@@ -10817,7 +11650,7 @@ export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages match the head with deliveryKey/deliveryMatches.
+/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages compare against the full head.
  *  If the head is IMAGE_QUEUE_BODY, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   const seen = msgText(message);
@@ -10826,9 +11659,8 @@ export function bridgeConsumeQueuedUser(bridge: any, message: any) {
     bridge.shiftPlaceholderHead(bridge.followUpQueue);
     return;
   }
-  const seenKey = deliveryKey(seen);
-  if (bridge.shiftDeliveredText(bridge.steeringQueue, seenKey)) return;
-  bridge.shiftDeliveredText(bridge.followUpQueue, seenKey);
+  if (bridge.shiftDeliveredText(bridge.steeringQueue, seen)) return;
+  bridge.shiftDeliveredText(bridge.followUpQueue, seen);
 }
 
 /** Pop one IMAGE_QUEUE_BODY placeholder from the head; leave text heads for text matching. */
@@ -10841,7 +11673,7 @@ export function bridgeShiftPlaceholderHead(bridge: any, queue: string[]): boolea
 /** Text items normally match only the head. If the head is IMAGE_QUEUE_BODY and doesn't match, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: string): boolean {
   if (!seenKey || !queue.length) return false;
-  if (deliveryMatches(deliveryKey(queue[0]), seenKey)) {
+  if (matchesDeliveryText(queue[0], seenKey)) {
     queue.shift();
     return true;
   }
@@ -10849,7 +11681,7 @@ export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: 
   let i = 1;
   while (i < queue.length && queue[i] === IMAGE_QUEUE_BODY) i++;
   if (i >= queue.length) return false;
-  if (!deliveryMatches(deliveryKey(queue[i]), seenKey)) return false;
+  if (!matchesDeliveryText(queue[i], seenKey)) return false;
   queue.splice(i, 1);
   return true;
 }
@@ -10918,8 +11750,46 @@ export function bridgeTouchRemoteQueue(bridge: any) {
   bridge.publishRemoteQueue();
 }
 
+const ASK_ONLY_TOOLS = new Set(["read", "grep", "ls", "find", "tool_search"]);
+
+/** The host is the final decision point, including for a message that
+ * another client edited or that waited while a different model was selected. */
+function promptSelectionError(bridge: any, expected: any, images: any[]): RemoteError | null {
+  const model = bridge.ctx?.model;
+  if (expected != null) {
+    if (typeof expected !== "object" || Array.isArray(expected)) return new RemoteError("bad_args");
+    const requested = expected.model;
+    if (requested && (!requested.provider || !requested.modelId || model?.provider !== requested.provider ||
+        (model.modelId || model.id) !== requested.modelId)) {
+      return new RemoteError("not_ready", "Pi did not confirm the selected model.");
+    }
+    if (expected.thinkingLevel && expected.thinkingLevel !== bridge.pi?.getThinkingLevel?.()) {
+      return new RemoteError("not_ready", "Pi did not confirm the selected reasoning level.");
+    }
+    if (expected.askOnly) {
+      const tools = bridge.pi?.getActiveTools?.();
+      if (!Array.isArray(tools) || !tools.every((name: string) => ASK_ONLY_TOOLS.has(name))) {
+        return new RemoteError("not_ready", "Pi could not confirm Ask only mode. Review the tools before sending.");
+      }
+    }
+  }
+  if (images?.length) {
+    if (Array.isArray(model?.input) && !model.input.includes("image")) {
+      return new RemoteError("unsupported", "The current model does not accept images. Choose a different model or remove the images.");
+    }
+    try {
+      if (settingsReadFile(settingsFilePath()).settings?.images?.blockImages === true) {
+        return new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
+      }
+    } catch {
+      return new RemoteError("not_ready", "Could not verify image settings. Check settings.json before sending images.");
+    }
+  }
+  return null;
+}
+
 /** Buffer a remote message while busy; returns the full item so command_result can include queueId. */
-export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem {
+export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null, expectedSelection?: unknown): RemoteQueueItem {
   const pending = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 1 : 0), 0);
   if (pending >= REMOTE_QUEUE_PENDING_MAX) {
     throw new RemoteError("busy", `There are already ${pending} remote pending messages; wait for earlier ones to be injected before retrying`);
@@ -10931,10 +11801,12 @@ export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegm
     text,
     images: Array.isArray(images) ? images.slice() : [],
     status: "pending",
+    ...(expectedSelection ? { expectedSelection } : {}),
     cid: cid || null,
     at: Date.now(),
   };
   bridge.remoteQueue.push(item);
+  rememberAcceptedCid(bridge, cid);
   bridge.touchRemoteQueue();
   return item;
 }
@@ -11026,6 +11898,10 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   item.error = "This pending message has been canceled";
   item.code = "aborted";
   item.updatedAt = Date.now();
+  // Consuming the queue entry is terminal for the outbox and the
+  // corresponding scheduled run. A queue snapshot alone cannot say why
+  // an item disappeared, especially to a viewer that is not subscribed.
+  if (item.cid) bridge.sendEvent({ type: "remote_message_canceled", cid: item.cid, at: item.updatedAt }, true);
   bridge.remoteQueue.splice(index, 1);
   bridge.touchRemoteQueue();
   return { ok: true, rev: bridge.remoteQueueRev, id };
@@ -11037,7 +11913,7 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
   // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
   // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
-  const blocked = bridge.cannotPrompt();
+  const blocked = bridge.cannotPrompt() || promptSelectionError(bridge, item.expectedSelection, item.images);
   if (blocked) {
     bridge.markRemoteQueueFailed(item.id, blocked.message, blocked.code);
     // B-3: also emit the cid failure frame (same discipline as
@@ -11063,11 +11939,15 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
  *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
  *  truly immediate sending must abort and wait until idle. */
 export async function bridgeCmdQueueSend(bridge: any, args: any) {
+  if (bridge.pendingStop || bridge.remoteQueueInterrupting) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const id = typeof args?.id === "string" ? args.id : "";
   if (!id) throw new RemoteError("bad_args", "queue_send requires id");
   const item = bridge.findRemoteQueueItem(id);
   if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
+  // Do not abort a running turn for an item we already know cannot run.
+  const mismatch = promptSelectionError(bridge, item.expectedSelection, item.images);
+  if (mismatch) throw mismatch;
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
@@ -11108,7 +11988,7 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
 /** Flush at turn boundary: turn_end releases only steer; agent_settled/idle releases all in FIFO order.
  *  Stop at the first item whose segment isn't eligible yet so ordering is strictly preserved. */
 export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled" | "idle" = "idle") {
-  if (bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
+  if (bridge.pendingStop || bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
   const allowFollowUp = kind !== "turn_end";
   const batch: RemoteQueueItem[] = [];
   for (const item of bridge.remoteQueue) {
@@ -11130,6 +12010,7 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
 
 /** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
+  bridge.pendingStop = null;
   bridge.failAllPendingRemoteQueue(error, code, room);
   if (bridge.remoteQueue.length) {
     bridge.remoteQueue = [];
@@ -11230,18 +12111,33 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
   const ok = await bridge.pi.setModel(target);
   if (ok === false) throw new RemoteError("internal", "Model switch was rejected (pi.setModel returned false)");
   // Official set_model returns the full Model object (rpc-commands.md §set_model)
-  return { ok: true, switched: true, model: toModel(bridge.ctx ? bridge.ctx.model : null) };
+  const model = toModel(bridge.ctx?.model);
+  if (!model || model.provider !== args.provider || model.modelId !== args.modelId) {
+    throw new RemoteError("not_ready", "Pi did not confirm the selected model.");
+  }
+  return { ok: true, switched: true, model, thinkingLevel: bridge.pi.getThinkingLevel?.() };
 }
 
 /** Official pi RPC prompt / steer / follow_up (rpc-commands.md §Prompting):
  *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
  *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
+  if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const text = String((args && (args.message ?? args.text)) ?? "").trim();
   // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
   const images = normalizeImages(args && args.images);
   // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
   if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
+  // An outbox retry can carry a different command or dedupeKey after a reconnect.
+  // Reuse a still-pending item, but never infer successful delivery from an old cid.
+  const cid = validCid(args && args.cid);
+  if (alreadyAcceptedCid(bridge, cid)) {
+    const pending = bridge.remoteQueue.find((item) => item.cid === cid && item.status === "pending");
+    if (pending) return { disposition: "queued", queueId: pending.id, queue: bridge.remoteQueueSnapshot() };
+    throw new RemoteError("result_unknown");
+  }
+  const selectionError = promptSelectionError(bridge, args?.expectedSelection, images);
+  if (selectionError) throw selectionError;
   let behavior = String((args && args.streamingBehavior) || "").trim();
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
@@ -11261,29 +12157,17 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   if (!idle && behavior !== "steer" && behavior !== "followUp") {
     throw new RemoteError("busy", "Session is busy: specify streamingBehavior (steer = insert after current turn / followUp = wait until finished)");
   }
-  const cid = validCid(args && args.cid);
   const hasPending = bridge.remoteQueue.some((item) => item.status === "pending");
   // Remote steer / follow_up while busy goes into the extension-managed buffer (editable, cancelable, replayable) instead of pi's native queue.
   // expandPromptTemplates dispatches commands/templates and skips the buffer.
   if (!idle && !expandPromptTemplates && (behavior === "steer" || behavior === "followUp")) {
     const blocked = bridge.cannotPrompt();
     if (blocked) throw blocked;
-    const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid);
+    const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid, args?.expectedSelection);
     return { disposition: "queued", queueId: item.id, queue: bridge.remoteQueueSnapshot() };
   }
   // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
-  let imagesBlocked = false;
-  if (images && images.length > 0) {
-    try {
-      imagesBlocked = settingsReadFile(settingsFilePath()).settings?.images?.blockImages === true;
-    } catch {
-      imagesBlocked = false;
-    }
-  }
-  if (imagesBlocked) {
-    throw new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
-  }
   bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
@@ -11346,8 +12230,7 @@ export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[]
   const used = new Set<any>();
   const hits: any[] = [];
   for (const body of queued) {
-    const seenKey = deliveryKey(body);
-    const hit = bridge.pendingDeliveries.find((p) => !used.has(p) && (p.room == null || p.room === bridge.roomId) && deliveryMatches(p.key, seenKey));
+    const hit = bridge.pendingDeliveries.find((p) => !used.has(p) && (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, body));
     if (!hit) return null;
     used.add(hit);
     hits.push(hit);
@@ -11391,21 +12274,36 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
  *  TUI abort restores queued items into the editor; remote queued items must be handed back after abort returns. */
 export async function bridgeCmdAbort(bridge: any) {
   if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "abort is not supported in the current context");
-  bridge.noteTurnStopped("remote");
-  const snap = bridge.captureAbortQueue();
-  const r = bridge.ctx.abort();
-  if (r && typeof r.then === "function") await r;
-  bridge.handBackAbortedQueue(snap);
-  // User hit stop: cancel pending buffer so agent_settled doesn't immediately inject them.
-  bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
-  const t0 = Date.now();
-  while (Date.now() - t0 < 10000) {
-    let idle = true;
-    try { idle = typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : true; } catch { idle = true; }
-    if (idle) break;
-    await new Promise((res) => setTimeout(res, 150));
+  if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
+  const room = bridge.roomId;
+  const stop = Symbol();
+  const deadline = Date.now() + 10000;
+  const current = () => bridge.pendingStop === stop && bridge.roomId === room;
+  bridge.pendingStop = stop;
+  try {
+    const snap = bridge.captureAbortQueue();
+    // abort() can emit turn_end / agent_settled synchronously. Cancel the
+    // extension-owned buffer first so neither boundary can start a new turn.
+    // Messages from another session must never be touched by a late result.
+    bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
+    bridge.noteTurnStopped("remote");
+    const r = bridge.ctx.abort();
+    if (r && typeof r.then === "function") await bridge.withTimeout(r, 10000, "abort");
+    if (!current()) throw new RemoteError("session_switched");
+    bridge.handBackAbortedQueue(snap);
+    while (current()) {
+      if (typeof bridge.ctx?.isIdle !== "function" || bridge.isIdleNow()) return { ok: true };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new RemoteError("timeout", "The host did not stop in time. Check the session before trying again.");
+      await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
+    }
+    throw new RemoteError("session_switched");
+  } catch (error) {
+    if (current() && !bridge.isIdleNow()) bridge.turnStopped = false;
+    throw error;
+  } finally {
+    if (bridge.pendingStop === stop) bridge.pendingStop = null;
   }
-  return { ok: true };
 }
 
 // ================ [source: extension/src/bridge-commands.ts] ================
@@ -11510,7 +12408,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "get_messages": return bridge.cmdGetMessages(args);
     case "get_entries": return bridge.cmdGetEntries(args);
     case "get_all_tools": return bridge.cmdGetAllTools();
-    case "get_available_models": return bridge.cmdGetModels();
+    case "get_available_models": return bridge.cmdGetModels(args);
     case "set_model":
       if (!args.provider || !args.modelId) throw new RemoteError("bad_args", "set_model requires provider and modelId");
       return await bridge.cmdSetModel(args);
@@ -11524,10 +12422,16 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "upsert_provider_models": return await bridge.cmdUpsertProviderModels(args);
     case "delete_provider_model": return await bridge.cmdDeleteProviderModel(args);
     case "fetch_provider_models": return await bridge.cmdFetchProviderModels(args);
-    case "set_thinking_level":
+    case "set_thinking_level": {
       if (!args.level) throw new RemoteError("bad_args", "set_thinking_level requires level");
+      if (!availableThinkingLevels(bridge.ctx?.model).includes(args.level)) {
+        throw new RemoteError("bad_args", "This model does not support the selected reasoning level.");
+      }
       await bridge.pi.setThinkingLevel(args.level);
-      return { ok: true, level: bridge.pi.getThinkingLevel ? bridge.pi.getThinkingLevel() : args.level };
+      const level = bridge.pi.getThinkingLevel?.();
+      if (level !== args.level) throw new RemoteError("not_ready", "Pi did not confirm the selected reasoning level.");
+      return { ok: true, level };
+    }
     case "set_session_name":
       if (args.name === undefined || args.name === null || args.name === "") throw new RemoteError("bad_args", "set_session_name requires name");
       await bridge.pi.setSessionName(String(args.name));
@@ -11798,52 +12702,41 @@ function readThinkingSettings(bridge: any): { defaultThinkingLevel?: string; mod
   return out;
 }
 
-export function bridgeCmdGetModels(bridge: any) {
+export function bridgeCmdGetModels(bridge: any, args: any = {}) {
   // Official entry point: ctx.modelRegistry (extensions.md: model runtime is owned by host).
   // Verified via probe7: modelRegistry exposes getAll/getAvailable rather than getAvailableModels.
   // Match RPC get_available_models semantics: try getAll first, then getAvailable; fall back to reading models.json.
   const defaultModel = bridge._defaultModelSetting();
   const thinkingPrefs = readThinkingSettings(bridge);
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
-  for (const fn of ["getAll", "getAvailable", "getAvailableModels"]) {
-    if (mr && typeof mr[fn] === "function") {
-      try {
-        const list = mr[fn]();
-        if (Array.isArray(list) && list.length) {
-          return {
-            ...(defaultModel ? { defaultModel } : {}),
-            ...thinkingPrefs,
-            models: list.map(toModel),
-          // available = authenticated models (getAvailable) — tells the frontend which models can actually be switched
-          // (probe12: setModel returns false for unauthenticated models and pi's /model hides them too)
-          available: (() => {
-            try {
-              if (mr && typeof mr.getAvailable === "function") {
-                // Model picker addition: attach per-model thinkingLevels,
-                // computed from the RAW registry model. toModel() does not
-                // forward thinkingLevelMap/thinkingLevels, so computing
-                // after projection would silently degrade every entry to
-                // the map-less fallback. The full `models` list above stays
-                // untouched (frame size).
-                return (mr.getAvailable() || []).map((rawModel: any) => {
-                  const projected = toModel(rawModel);
-                  if (projected) projected.thinkingLevels = availableThinkingLevels(rawModel);
-                  return projected;
-                });
-              }
-            } catch {}
-            return [];
-          })(),
-          };
-        }
-      } catch {}
-    }
+  // Most browser requests only need selectable models. Avoid projecting
+  // thousands of unrelated built-ins for each tab, room and menu opening.
+  const compact = args?.availableOnly === true;
+  const base = { ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
+  let available: any[] | undefined;
+  for (const name of ["getAvailable", "getAvailableModels"]) {
+    if (typeof mr?.[name] !== "function") continue;
+    try {
+      const list = mr[name]();
+      if (Array.isArray(list)) {
+        available = list.filter(Boolean).map(raw => ({ ...toModel(raw), thinkingLevels: availableThinkingLevels(raw) }));
+        break;
+      }
+    } catch {}
   }
+  if (compact && available) return { ...base, models: [], available };
+  if (typeof mr?.getAll === "function") {
+    try {
+      const list = mr.getAll();
+      if (Array.isArray(list) && list.length) return { ...base, models: list.map(toModel), available: available ?? [] };
+    } catch {}
+  }
+  if (available?.length) return { ...base, models: available, available };
   try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+    const agentDir = settingsAgentDir();
     const modelsPath = path.join(agentDir, "models.json");
     if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-    const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8"));
+    const raw = safeReadJsonObjectFile(modelsPath, "models.json").data;
     const out = [];
     const providers = (raw && raw.providers) || {};
     for (const [provider, cfg] of Object.entries(providers)) {
@@ -11852,7 +12745,7 @@ export function bridgeCmdGetModels(bridge: any) {
     }
     return { models: out, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   } catch (e) {
-    return { models: [], error: e.message, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
+    return { models: [], error: "Cannot read models.json. Check its format and permissions.", ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   }
 }
 
@@ -11991,11 +12884,15 @@ export async function bridge_RefreshModelRegistry(bridge: any): Promise<{ refres
   } catch {}
   if (typeof mr.refresh === "function") {
     try {
-      const res = await mr.refresh();
-      const err = res && typeof res === "object" && (res as any).error ? String((res as any).error) : undefined;
-      return { refreshed: true, restartRequired: false, ...(err ? { refreshError: err } : {}) };
-    } catch (e: any) {
-      return { refreshed: false, restartRequired: true, refreshError: e?.message || String(e) };
+      // Editing a local profile does not authorize refreshing remote catalogs.
+      const res = await mr.refresh({ allowNetwork: false });
+      if (res?.error || res?.aborted || res?.errors?.size || mr.getError?.()) {
+        return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
+      }
+      return { refreshed: true, restartRequired: false };
+    } catch {
+      // Pi may include paths or configured values in a validation error.
+      return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
     }
   }
   return { refreshed: false, restartRequired: true };
@@ -12231,12 +13128,15 @@ export function bridgeCmdDeleteSession(bridge: any, args: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const cur = bridge.safeRead(() => (sm && sm.getSessionFile ? String(sm.getSessionFile()).replace(/\\/g, "/") : null), null);
   if (samePath(p, cur, bridge.platform)) throw new RemoteError("bad_args", "Cannot delete the current session (switch away first)");
-  const removedId = sessionIdFromFile(p);
-  const res = deleteLikePi(p, bridge.platform);
+  const removedId = readSessionHeaderLine(p, "Delete").id;
+  const active = bridge.safeRead(() => sm?.getSessionId?.(), null);
+  if (removedId === active) throw new RemoteError("session_running", "Session is running and can’t be deleted");
+  if (args.sessionId && args.sessionId !== removedId) throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  const res = deleteLikePi(p, bridge.platform, process.env, args.requireTrash === true);
   if (!res.ok) throw new RemoteError("internal", res.error || "Delete failed");
   log("Deleted session file:", p, "method:", res.method);
   if (removedId) bridge.enqueueManifest({ removed: [removedId] });
-  return { ok: true, deleted: p.replace(/\\/g, "/"), method: res.method };
+  return { ok: true, deleted: p.replace(/\\/g, "/"), sessionId: removedId, method: res.method };
 }
 
 export function bridgeCmdGetSettings(bridge: any) {
@@ -12596,9 +13496,9 @@ export function bridgeCmdGetHostDiag(bridge: any) {
     seal: {
       dialogKey: bridge.sealKeyFileInvalid() ? "invalid" : "ok",
       invalid: bridge.sealKeyFileInvalid() ? bridge.deviceKey.invalidContentKeys : [],
-      fault: bridge.sealKeyFault,
+      fault: bridge.sealKeyFault ? redactDiagText(bridge.sealKeyFault).slice(0, 500) : null,
       failures: bridge.sealFailures,
-      lastError: bridge.sealLastError,
+      lastError: bridge.sealLastError ? redactDiagText(bridge.sealLastError).slice(0, 500) : null,
     },
     recentErrors: diagRecentErrors.map((e) => (e.code ? { at: e.at, message: e.message, code: e.code } : { at: e.at, message: e.message })),
     logTail: readLogTail(),
@@ -12620,6 +13520,9 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
 
   // Pure file implementation: streaming scan extracts only header/leaf/previous name/message count without loading the whole file or pi package.
   const scan = scanSessionFile(p, "Rename");
+  if (args.sessionId && args.sessionId !== scan.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   const headerId = String(scan.header.id);
   const cwd = String(scan.header.cwd || "");
   const previousName = scan.latestSessionName;
@@ -12634,15 +13537,10 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
   };
   // Append a newline first if the file doesn't end with one, avoiding concatenating onto the previous JSON line.
   const prefix = scan.endsWithNewline ? "" : "\n";
-  let fd: any = null;
   try {
-    fd = fs.openSync(p, "a");
-    writeAllSync(fd, prefix + JSON.stringify(entry) + "\n");
-    try { fs.fsyncSync(fd); } catch {}
+    appendSessionInfo(p, scan.stat, prefix + JSON.stringify(entry) + "\n");
   } catch (e: any) {
     throw sessionFileError(e, "Rename");
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
 
   // Immediate manifest update without waiting for SessionManager.list to rescan this directory.
@@ -12692,6 +13590,9 @@ export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
   }
 
   const info = readSessionFileStrict(p, "Export");
+  if (args.sessionId && args.sessionId !== info.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   let text = "";
   if (format === "jsonl") {
     text = info.text;
@@ -12738,6 +13639,9 @@ export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
 
   // Strictly scan source first so corrupt lines, missing headers, escapes, or permission errors fail cleanly before creating any file.
   const scan = scanSessionFile(p, "Fork", { entries: true });
+  if (args.sessionId && args.sessionId !== scan.header.id) {
+    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+  }
   let pathEntries: SessionEntryMeta[];
   let allowEmptyBefore = false;
   if (entryId) {
@@ -12858,7 +13762,7 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
   let created = false;
   try {
     srcFd = fs.openSync(sourcePath, "r");
-    outFd = fs.openSync(newFile, "wx");
+    outFd = fs.openSync(newFile, "wx", 0o600);
     created = true;
     writeAllSync(outFd, JSON.stringify(header) + "\n");
     let nextParent: string | null = null;
@@ -12881,7 +13785,7 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
       nextParent = meta.id;
     }
     for (const label of extraLabels) writeAllSync(outFd, JSON.stringify(label) + "\n");
-    try { fs.fsyncSync(outFd); } catch {}
+    fs.fsyncSync(outFd);
   } catch (e: any) {
     // Close handle before deleting partial file (open files cannot be unlinked on Windows).
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
@@ -12956,9 +13860,10 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
         if (!firstUser && e.message && e.message.role === "user") { const t = msgText(e.message).trim(); if (t) firstUser = t; }
       } else if (e.type === "session_info" && e.name) { name = String(e.name).trim(); }
     }
+    if (typeof id !== "string" || !id) return null;
     const self = p.replace(/\\/g, "/");
     return {
-      id: id || path.basename(p).replace(/\.jsonl$/, ""),
+      id,
       path: self,
       name: name || null,
       firstMessage: firstUser ? String(firstUser).slice(0, 80) : null,
@@ -12986,9 +13891,13 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
     const pkg: any = await import("@earendil-works/pi-coding-agent");
     if (pkg && pkg.SessionManager && typeof pkg.SessionManager.list === "function") {
       const dir = bridge.sessionDir();
-      // list() expects **project cwd** (not sessionDir); passing sessionDir returns empty
-      const list = (await pkg.SessionManager.list(bridge.cwd || process.cwd())) || [];
-      const cur0 = bridge.safeRead(() => (sm0 && sm0.getSessionFile ? String(sm0.getSessionFile()).replace(/\\/g, "/") : null), null);
+      // Pi takes the project first, then the actual storage directory.
+      // Omitting the latter can list another profile's default history.
+      const list = dir ? (await pkg.SessionManager.list(bridge.cwd || process.cwd(), dir)) || [] : [];
+      const cur0 = bridge.safeRead(() => {
+        const file = sm0?.getSessionFile?.();
+        return file ? path.resolve(file) : null;
+      }, null);
       const limit2 = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
       let out2: any[] = list.map((x: any) => ({
         id: x.id,
@@ -13096,10 +14005,10 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
     if (hit.stopped) truncated = true;
     // Count only fully scanned files (partially scanned files due to budget/deadline/error are excluded so scannedFiles matches truncated honestly)
     else scannedFiles++;
-    if (hit.matchCount > 0) {
+    if (hit.id && hit.matchCount > 0) {
       results.push({
         session: p.replace(/\\/g, "/"),
-        id: hit.id || path.basename(ent.name, ".jsonl"),
+        id: hit.id,
         title: hit.name || hit.firstMessage || hit.id || path.basename(ent.name, ".jsonl"),
         cwd: hit.cwd || "",
         mtime: ent.mtimeMs,
@@ -13133,13 +14042,17 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
   const handleLine = (line: string): boolean => {
     if (!line.trim()) return true;
     let e: any;
-    try { e = JSON.parse(line); } catch { return true; }
-    if (!e || typeof e !== "object") return true;
-    if (e.type === "session") {
-      if (typeof e.id === "string" && e.id) id = e.id;
+    try { e = JSON.parse(line); } catch { return !!id; }
+    if (!id) {
+      // A custom directory may also contain unrelated JSONL logs. Never
+      // include their message-shaped entries or infer a session from a name.
+      if (e?.type !== "session" || typeof e.id !== "string" || !e.id) return false;
+      id = e.id;
       if (typeof e.cwd === "string") cwd = e.cwd;
       return true;
     }
+    if (!e || typeof e !== "object") return true;
+    if (e.type === "session") { stopped = true; return false; }
     if (e.type === "session_info") {
       if (e.name) name = String(e.name).trim() || name;
       return true;
@@ -13312,7 +14225,7 @@ export function bridgeSessionDir(bridge: any): string | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
     const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
-    return dir && fs.existsSync(dir) ? String(dir) : null;
+    return dir && fs.existsSync(dir) ? path.resolve(dir) : null;
   } catch {
     return null;
   }
@@ -13389,9 +14302,23 @@ export function bridgeResolveSession(bridge: any, q: string): any {
   const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
   if (!dir || !fs.existsSync(dir)) return null;
   let names: string[] = [];
-  try { names = fs.readdirSync(dir).filter((f: string) => f.endsWith(".jsonl")); } catch { return null; }
-  const byName = names.find((f) => f.replace(/\.jsonl$/, "") === q || f === q || f.replace(/\.jsonl$/, "").endsWith("_" + q));
-  if (byName) return { path: path.join(dir, byName).replace(/\\/g, "/") };
+  try {
+    names = fs.readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
+      .map(entry => entry.name);
+  } catch { return null; }
+  const matches = names.filter(f => f.replace(/\.jsonl$/, "") === q || f === q || sessionIdFromPath(f) === q);
+  if (matches.length > 1) {
+    throw new RemoteError("session_switched", "More than one file has this session ID. Check the files on the device.");
+  }
+  if (matches.length === 1) {
+    const file = bridge.jailSessionPath(path.join(dir, matches[0]));
+    const header = readSessionHeaderLine(file, "Switch");
+    if (sessionIdFromPath(matches[0]) === q && header.id !== q) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    return { path: file.replace(/\\/g, "/") };
+  }
   // Name lookup: scan only the most recent NAME_SCAN_FILES sessions to avoid blocking the command channel.
   try {
     const ents = names
@@ -13418,8 +14345,11 @@ export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any 
       if (!hit) throw new RemoteError("not_found", "Session not found: " + p + " (use list_sessions for available sessions)");
       p = hit.path;
     }
-    // Always jail the resolved path inside sessionDir
-    return { sessionPath: bridge.jailSessionPath(p) };
+    const sessionPath = bridge.jailSessionPath(p);
+    if (a.sessionId && (a.sessionPath || a.path) && readSessionHeaderLine(sessionPath, "Switch").id !== a.sessionId) {
+      throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    }
+    return { sessionPath };
   }
   if (kind === "fork") {
     let entryId = a.entryId ? String(a.entryId) : "";
@@ -13852,6 +14782,9 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       return { ok: true, status: connState, attach, device: idn, relay: relayUrlOf(process.env) };
     }
     if (kind === "online") {
+      if (bridge.autoProfile?.autoAttach && !setWindowControl(process.env, "open")) {
+        throw new Error("Could not resume this profile. Check your attach window and device settings.");
+      }
       bridge.autoStopped = false;
       bridge.autoAttachLastAt = 0;
       bridge.evaluateGate("manual-online");
@@ -13859,12 +14792,12 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       return { ok: true };
     }
     if (kind === "offline") {
-      bridge.autoStopped = true;
       const stopped = stopAttachWindow(process.env);
+      bridge.autoStopped = !stopped.stopped || process.env.PI_REMOTE_ALWAYS_ONLINE === "1";
       bridge.suspendConnection();
       bridge.notifySafe(
         cmdCtx,
-        stopped.stopped ? `Pi-Remote: disconnected and stopped background attach (pid=${stopped.pid})` : "Pi-Remote: current session is offline",
+        stopped.stopped ? "Pi-Remote paused. Use /pi-remote online to resume." : "This session is offline. Check the other attach window separately.",
         "info",
       );
       return { ok: true, stopped };
@@ -13907,6 +14840,77 @@ export function bridgeNotifyRemote(bridge: any, text: string) {
 }
 
 // ================ [source: extension/src/bridge-transport.ts] ================
+function readBridgeMarker(file: string) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 16384) return null;
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Number.isSafeInteger(data?.pid) && data.pid > 0 ? data : null;
+  } catch { return null; }
+}
+
+function writeBridgeMarker(file: string, record: any) {
+  const temp = file + "." + crypto.randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(temp, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, file);
+  } finally {
+    try { fs.unlinkSync(temp); } catch {}
+  }
+}
+
+function bridgeOwnsMarker(bridge: any, pid: number) {
+  const owner = readBridgeMarker(bridge.pidFilePath);
+  return owner?.pid === pid && (!bridge.pidRecord?.instance || owner.instance === bridge.pidRecord.instance);
+}
+
+// Pi can defer creating its transcript until the first message. Only a
+// positively identified, untouched session may be recreated by ID. A
+// missing file on its own cannot distinguish an empty room from lost data.
+function emptyForRestart(bridge: any): boolean {
+  try {
+    const version = currentPiVersion()?.match(/^(\d+)\.(\d+)\./);
+    if (!version || (+version[1] === 0 && +version[2] < 76)) return false;
+    const sm = bridge.ctx?.sessionManager;
+    const header = sm?.getHeader?.();
+    const file = sm?.getSessionFile?.();
+    if (!file || !header?.id || header.id !== bridge.roomId || header.parentSession || bridge.sessionName ||
+        !/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,198}[A-Za-z0-9])?$/.test(header.id)) return false;
+    if (fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+    return sm.getEntries().every((entry: any) => entry.type === "model_change" || entry.type === "thinking_level_change");
+  } catch { return false; }
+}
+
+// Only the local, private launch marker carries this path. A viewer
+// cannot supply it. Pi chooses a filename before creating an empty file.
+function openedSessionFile(bridge: any): string | undefined {
+  try {
+    const sm = bridge.ctx?.sessionManager;
+    const file = sm?.getSessionFile?.();
+    if (!bridge.roomId || sm?.getHeader?.()?.id !== bridge.roomId ||
+        typeof file !== "string" || !file.endsWith(".jsonl")) return undefined;
+    // Pi can leave sessionDir relative. Resolve in this worker, before
+    // attach (which has another working directory) reads the marker.
+    const resolved = path.resolve(file);
+    return Buffer.byteLength(resolved) <= 4096 ? resolved : undefined;
+  } catch { return undefined; }
+}
+
+/** Remember the actual room when Pi changes sessions or rejoins a new
+ * attach window. Only update our own marker, never a successor's. */
+export function updateBridgePidRoom(bridge: any, started = false) {
+  const record = bridge.pidRecord;
+  if (!record?.managed || !bridge.pidFilePath || !bridge.roomId) return;
+  if (record.sessionId === bridge.roomId && !(started && record.emptySession)) return;
+  if (!bridgeOwnsMarker(bridge, record.pid)) return;
+  try {
+    const next = { ...record, sessionId: bridge.roomId, sessionFile: openedSessionFile(bridge),
+      emptySession: !started && emptyForRestart(bridge) };
+    writeBridgeMarker(bridge.pidFilePath, next);
+    bridge.pidRecord = next;
+  } catch { log("Unable to update the local process record after changing Pi sessions"); }
+}
+
 export function registerBridgePidFile(bridge: any, env: any = process.env, opts: { pid?: number; ppid?: number; cwd?: string; pollMs?: number; exit?: (code: number) => void; exitDelayMs?: number } = {}): boolean {
   const raw = env && typeof env.PI_REMOTE_PID_FILE === "string" ? env.PI_REMOTE_PID_FILE.trim() : "";
   if (!raw) return false;
@@ -13915,11 +14919,18 @@ export function registerBridgePidFile(bridge: any, env: any = process.env, opts:
   const selfCwd = typeof opts.cwd === "string" && opts.cwd ? opts.cwd : process.cwd();
   try {
     fs.mkdirSync(path.dirname(raw), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      raw,
-      JSON.stringify({ pid: selfPid, ppid: selfPpid, startedAt: Date.now(), cwd: selfCwd }) + "\n",
-      { encoding: "utf8", mode: 0o600 },
-    );
+    const birth = piProcessIdentity(selfPid)?.birth;
+    const record = {
+      pid: selfPid, ppid: selfPpid, startedAt: Date.now(), cwd: selfCwd,
+      ...(birth ? { birth } : {}),
+      ...(bridge.instance ? { instance: bridge.instance } : {}),
+      ...(env.PI_REMOTE_DEVICE_ID ? {
+        managed: true, deviceId: env.PI_REMOTE_DEVICE_ID, sessionId: bridge.roomId || null,
+        sessionFile: openedSessionFile(bridge), emptySession: emptyForRestart(bridge),
+      } : {}),
+    };
+    writeBridgeMarker(raw, record);
+    bridge.pidRecord = record;
   } catch (e: any) {
     log("Failed to write PI_REMOTE_PID_FILE (ignored):", e?.message);
     return false;
@@ -13944,11 +14955,11 @@ export function checkBridgeStopSignal(bridge: any, opts: { pid?: number; exit?: 
   const stopFile = `${pidFile}.stop`;
   if (!fs.existsSync(stopFile)) return false;
   const selfPid = Number.isSafeInteger(opts.pid) && (opts.pid as number) > 0 ? (opts.pid as number) : process.pid;
-  try {
-    const raw = JSON.parse(fs.readFileSync(stopFile, "utf8"));
-    const reqPid = Number(raw && raw.pid);
-    if (Number.isSafeInteger(reqPid) && reqPid > 0 && reqPid !== selfPid) return false;
-  } catch {}
+  const request = readBridgeMarker(stopFile);
+  if (!request || request.pid !== selfPid || !bridgeOwnsMarker(bridge, selfPid)) return false;
+  if (request.instance != null && request.instance !== bridge.pidRecord?.instance) return false;
+  if (request.birth != null && request.birth !== bridge.pidRecord?.birth) return false;
+  if (request.sessionId != null && request.sessionId !== bridge.pidRecord?.sessionId) return false;
   bridge.pidStopping = true;
   try { fs.unlinkSync(stopFile); } catch {}
   try { fs.unlinkSync(pidFile); } catch {}
@@ -13971,12 +14982,11 @@ export function cleanupBridgePidFile(bridge: any, selfPid: number = process.pid)
     bridge.pidStopTimer = null;
   }
   const pidFile = bridge && typeof bridge.pidFilePath === "string" ? bridge.pidFilePath : "";
+  if (pidFile && bridgeOwnsMarker(bridge, selfPid)) {
+    try { fs.unlinkSync(pidFile); } catch {}
+  }
   bridge.pidFilePath = null;
-  if (!pidFile) return;
-  try {
-    const raw = JSON.parse(fs.readFileSync(pidFile, "utf8"));
-    if (Number(raw && raw.pid) === selfPid) fs.unlinkSync(pidFile);
-  } catch {}
+  bridge.pidRecord = null;
 }
 
 /** Connections are opened only inside session_start (pi docs: never open a socket inside the extension factory —
@@ -14099,6 +15109,11 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
       if (hint) log(hint);
     }
     if (!bridge.authFailed && bridge.autoProfile && bridge.autoProfile.autoAttach) {
+      const intent = readWindowControl(attachStatePath(), process.env);
+      if (intent?.mode === "open" && bridge.lastResumeId !== intent.id) {
+        bridge.autoAttachLastAt = 0;
+        bridge.lastResumeId = intent.id;
+      }
       const now = Date.now();
       if (now - (bridge.autoAttachLastAt || 0) >= AUTO_ATTACH_COOLDOWN_MS) {
         bridge.autoAttachLastAt = now;
@@ -14167,9 +15182,9 @@ export function bridgeSuspendConnection(bridge: any) {
   bridge.pendingManifest = null;
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   const ws = bridge.ws;
-  bridge.ws = null;
-  bridge.connected = false;
-  bridge.authed = false;
+  // Suspending skips the socket's close callback. Reset the same state
+  // here, otherwise the next auth skips room registration and replay.
+  bridge.socketGone();
   // Detach callbacks before closing: close should not trigger reconnect, and in-flight messages/commands should not run
   bridge.detachSocket(ws);
   if (ws) {
@@ -14233,10 +15248,21 @@ export function bridgeConnect(bridge: any) {
   if (bridge.closing || bridge.authFailed || !bridge.gateOpen()) return;
   try {
     const relayUrl = relayUrlOf(process.env);
-    const ws = new WebSocket(relayUrl);
+    const state = readAttachWindow(attachStatePath(), process.env, Date.now()).state;
+    let expected: Buffer | null = null;
+    let destination = relayUrl;
+    if (state?.verifyLocal) {
+      const target = new URL(relayUrl);
+      const nonce = crypto.randomBytes(20).toString("hex");
+      target.searchParams.set("pi_check", nonce);
+      destination = target.href;
+      expected = crypto.createHmac("sha256", tokenOf(process.env))
+        .update("pi-remote/ws/v1/local/" + nonce).digest();
+    }
+    const ws = new WebSocket(destination);
     bridge.ws = ws;
 
-    ws.onopen = () => {
+    const authenticate = () => {
       if (bridge.ws !== ws) return;
       if (!bridge.gateOpen()) {
         log("Window closed before connection finished; aborting");
@@ -14270,6 +15296,12 @@ export function bridgeConnect(bridge: any) {
       bridge.relayAuth = null;
     };
 
+    ws.onopen = () => {
+      if (bridge.ws !== ws) return;
+      if (expected) bridge.armAuthDeadline(ws);
+      else authenticate();
+    };
+
     ws.onmessage = (ev: any) => {
       // Ownership guard: after suspendConnection / window close / supersede, ignore any in-flight frames from this socket.
       // Dropping bookkeeping isn't enough — handle() injects messages and runs commands, violating immediate disconnect on window close.
@@ -14280,6 +15312,17 @@ export function bridgeConnect(bridge: any) {
       try {
         msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
       } catch {
+        return;
+      }
+      if (expected) {
+        if (msg?.type !== "local_ready" || typeof msg.proof !== "string" || !/^[a-f0-9]{64}$/.test(msg.proof) ||
+            !crypto.timingSafeEqual(expected, Buffer.from(msg.proof, "hex"))) {
+          log("Unrecognized local relay. Retrying without sending credentials.");
+          try { ws.close(); } catch {}
+          return;
+        }
+        expected = null;
+        authenticate();
         return;
       }
       // Top-level safety net (same invariant as forward()): an exception in one frame drops only that frame and logs it,
@@ -14391,6 +15434,10 @@ export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): stri
     bridge.reviveConnection(`timer fired ${Math.round((now - prev) / 1000)}s late; likely woke from sleep`);
     return "wake";
   }
+  // A backward clock step must not leave a dead socket in "probing"
+  // until the old wall clock catches up. Keep at most one fresh window.
+  if (bridge.lastInbound > now) bridge.lastInbound = now;
+  if (bridge.probeSentAt > now) bridge.probeSentAt = now;
   if (bridge.probeSentAt) {
     if (now - bridge.probeSentAt < PROBE_DEAD_MS) return "probing";
     bridge.reviveConnection(`no probe response after ${Math.round((now - bridge.probeSentAt) / 1000)}s`);
@@ -14525,13 +15572,18 @@ export function bridgeFlushPending(bridge: any) {
 
 export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   if (!bridge.roomId) return;
-  // Every event frame -- message mirrors, and the dialog / ext_status /
-  // task-list observation frames that share this choke point -- must
-  // wait for auth_result ok: during the key-auth challenge window the
-  // relay has not accepted this connection yet. Dropping is safe: the
-  // post-auth snapshot resync and the dialog re-publish on sync
-  // reconcile whatever was in flight.
+  // A snapshot can recover messages but cannot reconstruct the client id of
+  // a delivery that finished while the transport was down. Keep only its verdict.
+  const receipt = rememberMessageReceipt(bridge, ev);
+  // No traffic before auth_result, including recovery metadata.
   if (!bridge.authed) return;
+  // A rejected migration leaves a plaintext generation. Do not mix live
+  // envelopes into it before the replacement is committed. The local mirror
+  // supplies any intervening messages on the next alignment.
+  if (bridge.migrationPending?.roomId === bridge.roomId && BODY_EVENT_TYPES.has(ev?.type)) {
+    bridge.migrationPending.needsSync = true;
+    return;
+  }
   // Phase 4 gate A: a key_stale room's history is sealed under an ACK
   // this device cannot open, so there is no key to seal with -- and a
   // plaintext fallback must never enter an enc room's history. Likewise,
@@ -14563,7 +15615,8 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
     ev = bridge.encryptEventForRoom(ev);
     if (!ev) return;
   }
-  bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
+  const sent = bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
+  if (receipt && sent && !bridge.relayCaps?.has("msg.receipts")) bridge.pendingMessageReceipts.delete(receipt);
 }
 
 /** Record streaming draft truncation: cumulative count is for diagnostics only; log at most once every 5s. */
@@ -14605,6 +15658,9 @@ export function bridgeAppendDelta(bridge: any, pending: any, a: any) {
 /** Entry point for projected events: queue while a message_end is waiting for its image address to preserve order. */
 export function bridgeEmitEvent(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
+  if (bridge.pendingImageAddress && bridge.pendingImageAddress.roomId !== String(bridge.roomId)) {
+    bridge.dropPendingImageAddress();
+  }
   if (bridge.pendingImageAddress) {
     bridge.pendingImageAddress.queue.push(ev);
     return;
@@ -14719,9 +15775,13 @@ export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any)
 export function bridgeScheduleImageAddressResolve(bridge: any) {
   const p = bridge.pendingImageAddress;
   if (!p) return;
-  if (p.attempts < 12) queueMicrotask(() => bridge.resolveImageAddress());
+  // A later message may have superseded this lookup before the callback
+  // runs. Its retries and its session belong exclusively to that message.
+  const run = () => {
+    if (bridge.pendingImageAddress === p) bridge.resolveImageAddress();
+  };
+  if (p.attempts < 12) queueMicrotask(run);
   else if (p.attempts < 40) {
-    const run = () => bridge.resolveImageAddress();
     if (typeof setImmediate === "function") setImmediate(run);
     else setTimeout(run, 0);
   } else {
@@ -14765,6 +15825,8 @@ export function bridgeFinishImageAddress(bridge: any, hit: { entryId: string; ra
   const p = bridge.pendingImageAddress;
   if (!p) return;
   bridge.pendingImageAddress = null;
+  // Never address an old message (or its queued followers) to a new room.
+  if (!bridge.roomId || String(bridge.roomId) !== p.roomId) return;
   const frame = hit ? addressProjectedFrame(p.frame, hit.raw, hit.entryId) : p.frame;
   bridge.emitEventNow(frame);
   if (p.afterUsage) bridge.pushUsage();
@@ -14792,7 +15854,13 @@ export function bridgeBranchTaskList(bridge: any): any | null {
  *  Carries no seq/rev; relay caches it per room and replays it to late-joining viewers. */
 export function bridgePushTaskList(bridge: any) {
   const state = bridge.branchTaskList();
-  if (state) bridge.emitEvent(state);
+  if (!state) return;
+  if ((bridge.turnStopped || !bridge.busy) && state.tasks.some((item: TaskItem) => item.status === "in_progress")) {
+    // Replaying a saved plan into a stopped or idle session must not
+    // restart a running indicator. Do not mutate the Pi session entries.
+    state.tasks = state.tasks.map((item: TaskItem) => item.status === "in_progress" ? { ...item, status: "pending" } : item);
+  }
+  bridge.emitEvent(state);
 }
 
 /** After a todo tool finishes: emit immediately from result.details (toolResult may not be on the branch yet).
@@ -14808,8 +15876,11 @@ export function bridgePushTaskListFromTool(bridge: any, event: any) {
 
 /** Immediate push for plan-mode appendEntry (state updates inside a session don't always accompany a tool execution). */
 export function bridgePushTaskListFromEntry(bridge: any, entry: any) {
+  const key = typeof entry?.id === "string" && entry.id ? `${bridge.roomId}:${entry.id}` : null;
+  if (key && bridge.lastPlanEntry === key) return;
   const plan = taskListFromPlanEntry(entry);
   if (!plan) return;
+  bridge.lastPlanEntry = key;
   bridge.emitTaskList(plan.tasks, "plan", plan.at || Date.now());
 }
 
@@ -14882,6 +15953,7 @@ export class Bridge {
 
   /** This turn was stopped by the user: until the next before_agent_start / agent_start, trailing events carry stopped:true.
    *  After stopping, pi may start one more turn that ends as "request aborted" (stopReason=error); clients rely on this flag to show neither error nor completion. */
+  lastPlanEntry: string | null = null;
   turnStopped = false;
 
   /** Serial command queue: state-mutating remote commands execute one at a time so set_model/compact etc. never interleave (read-only commands bypass the queue) */
@@ -14909,14 +15981,26 @@ export class Bridge {
   syntheticRetryActive = false;
   lastRetryError: string | null = null;
 
-  /** Idle auto-kill state for hidden/remote-managed background sessions (default 30 min after last reply; 0 = disabled). */
+  /** Managed background sessions stay online until stopped unless idle cleanup was explicitly enabled. */
   lastReplyAt = 0;
   idleKillTimer: any = null;
   idleKillAt: number | null = null;
   idlePollTimer: any = null;
 
+  // This belongs to the first room only. Keep it across reconnects, but
+  // never let a nested Pi process inherit the launch from its parent.
+  launchId = (() => {
+    const id = process.env.PI_REMOTE_LAUNCH_ID;
+    delete process.env.PI_REMOTE_LAUNCH_ID;
+    return id && /^[a-f0-9]{32}$/.test(id) ? id : "";
+  })();
+
+  launchRoomId: string | null = null;
+
   /** PID file and stop-signal watcher injected by attach when launched in a standalone window (Windows console / macOS Terminal) */
   pidFilePath: string | null = null;
+
+  pidRecord: { pid: number; instance?: string; birth?: string; managed?: boolean; sessionId?: string; sessionFile?: string; emptySession?: boolean } | null = null;
 
   pidStopTimer: any = null;
 
@@ -14931,6 +16015,7 @@ export class Bridge {
 
   exactExpiry: any = null;
 
+  manifestFlight: { socket: any; gen: number; promise: Promise<void> } | null = null;
   manifestTimer: any = null;
 
   pendingManifest: any = null;
@@ -15180,11 +16265,20 @@ export class Bridge {
   /** Self-managed remote pending queue: holds only remote messages in enqueue order; pending items can be edited or canceled. */
   private remoteQueue: RemoteQueueItem[] = [];
 
+  /** Accepted message IDs survive reconnects, without retaining prompt or attachment bodies. */
+  private acceptedMessageCids = new Map<string, number>();
+
+  /** Unacknowledged final metadata only. Never retain the original event or socket. */
+  private pendingMessageReceipts = new Map<string, { type: string; scope: string; at: number; observed: number }>();
+
   /** State frame revision: incremented on every enqueue/edit/cancel/status change; web clients replace the full snapshot. */
   private remoteQueueRev = 0;
 
   /** Re-entrancy guard for injection: deliverText may synchronously trigger message_start -> forward -> refresh. */
   private remoteQueueFlushing = false;
+
+  /** Explicit stop is scoped to one session and excludes new injections until idle. */
+  private pendingStop: symbol | null = null;
 
   /** Send-now aborts the current run first; prevent agent_settled from batch-injecting other pending items meanwhile. */
   private remoteQueueInterrupting = false;
@@ -15250,7 +16344,9 @@ export class Bridge {
   /** Whether this connection authenticated with a device token (token) or shared token (legacy) */
   relayAuth: string | null = null;
 
-  private pendingDeliveries: { text: string; key: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
+  private startedUserMessages: { stamp: number | null; digest: string; at: number }[] = [];
+
+  private pendingDeliveries: { text: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
 
 
 
@@ -15398,7 +16494,10 @@ export class Bridge {
   contextMsgKey(m: any): string { return bridgeContextMsgKey(this, m); }
   reconcileDirtyContext(canonical: any[], rawIncoming: any[]): any[] { return bridgeReconcileDirtyContext(this, canonical, rawIncoming); }
   bindSession(ctx: any, opts?: { preserveContextDirty?: boolean }) { return bridgeBindSession(this, ctx, opts); }
-  noteSessionBound(changed: boolean, previousId: any) { return bridgeNoteSessionBound(this, changed, previousId); }
+  noteSessionBound(changed: boolean, previousId: any) {
+    updateBridgePidRoom(this);
+    return bridgeNoteSessionBound(this, changed, previousId);
+  }
   noteManifestActivity() { return bridgeNoteManifestActivity(this); }
   enqueueManifest(partial: any) { return bridgeEnqueueManifest(this, partial); }
   async collectSessions() { return bridgeCollectSessions(this); }
@@ -15414,7 +16513,13 @@ export class Bridge {
   serializeSnapshot(msgs: any[], extra: any, allowDrop = false, roomId?: string, preEnveloped = false): { json: string; dropped: number } | null { return bridgeSerializeSnapshot(this, msgs, extra, allowDrop, roomId, preEnveloped); }
   pushSnapshot(reason: string, pre?: any[], roomId?: string) { return bridgePushSnapshot(this, reason, pre, roomId); }
   private translateCompactionHook(event: any): boolean { return bridgeTranslateCompactionHook(this, event); }
-  forward(event: any, translate = true) { return bridgeForward(this, event, translate); }
+  forward(event: any, translate = true) {
+    if (this.pidRecord?.emptySession && (event?.type === "agent_start" || event?.type === "before_agent_start" ||
+        event?.type === "message_start" || event?.type === "entry_appended" && event.entry?.type === "message")) {
+      updateBridgePidRoom(this, true);
+    }
+    return bridgeForward(this, event, translate);
+  }
   setBusy(b: boolean) { return bridgeSetBusy(this, b); }
   isIdleNow(): boolean { return bridgeIsIdleNow(this); }
   noteTurnStopped(source: "remote" | "local") { return bridgeNoteTurnStopped(this, source); }
@@ -15445,7 +16550,7 @@ export class Bridge {
   publishRemoteQueue() { return bridgePublishRemoteQueue(this); }
   private trimRemoteQueue() { return bridgeTrimRemoteQueue(this); }
   private touchRemoteQueue() { return bridgeTouchRemoteQueue(this); }
-  private enqueueRemoteMessage(segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem { return bridgeEnqueueRemoteMessage(this, segment, text, images, cid); }
+  private enqueueRemoteMessage(segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null, expectedSelection?: unknown): RemoteQueueItem { return bridgeEnqueueRemoteMessage(this, segment, text, images, cid, expectedSelection); }
   private findRemoteQueueItem(id: string): RemoteQueueItem | undefined { return bridgeFindRemoteQueueItem(this, id); }
   private markRemoteQueueFailed(queueId: string | null | undefined, error: string, code?: string) { return bridgeMarkRemoteQueueFailed(this, queueId, error, code); }
   private failAllPendingRemoteQueue(error: string, code: string, room?: string | null) { return bridgeFailAllPendingRemoteQueue(this, error, code, room); }
@@ -15480,7 +16585,7 @@ export class Bridge {
   cmdGetEntries(args: any) { return bridgeCmdGetEntries(this, args); }
   cmdGetLastAssistantText() { return bridgeCmdGetLastAssistantText(this); }
   _defaultModelSetting(): any { return bridge_DefaultModelSetting(this); }
-  cmdGetModels() { return bridgeCmdGetModels(this); }
+  cmdGetModels(args?: any) { return bridgeCmdGetModels(this, args); }
   cmdGetAllTools() { return bridgeCmdGetAllTools(this); }
   cmdGetGitBranch() { return bridgeCmdGetGitBranch(this); }
   cmdGetProjection() { return bridgeCmdGetProjection(this); }

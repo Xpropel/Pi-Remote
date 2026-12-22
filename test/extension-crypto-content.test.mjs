@@ -391,27 +391,21 @@ function migrationBridge() {
   return ctx
 }
 
-test("migration: plaintext history triggers a re-registration carrying room meta, then a sealed seed with the verification trailer", async () => {
+test("migration: send the full declaration and trailer together without resetting the branch", () => {
   const { bridge, sent, ack, roomId } = migrationBridge()
+  const gen = bridge.gen
   bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
-  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(bridge.gen, gen)
+  assert.equal(sent.some((f) => f.type === "room_register"), false)
   assert.ok(bridge.migrationPending, "migration must be pending after a plaintext-history registration")
   assert.equal(bridge.migrationPending.msgCount, MIG_MSGS.length)
   const rck = bridge.roomKeyCache.get(roomId).rck
   assert.equal(bridge.migrationPending.lastHash, refH(rck, MIG_MSGS[MIG_MSGS.length - 1]), "lastHash is the last record's envelope h")
-  const reg = sent.find((f) => f.type === "room_register")
-  assert.ok(reg, "migration re-registers the room (new epoch)")
-  assert.equal(reg.room.enc, 1)
-  assert.equal(reg.room.ackFp, ext.contentKeyFingerprint(ack))
-  assert.deepEqual(ext.unwrapRoomKey(ack, reg.room.rckWrap), rck, "the registered wrap opens to the room key under the ACK")
-  assert.equal(sent.filter((f) => f.type === "snapshot").length, 0, "no snapshot against the pre-migration reply")
-
-  // The relay confirms the new generation (still empty): the seed goes out
-  // sealed, with the verification trailer attached.
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: 0 })
   const snap = sent.find((f) => f.type === "snapshot")
-  assert.ok(snap, "seed snapshot sent for the new generation")
+  assert.ok(snap)
   assert.equal(snap.enc, 1)
+  assert.equal(snap.ackFp, ext.contentKeyFingerprint(ack))
+  assert.deepEqual(ext.unwrapRoomKey(ack, snap.rckWrap), rck)
   assert.deepEqual(snap.migration, { msgCount: MIG_MSGS.length, lastHash: bridge.migrationPending.lastHash })
   assert.ok(!JSON.stringify(snap).includes("Migration prompt one"), "the migrated history must not cross as plaintext")
   assert.equal(snap.messages.length, MIG_MSGS.length)
@@ -427,19 +421,26 @@ test("migration: a failed verification keeps the pending state (re-entrant) and 
   bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
   await new Promise((r) => setTimeout(r, 30))
   assert.ok(bridge.migrationPending)
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: 0 })
-  assert.ok(sent.some((f) => f.type === "snapshot" && f.migration), "trailer offered once")
+  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
+  assert.equal(sent.filter((f) => f.type === "snapshot" && f.migration).length, 1, "trailer offered once")
   bridge.handle({ type: "migration_result", room: roomId, ok: false, reason: "count_mismatch" })
   assert.ok(bridge.migrationPending, "verify failure must keep the migration pending for re-entry")
   assert.equal(bridge.plainHistoryRooms.has(roomId), true, "plaintext history is still the room's state until a verified migration lands")
 
-  // Reconnect-style re-offer: the relay reports the sealed generation's
-  // count and its wrap; the trailer goes out again on a fresh snapshot.
-  const sentBefore = sent.filter((f) => f.type === "snapshot").length
-  bridge.migrationTrailerSent = false // what socketGone resets on a real reconnect
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length, rckWrap: bridge.roomKeyCache.get(roomId).rckWrap })
+  assert.equal(bridge.roomPayload().enc, undefined, "no proposed metadata on reconnect before verification")
+  bridge.sendEvent({ type: "message_end", message: MIG_MSGS[0] }, true)
+  assert.equal(sent.some((f) => f.event?.type === "message_end"), false, "no live bodies mixed into the old generation")
+  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
   const snaps = sent.filter((f) => f.type === "snapshot")
-  assert.ok(snaps.length > sentBefore && snaps.at(-1).migration, "the verification trailer is re-offered after a failed verification")
+  assert.equal(snaps.length, 2, "the next idle probe re-offers the migration after rejection")
+  assert.ok(snaps[1].migration && snaps[1].rckWrap)
+  // If the successful acknowledgment went missing, the committed generation
+  // is authoritative on reconnect and must not be migrated twice.
+  bridge.migrationTrailerSent = false
+  const hashes = snaps[1].messages.map(m => m.h)
+  bridge.handle({ type: "room_registered", room: roomId, enc: 1, msgCount: hashes.length, firstHash: hashes[0], lastHash: hashes.at(-1) })
+  assert.equal(bridge.migrationPending, null)
+  assert.equal(sent.filter((f) => f.type === "snapshot").length, 2)
 
   // Busy room: migration refuses to start while live traffic is in flight.
   const busy = migrationBridge()
@@ -448,6 +449,26 @@ test("migration: a failed verification keeps the pending state (re-entrant) and 
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(busy.bridge.migrationPending, null, "no migration while the room is busy")
   assert.equal(busy.bridge.plainHistoryRooms.has(busy.roomId), true)
+})
+
+test("migration: empty or oversized mirrors cannot replace history and a later complete offer can retry", () => {
+  const { bridge, sent, roomId } = migrationBridge()
+  const anchor = { type: "room_registered", room: roomId, msgCount: MIG_MSGS.length }
+  const mirror = bridge.mirror
+  bridge.mirror = () => []
+  bridge.handle(anchor)
+  assert.equal(sent.some(f => f.type === "snapshot"), false)
+  bridge.mirror = mirror
+  const serialize = bridge.serializeSnapshot.bind(bridge)
+  let allowDrop
+  bridge.serializeSnapshot = (_messages, _extra, drop) => { allowDrop = drop; return null }
+  bridge.handle(anchor)
+  assert.equal(allowDrop, false)
+  assert.equal(bridge.migrationTrailerSent, false)
+  assert.equal(sent.some(f => f.type === "snapshot"), false)
+  bridge.serializeSnapshot = serialize
+  bridge.handle(anchor)
+  assert.ok(sent.some(f => f.type === "snapshot" && f.migration))
 })
 
 test("migration: without a held ACK nothing starts (room stays plaintext, clearly skipped)", async () => {
@@ -467,4 +488,112 @@ test("migration: without a held ACK nothing starts (room stays plaintext, clearl
   assert.equal(bridge.contentReady(), false)
   assert.equal(bridge.migrationPending, null)
   assert.equal(sent.some((f) => f.type === "room_register" && f.room && f.room.enc === 1), false, "no enc meta is offered without an ACK")
+})
+
+// Drive the shipped Bridge's frames through the real relay. No UI, model, or
+// external account is required. Only the device's paired state is simulated.
+for (const legacy of [false, true]) {
+  test(`migration wire: ${legacy ? "legacy epoch bump" : "Bridge snapshot"} preserves the readable generation until a verified replacement`, async (t) => {
+    const { startRelay } = require("../relay/server.js")
+    const WebSocket = require("ws")
+    const { once } = require("node:events")
+    const { bridge, sent, roomId } = migrationBridge()
+    const relay = await startRelay({
+      localHost: "127.0.0.1", viewerHost: "127.0.0.1", localPort: 0, viewerPort: 0,
+      localToken: crypto.randomUUID(), viewerToken: crypto.randomUUID(),
+      dataDir: fs.mkdtempSync(path.join(TMP, "wire-")), persistTranscripts: true, quiet: true,
+    })
+    const ws = new WebSocket("ws://127.0.0.1:" + relay.localPort)
+    t.after(async () => { bridge.clearTimers(); ws.terminate(); await relay.close() })
+    await once(ws, "open")
+    const send = (msg) => ws.send(JSON.stringify(msg))
+    const exchange = (msg, type) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("Missing " + type)), 5000)
+      function receive(data) {
+        const frame = JSON.parse(data)
+        if (frame.type !== type) return
+        clearTimeout(timer)
+        ws.off("message", receive)
+        resolve(frame)
+      }
+      ws.on("message", receive)
+      send(msg)
+    })
+    const auth = await exchange({ type: "auth", role: "local", token: relay.cfg.localToken, proto: 4, caps: ["sync.v3", "crypto.content"] }, "auth_result")
+    assert.equal(auth.ok, true)
+    const room = { id: roomId, instance: bridge.instance, epoch: bridge.gen }
+    await exchange({ type: "room_register", room }, "room_registered")
+    send({ type: "snapshot", room: roomId, messages: MIG_MSGS })
+    const before = await exchange({ type: "sync", room: roomId }, "room_registered")
+    assert.equal(before.msgCount, MIG_MSGS.length)
+    const checkOriginal = () => {
+      const state = relay.store.snapshot(roomId)
+      assert.equal(state.rev, before.rev)
+      assert.equal(relay.store.info(roomId).enc, 0)
+      assert.deepEqual(state.items.map((line) => JSON.parse(line)), MIG_MSGS)
+    }
+    // A device with a key may first encounter existing plaintext on registration.
+    const proposal = bridge.roomPayload()
+    assert.equal(proposal.enc, 1)
+    const current = await exchange({ type: "room_register", room: proposal }, "room_registered")
+    assert.equal(current.enc, 0)
+    assert.equal(current.msgCount, MIG_MSGS.length)
+    checkOriginal()
+    bridge.handle(current)
+    const candidate = sent.find((f) => f.type === "snapshot" && f.migration)
+    assert.ok(candidate)
+    if (legacy) {
+      // Older extensions proposed metadata on a new epoch, omitting it
+      // from the migration frame. Registration must not truncate history.
+      const { ackFp, rckWrap } = candidate
+      await exchange({ type: "room_register", room: { ...room, epoch: room.epoch + 1, enc: 1, ackFp, rckWrap } }, "snapshot_request")
+      delete candidate.ackFp
+      delete candidate.rckWrap
+      checkOriginal()
+    }
+    const unverified = await exchange({ ...candidate, migration: undefined }, "room_registered")
+    assert.equal(unverified.enc, 0, "an ordinary seed must not replace unverified history")
+    checkOriginal()
+    const refused = await exchange({ ...candidate, migration: { ...candidate.migration, msgCount: 99 } }, "migration_result")
+    assert.equal(refused.ok, false)
+    assert.equal(refused.reason, "trailer_mismatch")
+    checkOriginal()
+    bridge.handle(refused)
+    let retry = candidate
+    if (!legacy) {
+      bridge.handle(await exchange({ type: "sync", room: roomId }, "room_registered"))
+      retry = sent.filter((f) => f.migration).at(-1)
+      assert.notEqual(retry, candidate)
+    }
+    const verified = await exchange(retry, "migration_result")
+    assert.equal(verified.ok, true)
+    bridge.handle(verified)
+    assert.equal(bridge.migrationPending, null)
+    const migrated = relay.store.snapshot(roomId)
+    assert.equal(migrated.enc, 1)
+    assert.notEqual(migrated.rev, before.rev)
+    const entry = bridge.roomKeyCache.get(roomId)
+    assert.equal(migrated.keyInfo.rckWrap, entry.rckWrap)
+    assert.deepEqual(migrated.items.map((line) => ext.openBody(entry.rck, JSON.parse(line))), MIG_MSGS)
+  })
+}
+
+test("private task labels and external IDs stay in Pi. A protected session can still report checklist counts", () => {
+  const { bridge, sent } = readyBridge()
+  const event = { type: "task_list_state", source: "plan", tasks: [
+    { id: "project label", content: "private topic", activeForm: "private operation", status: "in_progress" },
+    { id: "internal name", content: "next step", status: "pending" },
+  ] }
+  bridge.sendEvent(event, true)
+  const [out] = eventsOf(sent, event.type)
+  assert.ok(out)
+  assert.equal(out.event.redacted, true)
+  assert.deepEqual(out.event.tasks, [
+    { id: "1", content: "Task 1", status: "in_progress" },
+    { id: "2", content: "Task 2", status: "pending" },
+  ])
+  assert.equal(event.tasks[0].content, "private topic", "Pi keeps the original")
+  bridge.encWriteRejected = true
+  bridge.sendEvent(event, true)
+  assert.equal(eventsOf(sent, event.type).length, 1)
 })

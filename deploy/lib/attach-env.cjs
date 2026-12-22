@@ -8,6 +8,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
+const {
+  unescapeEnvValue,
+  parseEnv,
+  resolveEnvFile,
+  piDirectory,
+  agentDirectory,
+  defaultAttachFile,
+  resolveAttachFile,
+} = require("./attach-paths.cjs");
+const { profileDirectories } = require("./config-io.cjs");
 const { spawnSync } = require("node:child_process");
 
 const DEPLOY_DIR = path.resolve(__dirname, "..");
@@ -24,7 +34,7 @@ const ATTACH_VERSION = "4.0.0";
  *   device.ops        System operations: device-level restart / update commands
  *   session.file_ops  Device-level unloaded session file operations (rename/export/cold fork without an active room)
  */
-const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops"];
+const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync"];
 const PAIR_TIMEOUT_MS = 15000;
 /** Interval for reverse-sync scanning of the local session directory (P9 B): default 30s, PI_REMOTE_LIBRARY_RESCAN_MS, min 5s. */
 const LIBRARY_RESCAN_MS = 30000;
@@ -240,15 +250,15 @@ function nvmNodeBins(home = os.homedir(), environ = process.env) {
 }
 
 /** Exit-code file contract: <home>/.pi/agent/pi-remote-exit/<safe>-<hash>.code (avoids path traversal). */
-function exitCodeDir(home = os.homedir()) {
-  return path.join(home, ".pi", "agent", "pi-remote-exit");
+function exitCodeDir(home = os.homedir(), env = {}) {
+  return path.join(agentDirectory(env, home), "pi-remote-exit");
 }
 
-function exitCodePath(session, home = os.homedir()) {
+function exitCodePath(session, home = os.homedir(), env = {}) {
   const name = String(session || "session");
   const safe = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "_").slice(0, 48) || "session";
   const hash = crypto.createHash("sha1").update(name).digest("hex").slice(0, 12);
-  return path.join(exitCodeDir(home), `${safe}-${hash}.code`);
+  return path.join(exitCodeDir(home, env), `${safe}-${hash}.code`);
 }
 
 /** Write exit code (creating dir with 0700 if missing). Returns success flag; callers must not change exit code on failure. */
@@ -274,49 +284,69 @@ function readExitCodePath(file) {
   }
 }
 
-function readExitCode(session, home = os.homedir()) {
-  return readExitCodePath(exitCodePath(session, home));
+function readExitCode(session, home = os.homedir(), env = {}) {
+  return readExitCodePath(exitCodePath(session, home, env));
 }
 
-function removeExitCode(session, home = os.homedir()) {
+function removeExitCode(session, home = os.homedir(), env = {}) {
   try {
-    fs.unlinkSync(exitCodePath(session, home));
+    fs.unlinkSync(exitCodePath(session, home, env));
   } catch {}
 }
 
-/** PID file path for pi launched in a standalone window (Windows console / macOS Terminal) for safe restarts. */
-function pidFilePath(launchId, home = os.homedir()) {
+/** Per-launch process identity used for background, terminal and tmux restarts. */
+function pidFilePath(launchId, home = os.homedir(), env = {}) {
   const name = String(launchId || "pi");
   const safe = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "_").slice(0, 48) || "pi";
   const hash = crypto.createHash("sha1").update(name).digest("hex").slice(0, 12);
-  return path.join(exitCodeDir(home), `${safe}-${hash}.pid`);
+  return path.join(exitCodeDir(home, env), `${safe}-${hash}.pid`);
 }
 
-function readPidFile(file) {
+function readPidFile(file, onUnavailable) {
   if (!file) return null;
   try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 16384) return null;
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-    const pid = Number(raw && raw.pid);
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    const pid = raw?.pid;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return null;
+    if (raw.birth != null && (typeof raw.birth !== "string" || !/^\d{1,24}$/.test(raw.birth))) return null;
+    if (raw.instance != null && (typeof raw.instance !== "string" || !/^[a-f0-9]{12}$/.test(raw.instance))) return null;
     const ppid = Number(raw && raw.ppid);
     const startedAt = Number(raw && raw.startedAt);
     return {
       pid,
       ppid: Number.isSafeInteger(ppid) && ppid > 0 ? ppid : null,
       startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : null,
+      ...(raw.birth ? { birth: raw.birth } : {}),
+      ...(raw.instance ? { instance: raw.instance } : {}),
+      ...(raw.managed === true ? {
+        managed: true,
+        ...(typeof raw.sessionFile === "string" && path.isAbsolute(raw.sessionFile) && raw.sessionFile.endsWith(".jsonl") &&
+          !unsafePath(raw.sessionFile) ? { sessionFile: raw.sessionFile } : {}),
+        ...(raw.emptySession === true ? { emptySession: true } : {}),
+        deviceId: typeof raw.deviceId === "string" ? raw.deviceId : "",
+        sessionId: typeof raw.sessionId === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(raw.sessionId) ? raw.sessionId : "",
+      } : {}),
       cwd: typeof (raw && raw.cwd) === "string" ? raw.cwd : "",
     };
-  } catch {
+  } catch (error) {
+    if (error.code && error.code !== "ENOENT") onUnavailable?.(error);
     return null;
   }
 }
 
-function writeStopSignalFile(pidFile, pid) {
+function writeStopSignalFile(pidFile, pid, info = {}) {
   if (!pidFile || !Number.isSafeInteger(pid) || pid <= 0) return false;
   const stopFile = `${pidFile}.stop`;
   try {
     fs.mkdirSync(path.dirname(stopFile), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(stopFile, JSON.stringify({ pid, requestedAt: Date.now() }) + "\n", { encoding: "utf8", mode: 0o600 });
+    writeJsonAtomic(stopFile, {
+      pid, requestedAt: Date.now(),
+      ...(info.instance ? { instance: info.instance } : {}),
+      ...(info.sessionId ? { sessionId: info.sessionId } : {}),
+      ...(info.birth ? { birth: info.birth } : {}),
+    });
     return true;
   } catch {
     return false;
@@ -348,7 +378,7 @@ function initHint(platform = HOST_PLATFORM) {
  */
 function realDir(p, platform = HOST_PLATFORM) {
   let resolved = pathApi(platform).resolve(String(p));
-  if (platform === HOST_PLATFORM && platform !== "win32") {
+  if (platform === HOST_PLATFORM) {
     try {
       resolved = fs.realpathSync.native(resolved);
     } catch {}
@@ -384,6 +414,7 @@ function normalizeDir(p, platform = HOST_PLATFORM) {
     return "";
   }
   resolved = platform === "win32" ? resolved.replace(/[\\/]+$/, "") : resolved.replace(/\/+$/, "");
+  if (!resolved && platform !== "win32") return "/";
   return caseInsensitivePaths(platform) ? resolved.toLowerCase() : resolved;
 }
 
@@ -424,7 +455,7 @@ function parseBrowseRoots(value, platform = HOST_PLATFORM, deps = {}) {
   const isDir = deps.isDir || isDirSafe;
   const raw = String(value == null ? "" : value).trim();
   if (!raw) {
-    const home = String(os.homedir() || "").trim();
+    const home = String(deps.home || os.homedir() || "").trim();
     if (!home) return [];
     const resolved = resolveBrowseRoot(home, platform, deps);
     if (!resolved) return [];
@@ -433,8 +464,7 @@ function parseBrowseRoots(value, platform = HOST_PLATFORM, deps = {}) {
   if (/^(off|0|false)$/i.test(raw)) return [];
   const seen = new Set();
   const out = [];
-  for (const part of raw.split(";")) {
-    const item = part.trim();
+  for (const item of profileDirectories(raw, platform, deps.home || os.homedir(), deps.base || process.cwd())) {
     if (!item || unsafePath(item, platform)) continue;
     const resolved = resolveBrowseRoot(item, platform, deps);
     if (!resolved || !isDir(resolved)) continue;
@@ -472,7 +502,7 @@ function matchedRoot(p, roots, platform = HOST_PLATFORM) {
     // UNC paths only match UNC roots: drive-letter roots cannot contain UNC paths.
     if (targetUnc && !isUncPath(base, platform)) continue;
     if (target === base) return root;
-    if (target.startsWith(base + sep)) return root;
+    if (target.startsWith(base.endsWith(sep) ? base : base + sep)) return root;
   }
   return null;
 }
@@ -502,6 +532,12 @@ function formatPairCode(code) {
   return raw.length === len && len % 2 === 0 ? raw.slice(0, len / 2) + "-" + raw.slice(len / 2) : raw;
 }
 
+// This legacy value no longer goes into a timestamp. In particular,
+// scripts that used zero for unlimited access must still start normally.
+function validLegacyHours(value) {
+  return String(value ?? "").trim() !== "" && Number.isFinite(Number(value)) && Number(value) >= 0;
+}
+
 function parseArgs(argv) {
   const out = { dirs: [], extraProjects: [], maxHours: DEFAULT_MAX_HOURS, maxHoursExplicit: false, viewerPort: 0, init: false, help: false, pair: "", upgradeToKey: "", link: false, share: false, tunnel: false, qr: false, urlOnlyQr: false, noBrowser: false, relay: "", doctor: false, env: "", allowRemote: false, autoBackground: false, stop: false, status: false };
   const args = Array.isArray(argv) ? argv : [];
@@ -511,6 +547,8 @@ function parseArgs(argv) {
     else if (a === "--doctor") out.doctor = true;
     else if (a === "--auto-background") out.autoBackground = true;
     else if (a === "--stop") out.stop = true;
+    else if (a === "--pause") out.pause = true;
+    else if (a === "--resume") out.resume = true;
     else if (a === "--status") out.status = true;
     else if (a === "--help" || a === "-h") out.help = true;
     else if (a === "--pair" || a.startsWith("--pair=")) {
@@ -546,10 +584,10 @@ function parseArgs(argv) {
     else if (a === "--headless") throw new Error("--headless is not supported in this version");
     else if (a === "--max-hours" || a.startsWith("--max-hours=")) {
       const raw = a.startsWith("--max-hours=") ? a.slice("--max-hours=".length) : args[++i];
-      const v = Number(raw);
-      if (!Number.isFinite(v) || v <= 0) throw new Error("--max-hours requires a positive number of hours");
-      out.maxHours = v;
-      out.maxHoursExplicit = true;
+      if (!validLegacyHours(raw)) throw new Error("--max-hours expects a non-negative number in older scripts");
+      // Older tmux and LaunchAgent scripts may still pass this flag.
+      // Consume it without enabling an expiry timer.
+      out.ignoredMaxHours = true;
     } else if (a === "--viewer-port" || a.startsWith("--viewer-port=")) {
       const raw = a.startsWith("--viewer-port=") ? a.slice("--viewer-port=".length) : args[++i];
       const v = Number(raw);
@@ -561,26 +599,9 @@ function parseArgs(argv) {
       out.dirs.push(a);
     }
   }
-  return out;
-}
-
-function unescapeEnvValue(value) {
-  let v = String(value ?? "").trim();
-  if ((v.startsWith('"') && v.endsWith('"') && v.length >= 2) || (v.startsWith("'") && v.endsWith("'") && v.length >= 2)) {
-    v = v.slice(1, -1);
-  }
-  return v.trim();
-}
-
-function parseEnv(text) {
-  const out = {};
-  const src = String(text || "").replace(/^\uFEFF/, "");
-  for (const line of src.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s || s.startsWith("#")) continue;
-    const i = s.indexOf("=");
-    if (i <= 0) continue;
-    out[s.slice(0, i).trim()] = unescapeEnvValue(s.slice(i + 1));
+  if ([out.stop, out.pause, out.resume, out.status].filter(Boolean).length > 1 ||
+      ((out.stop || out.pause || out.resume) && (out.maxHoursExplicit || out.dirs.length || out.autoBackground || out.pair || out.link || out.share || out.upgradeToKey || out.init || out.doctor))) {
+    throw new Error("Use only one of --stop, --pause, --resume or --status with --env.");
   }
   return out;
 }
@@ -612,26 +633,6 @@ function relayHostOf(relayUrl) {
   } catch {
     return null;
   }
-}
-
-/**
- * Resolve env file path: `--env <file>` > `ATTACH_ENV_FILE` > repo-root `.env`.
- * Returns { path, source, explicit } without reading files or touching the network.
- */
-function resolveEnvFile(argv = [], environ = process.env, root = ROOT) {
-  const args = Array.isArray(argv) ? argv : [];
-  let fromCli = "";
-  for (let i = 0; i < args.length; i++) {
-    const a = String(args[i]);
-    if (a === "--env") {
-      fromCli = String(args[i + 1] == null ? "" : args[i + 1]).trim();
-      i++;
-    } else if (a.startsWith("--env=")) fromCli = a.slice("--env=".length).trim();
-  }
-  const fromVar = String((environ && environ.ATTACH_ENV_FILE) || "").trim();
-  if (fromCli) return { path: path.resolve(fromCli), source: "--env", explicit: true };
-  if (fromVar) return { path: path.resolve(fromVar), source: "ATTACH_ENV_FILE", explicit: true };
-  return { path: path.join(root, ".env"), source: "default root .env", explicit: false };
 }
 
 /**
@@ -680,6 +681,24 @@ function splitProjects(value) {
     .filter(Boolean);
 }
 
+function projectBase(key, fileVars, envPath) {
+  return envPath && String(fileVars[key] || "").trim() ? path.dirname(path.resolve(envPath)) : process.cwd();
+}
+
+/** Use the same executable for setup, diagnostics, updates and launches.
+ * Resolve relative pins before changing cwd, without forwarding .env secrets. */
+function resolvePiBinary(envPath, environ = process.env, fileVars = {}) {
+  const value = String(fileVars.PI_REMOTE_PI_BIN || "").trim() || String(environ?.PI_REMOTE_PI_BIN || "").trim();
+  if (!value || value === "pi") return value;
+  if (/^~([\\/]|$)/.test(value)) return piDirectory(value, environ?.HOME || environ?.USERPROFILE || os.homedir());
+  return path.resolve(projectBase("PI_REMOTE_PI_BIN", fileVars, envPath), value);
+}
+
+function configuredProjects(raw, fileVars, envPath, platform, home) {
+  const base = projectBase("PI_REMOTE_PROJECTS", fileVars, envPath);
+  return profileDirectories(raw, platform, home, base).filter(item => !unsafePath(item, platform));
+}
+
 function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
   let fileVars = {};
   if (envPath && fs.existsSync(envPath)) {
@@ -700,17 +719,18 @@ function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
     accountId: pick("PI_REMOTE_ACCOUNT", "admin") || "admin",
     deviceId: pick("PI_REMOTE_DEVICE_ID"),
     deviceName: pick("PI_REMOTE_DEVICE_NAME", deviceName) || deviceName,
-    projects: splitProjects(pick("PI_REMOTE_PROJECTS")),
+    projects: configuredProjects(pick("PI_REMOTE_PROJECTS"), fileVars, envPath, platform, os.homedir()),
+    piBin: resolvePiBinary(envPath, environ, fileVars),
     launcher: pick("PI_REMOTE_LAUNCHER"),
     terminalApp: pick("PI_REMOTE_TERMINAL_APP"),
     keepAwake: keepAwakeWanted(pick("PI_REMOTE_KEEP_AWAKE"), platform),
     // P9 C: browse roots allowed for web folder browsing and new sessions (empty = home dir; off/0/false = disabled).
-    browseRoots: parseBrowseRoots(pick("PI_REMOTE_BROWSE_ROOTS"), platform),
+    browseRoots: parseBrowseRoots(pick("PI_REMOTE_BROWSE_ROOTS"), platform, { base: projectBase("PI_REMOTE_BROWSE_ROOTS", fileVars, envPath) }),
     // P9 B: reverse-sync scan interval (empty = 30s; controller clamps minimum to 5s).
     libraryRescanMs: pick("PI_REMOTE_LIBRARY_RESCAN_MS"),
     // Empty = platform default (hidden 15000ms, macOS Terminal 4000ms, Windows console 6000ms, others 0); 0 disables wait explicitly.
     launchWaitMs: pick("PI_REMOTE_LAUNCH_WAIT_MS"),
-    // Idle auto-kill timeout for background sessions in minutes (0 = disabled; default 30).
+    // Optional cleanup for idle background sessions in minutes. Disabled by default.
     idleTimeoutMinutes: pick("PI_REMOTE_IDLE_TIMEOUT_MINUTES"),
   };
 }
@@ -740,17 +760,13 @@ const PI_CHILD_ENV_KEYS = [
   "PI_REMOTE_LABEL",
   "PI_REMOTE_ATTACH_FILE",
   "PI_REMOTE_ALWAYS_ONLINE",
+  "PI_REMOTE_LAUNCHER",
+  "PI_REMOTE_PI_BIN",
   "PI_REMOTE_IDLE_TIMEOUT_MINUTES",
 ];
 
 const DEVICE_KEY_FILE_NAME = "pi-remote-device.key.json";
 const DEVICE_KEY_PATH_VAR = "PI_REMOTE_DEVICE_KEY_FILE";
-
-function defaultAttachFile(environ = process.env) {
-  const override = environ.PI_REMOTE_ATTACH_FILE;
-  if (override && String(override).trim()) return path.resolve(String(override).trim());
-  return path.join(os.homedir(), ".pi", "agent", "remote-attach.json");
-}
 
 /**
  * Key file path resolution: explicit option > env var > PI_REMOTE_DEVICE_KEY_FILE in .env > default beside .env.
@@ -770,29 +786,6 @@ function deviceKeyFilePath(envPath, options = {}) {
     } catch {}
   }
   return path.join(dir, DEVICE_KEY_FILE_NAME);
-}
-
-/**
- * Attach window state file with loadConfig's precedence: env file (non-empty)
- * > process env > default path. A relative value from the env file resolves
- * against that file's directory (same rule as deviceKeyFilePath: the path
- * must not drift with the launch cwd); a relative process-env value resolves
- * against the cwd. defaultPath replaces only the built-in default location
- * (deploy/linux/device.cjs resolves its agent home through injected options).
- */
-function resolveAttachFile(envPath, environ = process.env, defaultPath = "") {
-  let fileVars = {};
-  if (envPath && fs.existsSync(envPath)) {
-    try {
-      fileVars = parseEnv(fs.readFileSync(envPath, "utf8"));
-    } catch {}
-  }
-  const fromFile = typeof fileVars.PI_REMOTE_ATTACH_FILE === "string" ? fileVars.PI_REMOTE_ATTACH_FILE.trim() : "";
-  if (fromFile) return path.resolve(path.dirname(envPath), fromFile);
-  const fromEnv = environ && typeof environ.PI_REMOTE_ATTACH_FILE === "string" ? environ.PI_REMOTE_ATTACH_FILE.trim() : "";
-  if (fromEnv) return path.resolve(fromEnv);
-  if (defaultPath) return path.resolve(defaultPath);
-  return defaultAttachFile(environ);
 }
 
 /**
@@ -829,7 +822,16 @@ function piChildEnv(envPath, environ = process.env) {
     const value = pick(key);
     if (value) out[key] = value;
   }
+  if (out.PI_REMOTE_PI_BIN) out.PI_REMOTE_PI_BIN = resolvePiBinary(envPath, environ, fileVars);
+  if (out.PI_REMOTE_PROJECTS) {
+    out.PI_REMOTE_PROJECTS = configuredProjects(out.PI_REMOTE_PROJECTS, fileVars, envPath, HOST_PLATFORM, os.homedir()).join(";");
+  }
+  // Resolve at the parent location, before starting Pi in a project cwd.
+  for (const key of ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]) {
+    if (String(environ?.[key] || "").trim()) out[key] = piDirectory(environ[key]);
+  }
   if (envPath && fs.existsSync(envPath)) out[PI_ENV_FILE_VAR] = path.resolve(envPath);
+  if (Object.keys(out).length) out.PI_REMOTE_PROFILE_BOUND = "1";
   const keyPath = deviceKeyFilePath(envPath, { env: environ });
   if (out[DEVICE_KEY_PATH_VAR] || fs.existsSync(keyPath)) out[DEVICE_KEY_PATH_VAR] = keyPath;
   if (out.PI_REMOTE_ATTACH_FILE) out.PI_REMOTE_ATTACH_FILE = resolveAttachFile(envPath, environ);
@@ -868,19 +870,16 @@ function initEnvFile(envPath, options = {}) {
   const fromEnv = environ && environ.PI_REMOTE_DEVICE_ID != null ? String(environ.PI_REMOTE_DEVICE_ID).trim() : "";
   if (fromEnv) return { changed: false, deviceId: fromEnv };
   const vars = parseEnv(text);
-  const lines = [`PI_REMOTE_DEVICE_ID=${uuid}`];
-  if (!vars.PI_REMOTE_ACCOUNT || !String(vars.PI_REMOTE_ACCOUNT).trim()) lines.push("PI_REMOTE_ACCOUNT=admin");
-  if (!vars.PI_REMOTE_DEVICE_NAME || !String(vars.PI_REMOTE_DEVICE_NAME).trim()) {
+  // The example already has empty assignments. Fill them in place so
+  // launchers that read the first assignment see the same device as Pi.
+  const updates = { PI_REMOTE_DEVICE_ID: uuid };
+  if (!vars.PI_REMOTE_ACCOUNT) updates.PI_REMOTE_ACCOUNT = "admin";
+  if (!vars.PI_REMOTE_DEVICE_NAME) {
     const display = String(options.deviceName || "").trim() || defaultDeviceName(platform);
-    lines.push(`PI_REMOTE_DEVICE_NAME=${display}`);
+    updates.PI_REMOTE_DEVICE_NAME = display.replace(/[\r\n]+/g, " ");
   }
-  if (!vars.PI_REMOTE_RELAY || !String(vars.PI_REMOTE_RELAY).trim()) lines.push("PI_REMOTE_RELAY=ws://127.0.0.1:7001");
-  const prefix = text && !text.endsWith("\n") ? "\n" : "";
-  const block = `${prefix}\n# pi-remote attach --init\n${lines.join("\n")}\n`;
-  fs.mkdirSync(path.dirname(envPath), { recursive: true });
-  // Create with mode 0600 and re-apply chmod after append.
-  fs.appendFileSync(envPath, block, { encoding: "utf8", mode: 0o600 });
-  restrictEnvFileMode(envPath);
+  if (!vars.PI_REMOTE_RELAY) updates.PI_REMOTE_RELAY = "ws://127.0.0.1:7001";
+  writeEnvVars(envPath, updates);
   return { changed: true, deviceId: uuid };
 }
 
@@ -888,11 +887,7 @@ function initEnvFile(envPath, options = {}) {
  * Write keys into .env: replace existing non-comment lines in place, append new ones.
  * Preserves line endings (CRLF on Windows) and forces mode 0600 atomically.
  */
-function writeEnvVars(envPath, vars) {
-  let text = "";
-  if (fs.existsSync(envPath)) {
-    text = fs.readFileSync(envPath, "utf8");
-  }
+function withEnvValues(text, vars) {
   const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
   if (bom) text = text.slice(1);
   const eol = /\r\n/.test(text) ? "\r\n" : "\n";
@@ -910,11 +905,20 @@ function writeEnvVars(envPath, vars) {
     pending.delete(key);
   }
   for (const [key, value] of pending) lines.push(`${key}=${value}`);
+  return bom + lines.join(eol) + eol;
+}
+
+function writeEnvVars(envPath, vars) {
+  let text = "";
+  if (fs.existsSync(envPath)) {
+    text = fs.readFileSync(envPath, "utf8");
+  }
+  const updated = withEnvValues(text, vars);
   fs.mkdirSync(path.dirname(envPath), { recursive: true });
   const tempPath = `${envPath}.${process.pid}.tmp`;
   try {
     fs.rmSync(tempPath, { force: true });
-    fs.writeFileSync(tempPath, bom + lines.join(eol) + eol, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(tempPath, updated, { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(tempPath, 0o600);
     fs.renameSync(tempPath, envPath);
   } catch (e) {
@@ -999,9 +1003,11 @@ function macComputerName(spawnSyncImpl = spawnSync) {
 
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tempPath = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(obj), "utf8");
-  fs.renameSync(tempPath, file);
+  const tempPath = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(obj), { mode: 0o600, flag: "wx", flush: true });
+    fs.renameSync(tempPath, file);
+  } finally { removeQuiet(tempPath); }
 }
 
 function removeQuiet(file) {
@@ -1011,9 +1017,7 @@ function removeQuiet(file) {
 }
 
 function autoProfilePath(environ = process.env, home = os.homedir()) {
-  const custom = environ && typeof environ.PI_CODING_AGENT_DIR === "string" ? environ.PI_CODING_AGENT_DIR.trim() : "";
-  const agentDir = custom ? path.resolve(custom) : path.join(home, ".pi", "agent");
-  return path.join(agentDir, "pi-remote.json");
+  return path.join(agentDirectory(environ, home), "pi-remote.json");
 }
 
 /**
@@ -1021,18 +1025,37 @@ function autoProfilePath(environ = process.env, home = os.homedir()) {
  * automatically discovers `.env` and `deploy/attach.cjs` without wrapper scripts.
  * Preserves an existing `autoAttach: false` opt-out unless explicitly overridden.
  */
-function writeAutoProfile(options = {}) {
+function planAutoProfile(options = {}) {
   const environ = options.env || process.env;
   const home = options.home || os.homedir();
   const profileFile = options.profilePath ? path.resolve(options.profilePath) : autoProfilePath(environ, home);
   let existing = null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(profileFile, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
-  } catch {}
+  let prior = null;
+  const st = fs.lstatSync(profileFile, { throwIfNoEntry: false });
+  if (st) {
+    if (!st.isFile()) throw new Error("The Pi profile is not a regular file. It was kept unchanged.");
+    try { prior = fs.readFileSync(profileFile); existing = JSON.parse(prior.toString("utf8").replace(/^\uFEFF/, "")); }
+    catch { throw new Error("Cannot read pi-remote.json. Restore the profile before installing."); }
+    if (!existing || typeof existing !== "object" || Array.isArray(existing)) {
+      throw new Error("Invalid pi-remote.json. Existing settings were kept.");
+    }
+  }
   const rootDir = path.resolve(options.rootDir || ROOT);
   const envFile = path.resolve(options.envFile || ENV_PATH);
   const attachScript = path.resolve(options.attachScript || path.join(rootDir, "deploy", "attach.cjs"));
+  if (existing) {
+    const expected = { rootDir, envFile, attachScript };
+    const mismatch = Object.keys(expected).some(key => {
+      const old = existing[key];
+      if (old == null && key !== "rootDir") return false;
+      return typeof old !== "string" || !path.isAbsolute(old) || path.relative(old, expected[key]) !== "";
+    });
+    if (mismatch) throw new Error("The Pi profile belongs to another installation. Use its checkout or a separate PI_CODING_AGENT_DIR.");
+    if ((existing.version != null && existing.version !== 1) ||
+        (existing.autoAttach != null && typeof existing.autoAttach !== "boolean")) {
+      throw new Error("Unsupported Pi profile. Existing settings were kept.");
+    }
+  }
   const autoAttach =
     typeof options.autoAttach === "boolean"
       ? options.autoAttach
@@ -1040,30 +1063,39 @@ function writeAutoProfile(options = {}) {
         ? existing.autoAttach
         : true;
   const payload = {
+    ...existing,
     version: 1,
     rootDir,
     envFile,
     attachScript,
     autoAttach,
   };
-  fs.mkdirSync(path.dirname(profileFile), { recursive: true });
-  const tempPath = `${profileFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tempPath, profileFile);
-  try {
-    fs.chmodSync(profileFile, 0o600);
-  } catch {}
-  return { path: profileFile, profile: payload };
+  const same = existing && Object.keys(payload).every(k => existing[k] === payload[k]);
+  const next = same ? prior : Buffer.from(JSON.stringify(payload, null, 2) + "\n");
+  return { path: profileFile, profile: payload, prior, next };
 }
 
-function attachPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === "EPERM");
+function writeAutoProfile(options = {}) {
+  const plan = planAutoProfile(options);
+  const dest = plan.path;
+  if (plan.next !== plan.prior) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const temp = dest + "." + crypto.randomUUID() + ".tmp";
+    try {
+      fs.writeFileSync(temp, plan.next, { flag: "wx", mode: 0o600, flush: true });
+      if (!plan.prior) fs.linkSync(temp, dest);
+      else {
+        if (!fs.readFileSync(dest).equals(plan.prior)) throw new Error("The Pi profile changed during setup. Retry after checking it.");
+        fs.renameSync(temp, dest);
+      }
+    } finally { fs.rmSync(temp, { force: true }); }
   }
+  if (process.platform !== "win32" && (fs.statSync(dest).mode & 0o077)) fs.chmodSync(dest, 0o600);
+  return { path: dest, profile: plan.profile };
+}
+
+function attachPidAlive(pid, birth) {
+  return require("../../relay/dirLock").processActive(pid, birth);
 }
 
 function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAlive) {
@@ -1078,7 +1110,7 @@ function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAliv
   const pid = Number(state.pid);
   const hasExp = state.expiresAt != null && state.expiresAt !== "";
   const exp = hasExp ? Number(state.expiresAt) : NaN;
-  const isAlive = Number.isInteger(pid) && pid > 0 && alive(pid);
+  const isAlive = Number.isInteger(pid) && pid > 0 && alive(pid, state.birth);
   const notExpired = !hasExp || (Number.isFinite(exp) && exp > now);
   const running = isAlive && notExpired;
   return {
@@ -1104,7 +1136,7 @@ pi-remote attach --share
 pi-remote attach --doctor
 
 Open a connection window: registers this device so the extension connects to the relay while open.
-  --pair            Exchange a pairing code from the web UI ("Add or manage devices") for a device token, save to .env, and exit
+  --pair            Register this computer with a one-time code from the web UI, save the identity key locally, and exit
   --upgrade-to-key  Upgrade a token-paired device to identity keys using a new pairing code; registers the public key and revokes the old token
   --link            Display a QR code and pairing code locally; after approval on mobile, saves credentials to .env and exits (use --pair if the relay is older)
   --share           Serverless mode: start the local relay and a public tunnel, display LAN + random-domain QR codes (browser and mobile App), without pairing
@@ -1119,10 +1151,11 @@ Open a connection window: registers this device so the extension connects to the
   --init            Write a .env snippet if PI_REMOTE_DEVICE_ID is not yet configured (no-op if already set)
   --doctor          Local diagnostics (read-only): node / pi / extension / .env / relay port / attach window / launcher
   --status          Show status of the current attach window (including auto-background windows)
-  --stop            Stop the running attach window (useful for closing auto-background windows)
+  --stop            Close this window until a new Pi starts or you resume it
+  --pause           Stay offline across Pi launches and restarts
+  --resume          Allow auto-attach again (also available as /pi-remote online)
   --auto-background Run silently in the background (invoked automatically by the pi extension; exits if already running)
   --project <dir>   Add a project directory to the allowlist without launching a new pi window
-  --max-hours       (Optional) maximum window duration in hours; unlimited by default unless explicitly specified
   --viewer-port     Viewer port (default 7002; or set PI_REMOTE_VIEWER_PORT), used for the status line hint
 Without directory arguments, only opens the window. With directory arguments, launches one pi per directory (${launcherText()}).
 Press Ctrl+C or close the terminal to disconnect. Already-launched pi processes stay running.${
@@ -1210,6 +1243,7 @@ module.exports = {
   insideRoots,
   normalizePairCode,
   formatPairCode,
+  validLegacyHours,
   parseArgs,
   unescapeEnvValue,
   parseEnv,
@@ -1221,12 +1255,16 @@ module.exports = {
   deviceIdInText,
   splitProjects,
   loadConfig,
+  agentDirectory,
+  resolvePiBinary,
+  piDirectory,
   defaultAttachFile,
   deviceKeyFilePath,
   resolveAttachFile,
   piChildEnv,
   restrictEnvFileMode,
   initEnvFile,
+  withEnvValues,
   writeEnvVars,
   removeEnvVars,
   pairHint,
@@ -1237,6 +1275,7 @@ module.exports = {
   writeJsonAtomic,
   removeQuiet,
   autoProfilePath,
+  planAutoProfile,
   writeAutoProfile,
   attachPidAlive,
   inspectAttachWindow,

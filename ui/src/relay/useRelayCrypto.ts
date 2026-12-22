@@ -18,7 +18,7 @@ import {
 import { ROOM_KEY_WAIT_MS, type RoomCryptoEntry, type RoomCryptoStatus } from "./relayTypes.ts"
 import { rememberSessionArchive, type ArchiveSession } from "./sessionArchive.ts"
 import type { ViewerIdentityCore, ViewerIdentityState } from "./viewerIdentity.ts"
-import { t } from "../i18n/index.ts"
+import { waitForHeader, releaseHeaderWaiters, retainKeys, retainRoomFacts, pruneRoomEntries, schedulePruning } from "./roomLifetime.ts"
 
 export interface UseRelayCryptoArgs {
   roomKeyCacheRef: MutableRefObject<RoomKeyCache>
@@ -29,7 +29,7 @@ export interface UseRelayCryptoArgs {
   authedRef: MutableRefObject<boolean>
   archivesRef: MutableRefObject<Map<string, ArchiveSession>>
   onArchiveStored: () => void
-  pushNotice: (input: { level: "error" | "warning" | "info"; title: string; scope?: string; dedupeKey?: string; sticky?: boolean }) => unknown
+  currentRoom: string
   rooms: RoomInfo[]
   sessionsByDevice: Record<string, SessionEntry[]>
   inbox: InboxEntry[]
@@ -46,7 +46,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     authedRef,
     archivesRef,
     onArchiveStored,
-    pushNotice,
+    currentRoom,
     rooms,
     sessionsByDevice,
     inbox,
@@ -61,7 +61,22 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const [decryptedPreviews, setDecryptedPreviews] = useState<ReadonlyMap<string, string>>(new Map())
   const previewKickedRef = useRef(new Set<string>())
   const titleKickedRef = useRef(new Set<string>())
-  const fileCappedNotifiedRef = useRef(new Set<string>())
+
+  const epoch = useRef(0)
+  const resetLoginCrypto = useCallback(() => {
+    // A fresh tab login can reuse room IDs, including "admin" account
+    // names. Never reuse a previous server's pending snapshots or keys.
+    epoch.current++
+    for (const entry of roomCryptoRef.current.values()) releaseHeaderWaiters(entry.keyWaiters)
+    roomCryptoRef.current.clear()
+    roomKeyCacheRef.current.clear()
+    roomChainsRef.current.clear()
+    previewKickedRef.current.clear()
+    titleKickedRef.current.clear()
+    setRoomCryptoStatuses({})
+    setDecryptFailures({})
+    setDecryptedPreviews(new Map())
+  }, [roomKeyCacheRef])
 
   const roomCryptoEntryOf = useCallback((roomId: string): RoomCryptoEntry => {
     let entry = roomCryptoRef.current.get(roomId)
@@ -90,9 +105,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const wakeRoomKeyWaiters = useCallback((roomId: string) => {
     const entry = roomCryptoRef.current.get(roomId)
     if (!entry || !entry.keyWaiters.length) return
-    const waiters = entry.keyWaiters
-    entry.keyWaiters = []
-    for (const wake of waiters) wake()
+    releaseHeaderWaiters(entry.keyWaiters)
   }, [])
 
   const noteRoomKeyInfo = useCallback(
@@ -114,20 +127,15 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     [roomCryptoEntryOf],
   )
 
-  const noteFileCapped = useCallback(
-    (roomId: string) => {
-      if (!roomId || fileCappedNotifiedRef.current.has(roomId)) return
-      fileCappedNotifiedRef.current.add(roomId)
-      pushNotice({
-        level: "error",
-        title: t("This session has reached the relay's storage limit. New messages will no longer be saved to the relay; live conversation is unaffected, and saved history remains readable."),
-        scope: `room:${roomId}`,
-        dedupeKey: `file-capped:${roomId}`,
-        sticky: true,
-      })
-    },
-    [pushNotice],
-  )
+  useEffect(() => {
+    const retain = new Set(rooms.map(room => room.id))
+    if (currentRoom) retain.add(currentRoom)
+    pruneRoomEntries(roomCryptoRef.current, roomChainsRef.current, retain, currentRoom)
+    return schedulePruning(() => {
+      setRoomCryptoStatuses(prev => retainRoomFacts(prev, retain))
+      setDecryptFailures(prev => retainRoomFacts(prev, retain))
+    })
+  }, [rooms, currentRoom])
 
   const enqueueRoomCryptoTask = useCallback((roomId: string, task: () => Promise<void>) => {
     const prev = roomChainsRef.current.get(roomId) ?? Promise.resolve()
@@ -156,18 +164,13 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
 
   const awaitRoomKey = useCallback(
     async (roomId: string, park: boolean): Promise<CryptoKey | null> => {
+      const started = epoch.current
       const entry = roomCryptoEntryOf(roomId)
       if (!entry.keyInfo && park) {
-        await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(resolve, ROOM_KEY_WAIT_MS)
-          entry.keyWaiters.push(() => {
-            window.clearTimeout(timer)
-            resolve()
-          })
-        })
+        await waitForHeader(entry.keyWaiters, ROOM_KEY_WAIT_MS)
       }
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
-      if (!core) return null
+      if (!core || started !== epoch.current) return null
       const accountId = core.accountId()
       if (!entry.keyInfo) {
         if (!core.hasAckFor(accountId)) {
@@ -194,6 +197,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
         return null
       }
       const key = await roomKeyCacheRef.current.roomKey(roomId, entry.keyInfo.ackFp, entry.keyInfo.rckWrap, ackKey)
+      if (started !== epoch.current) return null
       if (!key) {
         noteRoomCryptoStatus(roomId, "failed")
         return null
@@ -209,6 +213,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       if (!ct || previewKickedRef.current.has(ct)) return
       previewKickedRef.current.add(ct)
       void (async () => {
+        const started = epoch.current
         const core = identityCoreRef.current ?? (await ensureIdentityReady())
         const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
         if (!ackKey) {
@@ -216,6 +221,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
           return
         }
         const text = await decryptCtText(ackKey, ct)
+        if (started !== epoch.current || !previewKickedRef.current.has(ct)) return
         const value = text ?? UNDECRYPTABLE_LABEL
         setDecryptedPreviews((prev) => {
           if (prev.get(ct) === value) return prev
@@ -233,6 +239,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       if (!ct || titleKickedRef.current.has(ct)) return
       titleKickedRef.current.add(ct)
       void (async () => {
+        const started = epoch.current
         const core = identityCoreRef.current ?? (await ensureIdentityReady())
         const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
         if (!ackKey) {
@@ -240,6 +247,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
           return
         }
         const text = await decryptCtText(ackKey, ct)
+        if (started !== epoch.current || !titleKickedRef.current.has(ct)) return
         if (text === null) {
           titleKickedRef.current.delete(ct)
           return
@@ -256,23 +264,33 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   )
 
   useEffect(() => {
-    for (const room of rooms) if (room.firstMessageEnc) kickPreviewDecryption(room.firstMessageEnc)
-    for (const list of Object.values(sessionsByDevice)) {
-      for (const session of list) if (session.firstMessageEnc) kickPreviewDecryption(session.firstMessageEnc)
-    }
+    const previews = new Set<string>()
+    const titles = new Set<string>()
     for (const room of rooms) {
-      for (const waiting of room.waiting ?? []) if (waiting.titleEnc) kickTitleDecryption(waiting.titleEnc)
-      if (room.waitingPrompt?.titleEnc) kickTitleDecryption(room.waitingPrompt.titleEnc)
+      if (room.firstMessageEnc) previews.add(room.firstMessageEnc)
+      for (const waiting of room.waiting ?? []) if (waiting.titleEnc) titles.add(waiting.titleEnc)
+      if (room.waitingPrompt?.titleEnc) titles.add(room.waitingPrompt.titleEnc)
     }
-    for (const entry of inbox) if (entry.titleEnc) kickTitleDecryption(entry.titleEnc)
+    for (const list of Object.values(sessionsByDevice)) {
+      for (const session of list) if (session.firstMessageEnc) previews.add(session.firstMessageEnc)
+    }
+    for (const entry of inbox) if (entry.titleEnc) titles.add(entry.titleEnc)
+    for (const ct of previewKickedRef.current) if (!previews.has(ct)) previewKickedRef.current.delete(ct)
+    for (const ct of titleKickedRef.current) if (!titles.has(ct)) titleKickedRef.current.delete(ct)
+    const visible = new Set([...previews, ...titles])
+    for (const ct of previews) kickPreviewDecryption(ct)
+    for (const ct of titles) kickTitleDecryption(ct)
     cryptoDrainRef.current()
+    return schedulePruning(() => setDecryptedPreviews(prev => retainKeys(prev, visible)))
   }, [rooms, sessionsByDevice, inbox, viewerIdentity.hasAck, viewerIdentity.ackFp, kickPreviewDecryption, kickTitleDecryption])
 
   const decryptAndStoreArchive = useCallback(
-    async (deviceId: string, session: ArchiveSession) => {
+    async (deviceId: string, session: ArchiveSession, current: () => boolean) => {
+      const started = epoch.current
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
       const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
       const decrypted = await decryptArchiveSessionPayload(session, ackKey)
+      if (started !== epoch.current || !current()) return
       rememberSessionArchive(archivesRef.current, `${deviceId}\n${decrypted.id}`, decrypted)
       onArchiveStored()
     },
@@ -301,6 +319,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   )
 
   return {
+    resetLoginCrypto,
     roomCryptoRef,
     cryptoDrainRef,
     roomChainsRef,
@@ -313,7 +332,6 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     wakeRoomKeyWaiters,
     noteRoomKeyInfo,
     noteRoomsCrypto,
-    noteFileCapped,
     enqueueRoomCryptoTask,
     awaitRoomKey,
     decryptAndStoreArchive,

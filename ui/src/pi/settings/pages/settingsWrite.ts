@@ -267,7 +267,8 @@ export const SETTINGS_OVERLAY_STORAGE_KEY = "pi_remote_pi_settings_v2.write_over
 export const SETTINGS_OVERLAY_VERSION = 1
 
 export interface SettingsOverlayEntry {
-  /** Confirmed written keys awaiting restart (dot-flattened). */
+  /** Confirmed written fields. A non-running host needs no restart. */
+  restartRequired?: boolean
   applied: SettingsApplied
   /** Write timestamp (ms); stored locally only, not displayed. */
   writtenAt: number
@@ -278,6 +279,8 @@ export interface SettingsOverlayEntry {
 export type SettingsOverlayBook = Record<string, SettingsOverlayEntry>
 
 export interface SettingsOverlayTarget {
+  relayId?: string
+  accountId?: string
   deviceId?: string | null
   roomId?: string | null
 }
@@ -289,7 +292,9 @@ export interface SettingsOverlayTarget {
 export function settingsOverlayTargetKey(target: SettingsOverlayTarget): string {
   const deviceId = textOf(target.deviceId)
   const roomId = textOf(target.roomId)
-  return JSON.stringify([deviceId, deviceId ? "" : roomId])
+  const relayId = textOf(target.relayId)
+  const accountId = textOf(target.accountId)
+  return JSON.stringify([relayId, accountId, deviceId, deviceId ? "" : roomId])
 }
 
 const EMPTY_SETTINGS_APPLIED: SettingsApplied = {}
@@ -509,7 +514,7 @@ export function parseSettingsOverlayBook(value: unknown): SettingsOverlayBook {
     const writtenAt =
       typeof entry.writtenAt === "number" && Number.isFinite(entry.writtenAt) ? entry.writtenAt : 0
     const hostVersion = textOf(entry.hostVersion)
-    out[target] = { applied, writtenAt, ...(hostVersion ? { hostVersion } : {}) }
+    out[target] = { applied, writtenAt, ...(hostVersion ? { hostVersion } : {}), ...(entry.restartRequired === false ? { restartRequired: false } : {}) }
   }
   return out
 }
@@ -530,6 +535,7 @@ export function settingsOverlayBookOf(text: string | null | undefined): Settings
 export interface SettingsOverlayRecordOptions {
   writtenAt?: number
   hostVersion?: string
+  restartRequired?: boolean
 }
 
 /** Call after settings_set succeeds: merge reply `applied` into target overlay without mutating input. */
@@ -548,6 +554,7 @@ export function recordSettingsOverlayApplied(
   return {
     ...book,
     [target]: {
+      ...(options.restartRequired === false ? { restartRequired: false } : {}),
       applied: { ...(previous?.applied ?? {}), ...confirmed },
       writtenAt,
       ...(hostVersion ? { hostVersion } : {}),
@@ -601,6 +608,14 @@ export function reconcileSettingsOverlay(input: SettingsOverlayReconcileInput): 
   const { book, target, data } = input
   const entry = book[target]
   if (!entry) return { book, cleared: [], pending: [], versionChanged: false }
+
+  // The fallback host reported no running process at save time. After
+  // a fresh read the computer is authoritative, including external edits.
+  if (entry.restartRequired === false) {
+    const next = { ...book }
+    delete next[target]
+    return { book: next, cleared: Object.keys(entry.applied), pending: [], versionChanged: false }
+  }
 
   const hostVersion = textOf(input.hostVersion)
   if (hostVersion && entry.hostVersion && hostVersion !== entry.hostVersion) {
@@ -853,15 +868,17 @@ export function settingsFailureOf(error: unknown): SettingsWriteFailure {
 }
 
 export interface SettingsRelayLike {
+  settingsSession?: { id: string; current: () => boolean }
+  sidebarOwner?: { relayId: string; accountId: string }
   authed?: boolean
   browserOnline?: boolean
   online?: boolean
   roomId?: string | null
   lazySession?: { id?: string } | null
   selectedDeviceId?: string | null
-  devices?: readonly { id: string; online?: boolean }[]
+  devices?: readonly { id: string; online?: boolean; roomOnly?: boolean }[]
   rooms?: readonly { id: string; deviceId?: string }[]
-  runCommand?: (command: string, args?: Record<string, unknown>) => Promise<unknown>
+  runCommand?: (command: string, args?: Record<string, unknown>, targetRoomId?: string) => Promise<unknown>
   runDeviceCommand?: (deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>
 }
 
@@ -878,69 +895,56 @@ export function settingsRoomReady(relay: SettingsRelayLike): boolean {
   )
 }
 
-/** Pick online device id for device-level commands (selectedDeviceId first, else any online device). */
+function settingsRoom(relay: SettingsRelayLike) {
+  return relay.rooms?.find(item => item.id === relay.roomId)
+}
+
+/** An explicit selection or a known room owner is binding, including when
+ * offline. Guessing among several online computers can change the wrong one. */
 export function settingsFallbackDeviceIdOf(relay: SettingsRelayLike): string | null {
   if (!relay.authed || relay.browserOnline === false) return null
   const list = relay.devices ?? []
-  if (relay.selectedDeviceId) {
-    const selected = list.find((item) => item.id === relay.selectedDeviceId)
-    if (selected) return selected.online ? selected.id : null
-  }
-  const firstOnline = list.find((item) => item.online)
-  return firstOnline ? firstOnline.id : null
+  const owner = relay.selectedDeviceId || settingsRoom(relay)?.deviceId
+  const available = list.filter(item => item.online && !item.roomOnly && (!owner || owner === item.id))
+  return available.length === 1 ? available[0].id : null
 }
 
-/**
- * Whether device commands can run:
- * 1. Active room is online and loaded (and selectedDeviceId does not point to another device); or
- * 2. No room loaded, but selected (or any) online device can execute via attach device-level fallback.
- */
+export function settingsTargetOf(relay: SettingsRelayLike, deviceId?: string | null): string {
+  const owner = deviceId || relay.selectedDeviceId || settingsRoom(relay)?.deviceId || settingsFallbackDeviceIdOf(relay)
+  return settingsOverlayTargetKey({ ...relay.sidebarOwner, deviceId: owner, roomId: relay.roomId })
+}
+
+/** A selection change retires in-progress forms, even across accounts on
+ * servers that picked the same short device or session identifiers. */
+export function settingsEditorKey(relay: SettingsRelayLike): string {
+  return JSON.stringify([settingsTargetOf(relay), relay.roomId || ""])
+}
+
+function settingsRoute(relay: SettingsRelayLike, command = "") {
+  if (relay.settingsSession?.current() === false) return null
+  if (!DIRECT_DEVICE_COMMANDS.has(command) && settingsRoomReady(relay) && typeof relay.runCommand === "function") {
+    const owner = settingsRoom(relay)?.deviceId
+    const selected = relay.selectedDeviceId
+    const standalone = !owner && (!relay.devices?.length || relay.devices.some(item => item.roomOnly && item.id === selected))
+    if (!selected || selected === owner || standalone) return { room: relay.roomId! }
+  }
+  const device = settingsFallbackDeviceIdOf(relay)
+  if (device && typeof relay.runDeviceCommand === "function") return { device }
+  return null
+}
+
 export function settingsCommandsReady(relay: SettingsRelayLike, command?: string): boolean {
-  if (!relay.authed || relay.browserOnline === false) return false
-  if (command && DIRECT_DEVICE_COMMANDS.has(command)) {
-    return Boolean(settingsFallbackDeviceIdOf(relay) && typeof relay.runDeviceCommand === "function")
-  }
-  if (settingsRoomReady(relay)) {
-    if (!relay.selectedDeviceId || !relay.rooms?.length) return true
-    const room = relay.rooms.find((item) => item.id === relay.roomId)
-    if (!room?.deviceId || room.deviceId === relay.selectedDeviceId) return true
-  }
-  return Boolean(settingsFallbackDeviceIdOf(relay) && (typeof relay.runDeviceCommand === "function" || settingsRoomReady(relay)))
+  return !!settingsRoute(relay, command)
 }
 
-/**
- * Unified settings/config command runner:
- * - `get_prevent_sleep` / `set_prevent_sleep` always go through device-level `runDeviceCommand`;
- * - When active room is online, loaded, and matches selected device, prefer room channel (hits live pi extension, supports live ModelRegistry refresh);
- * - Otherwise fall back to selected/online device `runDeviceCommand` (hits attach.cjs even without an active session).
- */
 export function settingsRunCommand(
   relay: SettingsRelayLike,
   command: string,
   args?: Record<string, unknown>,
 ): Promise<unknown> {
-  const deviceId = settingsFallbackDeviceIdOf(relay)
-  if (DIRECT_DEVICE_COMMANDS.has(command)) {
-    if (deviceId && typeof relay.runDeviceCommand === "function") {
-      return relay.runDeviceCommand(deviceId, command, args)
-    }
-    return Promise.reject(Object.assign(new Error(t("Device must be online")), { code: "device_offline" }))
-  }
-  const roomOk = settingsRoomReady(relay) && typeof relay.runCommand === "function"
-  const roomMatchesSelected = (() => {
-    if (!relay.selectedDeviceId || !relay.rooms?.length || !relay.roomId) return true
-    const room = relay.rooms.find((item) => item.id === relay.roomId)
-    return !room?.deviceId || room.deviceId === relay.selectedDeviceId
-  })()
-  if (roomOk && roomMatchesSelected) {
-    return relay.runCommand!(command, args)
-  }
-  if (deviceId && typeof relay.runDeviceCommand === "function") {
-    return relay.runDeviceCommand(deviceId, command, args)
-  }
-  if (roomOk) {
-    return relay.runCommand!(command, args)
-  }
+  const route = settingsRoute(relay, command)
+  if (route?.room) return relay.runCommand!(command, args, route.room)
+  if (route?.device) return relay.runDeviceCommand!(route.device, command, args)
   return Promise.reject(Object.assign(new Error(t("Device must be online")), { code: "device_offline" }))
 }
 

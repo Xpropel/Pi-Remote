@@ -62,7 +62,7 @@ describe("integration test 10: default directory hits a running session", () => 
     const flowAt = ns.indexOf("function useStartFlow(")
     const flow = ns.slice(flowAt, ns.indexOf("function NewComposer(", flowAt))
     assert.match(flow, /relay\.createSession\(s\.cwd\)\.then\(\(result\) => \{[\s\S]*?result\.alreadyRunning[\s\S]*?phase: "existing", roomId: result\.roomId/, "existing session routes to existing phase")
-    const ex = flow.slice(flow.indexOf('if (s.phase === "existing") {'), flow.indexOf('if (s.phase === "start") {'))
+    const ex = flow.slice(flow.indexOf('if (s.phase === "existing") {'), flow.indexOf('if (s.phase === "start") {', flow.indexOf('if (s.phase === "existing") {')))
     assert.ok(ex.length > 0, "existing branch precedes start")
     assert.match(ex, /relay\.setDraft\(/, "places draft in the existing session composer")
     assert.match(ex, /setStore\(\{ starting: null, error: null, draft: "" \}\)/, "does not record start failure")

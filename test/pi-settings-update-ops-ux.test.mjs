@@ -316,7 +316,9 @@ test("settings Pi update and system ops wiring guards (including compact horizon
 
   const aboutSrc = read("ui/src/pi/settings/pages/AboutPage.tsx")
   const mobileAboutSrc = read("ui/src/pi/settings/mobile/pages/AboutPage.tsx")
-  assert.match(aboutSrc, /resolveSettingsPiRestartDevice/)
+  const aboutDiagnostics = read("ui/src/pi/settings/pages/useAboutDiagnostics.ts")
+  assert.match(aboutDiagnostics, /resolveSettingsPiRestartDevice\(relay\)/)
+  assert.match(aboutSrc, /useAboutDiagnostics\(relay,/)
   assert.match(aboutSrc, /Device operation and updates/)
   assert.match(aboutSrc, /settings-about-row--bar/)
   assert.match(aboutSrc, /settings-about-actions/)
@@ -325,7 +327,7 @@ test("settings Pi update and system ops wiring guards (including compact horizon
   assert.match(aboutSrc, /System operations/)
   assert.match(aboutSrc, /SettingsPiUpdateDialog/)
 
-  assert.match(mobileAboutSrc, /resolveSettingsPiRestartDevice/)
+  assert.match(mobileAboutSrc, /useAboutDiagnostics\(relay,/)
   assert.match(mobileAboutSrc, /Device operation and updates/)
   assert.match(mobileAboutSrc, /MobileActionBar/)
   assert.match(mobileAboutSrc, /title=\{t\("Update Pi"\)\}/)
@@ -362,4 +364,17 @@ test("settings Pi update and system ops wiring guards (including compact horizon
   const mobileIndexSrc = read("ui/src/pi/settings/mobile/pages/IndexPage.tsx")
   assert.match(mobileIndexSrc, /data-settings-mobile-update-btn/)
   assert.match(mobileIndexSrc, /SettingsPiUpdateDialog/)
+})
+
+test("an upgrade with a failed restart cannot be retried as a second installation", () => {
+  const status = opsLogic.normalizeOperationStatus({
+    state: "failed", kind: "update_pi", installedVersion: "1.5.3",
+    result: { restarted: 0, failed: [{ roomId: "private", error: "Check the computer" }] },
+  })
+  for (const update of [npmUpdate({ latestVersion: "1.5.3", canUpdate: true }), npmUpdate({ currentVersion: "1.5.3", latestVersion: "1.5.3" })]) {
+    const row = updateLogic.settingsPiUpdateRowOf({ target: readyTarget(), checking: false, checkError: null, status, update, now: NOW })
+    assert.match(row.description, /Restart incomplete.*0 of 1 Pi processes.*Check the computer/)
+    assert.equal(row.actionKind, "recheck")
+    assert.equal(row.canUpdate, false)
+  }
 })

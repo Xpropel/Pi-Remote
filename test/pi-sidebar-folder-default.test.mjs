@@ -69,7 +69,7 @@ test("auto-expand pending: toggle flips rendered collapsed state; mobile wiring 
   assert.equal(hook.includes("collapsedNow === undefined ? !(cur.folders[groupId] ?? true) : !collapsedNow"), true)
   const mobile = await read("mobile/useMobileSidebarData.ts")
   assert.equal(mobile.includes("folders: scopeState.folders"), true)
-  assert.equal(mobile.includes("shown ? !shown.collapsed : !(current.folders[groupId] ?? true)"), true)
+  assert.equal(mobile.includes("toggleFolder(groupId, shown?.collapsed)"), true)
 })
 
 // Round 4: pending rows past index 5 stay visible instead of folding into "More N" so the group auto-expands and reveals them

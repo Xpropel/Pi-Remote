@@ -86,6 +86,8 @@ export interface HistoryState {
   status: "more" | "loading" | "error" | "done"
   error: string
   truncated: boolean
+  historyIncomplete?: boolean
+  limit?: "recent" | "empty"
   loads: number
   lastAdded: number
 }

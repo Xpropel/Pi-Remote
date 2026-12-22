@@ -90,7 +90,7 @@ public class PiSpeechPlugin extends Plugin {
             return;
         }
         if (hasMicPermission(ctx)) {
-            String lang = call.getString("lang", "zh-CN");
+            String lang = call.getString("lang");
             mainHandler.post(() -> beginRecognition(lang, call));
             return;
         }
@@ -108,7 +108,7 @@ public class PiSpeechPlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        String lang = call.getString("lang", "zh-CN");
+        String lang = call.getString("lang");
         mainHandler.post(() -> beginRecognition(lang, call));
     }
 
@@ -586,7 +586,7 @@ public class PiSpeechPlugin extends Plugin {
             return;
         }
 
-        String locale = (rawLang == null || rawLang.trim().isEmpty()) ? "zh-CN" : rawLang.trim();
+        String locale = (rawLang == null || rawLang.trim().isEmpty()) ? "en-US" : rawLang.trim();
         recognizer = nextRecognizer;
         active = true;
 

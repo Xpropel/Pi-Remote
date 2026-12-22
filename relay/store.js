@@ -23,6 +23,7 @@
  *   - `./store/writes.js`   event writes, toolmeta, sealing/flush/fsync, reset/seed/migration, cleanup, and snapshot reads
  */
 const fs = require("node:fs");
+const path = require("node:path");
 const {
   TOOLMETA_MAX,
   ROOM_FILE_MAX_BYTES,
@@ -46,6 +47,7 @@ const {
 } = require("./store/codec");
 const layoutMethods = require("./store/layout");
 const indexingMethods = require("./store/indexing");
+const { StoreRooms, TranscriptBudget } = require("./store/pressure");
 const writeMethods = require("./store/writes");
 
 /** Install method maps onto a class prototype with ES-class-equivalent descriptors. */
@@ -68,15 +70,16 @@ function installMethods(proto, ...methodMaps) {
 class RoomStore {
   /**
    * @param {string} dataDir data directory
-   * @param {{cacheSize?:number, cacheMaxBytes?:number, flushIntervalMs?:number,
+   * @param {{accountsDir?:string, cacheSize?:number, cacheMaxBytes?:number, cacheTotalMaxBytes?:number, cacheInUse?:(roomId:string)=>boolean, flushIntervalMs?:number,
    *          toolMetaMax?:number, supersededMax?:number, persist?:boolean,
    *          ckptMinBytes?:number, ckptIntervalBytes?:number, ckptPayloadMaxBytes?:number,
    *          ckptRejectCooldownMs?:number, prewarmMinBytes?:number, prewarmMaxRooms?:number,
    *          prewarmTtlMs?:number, syncScanMaxBytes?:number, maxRoomFileBytes?:number,
-   *          segmentMaxBytes?:number, prewarm?:boolean, onCapState?:(roomId:string) => void,
+   *          segmentMaxBytes?:number, retryMaxBytes?:number, prewarm?:boolean, onCapState?:(roomId:string) => void,
    *          now?:() => number}} opts
    */
   constructor(dataDir, opts = {}) {
+    this._accountsDir = path.resolve(opts.accountsDir || path.join(dataDir, "accounts"));
     this.dir = dataDir;
     this.cacheSize = opts.cacheSize || 500;
     this.cacheMaxBytes = opts.cacheMaxBytes || 16 * 1024 * 1024;
@@ -113,17 +116,21 @@ class RoomStore {
     this._locator = null;
     // room id -> pinned room directory (grouped dir or this.dir). Pinned for the process lifetime:
     // once a room's directory is chosen, a later cwd change does not move an active file (resolved fresh on restart).
+    this._pendingDropDirs = new Map();
     this._roomDirs = new Map();
     this._migrationDone = false;
     // Injectable clock for checkpoint cooldown and prewarm TTL tests; production uses Date.now.
     this._now = typeof opts.now === "function" ? opts.now : Date.now;
     this.prewarm = this.persist && opts.prewarm !== false;
-    this.rooms = new Map();
+    this._budget = new TranscriptBudget(this, opts.cacheTotalMaxBytes, opts.cacheInUse);
+    this.rooms = new StoreRooms(this._budget);
     // Warn once on directory fsync failure: unsupported on Windows/some filesystems, so do not spam every flush.
     this._dirFsyncWarned = false;
     // Prewarmed indexes not yet claimed by _room(); _room() adopts them directly to skip the first sync full scan.
     this._prewarmed = new Map();
-    // Registry of async index jobs (R-4): constructor prewarm and first open share one engine, at most one in-flight job per room.
+    this._returnChecks = 0; // Bound metadata reads even if an entire volume disappears.
+    // Constructor prewarm and first open share one index job per room.
+    this._retiringIndexes = new Set();
     this._indexJobs = new Map();
     // Disk-probe cache for encInfo() on rooms that are not loaded yet:
     // roomId -> {sig, meta}; sig pins the first segment's (mtime, size) + total size.
@@ -135,12 +142,21 @@ class RoomStore {
     // hard cap latched): Rooms.bindStore hooks it to rebroadcast room_list so
     // viewers learn the new fileWarned/fileCapped flags without reconnecting.
     this.onCapState = typeof opts.onCapState === "function" ? opts.onCapState : null;
+    // Shared budget for retry batches on a failed volume. A room's
+    // pinned metadata is always retained so its generation remains valid.
+    this._retryMaxBytes = Number.isSafeInteger(opts.retryMaxBytes) && opts.retryMaxBytes > 0
+      ? opts.retryMaxBytes : 128 * 1024 * 1024;
+    this._retryBytes = 0;
+    this._closing = false;
+    this._closed = false;
+    this._closePromise = null;
     this._prewarmScheduled = false;
     this._prewarmPending = 0;
     this._prewarmWaiters = [];
     fs.mkdirSync(this.dir, { recursive: true });
     // Clean up orphaned checkpoint temp files left by an abnormal exit (async and cheap: only lists filenames, reads no content).
     setImmediate(() => {
+      if (this._closing) return;
       try {
         this._cleanupOrphanTemps();
       } catch (cleanupError) {
@@ -152,6 +168,7 @@ class RoomStore {
       // Keep the constructor free of O(file) work: defer directory listing and chunked scanning to the event loop.
       setImmediate(() => {
         this._prewarmScheduled = false;
+        if (this._closing) return this._notifyPrewarm();
         try {
           this._prewarmAll();
         } catch (prewarmError) {
@@ -160,6 +177,77 @@ class RoomStore {
         }
       });
     }
+  }
+
+  // Only report sustained pressure once the current collection pass
+  // completes. The personal diagnostics command needs a boolean only.
+  cachePressure() {
+    return !this._budget.work && this._budget.stats().overTarget;
+  }
+
+  cacheStats() {
+    return this._budget.stats();
+  }
+
+  settleCache() {
+    return this._budget.settle();
+  }
+
+  /** Reconsider an unsaved or active room when the writer or viewer leaves. */
+  releaseCache(id) {
+    const room = this.rooms.get(id);
+    if (room) this._budget.update(room);
+  }
+
+  releaseHints(id) {
+    if (this.rooms.has(id) || this._prewarmed.has(id) || this._indexJobs.has(id)) return;
+    this._roomDirs.delete(id);
+    this._capProbeCache.delete(id);
+    this._encProbeCache.delete(id);
+  }
+
+  /** Stop background work before returning directory ownership. Live index
+   * jobs must replay their pending writes. Speculative prewarming can stop. */
+  close() {
+    if (!this._closePromise) {
+      this._closing = true;
+      this._closePromise = this._drain();
+    }
+    return this._closePromise;
+  }
+
+  async _drain() {
+    const jobs = [...this._retiringIndexes];
+    for (const [id, job] of this._indexJobs) {
+      if (this.rooms.get(id)?._indexJob !== job) job.cancelled = true;
+      jobs.push(job.promise);
+    }
+    await Promise.all([...jobs, this.prewarmReady(), this.settleCache()]);
+    for (const id of this._prewarmed.keys()) this._dropPrewarmed(id);
+    let failed = 0;
+    for (const room of this.rooms.values()) {
+      clearTimeout(room.timer);
+      room.timer = null;
+      try {
+        this._flush(room, { sync: true, allowCheckpoint: false, force: true });
+        if (room.buf.length || room._syncPending || room._journal?.length || room._indexing) failed++;
+      } catch { failed++; }
+    }
+    this._closed = true;
+    if (failed) {
+      const error = new Error("Could not flush pending transcript data for " + failed + " room(s) before shutdown");
+      error.code = "STORE_UNFLUSHED";
+      throw error;
+    }
+    // Release heavy in-memory copies even when the caller keeps the
+    // closed server object for metrics. Preserve failed writes on error.
+    this.rooms.clear();
+    this._pendingDropDirs.clear();
+    this._roomDirs.clear();
+    this._encProbeCache.clear();
+    this._capProbeCache.clear();
+    this._locator = null;
+    this.onCapState = null;
   }
 }
 

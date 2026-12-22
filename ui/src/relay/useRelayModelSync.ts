@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import { mergeModelMeta, modelMetaFrom, type ModelMeta } from "@/chat/composerTools"
 import {
   SETTINGS_OVERLAY_STORAGE_KEY,
@@ -19,6 +19,7 @@ import {
   type SessionModelCandidate,
   type SessionModelSource,
 } from "./lazySession"
+import { createRoomReplyOrder, type CurrentField } from "./roomReplies"
 import { safeStore } from "./relayHelpers"
 import type { ArchiveSession } from "./sessionArchive"
 import type { AgentMessage } from "./transcript"
@@ -80,9 +81,12 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     runDeviceCommandRef,
   } = deps
 
+  const [replyOrder] = useState(createRoomReplyOrder)
   const modelSourceRef = useRef<SessionModelSource>("none")
   const deviceModelsRef = useRef(new Map<string, DeviceModelSnapshot>())
   const deviceModelsInFlightRef = useRef(new Map<string, Promise<DeviceModelSnapshot | null>>())
+  const catalogLoadedAt = useRef(new Map<string, number>())
+  const catalogRetryAt = useRef(new Map<string, number>())
   const hydrateRef = useRef<() => void>(() => {})
 
   const recordDeviceModels = useCallback(
@@ -90,6 +94,8 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       if (!deviceId) return
       const snap = extractDeviceModelSnapshot(data)
       lazyCatalogRef.current = { deviceId, items: snap.catalog }
+      catalogRetryAt.current.delete(deviceId)
+      catalogLoadedAt.current.set(deviceId, Date.now())
       deviceModelsRef.current.set(deviceId, snap)
     },
     [lazyCatalogRef],
@@ -129,6 +135,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
 
   const resetModelState = useCallback(
     (clearCache = false) => {
+      replyOrder.reset()
       modelSourceRef.current = "none"
       thinkingLevelRef.current = ""
       setModel("")
@@ -136,10 +143,12 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       setThinkingLevel("")
       if (clearCache) {
         deviceModelsRef.current.clear()
+        catalogLoadedAt.current.clear()
+        catalogRetryAt.current.clear()
         deviceModelsInFlightRef.current.clear()
       }
     },
-    [setModel, setModelMeta, setThinkingLevel, thinkingLevelRef],
+    [replyOrder, setModel, setModelMeta, setThinkingLevel, thinkingLevelRef],
   )
 
   const resolveSessionModelFor = useCallback(
@@ -172,18 +181,29 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     (deviceId: string) => {
       if (!deviceId || !authedRef.current) return
       if (!devicesRef.current.some((item) => item.id === deviceId && item.online)) return
-      if (deviceModelsInFlightRef.current.has(deviceId)) return
-      const pending = runDeviceCommandRef.current(deviceId, "get_available_models")
+      if (deviceModelsInFlightRef.current.has(deviceId) || (catalogRetryAt.current.get(deviceId) ?? 0) > Date.now()) return
+      // Snapshot hydration can run on every foreground selection. A
+      // successful lookup without a configured default is still a result.
+      // An explicit request from the model menu bypasses this path.
+      const age = Date.now() - (catalogLoadedAt.current.get(deviceId) ?? 0)
+      if (deviceModelsRef.current.has(deviceId) && age >= 0 && age < 60_000) return
+      const pending = runDeviceCommandRef.current(deviceId, "get_available_models", { availableOnly: true })
         .then((data) => {
+          if (deviceModelsInFlightRef.current.get(deviceId) !== pending) return null
           recordDeviceModels(deviceId, data)
+          // Hydration can itself issue the query when no catalog is cached.
+          // Only rehydrate on success, while this request still owns the slot.
+          hydrateRef.current()
           return deviceModelsRef.current.get(deviceId) ?? null
         })
-        .catch(() => null)
-        .finally(() => {
+        .catch(() => {
           if (deviceModelsInFlightRef.current.get(deviceId) === pending) {
-            deviceModelsInFlightRef.current.delete(deviceId)
+            catalogRetryAt.current.set(deviceId, Date.now() + 30_000)
           }
-          hydrateRef.current()
+          return null
+        })
+        .finally(() => {
+          if (deviceModelsInFlightRef.current.get(deviceId) === pending) deviceModelsInFlightRef.current.delete(deviceId)
         })
       deviceModelsInFlightRef.current.set(deviceId, pending)
     },
@@ -196,6 +216,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       deviceId: string | null,
       opts?: { rowHint?: { lastModel?: SessionModelCandidate; lastThinkingLevel?: string } | null; fetchIfMissing?: boolean },
     ) => {
+      replyOrder.reset()
       const resolved = resolveSessionModelFor(sessionId, deviceId, opts?.rowHint)
       applyResolvedModel(resolved)
       if (opts?.fetchIfMissing && deviceId && (resolved.source === "none" || !deviceModelsRef.current.has(deviceId))) {
@@ -203,7 +224,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       }
       return resolved
     },
-    [applyResolvedModel, ensureDeviceModels, resolveSessionModelFor],
+    [applyResolvedModel, ensureDeviceModels, replyOrder, resolveSessionModelFor],
   )
 
   const rememberModel = useCallback(
@@ -246,8 +267,20 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
   }, [hydrateActiveSessionModel])
 
   useEffect(() => {
+    if (!authed) {
+      catalogRetryAt.current.clear()
+      catalogLoadedAt.current.clear()
+    } else {
+      const live = new Set(devices.map(device => device.id))
+      const online = new Set(devices.filter(device => device.online).map(device => device.id))
+      for (const id of catalogLoadedAt.current.keys()) if (!online.has(id)) catalogLoadedAt.current.delete(id)
+      for (const id of catalogRetryAt.current.keys()) if (!online.has(id)) catalogRetryAt.current.delete(id)
+      for (const id of deviceModelsInFlightRef.current.keys()) if (!online.has(id)) deviceModelsInFlightRef.current.delete(id)
+      for (const id of deviceModelsRef.current.keys()) if (!live.has(id)) deviceModelsRef.current.delete(id)
+      if (lazyCatalogRef.current && !live.has(lazyCatalogRef.current.deviceId)) lazyCatalogRef.current = null
+    }
     hydrateActiveSessionModel()
-  }, [archiveTick, sessionsByDevice, lazySession, roomId, authed, devices, hydrateActiveSessionModel])
+  }, [archiveTick, sessionsByDevice, lazySession, roomId, authed, devices, hydrateActiveSessionModel, lazyCatalogRef])
 
   useEffect(() => {
     const onOverlayChange = () => {
@@ -268,15 +301,17 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
 
   const applyThinkingEvent = useCallback(
     (level: unknown) => {
+      replyOrder.changed("thinking")
       const nextLvl = String(level || "")
       thinkingLevelRef.current = nextLvl
       setThinkingLevel(nextLvl)
     },
-    [setThinkingLevel, thinkingLevelRef],
+    [replyOrder, setThinkingLevel, thinkingLevelRef],
   )
 
   const applyModelSelectEvent = useCallback(
     (raw: unknown) => {
+      replyOrder.changed("model")
       const m = raw as { name?: string; modelId?: string; id?: string } | undefined
       if (m) {
         setModel(m.name || m.modelId || m.id || "")
@@ -288,7 +323,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
         modelSourceRef.current = "live"
       }
     },
-    [setModel, setModelMeta],
+    [replyOrder, setModel, setModelMeta],
   )
 
   const applySnapshotModel = useCallback(
@@ -312,20 +347,25 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
   )
 
   const applyCommandModelResult = useCallback(
-    (command: string, data: unknown, effectiveRoomId: string) => {
+    (command: string, data: unknown, effectiveRoomId: string, current: CurrentField) => {
       if (!data || typeof data !== "object") return
-      if (command === "get_available_models") {
+      if (command === "get_available_models" && current("catalog", roomRef.current)) {
         const targetRoom = roomsRef.current.find((room) => room.id === effectiveRoomId)
         const targetDevice = (targetRoom ? roomDeviceId(targetRoom) : null) ?? selectedDeviceRef.current
         if (targetDevice) recordDeviceModels(targetDevice, data)
-      } else if (command === "set_model") {
+      } else if (command === "set_model" && current("model", roomRef.current)) {
         const meta = modelMetaFrom((data as { model?: unknown }).model)
         if (meta) {
           modelSourceRef.current = "live"
           setModel(meta.name || meta.modelId || "")
           setModelMeta((prev) => mergeModelMeta(prev, meta))
         }
-      } else if (command === "set_thinking_level") {
+        const level = (data as { thinkingLevel?: string }).thinkingLevel
+        if (level && current("thinking", roomRef.current)) {
+          thinkingLevelRef.current = level
+          setThinkingLevel(level)
+        }
+      } else if (command === "set_thinking_level" && current("thinking", roomRef.current)) {
         const level = (data as { level?: string }).level
         if (level) {
           thinkingLevelRef.current = level
@@ -334,17 +374,18 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       } else if (command === "get_state") {
         const st = data as { model?: unknown; thinkingLevel?: string }
         const stagedForRoom = lazyPendingModelRef.current?.sessionId === roomRef.current ? lazyPendingModelRef.current : null
-        const meta = modelMetaFrom(st.model)
+        const useModel = current("model", roomRef.current)
+        const meta = useModel ? modelMetaFrom(st.model) : null
         if (meta && !stagedForRoom?.model) {
           modelSourceRef.current = "live"
           setModel(meta.name || meta.modelId || "")
           setModelMeta((prev) => mergeModelMeta(prev, meta))
-        } else if (!meta && !stagedForRoom?.model && modelSourceRef.current === "none") {
+        } else if (useModel && !meta && !stagedForRoom?.model && modelSourceRef.current === "none") {
           const targetRoom = roomsRef.current.find((room) => room.id === effectiveRoomId)
           const targetDevice = (targetRoom ? roomDeviceId(targetRoom) : null) ?? selectedDeviceRef.current
           if (targetDevice) ensureDeviceModels(targetDevice)
         }
-        if (typeof st.thinkingLevel === "string" && st.thinkingLevel && !stagedForRoom?.thinkingLevel) {
+        if (current("thinking", roomRef.current) && typeof st.thinkingLevel === "string" && st.thinkingLevel && !stagedForRoom?.thinkingLevel) {
           thinkingLevelRef.current = st.thinkingLevel
           setThinkingLevel(st.thinkingLevel)
         }
@@ -354,6 +395,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
   )
 
   return {
+    replyOrder,
     modelSourceRef,
     recordDeviceModels,
     ensureDeviceModels,

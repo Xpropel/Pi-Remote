@@ -4,13 +4,13 @@
  * Boundaries:
  *   - Diagnostics file includes only allowlisted fields: app / relay / device / host diag; never includes viewer token,
  *     admin token, device token, device project paths / browse roots, or session body text;
- *   - host diag passes through normalizeHostDiag first (same rules as host diag dialog; logs / errors already redacted),
- *     and the whole JSON passes through redactSecrets again;
+ *   - Export stable codes and counters only. Never rewrite a serialized JSON string with a text filter.
  *   - Update check uses GitHub Releases list API (api.github.com supports CORS): when the repo has no releases,
  *     list returns 200 + [] instead of triggering an expected browser network error on 404 like releases/latest;
  *     CSP / network / timeout / 404 all convert to readable copy instead of pretending "Up to date".
  */
-import { normalizeHostDiag, redactSecrets, type HostDiag } from "../../model/hostDiag.ts"
+import { normalizeHostDiag, type HostDiag } from "../../model/hostDiag.ts"
+import { diagnosticVersion, diagnosticPlatform, shareableHostDiag } from "../../model/diagnosticSummary.ts"
 import type { Device } from "../../../relay/devices.ts"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -251,18 +251,19 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null
 }
 
-/** Device keeps allowlisted fields only: roster id / name / platform / online / paired / auth mode / time / latency. */
-function safeDevice(device: Device): Record<string, string | number | boolean | null> {
+/** Aliases are local to this export. Keep the relationship between the
+ * selected computer and its status without disclosing its name or ID. */
+function safeDevice(device: Device, index: number): Record<string, string | number | boolean | null> {
   return {
-    id: clean(device.id),
-    name: clean(device.name),
-    platform: clean(device.platform),
+    id: "device-" + (index + 1),
+    name: "Device " + (index + 1),
+    platform: diagnosticPlatform(device.platform),
     online: device.online === true,
     paired: device.paired === true,
-    auth: device.auth === "token" || device.auth === "legacy" ? device.auth : null,
-    lastAttachAt: finiteOrNull(device.lastAttachAt),
-    firstSeenAt: finiteOrNull(device.firstSeenAt),
-    windowExpiresAt: finiteOrNull(device.windowExpiresAt),
+    auth: device.auth === "token" || device.auth === "key" || device.auth === "legacy" ? device.auth : null,
+    lastAttachAt: null,
+    firstSeenAt: null,
+    windowExpiresAt: null,
     latencyMs: finiteOrNull(device.latencyMs),
   }
 }
@@ -279,28 +280,32 @@ function stampOf(now: number): string {
  * Invoked only on user click; generated JSON downloads locally without logging or uploading.
  */
 export function buildDiagnosticsExport(input: DiagnosticsInput): DiagnosticsFile {
-  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now()
-  const diag = normalizeHostDiag(input.hostDiag)
+  const now = typeof input.now === "number" && Number.isFinite(new Date(input.now).getTime()) ? input.now : Date.now()
+  const index = input.devices.findIndex(device => device.id === input.selectedDeviceId)
+  const selectedDeviceId = index < 0 ? "" : "device-" + (index + 1)
+  const source = normalizeHostDiag(input.hostDiag)
+  const diag = source ? shareableHostDiag(source, selectedDeviceId) : null
   const payload = {
     app: "Pi-Remote",
     format: "pi-remote-diagnostics.v1",
     exportedAt: new Date(now).toISOString(),
-    appVersion: clean(input.appVersion, 80),
+    appVersion: diagnosticVersion(input.appVersion),
+    privacy: "summary",
     relay: {
-      serverName: clean(input.relay.serverName, 200),
+      serverName: "",
       serverProto: finiteOrNull(input.relay.serverProto),
-      relayVersion: clean(input.relay.relayVersion, 40),
-      clientVersion: clean(input.relay.clientVersion, 80),
+      relayVersion: diagnosticVersion(input.relay.relayVersion),
+      clientVersion: diagnosticVersion(input.relay.clientVersion),
       browserOnline: input.relay.browserOnline === true,
       authed: input.relay.authed === true,
       deviceMode: input.relay.deviceMode === true,
     },
-    selectedDeviceId: clean(input.selectedDeviceId),
+    selectedDeviceId,
     devices: input.devices.map(safeDevice),
     hostDiag: diag,
     hostDiagUnavailable: diag === null,
   }
-  const text = redactSecrets(JSON.stringify(payload, null, 2))
+  const text = JSON.stringify(payload, null, 2)
   return {
     fileName: `pi-remote-diagnostics-${stampOf(now)}.json`,
     mime: "application/json",

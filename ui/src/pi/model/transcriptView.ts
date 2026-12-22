@@ -8,6 +8,7 @@
  *   turn ended with error, or it is the last command in the turn (earlier failures bypassed by the agent stay collapsed; see liveExpandedOf).
  */
 import { isLiveThinking, toolDisplayState, type Block, type Item } from "../../relay/transcript.ts"
+import { incompleteHistoryText } from "../../relay/flowNotice.ts"
 import { turnErrorOf } from "./turnError.ts"
 import { agentIsActive, type AgentEntry } from "../../chat/capsules/workingModel.ts"
 import { abortedToolResult } from "../../chat/capsules/terminalModel.ts"
@@ -282,7 +283,7 @@ export function observeThinking(clock: PiThinkingClock, items: readonly Item[], 
 /* ---------------- Top-of-stream row (D02 backfill, local record for unloaded sessions) ---------------- */
 
 /** Shape of relay.history (history state in useRelay) */
-export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean }
+export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" }
 
 export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
 
@@ -292,9 +293,10 @@ export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identi
  */
 export function historyTopLineOf(history: HistoryLike | null | undefined, roomId: string | null | undefined): PiTopLine | null {
   if (!history || !roomId || history.room !== roomId) return null
+  if (history.limit === "empty") return { text: incompleteHistoryText({ transportLimited: true }, 0), tone: "error" }
   switch (history.status) {
     case "more":
-      return { text: __piT("Earlier messages haven't loaded yet"), action: "load-earlier", actionText: __piT("Load") }
+      return { text: history.limit === "recent" ? incompleteHistoryText({ transportLimited: true }, 1) : __piT("Earlier messages haven't loaded yet"), action: "load-earlier", actionText: __piT("Load") }
     case "loading":
       return { text: __piT("Loading earlier messages…"), spinner: true }
     case "error":
@@ -482,12 +484,10 @@ export function forkEntryIdForTurn(treeData: PiTreeLike | null | undefined, targ
     return u.length > 0 && (u.startsWith(p) || p.startsWith(u))
   }
   if (!matches(chosen)) {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      if (matches(turns[i])) {
-        chosen = turns[i]
-        break
-      }
-    }
+    // History may have changed while get_tree was in flight. Only a unique
+    // match can replace the requested offset without picking an unrelated turn.
+    const candidates = turns.filter(matches)
+    chosen = candidates.length === 1 ? candidates[0] : null
   }
   if (!chosen) return null
   for (let i = chosen.length - 1; i >= 0; i--) {

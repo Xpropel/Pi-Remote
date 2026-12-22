@@ -173,7 +173,7 @@ export function PiEmptyComposer({
 
   return (
     <div data-slot="pi-empty-composer" className={cn("flex w-full min-w-0 flex-col", className)} {...rest}>
-      <div data-slot="pi-empty-selectors" className={cn("mb-2.5 flex min-w-0 items-center", phone ? "gap-2 px-0.5" : "gap-4 px-0.5")}>
+      <div inert={sending || undefined} data-slot="pi-empty-selectors" className={cn("mb-2.5 flex min-w-0 items-center", phone ? "gap-2 px-0.5" : "gap-4 px-0.5")}>
         {device && (
           <span className="relative inline-flex min-w-0">
             {withMenu(
@@ -217,6 +217,7 @@ export function PiEmptyComposer({
       </div>
       <div
         ref={boxRef}
+        inert={sending || undefined}
         data-slot="pi-empty-box"
         className={cn(
           "flex min-w-0 flex-col",
@@ -244,6 +245,7 @@ export function PiEmptyComposer({
             ref={inputRef}
             data-cw-id="pi-new-input"
             rows={2}
+            readOnly={sending}
             value={value}
             placeholder={placeholder}
             aria-label={placeholder}

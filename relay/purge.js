@@ -2,22 +2,14 @@
 /**
  * Clean up server-side copies after deletion (P9 B).
  *
- * Once the device confirms a session was deleted, remove every copy on the relay:
- *   1. Offline room in the room map (skip online rooms -- running sessions must not be deleted; RoomMap.delete also clears resend/TTL timers)
- *   2. Transcript store (in-memory hot cache + data/rooms/<id>.jsonl + checkpoint)
- *   3. Session archive body (the copy in dev.archives forwarded to viewers while the device is online)
- *   4. Old row in the session index -> keep only a minimal tombstone (index.forgetSession)
- * Afterward, broadcast session_removed to viewers that declared session.purge and refresh room_list.
- *
- * Idempotent: cleaning an already-absent copy is a no-op; online rooms are never touched or included in broadcast ids.
- * Broadcast only ids whose transcript copy is confirmed removed and whose index tombstone is persisted:
- * broadcasting "deleted" after a failed unlink tricks the web UI into thinking deletion succeeded, and the session
- * resurrects after a relay restart (report relay M-4). The same applies when forgetSession returns false without throwing:
- * broadcasting while the old row remains lets the session resurrect as an empty shell (R-2).
+ * A device confirmation authorizes relay cleanup for this account and
+ * device only. Record unfinished work before removing a copy. Reconcile
+ * metadata even if transcript storage is temporarily unavailable. Clients
+ * receive session_removed only after every store has committed the change.
  */
 const fs = require("node:fs");
 const { broadcast, hasCap } = require("./wire");
-const { log } = require("./util");
+const { log, safeId } = require("./util");
 
 /**
  * Delete the transcript copy in the store and return whether it is confirmed gone.
@@ -25,17 +17,17 @@ const { log } = require("./util");
  * we double-check whether the room file still exists (an explicit false return is also treated as failure).
  * Any error during verification is conservatively treated as failure so a later pass can retry.
  */
-function dropStoredRoom(roomStore, roomId) {
+function dropStoredRoom(roomStore, roomId, deviceId, recovering) {
   let result;
   try {
-    result = roomStore.drop(roomId);
+    result = roomStore.drop(roomId, { deviceId, recovering });
   } catch (dropError) {
     log("purge store.drop failed:", roomId, dropError.message);
     return false;
   }
   if (result === false) return false;
   try {
-    if (typeof roomStore.roomFileExists === "function") return !roomStore.roomFileExists(roomId);
+    if (typeof roomStore.roomFileExists === "function") return !roomStore.roomFileExists(roomId, { deviceId });
     const file = typeof roomStore._file === "function" ? roomStore._file(roomId) : "";
     if (file) return !fs.existsSync(file);
   } catch (verifyError) {
@@ -45,58 +37,97 @@ function dropStoredRoom(roomStore, roomId) {
   return true;
 }
 
+function canRemove(rooms, accountId, deviceId, id) {
+  if (!safeId(id)) return false;
+  const room = rooms.peek(id);
+  return !room || (!room.online && (!room.deviceId || room.deviceId === deviceId) &&
+    (!room.accountId || room.accountId === accountId));
+}
+
 /**
  * @param {{accountId:string, deviceId:string, ids:string[], rooms:object, store:object,
  *          devices:Map<string,object>, index:object, config:object}} args
  * @returns {string[]} ids actually purged (online rooms and failed transcript deletions are excluded)
  */
-function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index, config }) {
-  const purgedIds = [];
+function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index, config, recovering = false }) {
+  const candidates = new Set();
   const deviceRecord = devices.get(deviceId);
   for (const rawId of ids || []) {
     const id = typeof rawId === "string" ? rawId.trim() : "";
-    if (!id) continue;
-    const room = rooms.peek(id);
-    // Online room = session is running: never purge its copy (routeDeleteSession checks first; this is a fallback)
-    if (room && room.online) continue;
-    // Delete the transcript before touching the room map or index: on failure nothing is broadcast,
-    // so the session stays visible in the UI and a retry can finish the cleanup.
-    if (!dropStoredRoom(store, id)) {
-      log("purge transcript deletion failed; keeping session for retry:", id);
+    if (candidates.has(id) || !canRemove(rooms, accountId, deviceId, id)) continue;
+    candidates.add(id);
+  }
+  if (!candidates.size) return [];
+  const journal = rooms.cleanup;
+  if (journal && !journal.begin(accountId, deviceId, candidates)) return [];
+  // The list is sent on the next turn. It will reflect either completion
+  // or a sticky pending status even when there was no preceding manifest.
+  if (journal && !recovering) rooms.broadcastRoomList();
+  // A confirmation also invalidates queued archive replays. An unrelated
+  // disk error may keep the transcript on disk for longer.
+  if (journal) for (const id of candidates) {
+    deviceRecord?.archives?.delete(id);
+    deviceRecord?.conn?._previewRequests?.delete(id);
+  }
+  // A timer must never send after the original file was removed, even
+  // when the body or the final index rewrite needs another attempt.
+  let metadataSaved = true;
+  try {
+    metadataSaved = rooms.purgeSessionState?.(accountId, deviceId, candidates) !== false;
+  } catch (error) {
+    metadataSaved = false;
+    log("session metadata cleanup will retry:", error.code || "io");
+  }
+  const removed = new Set();
+  const batch = typeof store.dropMany === "function" && candidates.size > 1
+    ? store.dropMany(candidates, { deviceId, recovering }) : null;
+  for (const id of candidates) {
+    if (batch ? !batch.has(id) : !dropStoredRoom(store, id, deviceId, recovering)) {
+      log("purge transcript deletion failed. Keeping session for retry:", id);
       continue;
     }
+    const room = rooms.peek(id);
     if (room) {
       // Viewers are still watching this offline room: transition them to offline before removing it from the map (avoiding a ghost session in the UI)
       if (room.viewers.size) broadcast([...room.viewers], { type: "room_offline", room: id }, config);
+      for (const viewer of room.viewers) {
+        if (viewer._room === room) viewer._room = null;
+      }
+      room.viewers.clear();
       rooms.map.delete(id);
     }
     if (deviceRecord && deviceRecord.archives) deviceRecord.archives.delete(id);
-    // forgetSession can fail in two ways: throwing, or returning false without throwing (bad args / tombstone write failure).
-    // Wrapping in try/catch alone treats return false as success: the old index row (with name/path) remains, yet
-    // session_removed is broadcast and the session "resurrects" as an empty shell (R-2). Check the return value too:
-    // if the tombstone was not persisted, omit id from purgedIds and skip broadcasting so the next purge can retry.
-    let tombstoneWritten = false;
-    try {
-      tombstoneWritten = index.forgetSession(accountId, deviceId, id, Date.now()) !== false;
-    } catch (indexError) {
-      log("purge index failed:", id, indexError.message);
+    removed.add(id);
+  }
+  if (!removed.size) return [];
+  // Announce only IDs with a durable index tombstone. Older embedders
+  // implement the single-session API and may succeed for a subset.
+  const cleaned = [...removed];
+  let purgedIds;
+  try {
+    const now = Date.now();
+    if (typeof index.forgetSessions === "function") {
+      purgedIds = index.forgetSessions(accountId, deviceId, cleaned, now) ? cleaned : [];
+    } else {
+      purgedIds = cleaned.filter((id) => index.forgetSession(accountId, deviceId, id, now) !== false);
     }
-    if (!tombstoneWritten) {
-      log("purge index tombstone was not persisted; skipping session_removed broadcast until retry:", id);
-      continue;
-    }
-    purgedIds.push(id);
+  } catch (error) {
+    log("purge index failed:", error.message);
+    return [];
   }
   if (purgedIds.length) {
-    // Only send the new frame to clients that declared session.purge; older web clients keep using their local hide list
-    broadcast([...rooms.viewers].filter((viewer) => hasCap(viewer, "session.purge")), {
-      type: "session_removed",
-      deviceId,
-      ids: purgedIds,
-    }, config);
+    if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds))) return [];
+    // Match the viewer's SESSION_REMOVED_MAX_IDS. A full manifest may retire
+    // many more sessions than one viewer frame accepts.
+    const recipients = [...rooms.viewers].filter((viewer) => hasCap(viewer, "session.purge") &&
+      (!viewer._state?.accountId || viewer._state.accountId === accountId));
+    const batchSize = 200;
+    for (let i = 0; i < purgedIds.length; i += batchSize) {
+      broadcast(recipients, { type: "session_removed", deviceId, ids: purgedIds.slice(i, i + batchSize) }, config);
+    }
     rooms.broadcastRoomList();
   }
   return purgedIds;
 }
 
-module.exports = { purgeSessions };
+module.exports = { purgeSessions, canRemove };

@@ -401,3 +401,96 @@ test("PiApp, LoginContainer, relay/server.js, and Docker deployment files wire l
   assert.match(compose, /http:\/\/relay:7002/);
   assert.doesNotMatch(compose, /http:\/\/relay:7001/);
 });
+
+test("personal QR paths advertise only the active interface and never use another installation's tunnel", async t => {
+  const root = mkTmp(t, "pi-qr-bound-");
+  const agent = path.join(root, "agent");
+  fs.mkdirSync(agent);
+  fs.mkdirSync(path.join(root, "relay"));
+  const ip = "192.168.15.4";
+  const env = { PI_CODING_AGENT_DIR: agent };
+  const cfg = { viewerHost: "127.0.0.1", localHost: "127.0.0.1", viewerPort: 7102, localPort: 7101,
+    viewerToken: "test-only-viewer-personal", personalAccess: "local" };
+  fs.writeFileSync(path.join(agent, "pi-remote-local.json"), JSON.stringify({ viewerPort: 8000, tunnelPid: process.pid,
+    tunnelUrl: "https://stale.example.com" }));
+  const networkInterfaces = () => ({ en0: [{ family: 4, address: ip }, { family: 4, address: "10.10.0.2" }] });
+  const lines = [];
+  const run = async (mode, ready) => {
+    lines.length = 0;
+    fs.writeFileSync(path.join(root, "relay/config.json"), JSON.stringify({ ...cfg, personalAccess: mode }));
+    const status = await qrCli.main(["--url-only"], { root, env, lanDeps: { networkInterfaces, lanRunning: async () => ready },
+      writeOut: line => lines.push(line), writeErr: line => lines.push(line) });
+    assert(!lines.join().includes("stale.example.com"));
+    assert(!lines.join().includes(cfg.viewerToken));
+    assert(!lines.join().includes("10.10.0.2"));
+    return status;
+  };
+  assert.equal(await run("local", true), 1);
+  assert(!lines.join().includes(ip));
+  assert.equal(await run(ip, false), 1);
+  assert(!lines.join().includes(ip));
+  assert.equal(await run(ip, true), 0);
+  assert(lines.join().includes("http://" + ip + ":7102/"));
+  const removed = await localQr.lanForViewer({ ...cfg, personalAccess: ip }, { networkInterfaces: () => ({}), lanRunning: async () => true });
+  assert.equal(removed.origin, "");
+  assert.equal(removed.alternatives.length, 0);
+});
+
+test("the selected Docker QR profile cannot inherit a personal viewer, port, LAN or public origin", async t => {
+  const root = mkTmp(t, "qr-sources-")
+  const file = path.join(root, "deploy", "docker", ".env")
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.mkdirSync(path.join(root, "relay"))
+  const local = { viewerPort: 7122, viewerHost: "127.0.0.1", personalAccess: "local", viewerToken: "fixture-local-viewer" }
+  fs.writeFileSync(path.join(root, "relay", "config.json"), JSON.stringify(local))
+  fs.writeFileSync(file, "PI_REMOTE_VIEWER_BIND=127.0.0.1\nPI_REMOTE_PUBLIC_URL=https://elsewhere.example\n")
+  const own = qrCli.resolveQrConfig({}, { root, env: {} })
+  assert.equal(own.publicUrl, "")
+  assert.equal(own.viewerToken, local.viewerToken)
+  const chosen = qrCli.resolveQrConfig({ envFile: file }, { root, env: {
+    PI_REMOTE_VIEWER_TOKEN: "other-credentials", PI_REMOTE_VIEWER_PORT: "7008",
+  } })
+  assert.equal(chosen.publicUrl, "https://elsewhere.example/")
+  assert.equal(chosen.viewerToken, "")
+  assert.equal(chosen.viewerPort, 7002)
+  assert.equal(chosen.personalAccess, undefined)
+})
+
+test("standalone QR respects a Compose binding and URL-only choice in files and in the container", async t => {
+  const root = mkTmp(t, "qr-preferences-")
+  const file = path.join(root, "test.env")
+  const addr = "192.168.1.14"
+  const viewer = "fixture-viewer-join-token"
+  const lanDeps = { defaultRouteAddress: "", networkInterfaces: () => ({ eth0: [{ family: "IPv4", address: "172.21.0.3" }] }) }
+  for (const method of ["file", "process"]) {
+    const qr = async (host, flag, url = "") => {
+      const env = { PI_REMOTE_VIEWER_TOKEN: viewer, PI_REMOTE_QR_INCLUDE_TOKEN: flag, PI_REMOTE_VIEWER_BIND: host }
+      if (method === "file") env.PI_REMOTE_VIEWER_PORT = "7322"
+      else env.PI_REMOTE_PUBLISHED_VIEWER_PORT = "7322"
+      fs.writeFileSync(file, Object.entries(env).map(entry => entry.join("=")).join("\n"))
+      const options = method === "file" ? ["--env", file] : []
+      const lines = []
+      const code = await qrCli.main([...options, ...(url ? [url] : [])], {
+        root, env: method === "file" ? {} : env, lanDeps, terminalWidth: 130,
+        writeOut: s => lines.push(s), writeErr: s => lines.push(s),
+      })
+      const output = lines.join("\n")
+      assert(!output.includes(viewer))
+      assert(!output.includes("172.21.0.3"))
+      return { code, output }
+    }
+    const privateHost = await qr("127.0.0.1", "0")
+    assert.equal(privateHost.code, 1)
+    assert(privateHost.output.includes("PI_REMOTE_VIEWER_BIND"))
+    const only = await qr(addr, "0")
+    assert.equal(only.code, 0)
+    assert(only.output.includes("http://" + addr + ":7322/"))
+    assert(!only.output.includes("embeds the viewer token"))
+    const shared = await qr(addr, "1")
+    assert(shared.output.includes("embeds the viewer token"))
+    const web = await qr("127.0.0.1", "off", "https://selected.example")
+    assert.equal(web.code, 0)
+    assert(web.output.includes("https://selected.example/"))
+    assert(!web.output.includes("embeds the viewer token"))
+  }
+})

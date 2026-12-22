@@ -8,7 +8,7 @@ import { parseEncReason, type ListedSession, type RoomInfo } from "./devices.ts"
 import { sessionTitleOf } from "./titleText.ts"
 import { t } from "../i18n/index.ts"
 
-export type LazySelection = ListedSession & { deviceId: string }
+export type LazySelection = ListedSession & { deviceId: string; accountId?: string }
 
 /** sessionStorage key holding the not-yet-loaded selection, written next to
  *  the live room's "pi_room" entry: a reload / shell switch must restore the
@@ -51,6 +51,8 @@ export function parseLazySelection(raw: string | null): LazySelection | null {
     updatedAt: count(row.updatedAt),
     openable: row.openable === true,
   }
+  if (Number.isSafeInteger(row.clearedAt) && count(row.clearedAt) > 0) selection.clearedAt = count(row.clearedAt)
+  if (text(row.accountId)) selection.accountId = text(row.accountId)
   const firstMessage = text(row.firstMessage)
   if (firstMessage) selection.firstMessage = firstMessage
   const path = text(row.path)
@@ -162,6 +164,7 @@ export function lazyRoomFromRow(row: LazySelection): RoomInfo {
     busy: false,
     viewers: 0,
     lastActivity: row.updatedAt || 0,
+    ...(row.accountId ? { accountId: row.accountId } : {}),
     deviceId: row.deviceId,
   }
 }
@@ -313,10 +316,9 @@ export function extractDeviceModelSnapshot(data: unknown): DeviceModelSnapshot {
 
 /** Look up readable display name for a model in catalog; fall back to own name / modelId if missing. */
 export function resolveCatalogModelName(candidate: SessionModelCandidate, catalog: readonly LazyCatalogItem[]): string {
-  const hit =
-    (candidate.provider
-      ? catalog.find((item) => item.provider === candidate.provider && item.modelId === candidate.modelId)
-      : undefined) ?? catalog.find((item) => item.modelId === candidate.modelId)
+  const hit = candidate.provider
+    ? catalog.find(item => item.provider === candidate.provider && item.modelId === candidate.modelId)
+    : catalog.find(item => item.modelId === candidate.modelId)
   return hit?.name || candidate.name || candidate.modelId
 }
 

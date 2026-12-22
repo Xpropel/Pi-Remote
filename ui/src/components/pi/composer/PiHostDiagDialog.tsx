@@ -17,6 +17,7 @@ export interface PiHostDiagDialogProps extends PiFamilyDialogProps {
   onRefresh?: () => void
   /** Footer "Copy diagnostics" (allowlisted fields only via `formatHostDiag` in model/hostDiag.ts). */
   onCopy?: () => void
+  copyNote?: string
 }
 
 function Section({ variant, title, children }: { variant: CVariant; title: string; children: ReactNode }) {
@@ -42,6 +43,7 @@ function DiagBody({ variant, view }: { variant: CVariant; view: Extract<HostDiag
           {view.note}
         </p>
       )}
+      <PiDialogNote variant={variant}>{t("The copied summary omits names, IDs, paths, logs and message text.")}</PiDialogNote>
       <Section variant={variant} title={t("Version")}>
         <PiKVRows variant={variant} rows={s.version} />
       </Section>
@@ -82,17 +84,22 @@ function DiagBody({ variant, view }: { variant: CVariant; view: Extract<HostDiag
  * scrollable selectable monospace log tail; copy includes allowlisted fields only. Non-data states are shown distinctly: offline / loading / unsupported (old extension) / error (red + retry), never inventing fields (§1.9).
  * Desktop PiDialog 560 (gray subtitle = device name); phone full-height sheet. Layout inferred from PiDialogParts.
  */
-export function PiHostDiagDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, view, onRetry, onRefresh, onCopy }: PiHostDiagDialogProps) {
+export function PiHostDiagDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, view, onRetry, onRefresh, onCopy, copyNote }: PiHostDiagDialogProps) {
   const isStatic = usePiStatic(staticProp)
   const phone = viewport === "phone"
   const v: CVariant = phone ? "phone" : "desktop"
   const busy = view.kind === "loading" || (view.kind === "ready" && view.refreshing)
   const footer = (
-    <>
-      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind !== "ready" || busy} onClick={isStatic ? undefined : onCopy}>{t("Copy diagnostics")}</PiButton>
-      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind === "offline" || busy} onClick={isStatic ? undefined : onRefresh}>{t("Refresh")}</PiButton>
-      <PiButton variant={v} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Done")}</PiButton>
-    </>
+    <div className="flex w-full min-w-0 flex-col gap-1">
+      <span role="status" aria-atomic="true" className={cn("empty:hidden text-center text-sm break-words", C_SECONDARY)}>
+        {copyNote}
+      </span>
+      <div className={phone ? "grid grid-cols-2 gap-2" : "flex flex-wrap justify-end gap-2"}>
+        <PiButton kind="outline" variant={v} className={cn(phone && "col-span-2 h-auto min-h-11 whitespace-normal")} disabled={view.kind !== "ready" || busy} onClick={isStatic ? undefined : onCopy}>{t("Copy diagnostics")}</PiButton>
+        <PiButton kind="outline" variant={v} className={cn(phone && "h-auto min-h-11 px-2 whitespace-normal")} disabled={view.kind === "offline" || busy} onClick={isStatic ? undefined : onRefresh}>{t("Refresh")}</PiButton>
+        <PiButton variant={v} className={cn(phone && "h-auto min-h-11 px-2 whitespace-normal")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Done")}</PiButton>
+      </div>
+    </div>
   )
   return (
     <PiDialog

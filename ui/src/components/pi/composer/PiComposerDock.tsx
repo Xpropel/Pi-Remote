@@ -34,6 +34,7 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   /** Menu floating above the composer (/, @, +, model): absolutely positioned, takes no dock height */
   menu?: ReactNode
   /** Panel floating above the tray (queue / task panel, 360px wide): absolutely positioned, takes no dock height; hugs composer top when tray is hidden */
+  taskNotice?: string
   panel?: ReactNode
   placeholder?: string
   /** Static caret at end of text */
@@ -57,6 +58,7 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   /** true = static mode (gallery screenshots); defaults to PiStaticContext (gallery stage = true) */
   static?: boolean
   onDraftChange?: (draft: string) => void
+  sendBlocked?: boolean
   onSend?: () => void
   onStop?: () => void
   /** Desktop + menu / model menu content (phone with keyboard hidden opens a sheet via on...OpenChange) */
@@ -166,6 +168,7 @@ export function PiComposerDock({
   keyboardOpen,
   approval,
   menu,
+  taskNotice,
   panel,
   placeholder,
   caret,
@@ -177,6 +180,7 @@ export function PiComposerDock({
   blockedBy,
   static: staticProp,
   onDraftChange,
+  sendBlocked,
   onSend,
   onStop,
   plusMenu,
@@ -249,6 +253,9 @@ export function PiComposerDock({
       {/* P5: container always mounts ApprovalContainer (renders nothing when empty): empty:hidden avoids leaving an 8px gap */}
       {/* P6.3: when phone height is capped, only the approval region shrinks (min-h-0, card is an overflow-hidden flex column scrolling internally) */}
       {approval != null && <div className={cn("mb-2 min-w-0 empty:hidden", limited && "flex min-h-0 flex-col")}>{approval}</div>}
+      {taskNotice && !keyboardOpen && (
+        <div role="status" className="mb-1.5 shrink-0 px-1 text-(length:--cw-text-sm) text-(--cw-pi-warning)">{taskNotice}</div>
+      )}
       {showTray && (
         <div className={cn("relative mb-[7px] min-w-0", limited && "shrink-0")}>
           {panelNode}
@@ -295,6 +302,7 @@ export function PiComposerDock({
           topNote={topNote}
           static={isStatic}
           onDraftChange={onDraftChange}
+          sendBlocked={sendBlocked}
           onSend={onSend}
           onStop={onStop}
           plusMenu={plusMenu}

@@ -60,7 +60,9 @@ export function InteractionPage() {
                 data-mobile-nav-option={option.value}
                 className={on ? "sm-nav-card is-on" : "sm-nav-card"}
                 onClick={() => {
-                  if (!on) p.act.setPref("mobileNav", option.value)
+                  if (on) return
+                  p.act.setPref("mobileNav", option.value)
+                  p.relay.pushMobileNav?.(option.value)
                 }}
               >
                 <NavPreview mode={option.value} />
@@ -78,6 +80,7 @@ export function InteractionPage() {
           })}
         </div>
       </MobileGroup>
+      {p.relay.mobileNavMessage && <MobileNote><span role="status">{p.relay.mobileNavMessage}</span></MobileNote>}
       <MobileNote>{PI_MOBILE_NAV_COPY.footnote}</MobileNote>
     </MobilePageBody>
   )

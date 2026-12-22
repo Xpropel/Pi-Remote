@@ -1,3 +1,4 @@
+import { sessionTime } from "../i18n/relative.ts"
 /** Pure logic for device roster / session manifest (no React). Contract in DOC/50 and DOC/40. */
 // test/*.test.mjs runs .ts sources directly in Node, so relative imports must include extensions
 import { sessionTitleOf } from "./titleText.ts"
@@ -37,7 +38,7 @@ export const COPY = {
   roomDown: t("This session has ended: local pi isn't running. You can still view history, but can't send messages."),
   pairExpired: t("Pairing code expired. Please generate a new one"),
   pairHint: t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted."),
-  revokeExplain: t("Revoking this device immediately invalidates its token and disconnects its windows and extensions. It must be paired again to reconnect."),
+  revokeExplain: t("Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect."),
   pairDone: t("Restart pi on that computer, then run deploy/attach.sh in the Pi-Remote directory (Windows: deploy\\attach.cmd) to open the connection window and bring the device online."),
 } as const
 
@@ -170,6 +171,8 @@ export function encBadgeLabelOf(enc: boolean | undefined, encReason: RoomEncReas
 }
 
 export type RoomInfo = {
+  launchId?: string
+  clearedAt?: number
   id: string
   /** Room label registered by extension. Old extensions filled device label (PI_REMOTE_LABEL) when unnamed, so excluded as title source (see sessionTitleOf). */
   label: string | null
@@ -208,6 +211,13 @@ export type RoomInfo = {
    * Absent = the relay did not say (old relay, persistence off, or the room
    * is nowhere near the cap) -- never guessed.
    */
+  /** Relay transcript writes are waiting for storage recovery. */
+  historyIncomplete?: boolean
+  receiptState?: "pending" | "unavailable"
+  writeConflict?: boolean
+  writePending?: boolean
+  /** Records that no longer fit in the relay's retry buffer. */
+  dropped?: number
   fileCapped?: boolean
   fileWarned?: boolean
   cwd: string | null
@@ -224,6 +234,8 @@ export type RoomInfo = {
   eventAt?: number
   /** Last turn was aborted by user (sent by new relays only when true): reconnect/late viewers won't report it as done or error */
   turnStopped?: boolean
+  /** Opaque lifetime of the live host connection, never an authentication credential. */
+  hostRevision?: string
   /** pi version reported by extension on register (omitted by old extensions / old relays) */
   piVersion?: string
   /**
@@ -259,8 +271,9 @@ export type Device = {
   /** Connection window expiry timestamp (sent while window is online; null when offline or old relay) */
   windowExpiresAt: number | null
   /** Auth mode of current online connection (v4 device.token): token = device token, legacy = shared localToken; null when offline or old relay */
-  auth: "token" | "legacy" | null
-  /** Whether a valid device token exists (paired and not revoked) */
+  auth: "token" | "key" | "legacy" | null
+  pairRef?: string
+  /** The relay has an active key or a device token. */
   paired: boolean
   /**
    * Device <-> relay heartbeat RTT (ms; smoothed integer from relay ping/pong measurements).
@@ -277,6 +290,10 @@ export type Device = {
    * not send the field, so old relays never trigger a false degraded badge.
    */
   bridgeOnline?: boolean
+  /** Live extension without an attach roster row. Only room commands are available. */
+  /** File identity, availability and title changes since this host connected. */
+  libraryRev?: number
+  roomOnly?: boolean
   /**
    * P9 B: file capabilities declared by this device's online connection (intersection of session.files / fs.browse; [] when offline or old relay).
    * Optional for compatibility with hand-written literals (gallery fixtures, etc.); always read via `device.features ?? []`.
@@ -293,6 +310,7 @@ export type SessionLastModel = {
 }
 
 export type SessionEntry = {
+  clearedAt?: number
   id: string
   name: string
   firstMessage: string
@@ -314,13 +332,66 @@ export type SessionEntry = {
   lastThinkingLevel?: string
 }
 
+/** Only a device launch and its first online room can share this value. */
+export function startIdOf(raw: unknown): string | undefined {
+  return typeof raw === "string" && /^[a-f0-9]{32}$/.test(raw) ? raw : undefined
+}
+
+// Accept only a generated session name. Never render a shell command
+// supplied by the relay, and require an exact tmux target.
+export function tmuxCommand(name: unknown): string | undefined {
+  return typeof name === "string" && /^pi-[a-zA-Z0-9_-]{1,32}-[a-z0-9]{12,20}$/.test(name)
+    ? "tmux attach-session -t '=" + name + "'" : undefined
+}
+
+export function pendingStartHint(name?: string): string {
+  const command = tmuxCommand(name)
+  return command ? tpl`Pi is still offline. Check for prompts on the computer before retrying. Run ${command}` : COPY.watchTimeout
+}
+
 export type PendingStart = {
+  tmuxSession?: string
+  launchId?: string
+  /** A device can identify the exact target before its roster update. */
+  reportedRoomId?: string
   kind: "cwd" | "session"
   key: string
   at: number
 }
 
+type StartWatch = PendingStart & { seen: Set<string> }
+
+/** A roster may arrive before or after the start acknowledgement.
+ * Record only starts still awaiting their acknowledgement. */
+export function settlePendingStarts(
+  list: RoomInfo[],
+  devices: readonly Device[],
+  arming: Readonly<Record<string, StartWatch>>,
+  pending: Readonly<Record<string, StartWatch>>,
+  resolvedAt: Set<number>,
+) {
+  const watches: { deviceId: string; watch: StartWatch }[] = []
+  // Loading an exact session can be confirmed by its roster alone. A
+  // directory start must wait for the host to distinguish already_running.
+  for (const [deviceId, watch] of Object.entries(arming)) {
+    if (watch.kind === "session") watches.push({ deviceId, watch })
+  }
+  for (const [deviceId, watch] of Object.entries(pending)) {
+    if (arming[deviceId]?.at === watch.at) continue
+    watches.push({ deviceId, watch })
+  }
+  const found: { deviceId: string; room: RoomInfo }[] = []
+  for (const item of watches) {
+    const room = findStartedRoom(item.watch, item.deviceId, list, devicePlatformOf(devices, item.deviceId))
+    if (!room) continue
+    if (arming[item.deviceId] === item.watch) resolvedAt.add(item.watch.at)
+    found.push({ deviceId: item.deviceId, room })
+  }
+  return found
+}
+
 export type ListedSession = {
+  clearedAt?: number
   id: string
   title: string
   firstMessage?: string
@@ -415,26 +486,9 @@ export function pairRemainText(ms: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`
 }
 
-/** attach connection window remaining: 11:32 (with seconds under 1 hour), returns "Expired" when elapsed */
-export function windowRemainText(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000))
-  if (total <= 0) return t("Expired")
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  return h > 0 ? `${h}:${String(m).padStart(2, "0")}` : `${m}:${String(total % 60).padStart(2, "0")}`
-}
-
 /** Human-readable session/device time: just now / N min ago / N hr ago / N days ago / M/D */
 export function relativeTime(ts: number | null | undefined, now = Date.now()): string {
-  const at = Number(ts) || 0
-  if (!at) return ""
-  const diff = now - at
-  if (diff < 60_000) return t("Just now")
-  if (diff < 3600_000) return tpl`${Math.floor(diff / 60_000)} minutes ago`
-  if (diff < 86_400_000) return tpl`${Math.floor(diff / 3_600_000)} hours ago`
-  if (diff < 7 * 86_400_000) return tpl`${Math.floor(diff / 86_400_000)} days ago`
-  const d = new Date(at)
-  return tpl`${d.getMonth() + 1}/${d.getDate()}`
+  return sessionTime(ts, now)
 }
 
 /** Auth status in roster (shown only when relay supports device.token; old relays omit both fields) */
@@ -444,9 +498,9 @@ export function deviceAuthState(device: Pick<Device, "auth" | "paired">): { text
   return { text: t("Not paired"), tone: "muted" }
 }
 
-/** Only devices with a revocable token or currently connected via token can be revoked; unregistered legacy devices have no identity */
+/** Active keys and device tokens can be revoked. Unregistered shared-token connections have no device identity. */
 export function canRevoke(device: Pick<Device, "id" | "auth" | "paired">): boolean {
-  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token")
+  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token" || device.auth === "key")
 }
 
 /** Device platform display name. relay normalizes darwin / win32 to macos / windows; tolerates legacy values too. */
@@ -566,6 +620,7 @@ export type DirListResult = {
   root: string
   path: string
   parent: string | null
+  nextAfter?: string
   entries: DirEntry[]
   truncated: boolean
 }
@@ -661,10 +716,17 @@ export function devicesFromRoomList(raw: unknown, rooms: RoomInfo[]): Device[] {
     return device ? [device] : []
   }) : []
   const known = new Set(devices.map((device) => device.id))
+  const live = new Set(rooms.filter(room => room.online).map(roomDeviceId))
   for (const room of rooms) {
-    const id = room.deviceId || UNREGISTERED_DEVICE_ID
+    const id = roomDeviceId(room)
     if (known.has(id)) continue
-    devices.push(id === UNREGISTERED_DEVICE_ID ? unregisteredDevice() : placeholderDevice(id, room.accountId))
+    // A standalone extension is a usable live chat, but cannot answer
+    // attach-only commands such as enumerating the device's sessions.
+    const device = placeholderDevice(id, room.accountId)
+    device.roomOnly = true
+    device.online = live.has(id)
+    device.bridgeOnline = device.online
+    devices.push(device)
     known.add(id)
   }
   return devices
@@ -753,11 +815,7 @@ export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions:
   //     so it cannot merge two different sessions; anything ambiguous
   //     stays unpaired and both rows are kept.
   const roomIds = new Set(mine.map((room) => room.id))
-  const embeddedIdOf = (value: string): string => {
-    const base = fileNameOf(String(value || "")).replace(/\.jsonl$/i, "")
-    const at = base.lastIndexOf("_")
-    return at > 0 ? base.slice(at + 1) : ""
-  }
+  const embeddedIdOf = embeddedSessionIdOf
   const roomsByEmbeddedId = new Map<string, RoomInfo[]>()
   for (const room of mine) {
     if (byId.has(room.id) || paired.has(room.id)) continue
@@ -843,8 +901,8 @@ export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions:
 function embeddedSessionIdOf(value: string): string {
   const base = (value || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || ""
   const stem = base.replace(/\.jsonl$/i, "")
-  const at = stem.lastIndexOf("_")
-  return at > 0 ? stem.slice(at + 1) : ""
+  const id = stem.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "")
+  return id === stem ? "" : id
 }
 
 /**
@@ -859,8 +917,8 @@ function embeddedSessionIdOf(value: string): string {
  * forking a session another device's pi owns.
  *
  * Attribution runs where all devices' rows meet. Rows are keyed by the
- * session id embedded in their file path (room rows may spell the id
- * as a path), falling back to the bare row id. A key claimed by rows of
+ * actual session id (legacy room rows may spell it as a file path),
+ * falling back to the filename only when there is no id. A key claimed by rows of
  * exactly one device is left untouched, so same-device rows are never
  * collapsed here. For a contested key exactly one device keeps its
  * row(s): a device whose row is a live room (online + openable -- the
@@ -871,7 +929,11 @@ function embeddedSessionIdOf(value: string): string {
  * shadow view to send from.
  */
 export function attributeSessionsAcrossDevices<T extends ListedSession & { deviceId: string }>(rows: readonly T[]): T[] {
-  const keyOf = (row: T): string => embeddedSessionIdOf(row.path || "") || embeddedSessionIdOf(row.id) || row.id
+  // A Pi header id wins over a path hint. A custom prefix in a copied
+  // filename cannot split two rows with the same real id. Only decode a
+  // path-shaped id on legacy room rows.
+  const keyOf = (row: T): string =>
+    (/\.jsonl$/i.test(row.id) && embeddedSessionIdOf(row.id)) || row.id || embeddedSessionIdOf(row.path || "")
   const keys = rows.map(keyOf)
   const claimants = new Map<string, string[]>()
   rows.forEach((row, index) => {
@@ -905,20 +967,40 @@ export function groupListedSessions(rows: ListedSession[], platform?: string | n
   return [...groups.values()]
 }
 
+/** A host can report "already running" before the roster arrives. Wait for
+ * that room to be online on this device before opening it or sending a draft. */
+export function reportedStartState(
+  watch: Pick<PendingStart, "kind" | "key" | "launchId">,
+  device: Pick<Device, "id" | "platform">,
+  roomId: string,
+  rooms: readonly RoomInfo[],
+): "ready" | "wait" | "mismatch" {
+  if (watch.kind === "session" && watch.key !== roomId) return "mismatch"
+  const room = rooms.find(item => item.id === roomId)
+  if (!room?.online) return "wait"
+  if (watch.launchId && room.launchId !== watch.launchId) return "mismatch"
+  if (roomDeviceId(room) !== device.id) return "mismatch"
+  if (watch.kind === "cwd" && room.cwd && !samePath(room.cwd, watch.key, device.platform)) return "mismatch"
+  return "ready"
+}
+
 export function findStartedRoom(
-  watch: { kind: "cwd" | "session"; key: string; seen: Set<string> },
+  watch: Omit<PendingStart, "at"> & { seen: Set<string> },
   deviceId: string,
   rooms: RoomInfo[],
   platform?: string | null,
 ): RoomInfo | null {
   if (watch.kind === "session") {
-    return (
-      rooms.find((room) => {
-        if (room.id !== watch.key || !room.online) return false
-        if (room.deviceId && room.deviceId !== deviceId) return false
-        return true
-      }) || null
-    )
+    return rooms.find(room => room.id === watch.key && room.online && roomDeviceId(room) === deviceId) || null
+  }
+  if (watch.launchId) {
+    return rooms.find(room => room.online && room.launchId === watch.launchId &&
+      (!watch.reportedRoomId || room.id === watch.reportedRoomId) &&
+      roomDeviceId(room) === deviceId && samePath(room.cwd, watch.key, platform)) ?? null
+  }
+  if (watch.reportedRoomId) {
+    return rooms.find(room => room.id === watch.reportedRoomId && room.online && roomDeviceId(room) === deviceId &&
+      samePath(room.cwd, watch.key, platform)) ?? null
   }
   const matches = rooms.filter(
     (room) => room.online && roomDeviceId(room) === deviceId && samePath(room.cwd, watch.key, platform) && !watch.seen.has(room.id),
@@ -965,26 +1047,6 @@ function placeholderDevice(id: string, accountId?: string): Device {
   }
 }
 
-function unregisteredDevice(): Device {
-  return {
-    id: UNREGISTERED_DEVICE_ID,
-    accountId: "admin",
-    name: UNREGISTERED_DEVICE_ID,
-    platform: "",
-    online: false,
-    projects: [],
-    browseRoots: [],
-    lastAttachAt: null,
-    firstSeenAt: null,
-    windowExpiresAt: null,
-    auth: null,
-    paired: false,
-    latencyMs: null,
-    features: [],
-    trash: false,
-  }
-}
-
 /**
  * Crypto Phase 3: a firstMessage field in envelope form ({enc:1, ct})
  * yields its ct; plaintext strings and anything else yield null. The
@@ -996,6 +1058,10 @@ export function firstMessageEncOf(raw: unknown): string | null {
   return raw.ct
 }
 
+function sessionGeneration(value: unknown): { clearedAt?: number } {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? { clearedAt: value } : {}
+}
+
 function parseRoom(raw: unknown): RoomInfo {
   const rec = isRecord(raw) ? raw : {}
   const waiting = parseRoomWaiting(rec.waiting)
@@ -1004,6 +1070,8 @@ function parseRoom(raw: unknown): RoomInfo {
   const firstMessageEnc = firstMessageEncOf(rec.firstMessage)
   const encReason = parseEncReason(rec.encReason)
   return {
+    ...sessionGeneration(rec.clearedAt),
+    ...(rec.online === true && startIdOf(rec.launchId) ? { launchId: String(rec.launchId) } : {}),
     id: typeof rec.id === "string" ? rec.id : "",
     label: typeof rec.label === "string" ? rec.label : null,
     name: typeof rec.name === "string" && rec.name ? rec.name : null,
@@ -1011,6 +1079,11 @@ function parseRoom(raw: unknown): RoomInfo {
     ...(firstMessageEnc ? { firstMessageEnc } : {}),
     ...(rec.enc === 1 ? { enc: true } : rec.enc === 0 ? { enc: false } : {}),
     ...(encReason ? { encReason } : {}),
+    ...(rec.historyIncomplete === true ? { historyIncomplete: true } : {}),
+    ...(rec.receiptState === "pending" || rec.receiptState === "unavailable" ? { receiptState: rec.receiptState } : {}),
+    ...(rec.writePending === true && rec.writeConflict === true ? { writeConflict: true } : {}),
+    ...(rec.writePending === true ? { writePending: true } : {}),
+    ...(typeof rec.dropped === "number" && Number.isSafeInteger(rec.dropped) && rec.dropped > 0 ? { dropped: rec.dropped } : {}),
     ...(rec.fileCapped === true ? { fileCapped: true } : {}),
     ...(rec.fileWarned === true ? { fileWarned: true } : {}),
     cwd: typeof rec.cwd === "string" ? rec.cwd : null,
@@ -1020,6 +1093,7 @@ function parseRoom(raw: unknown): RoomInfo {
     lastActivity: typeof rec.lastActivity === "number" ? rec.lastActivity : 0,
     ...(typeof rec.eventAt === "number" && Number.isFinite(rec.eventAt) && rec.eventAt >= 0 ? { eventAt: rec.eventAt } : {}),
     ...(rec.turnStopped === true ? { turnStopped: true } : {}),
+    ...(typeof rec.hostRevision === "string" && /^[a-f0-9]{16}$/.test(rec.hostRevision) ? { hostRevision: rec.hostRevision } : {}),
     ...(typeof rec.piVersion === "string" && rec.piVersion.trim() ? { piVersion: rec.piVersion.trim().slice(0, 64) } : {}),
     ...(typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) && rec.createdAt > 0 ? { createdAt: rec.createdAt } : {}),
     accountId: typeof rec.accountId === "string" ? rec.accountId : undefined,
@@ -1110,8 +1184,9 @@ function parseDevice(raw: unknown): Device | null {
     lastAttachAt: typeof raw.lastAttachAt === "number" ? raw.lastAttachAt : null,
     firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : null,
     windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
-    auth: raw.auth === "token" || raw.auth === "legacy" ? raw.auth : null,
-    paired: raw.paired === true,
+    auth: raw.auth === "token" || raw.auth === "legacy" || raw.auth === "key" ? raw.auth : null,
+    ...(typeof raw.pairRef === "string" && /^[0-9a-f-]{36}$/.test(raw.pairRef) ? { pairRef: raw.pairRef } : {}),
+    paired: raw.paired === true || raw.auth === "key",
     // Latency allowlist: finite non-negative numbers only; absent / null / string / negative -> null (never write "no sample" as 0ms)
     latencyMs:
       typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0
@@ -1121,6 +1196,7 @@ function parseDevice(raw: unknown): Device | null {
     // and must not read as "bridge missing", so only an explicit false counts.
     bridgeOnline: raw.bridgeOnline !== false,
     features,
+    ...(typeof raw.libraryRev === "number" && Number.isSafeInteger(raw.libraryRev) && raw.libraryRev > 0 ? { libraryRev: raw.libraryRev } : {}),
     trash: raw.trash === true,
   }
 }
@@ -1140,6 +1216,8 @@ export function parseDirList(raw: unknown): DirListResult {
     path: typeof rec.path === "string" ? rec.path : "",
     parent: typeof rec.parent === "string" && rec.parent ? rec.parent : null,
     entries,
+    ...(rec.truncated === true && typeof rec.nextAfter === "string" && rec.nextAfter === entries.at(-1)?.name &&
+      rec.nextAfter.length <= 255 && !/[\r\n/]/.test(rec.nextAfter) ? { nextAfter: rec.nextAfter } : {}),
     truncated: rec.truncated === true || (Array.isArray(rec.entries) && rec.entries.length > DIR_LIST_MAX),
   }
 }
@@ -1169,6 +1247,7 @@ function parseSession(raw: unknown): SessionEntry | null {
   const lastModel = parseLastModel(raw.lastModel)
   const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : ""
   return {
+    ...sessionGeneration(raw.clearedAt),
     id: raw.id,
     name: typeof raw.name === "string" ? raw.name : "",
     firstMessage: typeof raw.firstMessage === "string" ? raw.firstMessage : "",
@@ -1189,6 +1268,7 @@ function parseSession(raw: unknown): SessionEntry | null {
 
 function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
   return {
+    ...sessionGeneration(session.clearedAt),
     id: session.id,
     title: sessionTitleOf(session),
     firstMessage: session.firstMessage || undefined,
@@ -1207,6 +1287,7 @@ function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
 
 function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | null): ListedSession {
   return {
+    ...sessionGeneration(room.clearedAt ?? session?.clearedAt),
     id: room.id,
     // Rooms first: room.name updates with roster broadcasts and is fresher than manifest entries
     title: sessionTitleOf(room, session),

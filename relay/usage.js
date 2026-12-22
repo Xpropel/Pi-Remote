@@ -55,12 +55,16 @@ function sensitivePath(value, at = "$") {
 }
 
 /** Validate a usage.activity.v1 snapshot (the relay does not trust extensions; drop and log on failure). */
-function validateUsageSnapshot(raw) {
+function validateUsageSnapshot(raw, deviceId) {
   const errors = [];
   if (!isRecord(raw)) return { ok: false, errors: ["snapshot must be an object"] };
   const sensitive = sensitivePath(raw);
   if (sensitive) return { ok: false, errors: ["contains sensitive field: " + sensitive] };
   if (raw.v !== USAGE_VERSION) errors.push("invalid v");
+  // Legacy extensions can omit this field. A named snapshot belongs to
+  // one computer, including when it was loaded from a previous installation.
+  if (raw.deviceId != null && (typeof raw.deviceId !== "string" ||
+      (deviceId && raw.deviceId.trim() && raw.deviceId.trim() !== deviceId))) errors.push("invalid deviceId");
   if (!isNonNegInt(raw.generatedAt) || raw.generatedAt <= 0) errors.push("invalid generatedAt");
   if (!isRecord(raw.timezone) || typeof raw.timezone.id !== "string" || !isTimezoneOffset(raw.timezone.offsetMinutes)) errors.push("invalid timezone");
   if (!isRecord(raw.range)) errors.push("invalid range");
@@ -152,8 +156,8 @@ function validateUsageSnapshot(raw) {
 }
 
 /** Empty-state frame (no data / offline / legacy client / timeout; UI renders an empty state and reason instead of an error). */
-function usageUnavailable(reason, requestId) {
-  const frame = { type: "usage_snapshot", available: false, reason };
+function usageUnavailable(reason, requestId, deviceId = "") {
+  const frame = { type: "usage_snapshot", deviceId, available: false, reason };
   if (requestId) frame.requestId = requestId;
   return frame;
 }
@@ -164,7 +168,7 @@ class UsageBroker {
     this.index = index;
     this.devices = devices;
     this.rooms = rooms;
-    /** deviceId -> { relayRequestId, viewers: [{ws, requestId}], timer } (coalesces concurrent requests per device) */
+    /** deviceId -> { relayRequestId, accountId, viewers: [{ws, requestId}], timer } (coalesces concurrent requests per device) */
     this.pending = new Map();
     this.seq = 0;
     this.cacheDir = path.join(index.dir, "usage");
@@ -180,7 +184,7 @@ class UsageBroker {
       if (!raw || raw.v !== USAGE_CACHE_VERSION) return null;
       if (raw.accountId !== accountId || raw.deviceId !== deviceId) return null;
       if (!isNonNegInt(raw.receivedAt)) return null;
-      const checked = validateUsageSnapshot(raw.snapshot);
+      const checked = validateUsageSnapshot(raw.snapshot, deviceId);
       if (!checked.ok) return null;
       return { accountId, deviceId, receivedAt: raw.receivedAt, snapshot: checked.snapshot };
     } catch {
@@ -201,28 +205,31 @@ class UsageBroker {
   }
 
   /** extension -> relay: validate / cache / reply to waiting viewers (mismatched requestId is treated as stale and dropped). */
-  onSnapshot(deviceId, accountId, msg) {
+  onSnapshot(deviceId, accountId, msg, source) {
+    const owner = this.devices.get(deviceId)?.accountId;
+    if (owner && owner !== accountId) return;
     const pending = this.pending.get(deviceId);
-    const checked = msg && validateUsageSnapshot(msg.snapshot);
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    if (pending && (requestId !== pending.relayRequestId || accountId !== pending.accountId || (source && source !== pending.conn))) {
+      log("usage_snapshot missing or mismatched requestId; ignored:", deviceId);
+      return;
+    }
+    // A reply to a completed or timed-out scan is never an unsolicited push.
+    if (!pending && requestId) return;
+    const checked = validateUsageSnapshot(msg?.snapshot, deviceId);
     if (!checked.ok) {
       log("usage_snapshot dropped:", (checked.errors || []).join("; "), deviceId);
       return;
     }
-    // L-22: when a refresh is pending, the snapshot must carry the matching requestId to settle it.
-    // Older code accepted snapshots without requestId unconditionally, letting a stale full snapshot
-    // satisfy a forced refresh. Unsolicited pushes are still accepted when no viewer is waiting (to warm the cache).
-    if (pending) {
-      const requestId = typeof msg.requestId === "string" ? msg.requestId : "";
-      if (!requestId || requestId !== pending.relayRequestId) {
-        log("usage_snapshot missing or mismatched requestId; ignored:", deviceId, requestId || "-");
-        return;
-      }
+    if (!pending) {
+      const cached = this.readCache(accountId, deviceId);
+      if (cached && cached.snapshot.generatedAt >= checked.snapshot.generatedAt) return;
     }
     this.writeCache(accountId, deviceId, checked.snapshot);
     if (!pending) return;
     this.pending.delete(deviceId);
     clearTimeout(pending.timer);
-    const frame = { type: "usage_snapshot", available: true, snapshot: checked.snapshot, receivedAt: Date.now(), stale: false };
+    const frame = { type: "usage_snapshot", deviceId, available: true, snapshot: checked.snapshot, receivedAt: Date.now(), stale: false };
     for (const viewer of pending.viewers) {
       try { send(viewer.ws, { ...frame, requestId: viewer.requestId }, this.config); } catch {}
     }
@@ -233,14 +240,52 @@ class UsageBroker {
    * whereas the extension's usage capability lives on its own **room connection** (room.local). usage_refresh must be
    * sent to a connection declaring usage.activity.v1, otherwise attach ignores it and times out after 8s.
    */
-  usageConnOf(deviceId) {
+  usageConnOf(deviceId, exclude = null) {
+    const usable = (conn) => conn && conn !== exclude && conn.readyState === 1 && hasCap(conn, USAGE_CAP);
     const deviceRecord = this.devices.get(deviceId);
-    if (deviceRecord && deviceRecord.conn && hasCap(deviceRecord.conn, USAGE_CAP)) return deviceRecord.conn;
+    if (usable(deviceRecord?.conn)) return deviceRecord.conn;
     for (const room of this.rooms.map.values()) {
-      if (room.deviceId !== deviceId) continue;
-      if (room.local && hasCap(room.local, USAGE_CAP)) return room.local;
+      if (room.deviceId !== deviceId || (room.accountId && deviceRecord && room.accountId !== deviceRecord.accountId)) continue;
+      if (usable(room.local)) return room.local;
     }
     return null;
+  }
+
+  _sendRefresh(deviceId, entry, conn) {
+    entry.conn = conn;
+    entry.relayRequestId = "u-" + (++this.seq) + "-" + Date.now().toString(36);
+    return send(conn, { type: "usage_refresh", deviceId, requestId: entry.relayRequestId }, this.config);
+  }
+
+  _finishUnavailable(deviceId, entry, reason) {
+    if (this.pending.get(deviceId) !== entry) return;
+    this.pending.delete(deviceId);
+    clearTimeout(entry.timer);
+    const last = this.readCache(entry.accountId, deviceId);
+    for (const { ws, requestId } of entry.viewers) {
+      const reply = last
+        ? { type: "usage_snapshot", deviceId, available: true, requestId, snapshot: last.snapshot, receivedAt: last.receivedAt, stale: true }
+        : usageUnavailable(reason, requestId, deviceId);
+      send(ws, reply, this.config);
+    }
+  }
+
+  hostDisconnected(socket) {
+    for (const [deviceId, entry] of this.pending) {
+      if (entry.conn !== socket) continue;
+      // A second extension on the same device can finish the read. Preserve
+      // the original deadline and viewer IDs but give the new scan a fresh ID.
+      const owner = this.devices.get(deviceId)?.accountId;
+      const alternate = owner && owner !== entry.accountId ? null : this.usageConnOf(deviceId, socket);
+      if (alternate && entry.viewers.length && this._sendRefresh(deviceId, entry, alternate)) continue;
+      this._finishUnavailable(deviceId, entry, "device_offline");
+    }
+  }
+
+  viewerDisconnected(socket) {
+    for (const entry of this.pending.values()) {
+      entry.viewers = entry.viewers.filter(viewer => viewer.ws !== socket);
+    }
   }
 
   /** viewer -> relay: return fresh cache immediately; otherwise ask device to refresh incrementally (stale/empty on timeout). */
@@ -248,53 +293,51 @@ class UsageBroker {
     const deviceId = typeof msg.deviceId === "string" ? msg.deviceId.trim() : "";
     const requestId = typeof msg.requestId === "string" ? msg.requestId.slice(0, 64) : "";
     const force = msg.force === true;
-    if (!deviceId) { send(ws, usageUnavailable("no_data", requestId), this.config); return; }
-    const cached = this.readCache(accountId, deviceId);
-    const fresh = cached && !force && Date.now() - cached.receivedAt <= USAGE_CACHE_TTL_MS;
+    if (!deviceId) { send(ws, usageUnavailable("no_data", requestId, deviceId), this.config); return; }
     const deviceRecord = this.devices.get(deviceId);
+    if (deviceRecord && deviceRecord.accountId !== accountId) {
+      send(ws, usageUnavailable("no_data", requestId, deviceId), this.config);
+      return;
+    }
+    const cached = this.readCache(accountId, deviceId);
+    const age = cached ? Date.now() - cached.receivedAt : Infinity;
+    const fresh = cached && !force && age >= 0 && age <= USAGE_CACHE_TTL_MS;
     if (fresh) {
       // Even when cached data is fresh, mark stale if the device is offline or missing from the roster (e.g. after restart).
       // L-21: check the connection that can actually refresh usage (usage.activity.v1 on the extension's room socket),
       // not dev.conn (the attach window, which lacks usage capability).
       const usageConn = this.usageConnOf(deviceId);
       const stale = !deviceRecord || !deviceRecord.online || !usageConn || usageConn.readyState !== 1;
-      send(ws, { type: "usage_snapshot", available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale }, this.config);
+      send(ws, { type: "usage_snapshot", deviceId, available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale }, this.config);
       return;
     }
     // Device missing from roster (after restart or removed): return stale cache if present, else empty state
     if (!deviceRecord) {
-      if (cached && cached.accountId === accountId) send(ws, { type: "usage_snapshot", available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale: true }, this.config);
-      else send(ws, usageUnavailable("no_data", requestId), this.config);
+      if (cached && cached.accountId === accountId) send(ws, { type: "usage_snapshot", deviceId, available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale: true }, this.config);
+      else send(ws, usageUnavailable("no_data", requestId, deviceId), this.config);
       return;
     }
-    if (deviceRecord.accountId !== accountId) { send(ws, usageUnavailable("no_data", requestId), this.config); return; }
     // Capability lives on the extension's room connection (not attach's dev.conn)
     const usageConn = this.usageConnOf(deviceId);
     if (!usageConn || usageConn.readyState !== 1) {
-      if (cached) send(ws, { type: "usage_snapshot", available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale: true }, this.config);
-      else send(ws, usageUnavailable(deviceRecord.online ? "unsupported" : "device_offline", requestId), this.config);
+      if (cached) send(ws, { type: "usage_snapshot", deviceId, available: true, requestId, snapshot: cached.snapshot, receivedAt: cached.receivedAt, stale: true }, this.config);
+      else send(ws, usageUnavailable(deviceRecord.online ? "unsupported" : "device_offline", requestId, deviceId), this.config);
       return;
     }
     const existing = this.pending.get(deviceId);
-    if (existing) {
+    if (existing && existing.accountId === accountId) {
       // Coalesce: send only one usage_refresh; all waiting viewers receive the same snapshot
       existing.viewers.push({ ws, requestId });
       return;
     }
-    const relayRequestId = "u-" + (++this.seq) + "-" + Date.now().toString(36);
-    const entry = { relayRequestId, viewers: [{ ws, requestId }], timer: null };
-    entry.timer = setTimeout(() => {
-      if (!this.pending.has(deviceId)) return;
-      this.pending.delete(deviceId);
-      const last = this.readCache(accountId, deviceId);
-      for (const viewer of entry.viewers) {
-        if (last) send(viewer.ws, { type: "usage_snapshot", available: true, requestId: viewer.requestId, snapshot: last.snapshot, receivedAt: last.receivedAt, stale: true }, this.config);
-        else send(viewer.ws, usageUnavailable("timeout", viewer.requestId), this.config);
-      }
-    }, USAGE_REQUEST_TIMEOUT_MS);
+    // Re-registration under a new owner retires the old scan. It cannot
+    // settle the new request, even when the device id stayed the same.
+    if (existing) this._finishUnavailable(deviceId, existing, "device_offline");
+    const entry = { accountId, viewers: [{ ws, requestId }], timer: null };
+    entry.timer = setTimeout(() => this._finishUnavailable(deviceId, entry, "timeout"), USAGE_REQUEST_TIMEOUT_MS);
     if (entry.timer.unref) entry.timer.unref();
     this.pending.set(deviceId, entry);
-    try { send(usageConn, { type: "usage_refresh", deviceId, requestId: relayRequestId }, this.config); } catch (sendError) { log("usage_refresh send failed:", sendError && sendError.message); }
+    if (!this._sendRefresh(deviceId, entry, usageConn)) this._finishUnavailable(deviceId, entry, "timeout");
   }
 
   dispose() {

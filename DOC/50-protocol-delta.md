@@ -49,7 +49,7 @@
 { "type": "device_register", "accountId": "admin",
   "device": { "id": "<deviceId>", "name": "Windows", "platform": "windows",
               "projects": ["D:\\pi-myself", "D:\\work\\app"],
-              "windowExpiresAt": 1791437613000 } }
+              "windowExpiresAt": null } }
 ```
 
 | Field | Rule |
@@ -57,7 +57,7 @@
 | `id` | `PI_REMOTE_DEVICE_ID` from local `.env` (UUID; changed only on reinstall) |
 | `name` / `platform` | Display name (<= 64 chars, truncated by relay) / `windows` · `macos` · `linux` (relay normalizes `win32` and `darwin` to the first two; path case rules follow platform: insensitive on `windows` and `macos`, sensitive on `linux`) |
 | `projects` | Directory allowlist for creating/resuming sessions (`;`-separated from `.env`) |
-| `windowExpiresAt` | Expiry timestamp computed from local `--max-hours`; **informational only** — relay does not kick based on it (true offline state is socket disconnect) |
+| `windowExpiresAt` | Legacy metadata. Current launchers send `null`. |
 
 **Replacement rule**: a new `device_register` with the same `deviceId` replaces the previous window connection (old ws closes; does not emit `room_offline` or touch its rooms). It must never replace that device's pi extension connections.
 
@@ -206,7 +206,7 @@
 ### 7.1 Device (3 States)
 
 ```
-Disconnected ──attach──▶ Connected (window) ──exit/expiry/disconnect──▶ Disconnected
+Disconnected ──attach──▶ Connected (window) ──exit/manual stop──▶ Disconnected
    │                          │
    │                          └─ Active session online (room.online) -> web can mirror / message / command
    └─ Roster exists (index): last manifest readable, all actions disabled
@@ -225,7 +225,6 @@ New: harness_start{cwd} ──▶ New sessionId room comes online (correlated by
 
 | Parameter | Default | Location |
 |---|---|---|
-| `windowMaxHours` | 12 | `attach` command (`--max-hours`) |
 | `harnessStartTimeoutMs` | 10000 | relay |
 | `localHost` / `viewerHost` | `127.0.0.1` / `0.0.0.0` | relay (7001 listens on loopback by default; public exposure requires explicit config) |
 | `roomIdleEvictMs` / `storeIdleEvictMs` | 6h / 30min | relay (aligns offline room body retention with list visibility) |

@@ -206,6 +206,11 @@ test("startTunnel: fires URL callback, waits for /ready before resolving, and ki
   assert.equal(handle.state(), "ready");
   assert.equal(handle.url(), "https://brave-fox-123.trycloudflare.com");
   const stopPromise = handle.stop();
+  assert.equal(handle.stop(), stopPromise);
+  assert.equal(handle.url(), "");
+  child.stdout.emit("data", "https://late-address.trycloudflare.com");
+  assert.equal(handle.url(), "");
+  assert.equal(urlSeen, "https://brave-fox-123.trycloudflare.com");
   // stop sends SIGTERM to the process group and waits for exit; trigger fake child exit here
   await until(() => groupKills.length > 0, "group SIGTERM sent");
   assert.deepEqual(groupKills[0], [-4242, "SIGTERM"]);

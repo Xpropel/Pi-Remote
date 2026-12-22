@@ -2,10 +2,10 @@
  * Link display state (§2.7.2): instant 3-state + 30s offline degradation + 1.6s recovery banner.
  *
  * Relay `status` holds transient copy (connecting/authenticating/disconnected) and is ignored here; inputs are only
- * the three stable fields authed / everConnected / retryAt. Never-connected initial loads
+ * authentication, browser connectivity and retry state. Never-connected initial loads
  * hide the offline bar and leave feedback to the boot skeleton and composer loading state.
  */
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import type { Relay } from "@/relay/useRelay"
 import {
   LINK_RECOVERED_FADE_MS,
@@ -28,79 +28,45 @@ export type LinkInfo = {
   downFor: number
 }
 
-type LinkInput = Pick<Relay, "authed" | "everConnected" | "retryAt">
+type LinkInput = Pick<Relay, "authed" | "everConnected" | "retryAt" | "browserOnline">
+type Period = {
+  phase: "first" | "down" | "up"
+  since: number
+  recovery: "open" | "closing" | null
+}
 
-export function useLinkState(relay: LinkInput): LinkInfo {
-  const base = linkStateOf(relay)
-  const [now, setNow] = useState(() => Date.now())
-  const [recovered, setRecovered] = useState(false)
-  const [closing, setClosing] = useState(false)
-  const downSince = useRef<number | null>(base === "connected" ? null : Date.now())
-  const wasDown = useRef(base !== "connected" && relay.everConnected)
-  const prevBase = useRef(base)
-  const recoveryTimers = useRef<number[]>([])
-
-  // Tick every second while disconnected for 30s degradation; stop timer once recovered.
-  useEffect(() => {
-    if (base === "connected") return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [base])
-
-  useEffect(() => {
-    const previous = prevBase.current
-    prevBase.current = base
-
-    if (base !== "connected") {
-      if (relay.everConnected) wasDown.current = true
-      if (downSince.current == null) downSince.current = Date.now()
-      // Dropped again during recovery window: dismiss green bar immediately and return to offline bar.
-      if (recovered || recoveryTimers.current.length) {
-        for (const timer of recoveryTimers.current) window.clearTimeout(timer)
-        recoveryTimers.current = []
-        setRecovered(false)
-        setClosing(false)
-      }
-      return
-    }
-
-    downSince.current = null
-    if (previous === base || !wasDown.current) return
-    wasDown.current = false
-    setRecovered(true)
-    setClosing(false)
-    for (const timer of recoveryTimers.current) window.clearTimeout(timer)
-    recoveryTimers.current = [
-      window.setTimeout(() => setClosing(true), LINK_RECOVERED_MS),
-      window.setTimeout(() => {
-        recoveryTimers.current = []
-        setRecovered(false)
-        setClosing(false)
-      }, LINK_RECOVERED_MS + LINK_RECOVERED_FADE_MS),
-    ]
-  }, [base, recovered, relay.everConnected])
-
-  useEffect(
-    () => () => {
-      for (const timer of recoveryTimers.current) window.clearTimeout(timer)
-      recoveryTimers.current = []
-    },
-    [],
-  )
-
-  // downSince is seeded in ref init if already offline on first frame; guard lazy init again for non-connected state.
-  if (base !== "connected" && downSince.current == null) downSince.current = Date.now()
-  const downFor = base === "connected" || downSince.current == null ? 0 : Math.max(0, now - downSince.current)
-  const state = degradedLinkState(base, downFor)
-
-  let banner: OfflineBannerKind | null = null
-  if (recovered) banner = "recovered"
-  else if (base !== "connected" && relay.everConnected) {
-    // Just disconnected with no reconnect scheduled yet: show static "Connection lost", then "Reconnecting..." after 600ms.
-    if (state === "offline") banner = "disconnected"
-    else banner = downFor >= 600 ? "reconnecting" : "disconnected"
+/** Use the same display tick as the retry countdown. A browser can become
+ * offline before its WebSocket closes, so both signals matter here. */
+export function useLinkState(relay: LinkInput, now: number): LinkInfo {
+  const base = linkStateOf({
+    authed: relay.authed && relay.browserOnline,
+    everConnected: relay.everConnected,
+    retryAt: relay.retryAt,
+  })
+  const phase = base === "connected" ? "up" : relay.everConnected ? "down" : "first"
+  const [period, setPeriod] = useState<Period>(() => ({ phase, since: now, recovery: null }))
+  if (period.phase !== phase) {
+    setPeriod({
+      phase,
+      since: now,
+      recovery: phase === "up" && period.phase === "down" ? "open" : null,
+    })
   }
 
-  return { state, banner, closing: recovered ? closing : false, downFor }
+  useEffect(() => {
+    if (!period.recovery) return
+    const opening = period.recovery === "open"
+    const timer = window.setTimeout(() => {
+      // Ignore an old fade if the link dropped again before the next frame.
+      setPeriod(current => current !== period ? current : { ...period, recovery: opening ? "closing" : null })
+    }, opening ? LINK_RECOVERED_MS : LINK_RECOVERED_FADE_MS)
+    return () => window.clearTimeout(timer)
+  }, [period])
+
+  const downFor = phase === "up" ? 0 : Math.max(0, now - period.since)
+  const state = degradedLinkState(base, downFor)
+  let banner: OfflineBannerKind | null = null
+  if (period.recovery && phase === "up") banner = "recovered"
+  else if (phase === "down") banner = state === "offline" || downFor < 600 ? "disconnected" : "reconnecting"
+  return { state, banner, closing: period.recovery === "closing", downFor }
 }

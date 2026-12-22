@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
+import { useNow } from "@/pi/hooks/useNow"
 import { ArrowUpRight, Check, AlertTriangle, HelpCircle, X, XCircle } from "lucide-react"
 import {
   clearLiveCapsule,
@@ -33,18 +34,6 @@ function formatTimer(startedAt: number, now: number): string {
 
 function cleanWord(base: string, fallback: string): string {
   return (base || fallback).replace(/\.+$/, "").trim() || fallback
-}
-
-function useLiveTimer(active: boolean) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!active) return
-    const id = window.setInterval(() => {
-      setNow(Date.now())
-    }, 1000)
-    return () => window.clearInterval(id)
-  }, [active])
-  return now
 }
 
 function PhaseBadgeIcon({ phase }: { phase: LiveUpdatePhase }) {
@@ -145,7 +134,7 @@ export function PiLiveCapsule({
   const [expanded, setExpanded] = useState(false)
   const visible = snap.phase !== "idle"
   const animated = isAnimatedPhase(snap.phase)
-  const now = useLiveTimer(visible && animated)
+  const now = useNow(visible && animated ? 1000 : 0)
 
   useEffect(() => {
     if (!visible) setExpanded(false)
@@ -325,7 +314,7 @@ export function PiLiveIslandPreview({
       }
 
   const animated = isAnimatedPhase(snap.phase)
-  const now = useLiveTimer(animated)
+  const now = useNow(animated ? 1000 : 0)
   const headlineText = snap.sessionTitle || cleanWord(snap.title, "Working")
   const chipText = cleanWord(snap.chip, "Working")
   const timerText = isLive && snap.startedAt > 0 ? formatTimer(snap.startedAt, now) : "0:06"

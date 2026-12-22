@@ -11,8 +11,10 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 
-const { manifestRow } = require("../session-library.cjs");
+const { manifestRow, sessionIdFromFileName } = require("../session-library.cjs");
 const {
+  agentDirectory,
+  piDirectory,
   HOST_PLATFORM,
   unsafePath,
   platformId,
@@ -21,14 +23,16 @@ const {
   pathApi,
   realDir,
   isDirSafe,
+  parseEnv,
+  exitCodeDir,
   exitCodePath,
   pidFilePath,
 } = require("./attach-env.cjs");
 
 function sessionRootFromEnv(environ = process.env) {
   const custom = environ.PI_CODING_AGENT_SESSION_DIR;
-  if (custom && String(custom).trim()) return path.resolve(String(custom).trim());
-  return path.join(os.homedir(), ".pi", "agent", "sessions");
+  if (custom && String(custom).trim()) return piDirectory(custom);
+  return path.join(agentDirectory(environ), "sessions");
 }
 
 /**
@@ -126,7 +130,7 @@ function findSessionFile(sessionId, projects, root, platform = HOST_PLATFORM) {
     } catch {
       continue;
     }
-    const hit = names.find((name) => name === `${id}.jsonl` || name.endsWith(`_${id}.jsonl`));
+    const hit = names.find(name => name.endsWith(".jsonl") && sessionIdFromFileName(name) === id);
     if (!hit) continue;
     return { id, path: path.join(folder, hit), cwd: pathApi(platform).resolve(String(dir)), deleted: false };
   }
@@ -149,8 +153,7 @@ function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
   } catch {
     return null;
   }
-  const want = `${id}.jsonl`;
-  const suffix = `_${id}.jsonl`;
+  let found = null;
   for (const dirent of dirs) {
     if (!dirent.isDirectory() && !dirent.isSymbolicLink()) continue;
     const folder = path.join(base, dirent.name);
@@ -162,7 +165,7 @@ function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
       continue;
     }
     for (const name of names) {
-      if (name !== want && !name.endsWith(suffix)) continue;
+      if (!name.endsWith(".jsonl") || sessionIdFromFileName(name) !== id) continue;
       const full = path.join(folder, name);
       let st;
       try {
@@ -170,19 +173,13 @@ function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
       } catch {
         continue;
       }
-      if (st.isFile()) return full;
+      if (st.isFile()) {
+        if (found) return null;
+        found = full;
+      }
     }
   }
-  return null;
-}
-
-/** Extract the session id from `<timestamp>_<sessionId>.jsonl` (filename only, no file read). */
-function sessionIdFromFileName(file) {
-  const base = path.basename(String(file || "")).replace(/\.jsonl$/i, "");
-  if (!base) return "";
-  const i = base.lastIndexOf("_");
-  const id = i >= 0 ? base.slice(i + 1) : base;
-  return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : "";
+  return found;
 }
 
 /** Read only the first line (pi session header) of a session file; returns null if unreadable/invalid. */
@@ -206,11 +203,61 @@ function readSessionHeader(file) {
   }
 }
 
+/** Destructive lookups need a complete scan and a matching Pi header.
+ * A partial scan is not proof that the original has disappeared. The hint
+ * can rule out a deletion, but is never used as a deletion target. */
+function locateForRemoval(root, id, hint, platform = HOST_PLATFORM, excluded) {
+  const changed = { ok: false, code: "session_switched", error: "The selected session file has changed. Refresh the list and try again." };
+  const outside = { ok: false, code: "bad_args", error: "Session path is out of bounds" };
+  try {
+    const realRoot = fs.realpathSync.native(root);
+    let found;
+    let possibleSuffix = false;
+    for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
+      if (excluded?.has(dir.name)) continue;
+      if (!dir.isDirectory() && !dir.isSymbolicLink()) continue;
+      const folder = path.join(root, dir.name);
+      if (dir.isSymbolicLink()) {
+        if (!insideDir(fs.realpathSync.native(folder), realRoot, platform)) return outside;
+        if (!fs.statSync(folder).isDirectory()) continue;
+      }
+      for (const name of fs.readdirSync(folder)) {
+        if (!name.endsWith(".jsonl")) continue;
+        if (sessionIdFromFileName(name) !== id) {
+          if (name.endsWith("_" + id + ".jsonl")) possibleSuffix = true;
+          continue;
+        }
+        const candidate = path.join(folder, name);
+        if (!fs.lstatSync(candidate).isFile()) return changed;
+        const real = fs.realpathSync.native(candidate);
+        if (!insideDir(real, realRoot, platform)) return outside;
+        if (found && found !== real) return {
+          ok: false, code: "bad_args", error: "More than one file has this session ID. Check the files on the device.",
+        };
+        found = real;
+      }
+    }
+    if (hint && !unsafePath(hint, platform) && sessionIdFromFileName(hint) === id) {
+      let realHint;
+      try { realHint = fs.realpathSync.native(hint); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (realHint && realHint !== found) return changed;
+    }
+    if (!found) return possibleSuffix ? changed : { ok: true, file: null };
+    const header = readSessionHeader(found);
+    if (!header || header.type !== "session" || header.id !== id) return changed;
+    return { ok: true, file: found };
+  } catch {
+    return { ok: false, code: "internal", error: "Could not check the session directory. Check the drive and permissions, then try again." };
+  }
+}
+
 /** P9 C: find a session file anywhere under the session root and read cwd from its header (for launching). */
-function defaultSessionFindAnywhere(sessionId, platform = HOST_PLATFORM) {
-  const file = findSessionFileAnywhere(sessionRootFromEnv(), sessionId, platform);
+function defaultSessionFindAnywhere(sessionId, platform = HOST_PLATFORM, root = sessionRootFromEnv()) {
+  const file = findSessionFileAnywhere(root, sessionId, platform);
   if (!file) return null;
   const header = readSessionHeader(file);
+  if (header?.type !== "session" || header.id !== String(sessionId)) return null;
   const cwd = header && header.cwd ? String(header.cwd) : "";
   if (!cwd) return null;
   return { id: String(sessionId), path: file, cwd, deleted: false };
@@ -277,21 +324,28 @@ function runTrash(trash, target, platform, environ) {
 
 /**
  * Delete a session file the same way pi does (P9 B/C, mirrored in the extension):
- * prefer `trash` (handling leading `-` filenames), fall back to `unlink` if missing or failed.
+ * Only use unlink when Trash was never promised and is unavailable.
+ * A failed or ineffective Trash command must leave the file alone.
  */
-function deleteLikePi(file, platform = HOST_PLATFORM, environ = process.env) {
+function deleteLikePi(file, platform = HOST_PLATFORM, environ = process.env, requireTrash = false) {
   const target = String(file || "");
   const trash = findTrashCommand(platform, environ);
   if (trash) {
-    let r = null;
+    let moved = false;
     try {
-      r = runTrash(trash, target, platform, environ);
-    } catch (e) {
-      r = { error: e };
+      const result = runTrash(trash, target, platform, environ);
+      moved = result?.status === 0 && !result.error;
+    } catch {}
+    // Some command shims report success even when the move failed.
+    // Only ENOENT confirms absence. A permission error does not.
+    try { fs.lstatSync(target); }
+    catch (error) {
+      if (error.code === "ENOENT" && moved) return { ok: true, method: "trash" };
     }
-    const ran = r && !r.error;
-    if (ran && (r.status === 0 || !fs.existsSync(target))) return { ok: true, method: "trash" };
   }
+  if (trash || requireTrash) return {
+    ok: false, error: "Could not confirm the move to Trash. Check the file on the device.",
+  };
   try {
     fs.unlinkSync(target);
     return { ok: true, method: "unlink" };
@@ -344,12 +398,35 @@ function sealAckText(ack, text) {
  */
 function archiveWireBody(archive, ack) {
   const body = archiveBody(archive);
-  if (!ack) return body;
-  const sealed = { ...body, messages: [], enc: 1, ct: sealAckText(ack, JSON.stringify({ messages: body.messages })) };
-  if (typeof body.firstMessage === "string" && body.firstMessage) {
-    sealed.firstMessage = { enc: 1, ct: sealAckText(ack, body.firstMessage) };
+  const messages = body.messages || [];
+  const preview = { ...body, messages: [] };
+  if (ack) {
+    preview.enc = 1;
+    preview.ct = "";
+    if (typeof body.firstMessage === "string" && body.firstMessage) {
+      preview.firstMessage = { enc: 1, ct: sealAckText(ack, body.firstMessage) };
+    }
   }
-  return sealed;
+  // Relay admission is based on serialized bytes, not JS character count.
+  // Budget for JSON escapes, the existing envelope and base64 padding, plus
+  // a little room for the final omitted count. Seal only once, after fitting.
+  const available = 200 * 1024 - Buffer.byteLength(JSON.stringify(preview)) - 64;
+  const wrapper = Buffer.byteLength('{"messages":[]}') + 12 + 16;
+  let used = 0, start = messages.length;
+  while (start > 0) {
+    const bytes = used + (used ? 1 : 0) + Buffer.byteLength(JSON.stringify(messages[start - 1]));
+    if ((ack ? 4 * Math.ceil((bytes + wrapper) / 3) : bytes) > available) break;
+    used = bytes;
+    start--;
+  }
+  const kept = start ? messages.slice(start) : messages;
+  if (start) {
+    preview.truncated = true;
+    preview.omitted = (body.omitted || 0) + start;
+  }
+  if (ack) preview.ct = sealAckText(ack, JSON.stringify({ messages: kept }));
+  else preview.messages = kept;
+  return preview;
 }
 
 /**
@@ -430,10 +507,7 @@ const LIVE_PI_NAME_RE = /^pi-[A-Za-z0-9_-]+-[0-9a-z]{12,}$/;
 function sessionIdFromSessionPath(p) {
   const base = path.basename(String(p == null ? "" : p));
   if (!base.endsWith(".jsonl")) return "";
-  const stem = base.slice(0, -".jsonl".length);
-  const cut = stem.lastIndexOf("_");
-  const id = cut >= 0 ? stem.slice(cut + 1) : stem;
-  return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : "";
+  return sessionIdFromFileName(base);
 }
 
 /**
@@ -465,7 +539,7 @@ function parseLivePiPanes(stdout) {
     // path itself may contain spaces inside quotes.
     const m = startCommand.match(/--session"?[\s=]+(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s"']+))/);
     if (m) sessionPath = m[1] ? m[1].replace(/\\(["\\])/g, "$1") : m[2] || m[3] || "";
-    out.push({ tmuxSession: name, cwd, sessionPath });
+    out.push({ tmuxSession: name, cwd, sessionPath, ...(startCommand.includes("PI_REMOTE_PID_FILE=") ? { marked: true } : {}) });
   }
   return out;
 }
@@ -490,13 +564,113 @@ function probeTmux(spawnSyncImpl = spawnSync) {
   return { version, keepFailed: !m || Number(m[1]) > 3 || (Number(m[1]) === 3 && Number(m[2]) >= 2) };
 }
 
-function hiddenLogPath(sessionKey, home = os.homedir()) {
+function hiddenLogPath(sessionKey, home = os.homedir(), env = {}) {
   const safe = String(sessionKey || "pi").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "pi";
-  return path.join(home, ".pi", "remote-hidden", `${safe}.log`);
+  const dir = env?.PI_CODING_AGENT_DIR ? agentDirectory(env, home) : path.join(home, ".pi");
+  return path.join(dir, "remote-hidden", `${safe}.log`);
 }
 
-function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, launcher, terminalApp, scriptDir, keepFailed = false, exitHome = "", exitFile = "", pidFile = "", logFile = "", hiddenRunner = "", childEnv = null }) {
-  const piArgs = sessionPath ? ["--session", sessionPath] : [];
+/** tmux retains the pane command and Terminal uses a temporary script.
+ * File-based credentials stay in the selected .env. Environment-only
+ * credentials use a private single-use file consumed by start-pi.sh. */
+function shellLaunchEnv(entries, home, env) {
+  const source = env?.PI_REMOTE_PI_ENV_FILE;
+  let local = {};
+  if (source) {
+    try { local = parseEnv(fs.readFileSync(source, "utf8")); } catch {}
+  }
+  const privateEntries = [];
+  const visible = [];
+  for (const [key, value] of entries) {
+    if (key === "PI_REMOTE_TOKEN" || key === "PI_REMOTE_DEVICE_TOKEN" ||
+        (key === "PI_REMOTE_RELAY" && /[?@#]/.test(value))) {
+      if (local[key] !== value) privateEntries.push(key + "\0" + value + "\0");
+    } else {
+      visible.push([key, value]);
+    }
+  }
+  if (!privateEntries.length) return { visible };
+  const name = "pi-remote-credentials-" + crypto.randomUUID() + ".tmp";
+  const file = path.join(exitCodeDir(home || os.homedir(), env), name);
+  visible.push(["PI_REMOTE_LAUNCH_VALUES", file]);
+  return { visible, envFile: { path: file, text: privateEntries.join("") } };
+}
+
+const LAUNCH_FILE_AGE = 5 * 60_000;
+
+// A launcher may have exited before the new shell read the private file.
+// Clean only files with this naming scheme, never an arbitrary .env.
+function cleanLaunchValues(dir, now = Date.now()) {
+  let files;
+  try { files = fs.readdirSync(dir); } catch { return; }
+  for (const name of files) {
+    if (!/^pi-remote-credentials-[a-f0-9-]{36}\.tmp$/.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && now - stat.mtimeMs >= LAUNCH_FILE_AGE &&
+          (!process.getuid || stat.uid === process.getuid())) fs.unlinkSync(file);
+    } catch {}
+  }
+}
+
+/** tmux reuses the server's original environment. Pass the launching
+ * shell's Pi overrides separately, even when that set is empty. The kit's
+ * regular .env is still read on each supervised restart. */
+function windowLaunchValues(context) {
+  const records = [];
+  const env = context.env;
+  const allowed = [
+    "RELAY", "TOKEN", "DEVICE_TOKEN", "DEVICE_ID", "DEVICE_NAME", "ACCOUNT",
+    "PROJECTS", "BROWSE_ROOTS", "LABEL", "ALWAYS_ONLINE", "KEEP_AWAKE",
+    "LAUNCHER", "TERMINAL_APP", "IDLE_TIMEOUT_MINUTES", "LAUNCH_WAIT_MS",
+    "LIBRARY_RESCAN_MS", "VIEWER_PORT", "PI_BIN", "DEVICE_KEY_FILE", "ATTACH_FILE",
+    "NPM_REGISTRY", "RELEASE_API", "ALLOW_BASH", "DISABLE_SHELL",
+  ];
+  for (const suffix of allowed) {
+    const key = "PI_REMOTE_" + suffix;
+    let value = String(env[key] || "").trim();
+    if (!value) continue;
+    if (["ATTACH_FILE", "DEVICE_KEY_FILE", "PI_BIN"].includes(suffix) && value !== "pi") {
+      value = path.resolve(context.cwd, value);
+    }
+    if (["PROJECTS", "BROWSE_ROOTS"].includes(suffix) && !/^(off|false|0)$/i.test(value)) {
+      value = require("./config-io.cjs").profileDirectories(value, context.platform, context.home, context.cwd).join(";");
+      if (!value) throw new Error("No valid folders in " + key);
+    }
+    records.push(key + "\0" + value + "\0");
+  }
+  for (const key of ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]) {
+    if (env[key]) records.push(key + "\0" + piDirectory(env[key], context.home) + "\0");
+  }
+  if (!records.length) return {};
+  const file = path.join(exitCodeDir(context.home, env), "pi-remote-credentials-" + crypto.randomUUID() + ".tmp");
+  return { envFile: { path: file, text: records.join("") } };
+}
+
+function stageLaunchValues(spec) {
+  if (!spec.envFile) return;
+  const { path: file, text } = spec.envFile;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  cleanLaunchValues(path.dirname(file));
+  const fd = fs.openSync(file, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, text);
+    if (fs.fstatSync(fd).size !== Buffer.byteLength(text)) throw new Error("Incomplete launcher configuration.");
+  } catch (error) {
+    try { fs.unlinkSync(file); } catch {}
+    throw error;
+  } finally { fs.closeSync(fd); }
+  spec.envFile.text = "";
+  const expire = setTimeout(() => { try { fs.unlinkSync(file); } catch {} }, LAUNCH_FILE_AGE);
+  expire.unref();
+}
+
+function buildSpawnSpec({ cwd, sessionPath, emptySessionId, startPi, platform = HOST_PLATFORM, launcher, terminalApp, scriptDir, keepFailed = false, exitHome = "", exitFile = "", pidFile = "", logFile = "", hiddenRunner = "", childEnv = null }) {
+  if (emptySessionId && (sessionPath || !/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,198}[A-Za-z0-9])?$/.test(emptySessionId))) {
+    throw new Error("Invalid session ID");
+  }
+  const piArgs = sessionPath ? ["--session", sessionPath] : emptySessionId ? ["--session-id", emptySessionId] : [];
   // childEnv carries attach's resolved PI_REMOTE_* config into the pi process
   // (piChildEnv). Only well-formed keys with non-empty string values pass;
   // anything else is dropped instead of breaking the spawn.
@@ -507,17 +681,17 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
   const mode = resolveLauncher(launcher, platform).launcher;
   if (mode === "hidden") {
     const id = `hidden-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-    const resolvedPidFile = pidFile || (exitHome ? pidFilePath(id, exitHome) : "");
-    const resolvedExitFile = exitFile || (exitHome ? exitCodePath(id, exitHome) : "");
-    const resolvedLogFile = logFile || (exitHome ? hiddenLogPath(id, exitHome) : "");
+    const resolvedPidFile = pidFile || (exitHome ? pidFilePath(id, exitHome, childEnv) : "");
+    const resolvedExitFile = exitFile || (exitHome ? exitCodePath(id, exitHome, childEnv) : "");
+    const resolvedLogFile = logFile || (exitHome ? hiddenLogPath(id, exitHome, childEnv) : "");
     const runner = hiddenRunner || path.resolve(__dirname, "..", "run-pi-hidden.cjs");
     const mergedEnv = { ...Object.fromEntries(envEntries), PI_REMOTE_HIDDEN_SESSION: "1" };
     if (resolvedPidFile) mergedEnv.PI_REMOTE_PID_FILE = resolvedPidFile;
     if (resolvedExitFile) mergedEnv.PI_REMOTE_EXIT_FILE = resolvedExitFile;
     if (resolvedLogFile) mergedEnv.PI_REMOTE_HIDDEN_LOG_FILE = resolvedLogFile;
-    const args = [runner, "--cwd", cwd];
-    if (sessionPath) args.push("--session", sessionPath);
-    if (mergedEnv.PI_REMOTE_PI_ENV_FILE) args.push("--env-file", mergedEnv.PI_REMOTE_PI_ENV_FILE);
+    const args = [runner, "--cwd", cwd, ...piArgs];
+    // PI_REMOTE_PI_ENV_FILE is already in mergedEnv. A second --env-file
+    // argument would also be parsed by Node before the runner starts.
     if (resolvedLogFile) args.push("--log-file", resolvedLogFile);
     return {
       file: process.execPath,
@@ -536,7 +710,7 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
     };
   }
   if (platform === "win32") {
-    const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`win-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome) : "");
+    const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`win-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome, childEnv) : "");
     const options = {
       detached: true,
       stdio: "ignore",
@@ -557,15 +731,18 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
       ...(resolvedPidFile ? { pidFile: resolvedPidFile } : {}),
     };
   }
+  const { visible, envFile } = shellLaunchEnv(envEntries, exitHome, childEnv);
   if (mode === "tmux") {
     // Pass argv directly so tmux execs without `sh -c`; spaces, quotes, and `$` are not re-parsed (only trailing `;` needs escaping).
     const session = tmuxSessionName(cwd, platform);
     // tmux 3.4 drops #{pane_dead_status} ~40% of the time: pass PI_REMOTE_EXIT_FILE so readers can fall back to the file.
     // A tmux pane inherits the tmux server's env, not attach's: every
     // propagated value rides the /usr/bin/env wrapper, like the exit file.
-    const codeFile = exitFile || (exitHome ? exitCodePath(session, exitHome) : "");
-    const assignments = envEntries.map(([k, v]) => `${k}=${v}`);
+    const codeFile = exitFile || (exitHome ? exitCodePath(session, exitHome, childEnv) : "");
+    const workerFile = pidFile || (exitHome && childEnv?.PI_REMOTE_DEVICE_ID ? pidFilePath(session, exitHome, childEnv) : "");
+    const assignments = visible.map(([k, v]) => `${k}=${v}`);
     if (codeFile) assignments.push(`PI_REMOTE_EXIT_FILE=${codeFile}`);
+    if (workerFile) assignments.push("PI_REMOTE_PID_FILE=" + workerFile);
     const command = assignments.length
       ? ["/usr/bin/env", ...assignments, "/bin/bash", startPi, ...piArgs]
       : ["/bin/bash", startPi, ...piArgs];
@@ -576,12 +753,14 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
       file: "tmux",
       args,
       options: { detached: true, stdio: "ignore", cwd },
+      ...(envFile ? { envFile } : {}),
+      ...(workerFile ? { pidFile: workerFile } : {}),
       tmuxSession: session,
       exitFile: codeFile,
     };
   }
   // Terminal accepts script files only: one-shot .command that deletes itself on line 1; single-quote all paths.
-  const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`term-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome) : "");
+  const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`term-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome, childEnv) : "");
   const file = path.join(scriptDir || os.tmpdir(), `pi-remote-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}.command`);
   const lines = [
     "#!/bin/bash",
@@ -590,7 +769,7 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
   ];
   // A .command script runs under Terminal's env, not attach's: export the
   // propagated values explicitly before exec.
-  for (const [k, v] of envEntries) lines.push(`export ${k}=${shellQuote(v)}`);
+  for (const [k, v] of visible) lines.push(`export ${k}=${shellQuote(v)}`);
   if (exitFile) lines.push(`export PI_REMOTE_EXIT_FILE=${shellQuote(exitFile)}`);
   if (resolvedPidFile) lines.push(`export PI_REMOTE_PID_FILE=${shellQuote(resolvedPidFile)}`);
   if (!terminalApp || terminalApp === "Terminal") {
@@ -616,6 +795,7 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
     file: "open",
     args: ["-a", terminalApp || "Terminal", file],
     options: { detached: true, stdio: "ignore", cwd },
+    ...(envFile ? { envFile } : {}),
     script: { path: file, text: lines.join("\n"), mode: 0o700 },
     exitFile: exitFile || "",
     ...(resolvedPidFile ? { pidFile: resolvedPidFile } : {}),
@@ -672,12 +852,9 @@ function viewerUrlFromRelay(relay, viewerPort) {
   }
 }
 
-function statusText({ connected, reconnecting, expiresAt, now, activeCount, viewer, authMode, keepAwake }) {
-  const remainPart = expiresAt != null && Number.isFinite(Number(expiresAt)) && Number(expiresAt) > 0
-    ? ` · ${formatRemain(Number(expiresAt) - now)} remaining`
-    : "";
+function statusText({ connected, reconnecting, activeCount, viewer, authMode, keepAwake }) {
   const head = connected
-    ? `Device connected${remainPart} · ${activeCount} active session${activeCount === 1 ? "" : "s"}${authMode === "legacy" ? " · shared token (pairing recommended)" : ""}${keepAwake ? " · keep awake" : ""}`
+    ? `Device connected · ${activeCount} active session${activeCount === 1 ? "" : "s"}${authMode === "legacy" ? " · shared token (pairing recommended)" : ""}${keepAwake ? " · keep awake" : ""}`
     : reconnecting
       ? "Reconnecting..."
       : "Connecting...";
@@ -720,6 +897,7 @@ module.exports = {
   defaultSessionLookup,
   findSessionFile,
   findSessionFileAnywhere,
+  locateForRemoval,
   sessionIdFromFileName,
   readSessionHeader,
   defaultSessionFindAnywhere,
@@ -742,6 +920,9 @@ module.exports = {
   parseLivePiPanes,
   tmuxArg,
   probeTmux,
+  windowLaunchValues,
+  cleanLaunchValues,
+  stageLaunchValues,
   buildSpawnSpec,
   deviceRegisterFrame,
   formatRemain,

@@ -194,7 +194,7 @@ test("clearRoomTurns clears turn entries only (entering room marks read); waitin
   assert.equal(s.clearRoomTurns(ACCT, "room-1"), 0);
 });
 
-test("corrupted ledger file does not crash: starts empty and heals on next write", () => {
+test("corrupted ledger file does not crash: live reminders remain visible while the unreadable file is protected", () => {
   const dir = tmpDir();
   fs.mkdirSync(path.join(dir, safeKey(ACCT)), { recursive: true });
   fs.writeFileSync(path.join(dir, safeKey(ACCT), "inbox.json"), "{not json");
@@ -203,6 +203,7 @@ test("corrupted ledger file does not crash: starts empty and heals on next write
   assert.deepEqual(s.snapshot(), []);
   s.upsert(turnEntry());
   assert.equal(s.snapshot().length, 1);
+  assert.equal(fs.readFileSync(inboxFile(dir),"utf8"),"{not json");
 });
 
 test("expired tombstones (>24h) are pruned on load while fresh tombstones remain", () => {
@@ -261,4 +262,123 @@ test("drainChanges: upsert and remove within the same window cancel out to net r
   assert.deepEqual(changes.upserts, []);
   assert.deepEqual(changes.removed, ["dialog:d1"]);
   assert.equal(s.drainChanges(), null);
+});
+
+test("at capacity, a new entry evicted immediately changes neither deltas nor notifications", () => {
+  const s = new InboxStore(null);
+  for (let i = 0; i < INBOX_PENDING_MAX; i++) {
+    s.upsertScheduleError({ key: "sched:" + i, accountId: ACCT, roomId: "room-1", at: 1000 + i });
+  }
+  const before = s.snapshot();
+  s.drainChanges();
+  const events = [];
+  s.onTransition((e) => events.push([e.type, e.entry.key]));
+  assert.equal(s.replaceRoomTurn(turnEntry()), null, "a new done item loses to all existing errors");
+  assert.equal(s.upsertScheduleError({ key: "sched:older", accountId: ACCT, roomId: "room-1", at: 500 }), null);
+  assert.deepEqual(s.snapshot(), before);
+  assert.equal(s.drainChanges(), null);
+  assert.deepEqual(events, []);
+
+  const kept = s.upsert(dialogEntry());
+  const delta = s.drainChanges();
+  assert.deepEqual(delta.removed, ["sched:0"]);
+  assert.deepEqual(delta.upserts, [kept.entry]);
+  assert.deepEqual(events, [["removed", "sched:0"], ["created", kept.entry.key]]);
+  assert.equal(s.snapshot().length, INBOX_PENDING_MAX);
+});
+
+test("over-cap waiting entries cannot be displaced and a rejected replacement removes only its prior row", () => {
+  const s = new InboxStore(null);
+  for (let i = 0; i <= INBOX_PENDING_MAX; i++) s.upsert(dialogEntry({ key: "dialog:" + i }));
+  s.drainChanges();
+  const events = [];
+  s.onTransition((e) => events.push(e));
+  assert.equal(s.upsert(turnEntry()), null);
+  assert.equal(s.drainChanges(), null);
+  assert.equal(s.upsert(dialogEntry({ key: "dialog:0", kind: "done" })), null);
+  assert.deepEqual(s.drainChanges(), { upserts: [], removed: ["dialog:0"] });
+  assert.deepEqual(events.map((e) => [e.type, e.key, e.entry.kind]), [["removed", "dialog:0", "waiting"]]);
+  assert.equal(s.snapshot().length, INBOX_PENDING_MAX);
+  assert.ok(s.snapshot().every((row) => row.kind === "waiting"));
+});
+
+test("unreadable inbox: reconcile the live overlay without reviving a read turn or a deleted session", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, {force:true,recursive:true}));
+  const existing = store(dir);
+  existing.upsert(turnEntry());
+  existing.upsert(dialogEntry({ roomId:"other" }));
+  existing.upsert(turnEntry({ key:"turn:gone:2000",roomId:"gone" }));
+  const file = inboxFile(dir);
+  const before = fs.readFileSync(file,"utf8");
+  const read = fs.readFileSync;
+  const fault = t.mock.method(fs,"readFileSync",function (f,...args) {
+    if (f===file) throw Object.assign(new Error("temporary failure"),{code:"EIO"});
+    return read.call(this,f,...args);
+  });
+  const recovered=new InboxStore(dir,{isDeleted:e=>e.roomId==="gone"});
+  recovered.prime(ACCT);
+  recovered.clearRoomTurns(ACCT,"room-1");
+  recovered.upsertScheduleError({accountId:ACCT,key:"sched:new",roomId:"test",at:Date.now()});
+  recovered.retryWrites();
+  assert.equal(read(file,"utf8"),before);
+  fault.mock.restore();
+  assert.equal(recovered.retryWrites(),true);
+  assert.deepEqual(recovered.snapshot().map(e=>e.key).sort(),["dialog:d1","sched:new"]);
+  assert.deepEqual(JSON.parse(read(file,"utf8")).entries.map(e=>e.key).sort(),["dialog:d1","sched:new"]);
+  assert.equal(recovered.retryWrites(),false);
+});
+
+test("restored confirm is read-only until replay. A missing schedule alert can be repaired without undoing a dismissal", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = store(dir);
+  const alert = { key: "sched:sch_abcdef00", roomId: "room-1", accountId: ACCT, deviceId: "dev-1", title: "Failure", at: Date.now() };
+  ledger.upsert(dialogEntry());
+  const next = store(dir);
+  next.prime(ACCT);
+  assert.equal(next.snapshot()[0].answerable, false);
+  next.upsert(dialogEntry());
+  assert.equal(next.snapshot()[0].answerable, true);
+  assert.equal(next.reconcileSchedule(alert), true);
+  assert.equal(next.hasScheduleAlert(ACCT, "room-1"), true);
+  assert.equal(next.reconcileSchedule({ ...alert, title: undefined }), true);
+  assert.equal(next.hasScheduleAlert(ACCT, "room-1"), false);
+  next.upsertScheduleError(alert);
+  assert.ok(next.dismissChecked(ACCT, alert.key, alert.at).entry);
+  const again = store(dir);
+  assert.equal(again.reconcileSchedule(alert), true);
+  assert.equal(again.hasScheduleAlert(ACCT, "room-1"), false);
+  assert.equal(again.dismissChecked(ACCT, "dialog:d1", 1000).code, "queue_locked");
+});
+
+test("a parseable but partial inbox is not replaced by a new live event. A repair merges the overlay once", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const original = store(dir);
+  original.upsert(dialogEntry());
+  const file = inboxFile(dir);
+  const clean = fs.readFileSync(file, "utf8");
+  for (const change of [
+    data => data.entries.push({}),
+    data => data.entries.push({ ...data.entries[0] }),
+    data => { data.entries[0].accountId = "another"; },
+    data => { data.tombs = []; },
+    data => { data.tombs["bad"] = { goneAt: "unknown" }; },
+  ]) {
+    const broken = JSON.parse(clean);
+    change(broken);
+    const bytes = JSON.stringify(broken);
+    fs.writeFileSync(file, bytes);
+    const recovered = store(dir);
+    recovered.prime(ACCT);
+    recovered.upsert(turnEntry());
+    recovered.retryWrites();
+    assert.equal(recovered.unavailable(ACCT), true);
+    assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    fs.writeFileSync(file, clean);
+    assert.equal(recovered.retryWrites(), true);
+    assert.equal(recovered.snapshot().length, 2);
+    assert.equal(recovered.retryWrites(), false);
+  }
 });

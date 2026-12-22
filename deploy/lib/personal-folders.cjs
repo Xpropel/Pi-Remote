@@ -1,0 +1,95 @@
+"use strict";
+// Device launch & browsing preferences. A live Pi session and its history
+// are still shared through the normal personal session library.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { isUtf8 } = require("node:buffer");
+const { parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, unsafePath, withEnvValues } = require("./attach-env.cjs");
+const { profileDirectories } = require("./config-io.cjs");
+const { withStoppedRelay } = require("./personal-move.cjs");
+const { readCurrent, saveChanges } = require("./local-config.cjs");
+const { readPair, validateEnvironment } = require("./personal-config.cjs");
+
+const PROJECT_LIMIT = 64;
+const PATH_LIMIT = 1024;
+const NEXT = "Run npm run personal -- --plan --workspace=\"/path/to/project\" with an existing folder. Add --projects-only to disable folder browsing.";
+
+function folderOptions(args, root) {
+  if (!args.some(a => a === "--projects-only" || a === "--workspace" || a.startsWith("--workspace="))) return null;
+  const unique = new Set();
+  const exact = args.includes("--projects-only");
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--projects-only" || arg === "--plan") continue;
+    if (arg !== "--workspace" && !arg.startsWith("--workspace=")) throw new Error("Use workspace options alone or with --plan.");
+    const raw = arg === "--workspace" ? args[++i] : arg.slice("--workspace=".length);
+    if (!raw || raw.startsWith("--") || raw.trim() !== raw || /[;\x00-\x1f\x7f]/.test(raw)) {
+      throw new Error("Give each --workspace an existing folder. Use separate options for multiple folders.");
+    }
+    const [resolved] = profileDirectories(raw, process.platform, os.homedir(), root);
+    let directory;
+    try {
+      directory = fs.realpathSync.native(resolved);
+      if (!fs.statSync(directory).isDirectory()) throw new Error();
+      fs.accessSync(directory, fs.constants.R_OK | (process.platform === "win32" ? 0 : fs.constants.X_OK));
+    } catch { throw new Error("A workspace folder is missing, unreadable or not a directory. Check the path and permissions."); }
+    if (directory.includes(";") || directory.length > PATH_LIMIT || unsafePath(directory) || directory.trim() !== directory) {
+      throw new Error("The workspace path cannot be represented in the device configuration. Check path characters and length.");
+    }
+    unique.add(directory);
+  }
+  const limit = exact ? PROJECT_LIMIT : BROWSE_ROOTS_MAX;
+  if (unique.size > limit) throw new Error("Select up to " + limit + " different workspace folders.");
+  const list = [...unique].join(";");
+  return { ...(list ? { PI_REMOTE_PROJECTS: list } : {}), PI_REMOTE_BROWSE_ROOTS: exact ? "off" : list };
+}
+
+function describeFolders(root, vars, env) {
+  const projects = String(vars.PI_REMOTE_PROJECTS || env.PI_REMOTE_PROJECTS || "").trim();
+  const browse = String(vars.PI_REMOTE_BROWSE_ROOTS || env.PI_REMOTE_BROWSE_ROOTS || "").trim();
+  const projectBase = vars.PI_REMOTE_PROJECTS ? root : process.cwd();
+  const browseBase = vars.PI_REMOTE_BROWSE_ROOTS ? root : process.cwd();
+  const directories = profileDirectories(projects, process.platform, os.homedir(), projectBase);
+  const enabled = !/^(off|false|0)$/i.test(browse);
+  const roots = parseBrowseRoots(browse, process.platform, { base: browseBase });
+  const configured = profileDirectories(browse, process.platform, os.homedir(), browseBase);
+  const unavailable = directory => {
+    try { return directory.length > PATH_LIMIT || unsafePath(directory) || !fs.statSync(directory).isDirectory(); }
+    catch { return true; }
+  };
+  const problem = directories.length > PROJECT_LIMIT || directories.some(unavailable) ||
+    (projects && splitProjects(projects).length && !directories.length) ||
+    (enabled && (!roots.length || configured.length > BROWSE_ROOTS_MAX || configured.some(unavailable)));
+  const count = "Launch folders " + directories.length + ". ";
+  if (problem) return { status: "warn", code: "unavailable", message: count + "Some configured folders cannot be used. Check their paths and permissions.", action: NEXT };
+  if (!enabled) return { status: "info", code: "exact", message: count + "Folder browsing is off. Remote starts use listed folders only." };
+  if (!browse) return { status: "info", code: "home", message: count + "The browser can also open folders under this user’s home directory." };
+  return { status: "info", code: "roots", message: count + "Browse roots " + roots.length + ". Remote starts include their subfolders." };
+}
+
+function reportFolders(root, vars, env, write) {
+  const info = describeFolders(root, vars, env);
+  write(info.message);
+  if (info.action) write(info.action);
+  else if (info.code === "home") write("Use --workspace to choose folders, or --projects-only to turn off browsing.");
+}
+
+function changeFolders({ root, env, profileFile, folders, write }) {
+  const paths = [path.join(root, "relay", "config.json"), path.join(root, ".env")];
+  const prior = paths.map(readCurrent);
+  const pair = readPair(root, { requireIdentity: true });
+  if (!pair || !isUtf8(prior[1])) throw new Error("Check the existing installation and the encoding of .env.");
+  const text = withEnvValues(prior[1].toString("utf8"), folders);
+  const vars = parseEnv(text);
+  if (Object.keys(folders).some(key => vars[key] !== folders[key])) throw new Error("The workspace selection could not be stored safely.");
+  validateEnvironment(root, profileFile, env, { ...pair, vars });
+  if (prior[1].equals(Buffer.from(text))) write("Workspace settings are unchanged.");
+  else {
+    withStoppedRelay(root, env, pair.config, () => saveChanges(path.join(root, ".pi-remote-setup.pending"), paths, prior, [prior[0], text]));
+    write("Workspace settings saved. Restart Pi to use them.");
+  }
+  reportFolders(root, vars, env, write);
+}
+
+module.exports = { folderOptions, describeFolders, reportFolders, changeFolders };

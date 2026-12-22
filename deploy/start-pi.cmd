@@ -37,12 +37,17 @@ set "_K="
 set "_V="
 set "_KEY="
 set "_KREST="
+set "PI_REMOTE_PROFILE_BOUND="
 
 setlocal EnableDelayedExpansion
 if "!PI_REMOTE_RELAY!"=="" (
   echo [warn] PI_REMOTE_RELAY is empty: the extension will not connect to a relay, pi still works locally
 ) else (
-  echo [pi-remote] relay=!PI_REMOTE_RELAY! label=!PI_REMOTE_LABEL!
+  set "_SHOW=!PI_REMOTE_RELAY!"
+  if not "!_SHOW:?=!"=="!_SHOW!" set "_SHOW=private"
+  if not "!_SHOW:@=!"=="!_SHOW!" set "_SHOW=private"
+  if not "!_SHOW:#=!"=="!_SHOW!" set "_SHOW=private"
+  echo [pi-remote] relay=!_SHOW!
 )
 endlocal
 
@@ -53,7 +58,9 @@ REM Resolve pi in the same order as deploy/start-pi.sh: PI_REMOTE_PI_BIN (must b
 REM executable file) > PATH > npm global prefixes. Without this, a pinned path in .env is
 REM ignored on Windows and a thin PATH (service / scheduled task) reports 9009.
 set "PI_BIN="
+if /i "%PI_REMOTE_PI_BIN%"=="pi" set "PI_REMOTE_PI_BIN="
 if defined PI_REMOTE_PI_BIN call :resolve_pinned_pi
+if defined PI_REMOTE_PI_BIN if not defined PI_BIN goto :pi_missing
 if not defined PI_BIN call :resolve_path_pi
 if not defined PI_BIN goto :pi_missing
 
@@ -70,7 +77,7 @@ echo [error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env
 if defined PI_REMOTE_OLDCP chcp %PI_REMOTE_OLDCP% >nul
 endlocal & exit /b 127
 
-REM PI_REMOTE_PI_BIN wins only when it names an existing, non-directory executable file.
+REM A missing or invalid pin must never silently launch a different installation.
 :resolve_pinned_pi
 if not exist "%PI_REMOTE_PI_BIN%" goto :resolve_pinned_bad
 if exist "%PI_REMOTE_PI_BIN%\" goto :resolve_pinned_bad
@@ -81,7 +88,7 @@ if /i "%PI_EXT%"==".cmd" goto :resolve_pinned_ok
 if /i "%PI_EXT%"==".bat" goto :resolve_pinned_ok
 if /i "%PI_EXT%"==".com" goto :resolve_pinned_ok
 :resolve_pinned_bad
-echo [warn] PI_REMOTE_PI_BIN is not an executable file; falling back to PATH
+echo [error] PI_REMOTE_PI_BIN is not an executable file
 goto :eof
 :resolve_pinned_ok
 set "PI_BIN=%PI_REMOTE_PI_BIN%"
@@ -114,6 +121,9 @@ if not defined _KEY goto :eof
 set "_KEY=%_KEY:"=%"
 if not defined _KEY goto :eof
 if "%_KEY:~0,1%"=="#" goto :eof
+REM Never replace launch markers or paths already resolved by attach.
+for %%K in (PI_REMOTE_LAUNCH_VALUES PI_REMOTE_PROFILE_BOUND PI_REMOTE_LAUNCH_ID PI_REMOTE_PID_FILE PI_REMOTE_EXIT_FILE PI_REMOTE_PI_ENV_FILE PI_REMOTE_HIDDEN_SESSION) do if /i "%_KEY%"=="%%K" goto :eof
+if "%PI_REMOTE_PROFILE_BOUND%"=="1" for %%K in (PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_REMOTE_PROJECTS PI_REMOTE_DEVICE_KEY_FILE PI_REMOTE_ATTACH_FILE PI_REMOTE_LAUNCHER PI_REMOTE_IDLE_TIMEOUT_MINUTES PI_REMOTE_PI_BIN) do if /i "%_KEY%"=="%%K" goto :eof
 if not defined _V goto :eof
 set "_V=%_V:"=%"
 call :trimv
@@ -123,7 +133,22 @@ if not "%_V:~1%"=="" if "%_V:~0,1%"=="'" if "%_V:~-1%"=="'" (
   call :trimv
 )
 if not defined _V goto :eof
+if /i "%_KEY%"=="PI_REMOTE_PI_BIN" call :pinned_in_file
 set "%_KEY%=%_V%"
+goto :eof
+
+REM Resolve a manual file pin relative to that file, before switching directories.
+:pinned_in_file
+if /i "%_V%"=="pi" goto :eof
+if "%_V:~1,1%"==":" goto :eof
+if "%_V:~0,1%"=="\" goto :eof
+if "%_V:~0,1%"=="/" goto :eof
+if "%_V:~0,2%"=="~\" goto :home_pin
+if "%_V:~0,2%"=="~/" goto :home_pin
+for %%P in ("%PI_REMOTE_ENV%") do set "_V=%%~dpP%_V%"
+goto :eof
+:home_pin
+set "_V=%USERPROFILE%\%_V:~2%"
 goto :eof
 
 REM Trim leading and trailing spaces of _V (it may end up undefined).

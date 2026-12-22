@@ -180,12 +180,70 @@ test("Bridge: live message_end does not guess address when persisted entry is mi
   const message = { role: "user", content: [{ type: "image", mimeType: "image/png", data: "A".repeat(300 * 1024) }], timestamp: 1 }
   b.forward({ type: "message_end", message })
   b.forward({ type: "turn_end", message: { role: "assistant", content: [] } })
-  await new Promise((resolve) => setTimeout(resolve, 150))
+  // The lookup budget is counted in event-loop turns. A fixed timer
+  // can fire ahead of a scheduled immediate on a heavily loaded runner.
+  for (let i = 0; i < 40 && b.pendingImageAddress; i++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(b.pendingImageAddress, null, "unresolved lookups must terminate within the attempt budget")
   const events = sent.filter((f) => f.type === "event").map((f) => f.event)
   assert.deepEqual(events.map((e) => e.type), ["message_end", "turn_end"])
   assert.equal(events[0].message.content[0].entryId, undefined, "never guess when entry cannot be located")
   assert.equal(events[0].message.content[0].blockIndex, undefined)
   assert.equal(events[0].message.content[0].data, "", "omitted data remains placeholder")
+})
+
+test("Bridge: callbacks from an older image do not spend the new image's lookup attempts", async () => {
+  const b = new ext.Bridge()
+  b.roomId = "A"
+  b.connected = true
+  b.authed = true
+  const sent = []
+  b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
+  const branch = []
+  b.ctx = { sessionManager: { getBranch: () => branch } }
+  const messages = Array.from({ length: 8 }, (_, i) => ({
+    role: "user", content: [{ type: "image", mimeType: "image/png", data: bigPng }], timestamp: i + 1,
+  }))
+  for (const message of messages) b.forward({ type: "message_end", message })
+  b.forward({ type: "turn_end", message: { role: "assistant", content: [] } })
+  // Earlier image lookups were superseded before their callbacks could run.
+  // Only the newest message is persisted, after a few event loop iterations.
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve))
+  const message = messages.at(-1)
+  branch.push({ id: "last", type: "message", message })
+  await new Promise(resolve => setImmediate(resolve))
+  const events = sent.filter(f => f.type === "event").map(f => f.event)
+  assert.deepEqual(events.map(event => event.type), [...messages.map(() => "message_end"), "turn_end"])
+  assert.ok(events.slice(0, -2).every(event => !event.message.content[0].entryId))
+  const image = events.at(-2).message.content[0]
+  assert.equal(image.entryId, "last")
+  assert.equal(image.blockIndex, 0)
+  assert.equal(image.data, "")
+})
+
+test("Bridge: switching with an unresolved image keeps the old frame and its followers in the old room", async () => {
+  const b = new ext.Bridge()
+  b.roomId = "old"
+  b.connected = true
+  b.authed = true
+  const sent = []
+  b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
+  b.ctx = { sessionManager: { getBranch: () => [] } }
+  const message = {
+    role: "user", timestamp: 1,
+    content: [{ type: "text", text: "belongs to old" }, { type: "image", mimeType: "image/png", data: bigPng }],
+  }
+  b.forward({ type: "message_end", message })
+  b.forward({ type: "turn_end", message: { role: "assistant", content: [] } })
+  assert.ok(b.pendingImageAddress)
+  b.bindSession({ sessionManager: { sessionId: "new", getBranch: () => [], getEntries: () => [] }, cwd: "/tmp" })
+  if (b.syncTimer) { clearTimeout(b.syncTimer); b.syncTimer = null }
+  b.forward({ type: "message_end", message: { role: "user", content: "belongs to new", timestamp: 2 } })
+  await new Promise(resolve => setImmediate(resolve))
+  const frames = sent.filter(f => f.type === "event" && ["message_end", "turn_end"].includes(f.event.type))
+  assert.deepEqual(frames.map(f => [f.room, f.event.type]), [["old", "message_end"], ["old", "turn_end"], ["new", "message_end"]])
+  assert.equal(frames[0].event.message.content[1].entryId, undefined)
+  assert.ok(!JSON.stringify(sent.filter(f => f.room === "new")).includes("belongs to old"))
+  assert.equal(b.pendingImageAddress, null)
 })
 
 test("Bridge: forwards message_end synchronously without sessionManager (no wait window)", () => {
@@ -572,9 +630,11 @@ test("auth failure: no reconnect entry (onclose / 5s poll / scheduleReconnect / 
 test("log rotation: rotates to .old past 5MB and rotates repeatedly within the same process", () => {
   for (let round = 0; round < 2; round++) {
     fs.writeFileSync(ext.LOG_FILE, Buffer.alloc(ext.LOG_ROTATE_BYTES + 1, 0x61))
+    if (process.platform !== "win32") fs.chmodSync(ext.LOG_FILE, 0o644)
     fs.rmSync(ext.LOG_FILE + ".old", { force: true })
     for (let i = 0; i < ext.LOG_CHECK_EVERY; i++) ext.log("rotation-test", i)
     assert.ok(fs.existsSync(ext.LOG_FILE + ".old"), `rotation ${round + 1} should create .old`)
+    if (process.platform !== "win32") assert.equal(fs.statSync(ext.LOG_FILE + ".old").mode & 0o777, 0o600)
     assert.ok(fs.statSync(ext.LOG_FILE).size < ext.LOG_ROTATE_BYTES, "current log resets to a small file after rotation")
   }
 })
@@ -2182,4 +2242,110 @@ test("get_available_models: models.json fallback creates no available field but 
     else process.env.PI_CODING_AGENT_DIR = previous
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("log scrubbing covers credentials before disk or tail truncation and on old entries", () => {
+  const value = "personal-secret-sample-98321"
+  const pairs = [
+    'pi-remote://connect?url=a&token=' + value,
+    "https://example.test/#t=" + value, "wss://user:" + value + "@localhost/ws",
+    "Authorization: Bearer " + value, "Authorization: Basic " + value,
+    "Cookie: id=first; sessionid=" + value, 'Set-Cookie: sample=' + value + "; HttpOnly",
+    'password="text \\"' + value + '"', 'client_secret=\'part ' + value + '\'',
+    'PI_REMOTE_DEVICE_TOKEN=' + value, '{"apiKey":"' + value + '"}',
+    '--pair "first ' + value + '"', "error ?t=" + value, "proxy-authorization: Bearer " + value,
+  ]
+  const { redactDiagnosticText } = require("../deploy/lib/diagnostic-text.cjs")
+  for (const sample of pairs) {
+    assert.equal(redactDiagnosticText(sample).includes(value), false)
+    assert.equal(ext.redactDiagText(sample).includes(value), false)
+  }
+  assert.equal(redactDiagnosticText("ordinary ws://127.0.0.1:90/ok"), "ordinary ws://127.0.0.1:90/ok")
+  fs.writeFileSync(LOG_PATH, pairs.join("\n") + "\n", { mode: 0o600 })
+  if (process.platform !== "win32") fs.chmodSync(LOG_PATH, 0o644)
+  assert.ok(!ext.readLogTail().join("").includes(value))
+  fs.writeFileSync(LOG_PATH, "")
+  for (const sample of pairs) ext.log("error", sample)
+  const file = fs.readFileSync(LOG_PATH, "utf8")
+  assert.ok(file.includes("[pi-remote]") && !file.includes(value))
+  assert.ok(!JSON.stringify(ext.diagRecentErrors).includes(value))
+  if (process.platform !== "win32") assert.equal(fs.statSync(LOG_PATH).mode & 0o777, 0o600)
+  fs.writeFileSync(LOG_PATH, ("词".repeat(1800) + "\n").repeat(80) + "end\n")
+  const tail = ext.readLogTail()
+  assert.ok(Buffer.byteLength(JSON.stringify(tail)) <= 48 * 1024)
+  assert.equal(tail.at(-1), "end")
+})
+
+test("logging and diagnostics ignore links and leave other local files unchanged", { skip: process.platform === "win32" }, () => {
+  const held = LOG_PATH + ".target"
+  const sample = "local unrelated file"
+  fs.writeFileSync(held, sample)
+  try {
+    for (const link of [fs.linkSync, fs.symlinkSync]) {
+      fs.rmSync(LOG_PATH, { force: true })
+      link(held, LOG_PATH)
+      assert.ok(!ext.readLogTail().includes(sample))
+      ext.log("ordinary")
+      assert.equal(fs.readFileSync(held, "utf8"), sample)
+    }
+  } finally {
+    fs.rmSync(LOG_PATH, { force: true })
+    fs.rmSync(held, { force: true })
+  }
+})
+
+test("model picker compact request skips full registry and keeps provider secrets out of model events and responses", async () => {
+  const sample = "private-fixture"
+  const raw = {
+    id: "local", provider: "fixture", reasoning: true, thinkingLevelMap: { max: "max" },
+    apiKey: sample, headers: { Authorization: sample }, baseUrl: "https://example.test/v1?token=" + sample,
+  }
+  const b = new ext.Bridge()
+  let reads = 0
+  b.ctx = { modelRegistry: { getAll: () => { reads++; return [raw] }, getAvailable: () => [raw] } }
+  b.pi = {}
+  const compact = await b.executeCommand("get_available_models", { availableOnly: true })
+  assert.equal(reads, 0)
+  assert.deepEqual(compact.models, [])
+  assert.equal(compact.available.length, 1)
+  assert.ok(compact.available[0].thinkingLevels.includes("max"))
+  const full = await b.executeCommand("get_available_models")
+  assert.equal(reads, 1)
+  assert.equal(full.models.length, 1)
+  const event = ext.projectEvent({ type: "model_select", model: raw, previousModel: raw, source: "set" })
+  assert.equal(event.model.id, "local")
+  assert.equal(event.previousModel.provider, "fixture")
+  assert.ok(!JSON.stringify([compact, full, event]).includes(sample))
+  b.ctx.modelRegistry.getAvailable = () => []
+  const none = await b.executeCommand("get_available_models", { availableOnly: true })
+  assert.deepEqual(none.available, [])
+  assert.deepEqual(none.models, [])
+  assert.equal(reads, 1)
+})
+
+test("a current Pi plan is read from the leaf once on turn_start and never replays as running after abort", () => {
+  const bridge = new ext.Bridge()
+  bridge.roomId = "test-plan"
+  bridge.connected = true
+  bridge.authed = true
+  bridge.busy = true
+  const entry = { id: "current", type: "custom", customType: "plan-mode", timestamp: 5000, data: {
+    todos: [{ step: 3, text: "Draft", status: "in_progress" }],
+  } }
+  const sent = []
+  bridge.ws = { bufferedAmount: 0, send(raw) { sent.push(JSON.parse(raw)) }, close() {} }
+  let scans = 0
+  bridge.ctx = { sessionManager: { getLeafEntry: () => entry, getBranch: () => { scans++; return [entry] } } }
+  bridge.forward({ type: "agent_start" })
+  bridge.forward({ type: "turn_start" })
+  bridge.forward({ type: "entry_appended", entry })
+  const tasks = () => sent.map(f => f.event).filter(e => e?.type === "task_list_state")
+  assert.equal(scans, 0)
+  assert.equal(tasks().length, 1)
+  assert.equal(tasks()[0].tasks[0].status, "in_progress")
+  bridge.forward({ type: "agent_settled", aborted: true })
+  bridge.pushTaskList()
+  assert.equal(bridge.turnStopped, true)
+  assert.equal(tasks().at(-1).tasks[0].status, "pending")
+  assert.equal(entry.data.todos[0].status, "in_progress")
 })

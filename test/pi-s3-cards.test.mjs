@@ -16,7 +16,7 @@ import { abortedToolResult, terminalSessionItems, terminalToolBlocks, visibleTer
 import { APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep } from "../ui/src/pi/model/approvalAnnounce.ts"
 import { APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView } from "../ui/src/pi/model/approvalReceipt.ts"
 import { dialogCardState } from "../ui/src/pi/model/dialogCard.ts"
-import { devicePlatformOf, findStartedRoom } from "../ui/src/relay/devices.ts"
+import { settlePendingStarts } from "../ui/src/relay/devices.ts"
 import { piAgo, piAgoEn, piThinkSeconds } from "../ui/src/components/pi/shared/format.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -904,14 +904,17 @@ describe("round 6: first message on unloaded session (roster before harness_star
     assert.ok(tail, String(end))
     return relay.slice(at, at + tail.index + tail[0].length)
   }
-  // Execute real takePendingRooms / clearPending extracted from useRelay with fake refs
-  const takeSrc = cut("function takePendingRooms(", /\n\s*return found\r?\n\s*\}/)
+  // Call the real roster transition directly, with the same start
+  // watches and acknowledgement set that clearPending consumes.
   const clearSrc = cut("const clearPending = useCallback(", /\}, \[\]\)/)
   const starts = () => {
     const refs = { pendingWatchRef: { current: {} }, armingRef: { current: {} }, resolvedArmingAt: { current: new Set() } }
-    const deps = { ...refs, devicesRef: { current: [] }, devicePlatformOf, findStartedRoom, useCallback: (fn) => fn, setCommandInFlight: () => {}, setPendingStarts: () => {} }
-    const make = new Function(...Object.keys(deps), `${stripTypeScriptTypes(`${takeSrc}\n${clearSrc}`)}\nreturn { takePendingRooms, clearPending }`)
-    return { ...refs, ...make(...Object.values(deps)) }
+    const takePendingRooms = rooms => settlePendingStarts(
+      rooms, [], refs.armingRef.current, refs.pendingWatchRef.current, refs.resolvedArmingAt.current,
+    )
+    const deps = { ...refs, useCallback: (fn) => fn, setCommandInFlight: () => {}, setPendingStarts: () => {} }
+    const make = new Function(...Object.keys(deps), stripTypeScriptTypes(clearSrc) + "\nreturn clearPending")
+    return { ...refs, takePendingRooms, clearPending: make(...Object.values(deps)) }
   }
   const watch = (at) => ({ kind: "session", key: "s1", at, seen: new Set() })
   const roster = [{ id: "s1", deviceId: "d1", online: true }]
@@ -1009,6 +1012,12 @@ describe("stream English status and compact terminal card regressions", () => {
     const approvalContainer = code(read("ui/src/pi/containers/ApprovalContainer.tsx"))
     assert.match(approvalContainer, /onEnableRemoteAnswer=\{canEnableRemoteAnswer \? \(\) => writePrefs\(\{ dialogRemote: true \}\) : undefined\}/)
     const settingsHost = code(read("ui/src/pi/hooks/PiSettingsHost.tsx"))
-    assert.match(settingsHost, /\[canSync,\s*runCommand,\s*relay\.roomId,\s*effectiveScope,\s*allowlistKey\]/)
+    const effect = settingsHost.match(/\}, \[(canSync,[^\]]+)\]\)/)
+    assert.ok(effect)
+    const deps = new Set(effect[1].split(",").map(k => k.trim()))
+    for (const field of ["canSync", "runCommand", "relay.roomId", "revision", "effectiveScope", "allowlistKey"]) {
+      assert.ok(deps.has(field), "reflect a different room, host process or approval preference: " + field)
+    }
+    assert.match(settingsHost, /sent\.current\.get\(revision\)\?\.policy === current\.policy/)
   })
 })

@@ -134,6 +134,7 @@ export interface LiveUpdateInput {
   /** Latest live response snippet from the current assistant turn (when no task list). */
   liveOutputText?: string
   /** Task checklist nodes reported by the model (`task_list_state`). */
+  taskProgress?: { total: number; completed: number }
   taskList?: readonly LiveUpdateTaskLike[]
   dialogsCount: number
   hasUiPrompt: boolean
@@ -252,19 +253,21 @@ function taskLabelOf(task: LiveUpdateTaskLike): string {
  *   Row 3: Next upcoming task     ("○ ...")
  * Gracefully fills edge cases (start / end / all complete) in chronological order.
  */
-export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null | undefined): ThreeTaskSummary | null {
+export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null | undefined, counts?: LiveUpdateInput["taskProgress"]): ThreeTaskSummary | null {
   if (!tasks || !tasks.length) return null
-  const total = tasks.length
+  const visible = tasks.length
   let completed = 0
   let activeIdx = -1
-  for (let i = 0; i < total; i += 1) {
+  for (let i = 0; i < visible; i += 1) {
     if (tasks[i].status === "completed") completed += 1
     else if (tasks[i].status === "in_progress" && activeIdx < 0) activeIdx = i
   }
+  const total = counts?.total ?? visible
+  completed = counts?.completed ?? completed
   const allComplete = completed === total
 
   if (allComplete) {
-    const tail = tasks.slice(Math.max(0, total - 3))
+    const tail = tasks.slice(Math.max(0, visible - 3))
     return {
       lines: tail.map((t) => `✓ ${taskLabelOf(t)}`),
       completed,
@@ -286,21 +289,21 @@ export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null
       }
     }
     if (!doneTask) {
-      for (let i = total - 1; i >= 0; i -= 1) {
+      for (let i = visible - 1; i >= 0; i -= 1) {
         if (tasks[i].status === "completed") {
           doneTask = tasks[i]
           break
         }
       }
     }
-    for (let i = activeIdx + 1; i < total; i += 1) {
+    for (let i = activeIdx + 1; i < visible; i += 1) {
       if (tasks[i].status === "pending") {
         nextTask = tasks[i]
         break
       }
     }
     if (!nextTask) {
-      for (let i = 0; i < total; i += 1) {
+      for (let i = 0; i < visible; i += 1) {
         if (tasks[i].status === "pending") {
           nextTask = tasks[i]
           break
@@ -308,13 +311,13 @@ export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null
       }
     }
   } else {
-    for (let i = total - 1; i >= 0; i -= 1) {
+    for (let i = visible - 1; i >= 0; i -= 1) {
       if (tasks[i].status === "completed") {
         doneTask = tasks[i]
         break
       }
     }
-    for (let i = 0; i < total; i += 1) {
+    for (let i = 0; i < visible; i += 1) {
       if (tasks[i].status === "pending") {
         nextTask = tasks[i]
         break
@@ -340,7 +343,7 @@ export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null
   // If fewer than 3 lines (e.g. first task active with no completed task yet, or final task active with no pending),
   // fill up to 3 lines cleanly with adjacent pending or completed tasks so the card stays rich.
   if (lines.length < 3) {
-    for (let i = 0; i < total && lines.length < 3; i += 1) {
+    for (let i = 0; i < visible && lines.length < 3; i += 1) {
       const t = tasks[i]
       if (usedIds.has(t.id)) continue
       if (t.status === "pending") {
@@ -350,7 +353,7 @@ export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null
     }
   }
   if (lines.length < 3) {
-    for (let i = total - 1; i >= 0 && lines.length < 3; i -= 1) {
+    for (let i = visible - 1; i >= 0 && lines.length < 3; i -= 1) {
       const t = tasks[i]
       if (usedIds.has(t.id)) continue
       if (t.status === "completed") {
@@ -548,7 +551,7 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
 
   const rooms = input.rooms ?? []
   const currentRoom = input.roomId ? rooms.find((r) => r.id === input.roomId) ?? null : null
-  const taskSummary = selectThreeTaskNodes(input.taskList)
+  const taskSummary = selectThreeTaskNodes(input.taskList, input.taskProgress)
 
   // 1. Highest priority: model asking user a question or waiting for approval (current or any online room)
   const activeDialog = input.dialogs && input.dialogs.length > 0 ? input.dialogs[0] : null

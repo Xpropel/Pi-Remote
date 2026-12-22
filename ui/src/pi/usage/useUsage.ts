@@ -18,6 +18,7 @@
  * Owned by arch: UI pages (UsageActivityPage/usage.css, settings v2 UsagePage) consume only this hook return shape.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
+import { settingsSessionKey } from "../settings/pages/useSettingsOperationTarget.ts"
 import { validateUsageSnapshot } from "./validate.ts"
 import { USAGE_VIEWER_TIMEOUT_MS } from "./types.ts"
 import type { UsageSnapshotFrame, UsageSnapshotV1, UsageUnavailableReason } from "./types.ts"
@@ -31,6 +32,10 @@ export type UsageActivityFailureReason = UsageUnavailableReason | "invalid"
 
 /** Minimal slice of useRelay return value needed by this hook (structural type avoids coupling to giant Relay type) */
 export interface UsageActivityRelayLike {
+  settingsSession?: { id: string; current: () => boolean }
+  sidebarOwner?: { relayId: string; accountId: string }
+  devices?: readonly { id: string; online?: boolean }[]
+  rooms?: readonly { deviceId?: string | null; online?: boolean }[]
   /** Added on useRelay: request device snapshot from relay; absent = standalone gallery/old runner */
   getUsage?: (deviceId: string, opts?: { force?: boolean }) => Promise<unknown>
   /** Relay handshake info (caps used to detect legacy relay) */
@@ -78,9 +83,9 @@ function frameOf(raw: unknown): UsageSnapshotFrame | null {
  * Do not reject valid data over that -- **allow absent/blank for legacy compat** (matched via requestId only),
  * **if present, it must match requested device**, otherwise relay crossed devices and we must refuse to show another device numbers.
  */
-export function usageFrameDeviceMatches(frame: Pick<UsageSnapshotFrame, "deviceId"> | null | undefined, target: string): boolean {
+export function usageFrameDeviceMatches(frame: { deviceId?: unknown } | null | undefined, target: string): boolean {
   const want = typeof target === "string" ? target.trim() : ""
-  if (!want) return false
+  if (!want || (frame?.deviceId != null && typeof frame.deviceId !== "string")) return false
   const got = typeof frame?.deviceId === "string" ? frame.deviceId.trim() : ""
   return got === "" || got === want
 }
@@ -101,13 +106,16 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [tick, setTick] = useState(0)
-  const forceRef = useRef(false)
+  const target = typeof deviceId === "string" ? deviceId.trim() : ""
+  const owner = JSON.stringify([settingsSessionKey(relay), target])
+  const forceRef = useRef<string | null>(null)
+  const previous = useRef<{ owner: string; online?: boolean; room: boolean; authed?: boolean } | null>(null)
   const requestGenRef = useRef(0)
 
   const refresh = useCallback(() => {
-    forceRef.current = true
+    forceRef.current = owner
     setTick((n) => n + 1)
-  }, [])
+  }, [owner])
 
   // Structural deps: getUsage is stable useCallback([]); boolean fingerprint for caps avoids refetch on every relay object update
   const getUsage = relay && typeof relay.getUsage === "function" ? relay.getUsage : null
@@ -115,12 +123,33 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
   const capsKnown = Array.isArray(caps) && caps.length > 0
   const capsHasUsage = capsKnown ? (caps as readonly string[]).includes(USAGE_ACTIVITY_CAP) : null
   const authed = relay?.authed
+  const online = relay?.devices?.find(device => device.id === target)?.online
+  const room = relay?.rooms?.some(item => item.deviceId === target && item.online) === true
+  const scope = JSON.stringify([owner, enabled, authed !== false, capsHasUsage !== false, !!getUsage])
+  const [displayedScope, setDisplayedScope] = useState(scope)
+  // Clear the previous subject before a new device name can paint above
+  // its counters. An effect alone leaves at least one mismatched render.
+  if (displayedScope !== scope) {
+    setDisplayedScope(scope)
+    setSnapshot(null)
+    setUpdatedAt(null)
+    setLoading(!!(enabled && target && getUsage && capsHasUsage !== false))
+    setStale(false)
+    setReason(null)
+    setError(null)
+  }
 
   useEffect(() => {
-    const target = typeof deviceId === "string" ? deviceId.trim() : ""
     const gen = ++requestGenRef.current
-    const force = forceRef.current
-    forceRef.current = false
+    const prior = previous.current
+    // A live attach window can precede the Pi room that supplies usage.
+    // Follow both transitions, without rescanning on unrelated room updates.
+    const restored = prior?.owner === owner && (
+      (online && prior.online === false) || (room && !prior.room) || (authed && prior.authed === false)
+    )
+    previous.current = { owner, online, room, authed }
+    const force = forceRef.current === owner || !!restored
+    forceRef.current = null
     if (!enabled || !target) {
       setSnapshot(null)
       setLoading(false)
@@ -162,6 +191,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       return
     }
     setLoading(true)
+    setReason(null)
     setError(null)
     let cancelled = false
     let settled = false
@@ -199,7 +229,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
           setError(t("Incorrect response format (usage_snapshot frame is incomplete)"))
           return
         }
-        if (!usageFrameDeviceMatches(frame, target)) {
+        if (!usageFrameDeviceMatches(frame, target) || !usageFrameDeviceMatches(frame.snapshot, target)) {
           // Low-risk 22: relay returned another device → show empty error rather than another device numbers
           setSnapshot(null)
           setLoading(false)
@@ -247,7 +277,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       cancelled = true
       clearLoadTimer()
     }
-  }, [deviceId, enabled, tick, getUsage, capsKnown, capsHasUsage, authed])
+  }, [owner, target, enabled, tick, getUsage, capsKnown, capsHasUsage, authed, online, room])
 
-  return { snapshot, loading, stale, reason, error, updatedAt, refresh }
+  return { snapshot, loading, stale, reason, error, updatedAt: snapshot ? updatedAt : null, refresh }
 }

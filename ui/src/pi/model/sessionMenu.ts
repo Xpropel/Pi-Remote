@@ -136,6 +136,7 @@ export function sessionDeleteRouteOf(
 export function sessionDeleteErrorText(error: unknown): string {
   const code = errorCode(error)
   // P9 B: three new device-level delete codes (relay routeDeleteSession / attach) per §4.1 table
+  if (code === "cleanup_pending") return t("The session was removed on the host. Relay cleanup is pending and will retry automatically.")
   if (code === "session_running") return t("Delete failed: session is running and cannot be deleted")
   if (code === "device_update_required") return t("Delete failed: this device's connection window (attach) needs to be updated")
   if (code === "device_offline") return t("Delete failed: device is disconnected; reconnect it before deleting")

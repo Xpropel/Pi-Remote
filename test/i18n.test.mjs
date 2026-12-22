@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -21,16 +22,13 @@ function withNavigatorLanguage(language, fn) {
   }
 }
 
-// Import locale.ts under a deterministic navigator.language so activeLanguage is
-// completely independent of the host OS / shell LC_ALL and LANG.
 const { ZH_CN } = await jiti.import(path.join(root, 'src/i18n/zh-CN.ts'))
 const { JA } = await jiti.import(path.join(root, 'src/i18n/ja.ts'))
 const { KO } = await jiti.import(path.join(root, 'src/i18n/ko.ts'))
 const { ES } = await jiti.import(path.join(root, 'src/i18n/es.ts'))
 const { FR } = await jiti.import(path.join(root, 'src/i18n/fr.ts'))
-const { resolveLanguage, readLanguage, installLanguageSync } = await withNavigatorLanguage('en-US', () =>
-  jiti.import(path.join(root, 'src/i18n/locale.ts')),
-)
+const { resolveLanguage, readLanguage, installLanguageSync, SUPPORTED_LANGUAGES } = await jiti.import(path.join(root, 'src/i18n/locale.ts'))
+const { loadSettingsLocal, resetSettingsPrefs } = await jiti.import(path.join(root, 'src/pi/settings/model.ts'))
 const { CATALOGS, translate, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
 const { localizeServerMessage, localizeOptionLabel, SERVER_MESSAGE_EXACT_KEYS, SERVER_MESSAGE_TEMPLATE_KEYS } = await jiti.import(path.join(root, 'src/i18n/serverMessages.ts'))
 for (const [lang, dict] of Object.entries({ 'zh-CN': ZH_CN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
@@ -50,33 +48,42 @@ function evaluateDialogCard(lang = 'en') {
   return exports
 }
 
-test('language resolution respects a saved choice and otherwise follows browser language', () => {
-  assert.equal(resolveLanguage('en', 'zh-CN'), 'en')
-  assert.equal(resolveLanguage('zh-CN', 'en-US'), 'zh-CN')
-  assert.equal(resolveLanguage(undefined, 'zh-TW'), 'zh-CN')
-  assert.equal(resolveLanguage(undefined, 'en-GB'), 'en')
-  assert.equal(resolveLanguage('invalid', 'de-DE'), 'en')
-  assert.equal(resolveLanguage(undefined), 'en')
+test('only a supported saved preference overrides the English default', () => {
+  for (const language of SUPPORTED_LANGUAGES) assert.equal(resolveLanguage(language), language)
+  for (const invalid of [undefined, null, '', 'auto', 'invalid', 'constructor', ['zh-CN']]) {
+    assert.equal(resolveLanguage(invalid), 'en')
+  }
+  assert.equal(resetSettingsPrefs().language, 'en')
 })
 
-test('storage failure and malformed/old settings safely fall back to browser language', () => {
-  const original = globalThis.window
-  withNavigatorLanguage('en-US', () => {
-    try {
-      globalThis.window = { localStorage: { getItem: () => '{broken' } }
-      assert.equal(readLanguage(), 'en')
-      globalThis.window.localStorage.getItem = () => JSON.stringify({ v: 999, prefs: { language: 'zh-CN' } })
-      assert.equal(readLanguage(), 'en')
-      globalThis.window.localStorage.getItem = () => JSON.stringify({ v: 1, prefs: { language: 'zh-CN' } })
-      assert.equal(readLanguage(), 'zh-CN')
-      globalThis.window.localStorage.getItem = () => { throw new Error('denied') }
-      assert.equal(readLanguage(), 'en')
-    } finally { globalThis.window = original }
+test('first paint, deployment verification, settings and runtime agree on a Chinese device', () => {
+  const scripts = ['index.html', '../deploy/verify.html'].map(file => {
+    const html = fs.readFileSync(path.join(root, file), 'utf8')
+    return html.match(/<script[^>]*>([^]*?)<\/script>/)[1]
   })
+  const saved = language => JSON.stringify({ v: 1, prefs: { language } })
+  const cases = [
+    [null, 'en'], ['{broken', 'en'], [saved(undefined), 'en'], [saved('constructor'), 'en'],
+    [saved(['zh-CN']), 'en'], [JSON.stringify({ v: 999, prefs: { language: 'zh-CN' } }), 'en'],
+    [new Error('denied'), 'en'], ...SUPPORTED_LANGUAGES.map(lang => [saved(lang), lang]),
+  ]
+  const original = globalThis.window
   withNavigatorLanguage('zh-CN', () => {
     try {
-      globalThis.window = { localStorage: { getItem: () => '{broken' } }
-      assert.equal(readLanguage(), 'zh-CN')
+      for (const [raw, expected] of cases) {
+        const localStorage = { getItem(key) {
+          if (raw instanceof Error) throw raw
+          return key === 'pi_remote_pi_settings_v2' ? raw : null
+        } }
+        globalThis.window = { localStorage }
+        assert.equal(readLanguage(), expected)
+        assert.equal(loadSettingsLocal(localStorage).prefs.language, expected)
+        for (const script of scripts) {
+          const document = { documentElement: {}, getElementById: () => ({ addEventListener() {} }) }
+          runInNewContext(script, { document, window, navigator, localStorage, URLSearchParams, location: new URL('https://example.test/') })
+          assert.equal(document.documentElement.lang, expected)
+        }
+      }
     } finally { globalThis.window = original }
   })
 })
@@ -182,12 +189,6 @@ test('all non-English language catalogs share the English key set and preserve p
   assert.equal(translate('Connected', [], 'es'), ES['Connected'])
   assert.equal(translate('Connected', [], 'fr'), FR['Connected'])
   assert.equal(translate('not in catalog {0}', ['x'], 'ja'), 'not in catalog x')
-  assert.equal(resolveLanguage('ja'), 'ja')
-  assert.equal(resolveLanguage(undefined, 'ja-JP'), 'ja')
-  assert.equal(resolveLanguage(undefined, 'ko-KR'), 'ko')
-  assert.equal(resolveLanguage(undefined, 'es-ES'), 'es')
-  assert.equal(resolveLanguage(undefined, 'fr-FR'), 'fr')
-  assert.equal(resolveLanguage(undefined, 'de-DE'), 'en')
 
   // 6-language runtime checks for approvalPartsOf
   const expectedBash = {

@@ -376,3 +376,45 @@ test("wiring: both devices pages mount the ops UI, commands and polling follow t
   assert.match(hook, /mergedOperationStatusOf/)
   assert.match(hook, /POLL_MS = 2000/)
 })
+
+test("maintenance status is scoped to one accepted operation when supported", () => {
+  const receipt = { accepted: true, operationId: "op-abc-1" }
+  assert.equal(ops.trackedOperationId(receipt), undefined, "old device with acceptance-only IDs")
+  const id = ops.trackedOperationId({ ...receipt, operationStatusById: true })
+  assert.equal(id, receipt.operationId)
+  const result = { state: "succeeded", kind: "update_pi", operationId: id, startedAt: 50, finishedAt: 100 }
+  assert.equal(ops.requestedStatusOf(result, "update_pi", id).state, "succeeded")
+  assert.equal(ops.requestedStatusOf(result, "harness_restart", id), null)
+  assert.equal(ops.requestedStatusOf(result, "update_pi", "op-other-2"), null)
+  assert.equal(ops.requestedStatusOf({ operationUnavailable: true }, "update_pi", id).state, "failed")
+  assert.equal(ops.operationStartedStatusOf("update_pi", NOW, id).operationId, id)
+})
+
+test("partial updates report restart counts, with no room metadata or repeated install", () => {
+  const error = "The tmux session has other panes. Restart Pi manually in its own pane."
+  const source = {
+    kind: "update_pi", state: "failed", error, installedVersion: "1.4.2",
+    result: { restarted: 1, failed: [{ roomId: "private", error }] },
+  }
+  const status = ops.normalizeOperationStatus(source)
+  const row = rowOf(ops.operationRowsOf(facts(), status, NOW), "update_pi")
+  assert.equal(row.title, "Pi updated. Restart incomplete.")
+  assert.equal(row.buttonAction, "recheck")
+  assert.match(row.errorText, /1 of 2 Pi processes.*other panes/)
+  assert.doesNotMatch(JSON.stringify(status), /private/)
+  const components = ops.normalizeOperationStatus({ ...source, kind: "update_components", state: "succeeded" })
+  assert.match(ops.operationResultOf(components, NOW).text, /1 of 2/)
+  assert.equal(rowOf(ops.operationRowsOf(facts(), components, NOW), components.kind).failed, true)
+  for (const restarted of [Infinity, NaN, -2, 0.5, "1", null, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(ops.normalizeOperationStatus({ ...source, result: { ...source.result, restarted } }).restart, undefined)
+  }
+  const empty = ops.normalizeOperationStatus({ ...source, state: "succeeded", error: null, result: { restarted: 0, failed: [] } })
+  assert.match(ops.operationResultOf(empty, NOW).text, /No managed Pi/)
+})
+
+test("changed registry target is distinct from network failure on new and old devices", () => {
+  const msg = "The available Pi version changed. Check again before updating."
+  assert.equal(ops.operationErrorTextOf({ code: "update_version_changed" }), msg)
+  assert.equal(ops.operationErrorTextOf(Object.assign(new Error(msg), { code: "update_check_failed" })), msg)
+  assert.match(ops.operationErrorTextOf(Object.assign(new Error("offline"), { code: "update_check_failed" })), /npm registry/)
+})

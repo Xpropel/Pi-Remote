@@ -140,7 +140,7 @@ async function prepareImageForBudget(file: File, budgetChars: number): Promise<{
 /**
  * Multi-image entry: a single compression failure records a rejection reason without dropping the other images. Rejection/compression notes go via relay.notify (warning notice card).
  */
-export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingImages" | "addPendingImages" | "notify">, files: readonly File[]): Promise<void> {
+export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingImages" | "addPendingImages" | "notify" | "captureDraft">, files: readonly File[]): Promise<void> {
   if (!files.length) return
   if (!relay.composer.canType) {
     relay.notify(t("Cannot add images to the current session"), "warn")
@@ -152,6 +152,7 @@ export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingI
     relay.notify(tpl`The input bar can hold at most ${MAX_PENDING_IMAGES} images at a time. Remove one before adding another`, "warn")
     return
   }
+  const draft = relay.captureDraft()
   const acceptedFiles = files.slice(0, slots)
   const overflow = files.length - acceptedFiles.length
   const rejected: string[] = []
@@ -165,6 +166,7 @@ export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingI
       break
     }
     const prepared = await prepareImageForBudget(file, budget)
+    if (!draft.active()) return
     if (!prepared.ok) {
       rejected.push(tpl`${file.name || t("Image")}: ${prepared.reason}`)
       continue

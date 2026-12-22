@@ -5,6 +5,7 @@ import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
 import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
 import { EMPTY_MODEL_FALLBACK, PiAttachMenu, PiEmptyComposer, PiFolderBrowser, PiFolderPicker, PiModelMenu, type PiAttachPick, type PiEmptyMenu } from "@/components/pi/composer"
 import { C_EXPLAINER_ORANGE, TOUCH_44_DOWN } from "@/components/pi/composer/styles"
+import { LaunchHelp } from "./LaunchHelp"
 import { PiReceipt } from "@/components/pi/conversation/PiStreamLines"
 import { PiDeviceMenu, PiMark, PiPhonePage, PiSheet, PiTopBar } from "@/components/pi/shared"
 import { piBaseName } from "@/components/pi/shared/format"
@@ -18,9 +19,10 @@ import { deviceScopeLabel, folderForDevice, newSessionDefaultsOf, offlineReasonO
 import { useMissingFolders } from "@/pi/model/folderExistence"
 import { clearSessionLaunching, markSessionLaunching } from "@/pi/model/sessionLaunch"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
-import { HARNESS_START_TIMEOUT_MS } from "@/relay/devices"
-import { newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
-import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceDefaultModelName, useDeviceModelData } from "./cShared"
+import { HARNESS_START_TIMEOUT_MS, SESSION_ONLINE_WATCH_MS, pendingStartHint } from "@/relay/devices"
+import { prepareInitialPrompt } from "@/relay/initialPrompt"
+import { keepStartingDraft, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
+import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceModelData } from "./cShared"
 import { SheetHost } from "./ComposerContainer"
 import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
@@ -61,6 +63,9 @@ type Starting = {
   prevRoomId: string
   at: number
   phase: "select" | "start" | "send" | "existing"
+  launchId?: string
+  tmuxSession?: string
+  confirmed?: boolean
   roomId?: string
   knownRoomIds: readonly string[]
   model?: ChosenNewModel | null
@@ -104,7 +109,6 @@ function setStore(patch: Partial<NewState>) {
   if (import.meta.hot) import.meta.hot.data.newSession = store
   for (const fn of [...listeners]) fn()
 }
-const ASK_TOOLS = ["read", "grep", "ls", "find", "tool_search"] as const
 
 function firstLineTitleOf(text: string): string {
   const firstLine = text
@@ -112,12 +116,6 @@ function firstLineTitleOf(text: string): string {
     .map((line) => line.trim())
     .find((line) => line.length > 0)
   return firstLine ? firstLine.slice(0, 36) : ""
-}
-
-let activeRelayRoomId = ""
-/** Tracks the host's active room id; skips sending deferred init commands if the user already switched to another session */
-export function syncActiveRelayRoom(roomId: string) {
-  activeRelayRoomId = roomId
 }
 
 /** Sidebar group header "+" (new session in this folder, m6): preselects this group's device and folder, keeps draft; no-ops while starting */
@@ -182,52 +180,44 @@ function useSelection(relay: Relay, state: NewState) {
   return { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms }
 }
 
-/** Start flow: select device -> createSession -> wait for new room -> send first message -> open session view; writes reason on fail/timeout (draft kept) */
-/** Time spent neither starting nor switching rooms before treating createSession as failed immediately (reason in relay.notice); max wait before queueing first message to outbox */
-const START_IDLE_FAIL_MS = 600
-const SEND_WAIT_MS = 3000
-
+/** A directory match alone cannot prove that a room was newly created.
+ * Keep the original prompt until both the device ack and a matching roster
+ * agree. A late answer must never move text or settings to the next editor. */
 function useStartFlow(p: PiContainerProps, state: NewState) {
   const { relay, act } = p
   const piSettings = usePiSettingsPrefs()
-  const piSettingsRef = useRef(piSettings)
-  piSettingsRef.current = piSettings
   const s = state.starting
-  // Track wall-clock deadlines rather than resetting timers on every render: relay updates re-run this effect and must not push the deadline forward
-  const idleSince = useRef<number | null>(null)
-  const sendBy = useRef<number | null>(null)
+
   useEffect(() => {
-    if (!s) {
-      idleSince.current = null
-      sendBy.current = null
-      return
-    }
-    // store.starting !== s: already advanced by a prior effect run (StrictMode double-invoke / re-render); don't double-start or double-send
-    if (store.starting !== s) return
+    if (!s || store.starting !== s) return
     if (s.phase === "select") {
-      if (relay.selectedDeviceId === s.deviceId) {
-        const next: Starting = { ...s, phase: "start", at: Date.now() }
-        setStore({ starting: next })
-        void relay.createSession(s.cwd).then((result) => {
-          // Existing session in same folder (already_running): useRelay already switched and notified. Not a start failure; don't send first message (integration test 10).
-          // Reply and room switch happen in the same task before next render, so start phase won't mistake it for a new room.
-          if (store.starting === next && result?.ok && result.alreadyRunning && result.roomId) {
-            idleSince.current = null
-            setStore({ starting: { ...next, phase: "existing", roomId: result.roomId } })
-          }
-        })
-      }
+      if (relay.selectedDeviceId !== s.deviceId) return
+      const next: Starting = { ...s, phase: "start" }
+      setStore({ starting: next })
+      void relay.createSession(s.cwd).then((result) => {
+        if (store.starting !== next) return
+        if (!result?.ok) {
+          setStore({ starting: null, error: result?.error || t("Failed to start") })
+        } else if (result.alreadyRunning && result.roomId) {
+          setStore({ starting: { ...next, phase: "existing", roomId: result.roomId } })
+        } else {
+          setStore({ starting: { ...next, confirmed: true, roomId: result.roomId, launchId: result.launchId, tmuxSession: result.tmuxSession } })
+        }
+      }).catch(() => {
+        if (store.starting === next) setStore({ starting: null, error: t("Failed to start") })
+      })
       return
     }
+
+    if (s.phase === "start" && !s.confirmed) return
+    const device = relay.devices.find(d => d.id === s.deviceId)
+    const id = relay.roomId
+    const room = relay.rooms.find(item => item.id === id)
+    const matches = !!id && (!s.roomId || s.roomId === id) && (!s.launchId || room?.launchId === s.launchId) && device?.online && relay.selectedDeviceId === s.deviceId &&
+      relay.online && relay.authed && relay.lazySession?.id !== id && room && runningRoomOf([room], s.deviceId, s.cwd, device.platform)
+    if (!matches) return
     if (s.phase === "existing") {
-      // Return to that existing session: place draft verbatim in its input (append if it already has a draft, never overwrite), without sending
-      if (s.roomId && relay.roomId !== s.roomId) {
-        // Normally useRelay already switched; if not (e.g. preempted by another open action), retry once
-        relay.selectRoom(s.roomId)
-        setStore({ starting: { ...s, roomId: undefined } })
-        return
-      }
-      const own = relay.draft
+      const own = relay.captureDraft().read() || ""
       const text = newSessionDraftOf()
       relay.setDraft(own.trim() && own.trim() !== text.trim() ? `${own}\n\n${text}` : text)
       setStore({ starting: null, error: null, draft: "" })
@@ -236,143 +226,60 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       return
     }
     if (s.phase === "start") {
-      if (relay.roomId && relay.roomId !== s.prevRoomId) {
-        idleSince.current = null
-        // F3: a switch to a room that already existed when the start was
-        // issued is the already-running room for this folder, not the new
-        // room -- the first message must NOT be sent into it. (This used to
-        // race the createSession promise: when the relay's room switch was
-        // rendered before the promise resolved, the prompt was silently
-        // delivered into the existing session.)
-        if (s.knownRoomIds.includes(relay.roomId)) {
-          setStore({ starting: { ...s, phase: "existing", roomId: relay.roomId } })
-          return
-        }
-        setStore({ starting: { ...s, phase: "send" } })
+      if (s.knownRoomIds.includes(id) || id === s.prevRoomId || relay.draft.trim()) {
+        setStore({ starting: { ...s, phase: "existing", roomId: id } })
         return
       }
-      const pending = !!relay.pendingStart || !!relay.commandInFlight[s.deviceId]
-      if (pending) {
-        idleSince.current = null
-        return
-      }
-      const since = idleSince.current ?? (idleSince.current = Date.now())
-      const fail = () => {
-        idleSince.current = null
-        const reason = relay.notice?.tone === "bad" && relay.notice.text ? relay.notice.text : t("Failed to start")
-        setStore({ starting: null, error: reason })
-      }
-      const left = START_IDLE_FAIL_MS - (Date.now() - since)
-      if (left <= 0) {
-        fail()
-        return
-      }
-      const timer = window.setTimeout(fail, left)
-      return () => window.clearTimeout(timer)
+      setStore({ starting: { ...s, phase: "send", roomId: id } })
+      return
     }
-    // send: send as soon as new room connects; also send after timeout (goes to outbox in order once connected)
-    const send = () => {
-      sendBy.current = null
-      if (store.starting !== s) return
-      const explicitModel = Boolean(s.model)
-      const chosenModel = s.model ?? s.defaultModel ?? null
-      const chosenThinking = s.thinking ?? null
-      setStore({ starting: null, error: null, draft: "" })
-      setStore({ deviceId: null, folder: null, model: null, thinking: null })
-      act.openSession()
-      const curSettings = piSettingsRef.current
-      const askMode = curSettings.newSessionMode === "ask"
-      const autoTitle = curSettings.newSessionAutoTitle ? firstLineTitleOf(s.text) : ""
-      const targetRoomId = relay.roomId
-      if (targetRoomId) {
-        activeRelayRoomId = targetRoomId
-        markSessionLaunching(targetRoomId)
-      }
-      void (async () => {
-        let askApplied = false
-        let modelApplied = !chosenModel
-        let thinkingApplied = !chosenThinking
-        try {
-          if (relay.online) {
-            if (chosenModel) {
-              try {
-                await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
-                modelApplied = true
-              } catch (err) {
-                if (explicitModel) relay.notify(tpl`Failed to switch model: ${commandErrorText(err)}`, "warn")
-              }
-            }
-            if (chosenThinking) {
-              try {
-                await relay.runCommand("set_thinking_level", { level: chosenThinking })
-                thinkingApplied = true
-              } catch (err) {
-                relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(err)}`, "warn")
-              }
-            }
-            if (askMode) {
-              try {
-                await relay.runCommand("set_active_tools", { tools: [...ASK_TOOLS] })
-                askApplied = true
-              } catch {
-                askApplied = false
-              }
-            }
-            if (autoTitle) {
-              void relay.runCommand("set_session_name", { name: autoTitle }).catch(() => {})
-            }
-          }
-          const promptText = askMode && !askApplied ? tpl`[Ask only; don't modify files]
 
-${s.text}` : s.text
-          await relay.sendText(promptText)
-        } finally {
-          if (targetRoomId) clearSessionLaunching(targetRoomId)
-        }
-        if (!relay.online && targetRoomId && (askMode || autoTitle || !modelApplied || !thinkingApplied)) {
-          const runWhenReady = async (command: string, args: Record<string, unknown>) => {
-            const deadline = Date.now() + Math.max(20_000, HARNESS_START_TIMEOUT_MS)
-            while (Date.now() < deadline) {
-              if (activeRelayRoomId !== targetRoomId) return false
-              try {
-                await relay.runCommand(command, args)
-                return true
-              } catch (err) {
-                const code = (err as { code?: string } | null)?.code
-                if (code !== "room_offline") return false
-              }
-              await new Promise((resolve) => window.setTimeout(resolve, 750))
-            }
-            return false
-          }
-          if (chosenModel && !modelApplied) {
-            await runWhenReady("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
-          }
-          if (chosenThinking && !thinkingApplied) {
-            await runWhenReady("set_thinking_level", { level: chosenThinking })
-          }
-          if (askMode && !askApplied) await runWhenReady("set_active_tools", { tools: [...ASK_TOOLS] })
-          if (autoTitle) await runWhenReady("set_session_name", { name: autoTitle })
-        }
-      })()
-    }
-    if (relay.online) {
-      send()
+    // Transfer the text before starting asynchronous work. Room draft
+    // persistence now also covers tab reload, navigation and setup failure.
+    const original = newSessionDraftOf()
+    const own = relay.captureDraft().read() || ""
+    if (own.trim() || original.trim() !== s.text) {
+      setStore({ starting: { ...s, phase: "existing", roomId: id } })
       return
     }
-    const by = sendBy.current ?? (sendBy.current = Date.now() + SEND_WAIT_MS)
-    const left = by - Date.now()
-    if (left <= 0) {
-      send()
-      return
-    }
-    const timer = window.setTimeout(send, left)
-    return () => window.clearTimeout(timer)
-  }, [s, relay, act])
-  // Timeout: pi did not start
+    relay.setDraft(original)
+    const draft = relay.captureDraft()
+    const askOnly = piSettings.newSessionMode === "ask"
+    const autoTitle = piSettings.newSessionAutoTitle ? firstLineTitleOf(s.text) : ""
+    setStore({ starting: null, error: null, draft: "", deviceId: null, folder: null, model: null, thinking: null })
+    markSessionLaunching(id)
+    act.openSession()
+    void (async () => {
+      try {
+        const expected = await prepareInitialPrompt({
+          run: relay.runCommand, roomId: id, active: draft.unchanged,
+          model: s.model ?? s.defaultModel, thinkingLevel: s.thinking, askOnly,
+        })
+        if (!expected || !draft.unchanged()) return
+        await relay.sendText(s.text, undefined, {
+          roomId: id, deviceId: s.deviceId, expected, unchanged: draft.unchanged,
+          onAccepted: () => {
+            if (autoTitle && draft.active()) void relay.runCommand("set_session_name", { name: autoTitle }, id).catch(() => {})
+          },
+        })
+      } catch (err) {
+        if (!draft.active()) return
+        relay.notify(t("Message not sent. Review the draft and settings before sending.") + " " + commandErrorText(err), "bad")
+        void relay.runCommand("get_state", {}, id).catch(() => {})
+      } finally {
+        clearSessionLaunching(id)
+      }
+    })()
+  }, [s, relay, act, piSettings])
+
+  // Covers a failed device selection, missing host reply and delayed roster.
+  // This bounds a single startup request, never the lifetime of remote access.
   useEffect(() => {
-    if (!s || s.phase !== "start") return
-    const timer = window.setTimeout(() => setStore({ starting: null, error: t("Startup timed out: pi didn't start. You can retry") }), HARNESS_START_TIMEOUT_MS + 5000)
+    if (!s) return
+    const wait = Math.max(0, s.at + HARNESS_START_TIMEOUT_MS + SESSION_ONLINE_WATCH_MS - Date.now())
+    const timer = window.setTimeout(() => {
+      if (store.starting === s) setStore({ starting: null, error: pendingStartHint(s.tmuxSession) })
+    }, wait)
     return () => window.clearTimeout(timer)
   }, [s])
 }
@@ -491,8 +398,8 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     else act.closeMenu()
   }
   // Default to target device's default model; manual selection stays local in NewState and applies only after creating the new room (never alters existing sessions)
-  const defaultModelName = useDeviceDefaultModelName(relay, device?.id ?? null) ?? EMPTY_MODEL_FALLBACK
   const defaultModel = useDeviceDefaultModel(relay, device?.id ?? null)
+  const defaultModelName = modelPillName({ model: defaultModel?.name }) ?? EMPTY_MODEL_FALLBACK
   const modelName = state.model
     ? (modelPillName({ model: state.model.name, modelMeta: { provider: state.model.provider, modelId: state.model.modelId } }) ?? state.model.name)
     : defaultModelName
@@ -505,7 +412,8 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>{t("Pair a new device…")}</MenuItem>
   const start = () => {
     const text = draft.trim()
-    if (!device || !folder || !text || !device.online || starting) return
+    if (!device || !folder || !text || !device.online || starting || store.starting) return
+    keepStartingDraft()
     setStore({
       error: null,
       starting: {
@@ -533,15 +441,18 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   // Below composer: starting / failed + retry / offline reason / already-running note; desktop adds suggestion pills (omitted in the first three states)
   let note: ReactNode = null
   if (starting) {
-    note = (
-      <p role="status" className="m-0 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]">
-        {startingText(relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device"), starting.at, now)}
-      </p>
+    note = phone ? null : (
+      <div className="min-w-0">
+        <p role="status" className="m-0 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]">
+          {startingText(relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device"), starting.at, now)}
+        </p>
+        {now - starting.at >= 4000 && <LaunchHelp key={starting.at} session={starting.tmuxSession} />}
+      </div>
     )
   } else if (state.error) {
     note = (
       <p role="alert" className="m-0 flex items-center gap-2 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-error,var(--cw-red))]">
-        <span className="min-w-0 truncate">{state.error}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{state.error}</span>
         <button type="button" className="shrink-0 font-(--cw-weight-medium) underline" onClick={start}>{t("Retry")}</button>
       </p>
     )
@@ -550,7 +461,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   } else if (runningRoom) {
     note = (
       <p data-cw-id="pi-new-running" className="m-0 flex flex-wrap items-baseline gap-x-2 gap-y-1 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]">
-        <span role="status">{t("A session is already running in this directory. Your message will go to it")}</span>
+        <span role="status">{t("A session is already open here. Your text will be kept as a draft in that session.")}</span>
         <button
           type="button"
           data-cw-id="pi-new-open-running"
@@ -589,8 +500,11 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     <PiFolderBrowser
       viewport="desktop"
       scopeLabel={scopeLabel}
+      key={JSON.stringify([device.id, device.browseRoots])}
+      platform={device.platform}
+      roots={device.browseRoots}
       initialPath={initialBrowsePathOf(device, folder)}
-      listDirs={(path, showHidden) => relay.listDirs(device.id, path, showHidden)}
+      listDirs={(path, showHidden, after) => relay.listDirs(device.id, path, showHidden, after)}
       open={state.browsing}
       onOpenChange={(open) => {
         if (!open) setStore({ browsing: false })
@@ -629,14 +543,14 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         below={below}
         sending={!!starting}
         hideSuggestedPrompts={phone}
-        className={cn(starting && "pointer-events-none opacity-90")}
+        className={cn(starting && "opacity-90")}
       />
       {browser}
     </>
   )
 }
 
-/** Mobile sheets on the new-session page (device, folder, +; model is read-only so no sheet) */
+/** Device, folder, attachment and model sheets on the new-session page. */
 function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) => void }) {
   const { relay, ui, act } = p
   const now = useNow(1000)
@@ -671,8 +585,11 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
       <PiFolderBrowser
         viewport="phone"
         scopeLabel={scopeLabel}
+        key={JSON.stringify([device.id, device.browseRoots])}
+        platform={device.platform}
+        roots={device.browseRoots}
         initialPath={initialBrowsePathOf(device, folder)}
-        listDirs={(path, showHidden) => relay.listDirs(device.id, path, showHidden)}
+        listDirs={(path, showHidden, after) => relay.listDirs(device.id, path, showHidden, after)}
         open
         onOpenChange={closeBrowser}
         returnFocus={byCwId("pi-new-folder")}
@@ -763,6 +680,9 @@ function PhoneNewHero({ relay }: { relay: Relay }) {
         <div className="mt-3 flex justify-center">
           <PiReceipt spinner>{startingText(devName, starting.at, now)}</PiReceipt>
         </div>
+        {now - starting.at >= 4000 && <div className="mt-4 w-full max-w-[420px]">
+          <LaunchHelp key={starting.at} session={starting.tmuxSession} />
+        </div>}
       </div>
     )
   }
@@ -775,12 +695,28 @@ function PhoneNewHero({ relay }: { relay: Relay }) {
   )
 }
 
+// A layout switch can replace this component in one commit. Give its
+// successor the current request, but release it on actual navigation.
+let currentStartView: symbol | null = null
+
 export function NewSessionContainer(props: PiContainerProps) {
   const { act, variant, relay } = props
-  const textInputRef = useRef<HTMLInputElement>(null)
+  const { starting } = useNewState()
+  const cancel = relay.cancelSessionStart
   useEffect(() => {
-    syncActiveRelayRoom(relay.roomId)
-  }, [relay.roomId])
+    const view = Symbol()
+    currentStartView = view
+    return () => {
+      queueMicrotask(() => {
+        if (currentStartView !== view) return
+        currentStartView = null
+        if (!store.starting) return
+        cancel(store.starting.deviceId)
+        setStore({ starting: null, error: null, model: null, thinking: null, deviceId: null, folder: null })
+      })
+    }
+  }, [cancel])
+  const textInputRef = useRef<HTMLInputElement>(null)
   const onPickAttach = (pick: PiAttachPick) => {
     if (pick === "text") {
       textInputRef.current?.click()
@@ -845,7 +781,7 @@ export function NewSessionContainer(props: PiContainerProps) {
       >
         <div className="flex h-full flex-col justify-between px-4 pt-6 pb-3">
           <PhoneNewHero relay={relay} />
-          <SuggestionPills
+          {!starting && <SuggestionPills
             data-cw-id="pi-new-suggestions"
             items={SUGGESTIONS}
             className="pi-edge-fade-x shrink-0 flex-row flex-nowrap items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
@@ -855,13 +791,13 @@ export function NewSessionContainer(props: PiContainerProps) {
               const hit = SUGGESTIONS.find((s) => id.endsWith(`-${s.key}`))
               if (hit) setNewSessionDraft(hit.label)
             }}
-          />
+          />}
         </div>
       </PiPhonePage>
     )
   }
   return (
-    <div className="absolute inset-0 flex justify-center px-10 pt-[268px]">
+    <div className="absolute inset-0 flex justify-center overflow-y-auto px-10 pt-[min(28vh,268px)]">
       <div className="w-full max-w-[640px]">
         <NewComposer {...props} onPickAttach={onPickAttach} />
       </div>

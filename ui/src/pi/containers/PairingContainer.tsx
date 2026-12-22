@@ -15,7 +15,7 @@ import {
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
-type Pair = { code: string; expiresAt: number; baseline: Record<string, boolean> }
+type Pair = { code: string; expiresAt: number; pairRef?: string; baseline: Record<string, boolean> }
 
 /**
  * Dialog content (mounted only while open: pairing code and revoke arm state belong to this open session and reset on close).
@@ -51,7 +51,7 @@ function PairingBody(props: PiContainerProps) {
     setError(null)
     const baseline = pairBaseline(devices)
     try {
-      const next = await createPairCode(adminToken)
+      const next = await createPairCode(adminToken, pair?.pairRef)
       if (alive.current) setPair({ ...next, baseline })
     } catch (e) {
       if (alive.current) setError(adminTokenErrorText(e))
@@ -87,14 +87,19 @@ function PairingBody(props: PiContainerProps) {
     try {
       await relay.revokeDevice(device.id, relay.adminToken)
       relay.pushNotice({ level: "success", title: tpl`Revoked “${device.name}”. It must be paired again before it can reconnect` })
-      if (alive.current) setArmed(null)
+      if (alive.current) {
+        setArmed(null)
+        if (pair?.pairRef && pair.pairRef === device.pairRef) setPair(null)
+      }
     } catch (e) {
       if (alive.current) setError(adminTokenErrorText(e))
     } finally {
       if (alive.current) setRevoking(null)
     }
   }
-  const paired = pair ? newlyPaired(pair.baseline, relay.devices) : null
+  const paired = !pair ? null : pair.pairRef
+    ? relay.devices.find(d => d.paired && d.pairRef === pair.pairRef)
+    : newlyPaired(pair.baseline, relay.devices) // legacy relay without receipts
   return (
     <PiDevicePairing
       variant={variant}
@@ -147,7 +152,7 @@ function PairingBody(props: PiContainerProps) {
 
 /**
  * Devices and pairing (plan §7.1 device-pairing, lane a): devices / canManageDevices / adminToken / createPairCode / revokeDevice;
- * formatPairCode, pairCommands, and pairRemainText live in components/pi/shell/pairing.ts; device row "21h remaining" uses piDuration whole-hour format (M-09).
+ * formatPairCode, pairCommands, and pairRemainText live in components/pi/shell/pairing.ts.
  * Opens via piDialogOf(p)?.id === PI_UI_IDS.pairing (used by Settings, device menu, and no-devices "Pair new device").
  * Desktop PiDialog 560 (overlay slot, dimmed); phone full-height sheet (sheet slot); shows unsupported notice if relay lacks device.token. Renders nothing when closed.
  * Uses sheetLayout on phone when the token input is focused (P6.3).

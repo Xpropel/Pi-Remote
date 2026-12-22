@@ -31,7 +31,7 @@ describe("new session: warn when selected folder already has a running session",
     const notes = between(src, "let note: ReactNode = null", "const pickSuggestion")
     assert.ok(notes.indexOf("if (starting)") < notes.indexOf("} else if (state.error)"))
     assert.ok(notes.indexOf("} else if (device && !device.online)") < notes.indexOf("} else if (runningRoom)"))
-    assert.match(notes, /<span role="status">\{t\("A session is already running in this directory\. Your message will go to it"\)\}<\/span>/)
+    assert.match(notes, /<span role="status">\{t\("A session is already open here\. Your text will be kept as a draft in that session\."\)\}<\/span>/)
     assert.match(src, /const below = runningRoom && pills \? <div className="flex min-w-0 flex-col gap-3">\{note\}\{pills\}<\/div> : \(note \?\? pills\)/, "desktop hint and suggestion pills stay stacked together")
   })
   test("synthetic room of a clicked unloaded session does not count as running: hint and preselection use liveRooms without it", () => {

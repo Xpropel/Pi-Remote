@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef } from "react"
+import type { TaskProgress } from "@/chat/composer/taskList"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { CircleCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
@@ -25,7 +27,8 @@ function TaskIcon({ status }: { status: PiTaskStatus }) {
 }
 
 /** Completed / total task count */
-export function taskProgress(tasks: readonly PiTaskListItem[]) {
+export function taskProgress(tasks: readonly PiTaskListItem[], progress?: TaskProgress) {
+  if (progress) return { done: progress.completed, total: progress.total }
   return { done: tasks.filter((t) => t.status === "completed").length, total: tasks.length }
 }
 
@@ -36,9 +39,16 @@ export interface PiTaskRowsProps {
 
 /** Task row: status circle + title + trailing muted status; active item is bold (layout follows ch5/TaskRow, copy is Pi's) */
 export function PiTaskRows({ tasks, variant }: PiTaskRowsProps) {
+  const list = useRef<HTMLUListElement>(null)
+  const active = tasks.find(task => task.status === "in_progress")?.id
+  // Reveal progress on open and when the active task changes, without
+  // jumping back while a reader is reviewing a different row.
+  useLayoutEffect(() => {
+    if (active) list.current?.querySelector('[data-status="in_progress"]')?.scrollIntoView({ block: "nearest" })
+  }, [active])
   const phone = variant === "phone"
   return (
-    <ul data-pi-part="task-rows" className="m-0 list-none p-0">
+    <ul ref={list} data-pi-part="task-rows" className={cn("m-0 list-none p-0", !phone && "max-h-[min(42dvh,24rem)] overflow-y-auto overscroll-contain")}>
       {tasks.map((t) => (
         <li
           key={t.id}
@@ -69,6 +79,8 @@ export function PiTaskRows({ tasks, variant }: PiTaskRowsProps) {
 
 export interface PiTaskPanelProps {
   tasks: readonly PiTaskListItem[]
+  progress?: TaskProgress
+  preview?: string
   className?: string
 }
 
@@ -77,8 +89,8 @@ export interface PiTaskPanelProps {
  * Desktop: floating overlay above tray, 360px wide, header "Tasks · 2/4 done", borderless indented rows. Panel layout inferred (run-brief ⑦: expanded tray unverified).
  * Mobile wraps PiTaskRows inside a PiSheet (assembled by screen).
  */
-export function PiTaskPanel({ tasks, className }: PiTaskPanelProps) {
-  const { done, total } = taskProgress(tasks)
+export function PiTaskPanel({ tasks, progress, preview, className }: PiTaskPanelProps) {
+  const { done, total } = taskProgress(tasks, progress)
   return (
     <section
       data-pi-part="task-panel"
@@ -93,6 +105,7 @@ export function PiTaskPanel({ tasks, className }: PiTaskPanelProps) {
         <span className={cn("ml-1.5", T_SECONDARY)}>
           · {done}/{total}{__piT(" Done")}</span>
       </header>
+      {preview && <p className={cn("mx-2.5 mb-1 mt-0 text-(length:--cw-text-sm)", T_SECONDARY)}>{preview}</p>}
       <PiTaskRows tasks={tasks} variant="desktop" />
     </section>
   )

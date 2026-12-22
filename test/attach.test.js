@@ -60,14 +60,22 @@ function makeCtl(extra = {}) {
   return { ctl, spawned, frames, logs, dir };
 }
 
-test("parseArgs: dirs, --max-hours, --init; rejects --headless and non-positive values", () => {
+test("parseArgs: dirs, --max-hours, --init; rejects --headless and malformed legacy values", () => {
   const args = attach.parseArgs(["D:\\pi-myself", "D:\\work\\app", "--max-hours", "0.02", "--init"]);
   assert.deepEqual(args.dirs, ["D:\\pi-myself", "D:\\work\\app"]);
-  assert.equal(args.maxHours, 0.02);
+  assert.equal(args.maxHours, null);
+  assert.equal(args.ignoredMaxHours, true);
   assert.equal(args.init, true);
-  assert.equal(attach.parseArgs(["--max-hours=1.5"]).maxHours, 1.5);
+  assert.equal(attach.parseArgs(["--max-hours=1.5"]).maxHours, null);
   assert.throws(() => attach.parseArgs(["--headless"]), /--headless is not supported/);
-  assert.throws(() => attach.parseArgs(["--max-hours", "0"]), /positive number/);
+  for (const value of ["0", "0.000001", "1e15"]) {
+    assert.equal(attach.parseArgs(["--max-hours", value]).maxHours, null);
+    assert.equal(attach.parseArgs(["--max-hours=" + value]).ignoredMaxHours, true);
+  }
+  for (const value of ["", "-1", "--init", "NaN", "Infinity"]) {
+    assert.throws(() => attach.parseArgs(["--max-hours", value]), /non-negative/);
+  }
+  assert.throws(() => attach.parseArgs(["--max-hours"]), /non-negative/);
   assert.throws(() => attach.parseArgs(["--nope"]), /Unknown argument/);
 });
 
@@ -146,16 +154,16 @@ test("loadConfig: non-empty values in file override env vars; account defaults t
   assert.equal(mac.terminalApp, "iTerm");
 });
 
-test("state file has deviceId/accountId/relay/startedAt/expiresAt; removed on expire or replacement, kept across reconnect", () => {
+test("state file carries identity without expiry, survives reconnect and is removed on close or replacement", () => {
   const { ctl, logs } = makeCtl({ now: 1_000_000, maxHours: 0.02 });
-  assert.equal(ctl.expiresAt - ctl.startedAt, Math.round(0.02 * 3600 * 1000));
+  assert.equal(ctl.expiresAt, null);
   ctl.writeState();
   const state = JSON.parse(fs.readFileSync(ctl.attachFile, "utf8"));
   assert.equal(state.deviceId, "dev-1");
   assert.equal(state.accountId, "admin");
   assert.equal(state.relay, "ws://127.0.0.1:7001");
   assert.equal(state.startedAt, ctl.startedAt);
-  assert.equal(state.expiresAt, ctl.expiresAt);
+  assert.equal(Object.hasOwn(state, "expiresAt"), false);
 
   ctl.connected = true;
   ctl.onSocketClose();
@@ -172,12 +180,12 @@ test("state file has deviceId/accountId/relay/startedAt/expiresAt; removed on ex
 
   const again = makeCtl();
   again.ctl.writeState();
-  again.ctl.onExpire();
+  again.ctl.shutdown("Manual stop");
   assert.equal(fs.existsSync(again.ctl.attachFile), false);
-  assert.ok(again.logs.includes("Attach window reached its time limit and disconnected"));
+  assert.ok(again.logs.includes("Manual stop"));
 });
 
-test("expiry timer keeps process alive; exit hook deletes state file", () => {
+test("liveness checks keep the process alive without an expiry timer and the exit hook deletes state", () => {
   const { ctl } = makeCtl({
     WebSocketImpl: class {
       constructor() {}
@@ -189,7 +197,8 @@ test("expiry timer keeps process alive; exit hook deletes state file", () => {
     ctl.start();
     // Do not write state file before auth succeeds so failed/early exits never leave a false "open" marker on disk
     assert.equal(fs.existsSync(ctl.attachFile), false);
-    assert.equal(ctl.expiryTimer.hasRef(), true);
+    assert.equal(ctl.expiryTimer, null);
+    assert.equal(ctl.livenessTimer.hasRef(), true);
     assert.equal(typeof ctl._onExit, "function");
     ctl.handleMessage({ type: "auth_result", ok: true });
     assert.equal(fs.existsSync(ctl.attachFile), true, "state file written only after auth succeeds");
@@ -200,7 +209,7 @@ test("expiry timer keeps process alive; exit hook deletes state file", () => {
   }
 });
 
-test("sends device_register after auth succeeds with platform windows, projects, and expiry preserved", () => {
+test("sends device_register after auth succeeds with platform windows, projects and no expiry", () => {
   const { ctl, frames } = makeCtl({ dirs: ["D:\\work\\app"] });
   let boots = 0;
   ctl.bootDirs = async () => {
@@ -222,11 +231,11 @@ test("sends device_register after auth succeeds with platform windows, projects,
   assert.equal(frames.length, 2);
 });
 
-test("status line: shows remaining time and active session count when connected, Reconnecting when disconnected", () => {
+test("status line: shows active session count without a countdown when connected, Reconnecting when disconnected", () => {
   const now = 1_700_000_000_000;
   const viewer = "http://127.0.0.1:7002/";
   const up = attach.statusText({ connected: true, reconnecting: false, expiresAt: now + 90_000, now, activeCount: 2, viewer });
-  assert.match(up, /Device connected · 01:30 remaining · 2 active sessions/);
+  assert.match(up, /Device connected · 2 active sessions/);
   assert.match(up, /viewer URL http:\/\/127\.0\.0\.1:7002\//);
   assert.equal(attach.formatRemain(2 * 3600 * 1000 + 5 * 60 * 1000), "02:05");
   const down = attach.statusText({ connected: false, reconnecting: true, expiresAt: now, now, activeCount: 0, viewer });
@@ -1171,7 +1180,7 @@ test("attach auth frame: uses device auth when deviceToken is present, keeping s
     { proto: f.proto, kind: f.client.kind, platform: f.client.platform, deviceId: f.deviceId, deviceToken: f.deviceToken, token: f.token },
     { proto: 4, kind: "attach", platform: "macos", deviceId: "d1", deviceToken: "dt", token: "lt" },
   );
-  assert.deepEqual(f.caps, ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops"]);
+  assert.deepEqual(f.caps, ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync"]);
   const legacy = attach.attachAuthFrame({ token: "lt", deviceId: "d1", platform: "win32" });
   assert.equal("deviceToken" in legacy, false);
   assert.equal(legacy.client.platform, "windows");
@@ -1796,6 +1805,16 @@ test("onListDirs: caps response at 500 directories with truncated=true", (t) => 
   const data = lastResult(frames).data;
   assert.equal(data.entries.length, 500);
   assert.equal(data.truncated, true);
+  assert.equal(data.nextAfter, "d499");
+  fs.rmdirSync(path.join(rootReal,"d499"));
+  ctl.onListDirs({ id: "t2", args: { after: data.nextAfter } });
+  const rest = lastResult(frames).data;
+  assert.equal(rest.entries.length,100);
+  assert.equal(rest.entries[0].name,"d500");
+  assert.equal(rest.truncated,false);
+  assert.equal(rest.nextAfter,undefined);
+  ctl.onListDirs({ id: "invalid", args: { after: "nested/name" } });
+  assert.equal(lastResult(frames).code,"bad_args");
 });
 
 test("onListDirs: skips dir names with control chars; permission denied -> fs_denied (skipped as root)", (t) => {
@@ -1942,14 +1961,14 @@ test("P1-3: pathHint pointing to a real session file outside root -> session_out
   assert.equal(fs.existsSync(file), true, "file outside root is not deleted");
 });
 
-test("P1-3: pathHint with wrong name / missing / deeper inside root stays already_deleted", async (t) => {
+test("P1-3: missing or unrelated hint permits absence, a matching file deeper inside the root does not", async (t) => {
   const root = tmpSessionRoot(t);
   withoutTrashOnPath(t);
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-p1n3b-"));
   t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
   // Name does not match this id: must not be treated as session_outside_root even if it exists outside root
   const wrongName = writeSessionFile(outside, "other", { dirName: "." });
-  // Exists inside root but deeper than findSessionFileAnywhere's single-level scan -> already_deleted
+  // A matching nested file exists. Never report absence or remove the relay copy.
   const deep = path.join(root, "--proj--", "deep");
   fs.mkdirSync(deep, { recursive: true });
   const deepFile = path.join(deep, "1700000000000_s2.jsonl");
@@ -1961,7 +1980,8 @@ test("P1-3: pathHint with wrong name / missing / deeper inside root stays alread
   await ctl.onDeleteSession({ id: "c3", args: { sessionId: "s1", pathHint: path.join(outside, "nope.jsonl") } });
   assert.equal(lastResult(frames).status, "already_deleted");
   await ctl.onDeleteSession({ id: "c4", args: { sessionId: "s2", pathHint: deepFile } });
-  assert.equal(lastResult(frames).status, "already_deleted", "unseen file inside root is treated as deleted, not outside");
+  assert.equal(lastResult(frames).code, "session_switched");
+  assert.equal(frames.some(f => f.removed?.includes("s2")), false);
   assert.equal(fs.existsSync(deepFile), true, "unseen file is left untouched");
 });
 
@@ -2876,8 +2896,9 @@ test("B-4 relay room flap preserves adoption: online->offline keeps adoption and
 test("B-4 adoption scope: pi outside this window's dirs/projects is not adopted and spawns normally", async () => {
   const { ctl, live, ws } = makeLinuxCtl({ panes: [] });
   const other = tmpDir();
-  live.set("pi-other-mr2k4x8zab12", { name: "pi-other-mr2k4x8zab12", cwd: other, dead: false, start: `"/bin/bash" "${B4_START}"` });
+  live.set("pi-other-mr2k4x8zab12", { name: "pi-other-mr2k4x8zab12", cwd: other, dead: false, start: `"/bin/bash" "${B4_START}" "--session" "${other}/2026-01-01_other-room.jsonl"` });
   const adopted = ctl.adoptLivePi();
+  assert.equal(ctl.spawnedBySession.has("other-room"), false);
   assert.equal(adopted, 0, "does not adopt another install's pi");
   const plan = await ctl.planLaunch({ cwd: ws, source: "remote" });
   assert.equal(plan.status, "spawn");
@@ -2903,7 +2924,6 @@ test("no default 12-hour limit: maxHours/expiresAt are null, no expiry timer, no
   });
   assert.equal(ctl.maxHours, null);
   assert.equal(ctl.expiresAt, null);
-  ctl.armExpiry();
   assert.equal(ctl.expiryTimer, null);
 
   ctl.writeState();
@@ -2949,4 +2969,119 @@ test("no default 12-hour limit: maxHours/expiresAt are null, no expiry timer, no
     logTail: "",
   });
   assert.equal(rows.attach.some(([label]) => label === "Expires"), false);
+});
+
+test("clock change: a wall clock rollback cannot keep a lost attach channel alive for hours", () => {
+  const { ctl } = makeCtl();
+  let dropped = 0;
+  ctl.ws = { readyState: 1, ping() {}, terminate() { dropped++; } };
+  ctl.connected = true;
+  ctl.authed = true;
+  ctl.scheduleReconnect = () => {};
+  ctl.lastTick = ctl.lastSeen = 1700000000000;
+  const corrected = ctl.lastSeen - 7200000;
+  const results = [];
+  try {
+    for (let i = 0; i <= 8; i++) results.push(ctl.checkLiveness(corrected + i * 10000));
+    assert.equal(results[0], "ok");
+    assert.ok(results.includes("ping"));
+    assert.equal(results.at(-1), "dead");
+    assert.equal(dropped, 1);
+  } finally { ctl.shutdown(); }
+});
+
+test("a clock jump cannot expire a window during wake, reconnect, open or a queued message", () => {
+  const real = Date.now;
+  let now = real();
+  Date.now = () => now;
+  const all = [];
+  try {
+    for (const path of ["wake", "connect", "open", "message"]) {
+      let requests = 0, opens = 0, closed = 0;
+      const sockets = [];
+      class WS {
+        constructor() { this.handlers = {}; sockets.push(this); }
+        on(name, handler) { this.handlers[name] = handler; }
+        send() { opens++; }
+        close() { closed++; }
+      }
+      const { ctl } = makeCtl({ WebSocketImpl: WS, maxHours: 1 });
+      all.push(ctl);
+      ctl.ws = null;
+      ctl.handleMessage = () => { requests++; };
+      ctl.connected = false;
+      if (path !== "connect") ctl.connect();
+      if (path === "message" || path === "wake") sockets[0].handlers.open();
+      const before = opens;
+      ctl.lastTick = now;
+      now += 30 * 24 * 3600 * 1000;
+      if (path === "wake") ctl.checkLiveness(now);
+      if (path === "connect") ctl.connect();
+      if (path === "open") sockets[0].handlers.open();
+      if (path === "message") sockets[0].handlers.message('{"type":"room_list"}');
+      assert.equal(requests, path === "message" ? 1 : 0);
+      assert.equal(opens, before + (path === "open" ? 1 : 0));
+      assert.equal(ctl.closing, false, path);
+      assert.equal(ctl.expiresAt, null);
+      assert.equal(!!ctl.reconnectTimer, path === "wake");
+      assert.equal(sockets.length, 1);
+      assert.equal(closed, path === "wake" ? 1 : 0);
+    }
+  } finally { Date.now = real; for (const ctl of all) ctl.shutdown(); }
+});
+
+test("catalog recovery reports fresh on-disk metadata only on the negotiated device", async t => {
+  const root = tmpSessionRoot(t);
+  writeSessionFile(root, "fresh");
+  const { ctl, frames } = p9Ctl();
+  const request = { type: "session_resync", deviceId: ctl.deviceId, resyncId: "7a".repeat(16) };
+  ctl.handleMessage(request);
+  assert(!ctl.libraryScan);
+  ctl.resyncEnabled = true;
+  for (const bad of [{ deviceId: "foreign" }, { resyncId: "bad" }]) {
+    ctl.handleMessage({ ...request, ...bad });
+    assert(!ctl.libraryScan);
+  }
+  ctl.handleMessage(request);
+  const active = ctl.libraryScan;
+  assert(active);
+  ctl.handleMessage(request);
+  assert.equal(ctl.libraryScan, active);
+  await active.promise;
+  const reports = frames.filter(f => f.type === "session_manifest");
+  assert.equal(reports.length, 1);
+  assert(reports[0].full && reports[0].resyncId === request.resyncId);
+  assert.deepEqual(reports[0].sessions.map(row => row.id), ["fresh"]);
+  assert(!frames.some(f => f.type === "session_archive"));
+});
+
+test("file-defined project paths use the env file directory in attach and child Pi", t => {
+  const { rootReal: dir } = tmpBrowseRoot(t);
+  const envPath = path.join(dir, "settings.env");
+  const workspace = path.join(dir, "Folder with spaces");
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(envPath, "PI_REMOTE_PROJECTS=./Folder with spaces;./Folder with spaces\nPI_REMOTE_BROWSE_ROOTS=./Folder with spaces\n");
+  const config = attach.loadConfig(envPath, {});
+  assert.deepEqual(config.projects, [workspace]);
+  assert.deepEqual(config.browseRoots, [workspace]);
+  assert.equal(attach.piChildEnv(envPath, {}).PI_REMOTE_PROJECTS, workspace);
+  assert.equal(attach.insideRoots("/test/x", ["/"], "linux"), true);
+});
+
+test("moving an allowed directory must not redirect the old device's launch or browsing rights", { skip: process.platform === "win32" }, async t => {
+  const { rootReal: dir } = tmpBrowseRoot(t);
+  const project = path.join(dir, "project");
+  const other = path.join(dir, "other");
+  fs.mkdirSync(project);
+  fs.mkdirSync(other);
+  const { ctl, frames } = p9Ctl({ projects: [project], browseRoots: [project] });
+  assert.equal(ctl.launchAllowed(project),true);
+  fs.renameSync(project, project + "-moved");
+  fs.symlinkSync(other, project);
+  assert.equal(ctl.launchAllowed(project),false);
+  assert.equal(ctl.launchAllowed(other),false);
+  ctl.onListDirs({ id: "moved", args: { path: project } });
+  assert.equal(lastResult(frames).ok,false);
+  const result = await ctl.planLaunch({ cwd: other, source: "remote" });
+  assert.equal(result.code,"cwd_not_allowed");
 });

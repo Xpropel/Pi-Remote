@@ -39,6 +39,20 @@ export interface ModelTokenOptionPlan {
 
 export const CUSTOM_TOKEN_SENTINEL = "__custom__"
 
+/** A late catalog response can add or remove presets while a number is
+ * being entered. Keep the input mounted and let the user choose a preset. */
+export function tokenPresetField(plan: ModelTokenOptionPlan, value: string, editing: boolean) {
+  const custom = editing || !plan.options.some(option => option.value === value)
+  const options = custom && !plan.allowCustom
+    ? [...plan.options, { value: CUSTOM_TOKEN_SENTINEL, label: t("Custom…") }]
+    : plan.options
+  return {
+    options,
+    value: custom ? CUSTOM_TOKEN_SENTINEL : value,
+    aboveReference: plan.officialMax != null && Number(value) > plan.officialMax,
+  }
+}
+
 /** Known built-in / official provider IDs shipped in Pi's model registry. */
 const OFFICIAL_PROVIDERS = new Set([
   "anthropic",
@@ -171,6 +185,7 @@ export function formatTokenPresetLabel(tokens: number): string {
   if (tokens === 1_048_576 || tokens === 1_000_000) return "1M"
   if (tokens === 2_097_152 || tokens === 2_000_000) return "2M"
   if (tokens === 131_072 || tokens === 128_000) return "128K"
+  if (tokens === 393_216 || tokens === 384_000) return "384K"
   if (tokens === 262_144 || tokens === 256_000) return "256K"
   if (tokens === 65_536 || tokens === 64_000) return "64K"
   if (tokens === 32_768 || tokens === 32_000) return "32K"
@@ -281,12 +296,10 @@ function matchOfficialSpec(
 /** Merge ascending candidate numbers, collapsing near-duplicates (e.g. 128000 vs 131072, or 1000000 vs 1048576). */
 function dedupeNearSteps(pinned: readonly number[], ladder: readonly number[], maxVal: number, preferredVal?: number | null): { steps: number[]; maxToken: number } {
   const isNear = (a: number, b: number) => Math.abs(a - b) / Math.max(a, b) < 0.12
-  // If user's already-saved value is within 6% of official max (e.g. 1,000,000 vs 1,048,576),
-  // keep the exact saved token number as the max option so there is never a duplicate "1M" row.
-  const effectiveMax =
-    typeof preferredVal === "number" && preferredVal > 0 && Math.abs(preferredVal - maxVal) / Math.max(preferredVal, maxVal) < 0.06
-      ? preferredVal
-      : maxVal
+  // Preserve an equivalent published variant. An arbitrary saved value
+  // close to the catalog limit must never become the official maximum.
+  const effectiveMax = preferredVal && pinned.includes(preferredVal) &&
+    formatTokenPresetLabel(preferredVal) === formatTokenPresetLabel(maxVal) ? preferredVal : maxVal
 
   const rawPinned = [...new Set(pinned.filter((n) => n > 0 && n <= Math.max(maxVal, effectiveMax)))].sort((a, b) => b - a)
   const cleanPinned: number[] = [effectiveMax]
@@ -331,7 +344,8 @@ export function resolveModelContextOptions(input: {
     if (typeof currentValue === "number" && currentValue > 0 && !options.some((o) => o.tokens === currentValue)) {
       options.push({
         value: String(currentValue),
-        label: tpl`${formatTokenPresetLabel(currentValue)} (current)`,
+        label: tpl`${formatTokenPresetLabel(currentValue) === formatTokenPresetLabel(maxToken)
+          ? String(currentValue) : formatTokenPresetLabel(currentValue)} (current)`,
         tokens: currentValue,
       })
     }
@@ -388,7 +402,8 @@ export function resolveModelOutputOptions(input: {
     if (typeof currentValue === "number" && currentValue > 0 && !options.some((o) => o.tokens === currentValue)) {
       options.push({
         value: String(currentValue),
-        label: tpl`${formatTokenPresetLabel(currentValue)} (current)`,
+        label: tpl`${formatTokenPresetLabel(currentValue) === formatTokenPresetLabel(maxToken)
+          ? String(currentValue) : formatTokenPresetLabel(currentValue)} (current)`,
         tokens: currentValue,
       })
     }

@@ -37,6 +37,7 @@ export function mergeForkDraft(current: string, incoming: string): { text: strin
   const text = typeof incoming === "string" ? incoming.trim() : ""
   if (!text) return { text: draft, appended: false }
   if (!draft.trim()) return { text, appended: false }
+  if (draft.trim() === text || draft.trimEnd().endsWith("\n" + text)) return { text: draft, appended: false }
   return { text: draft + (draft.endsWith("\n") ? "" : "\n") + text, appended: true }
 }
 

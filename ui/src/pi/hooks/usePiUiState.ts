@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { PiBlockedBy } from "@/pi/model/composerButton"
-import { DEFAULT_PI_PREFS, LEGACY_STYLE_KEY, migratePiPrefs, PI_PREFS_KEY, setPiPref, storedThemeOf, type PiPrefs, type PiThemePref } from "@/pi/model/prefs"
+import { DEFAULT_PI_PREFS, LEGACY_STYLE_KEY, LEGACY_THEME_KEY, migratePiPrefs, persistPiPrefs, PI_PREFS_KEY, setPiPref, storedThemeOf, type PiPrefs, type PiThemePref } from "@/pi/model/prefs"
 
 /*
  * Local UI state for the new shell (plan §7.0, P5.3; replaces shell/shellStore.ts, removed in P7).
@@ -146,7 +146,7 @@ const PANES: readonly string[] = ["changes", "terminal", "shell", "file"]
 
 /** Storage → persistable UI state fields; drop invalid fields individually */
 function loadStored(): Partial<PiUi> {
-  const out: Partial<PiUi> = { prefs: migratePiPrefs(read(PI_PREFS_KEY), read(LEGACY_STYLE_KEY)) }
+  const out: Partial<PiUi> = { prefs: migratePiPrefs(read(PI_PREFS_KEY), read(LEGACY_STYLE_KEY), read(LEGACY_THEME_KEY)) }
   let raw: unknown = null
   try {
     raw = JSON.parse(read(PI_UI_KEY) ?? "null")
@@ -161,12 +161,6 @@ function loadStored(): Partial<PiUi> {
   return out
 }
 
-/** Two pref objects differ only in theme (both normalized by migratePiPrefs: complete fields, scalar values) */
-function onlyThemeChanged(prev: PiPrefs, next: PiPrefs): boolean {
-  if (prev.theme === next.theme) return false
-  return (Object.keys(next) as (keyof PiPrefs)[]).every((key) => key === "theme" || prev[key] === next[key])
-}
-
 function initialUi(seed: PiUiSeed | undefined, persist: boolean): PiUi {
   const stored = persist ? loadStored() : {}
   const { prefs: seedPrefs, ...rest } = seed ?? {}
@@ -178,7 +172,7 @@ function initialUi(seed: PiUiSeed | undefined, persist: boolean): PiUi {
  * UI state + actions. seed applies only on first render; persist (default true) reads/writes localStorage.
  * Returned act reference is stable and safe for dependency arrays.
  */
-export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {}): [PiUi, PiUiActions] {
+export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPersistError?: () => void } = {}): [PiUi, PiUiActions] {
   const persist = options.persist ?? true
   const [ui, setUi] = useState<PiUi>(() => initialUi(options.seed, persist))
   const lastPane = useRef<PiPaneView>(ui.pane ?? "changes")
@@ -193,6 +187,8 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {
   // Cross-tab pref change (storage event): adopt theme only (other prefs stay per-tab), and do not write back.
   // Other prefs in this tab may lag behind storage; writing back would clobber the other tab and cause an endless ping-pong (P6 review P6-R1-1).
   const adoptedTheme = useRef<PiThemePref | null>(null)
+  const onPersistError = useRef(options.onPersistError)
+  useLayoutEffect(() => { onPersistError.current = options.onPersistError }, [options.onPersistError])
   const lastPrefs = useRef<PiPrefs | null>(null)
   useEffect(() => {
     if (!persist) return
@@ -200,14 +196,14 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {
     const adopted = adoptedTheme.current
     lastPrefs.current = ui.prefs
     adoptedTheme.current = null
-    if (prev && adopted === ui.prefs.theme && onlyThemeChanged(prev, ui.prefs)) return
-    write(PI_PREFS_KEY, JSON.stringify(ui.prefs))
+    const result = persistPiPrefs(storage(), prev, ui.prefs, adopted)
+    if (!result.ok && prev) onPersistError.current?.()
   }, [persist, ui.prefs])
   useEffect(() => {
     if (!persist) return
     const onStorage = (event: StorageEvent) => {
       if (event.key !== PI_PREFS_KEY) return
-      const theme = storedThemeOf(event.newValue)
+      const theme = storedThemeOf(read(PI_PREFS_KEY))
       if (!theme) return
       adoptedTheme.current = theme
       setUi((cur) => (cur.prefs.theme === theme ? cur : { ...cur, prefs: setPiPref(cur.prefs, "theme", theme).prefs }))

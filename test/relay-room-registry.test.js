@@ -485,3 +485,508 @@ test("E1: final outcomes produced while away are replayed in snapshot finalFrame
   assert.equal(byCid.get("e1-cid-bad").disposition, "failed");
   assert.ok(Number.isFinite(byCid.get("e1-cid-ok").at) && Number.isFinite(byCid.get("e1-cid-bad").at));
 });
+
+async function subscribedViewer(t, relay) {
+  const viewer = client(relay.viewerPort);
+  t.after(() => viewer.close());
+  await viewer.opened;
+  viewer.send({ type: "auth", role: "viewer", token: "vt" });
+  assert.equal((await viewer.type("auth_result")).ok, true);
+  return viewer;
+}
+
+test("cold history: the first snapshot waits for indexing and is cached only after the full scan", async (t) => {
+  const { RoomStore } = require("../relay/store");
+  const dataDir = tmpDir();
+  const id = "cold";
+  const messages = Array.from({ length: 150 }, (_, n) => ({
+    role: "assistant", timestamp: n + 1, content: "x".repeat(8100),
+  }));
+  const seed = new RoomStore(dataDir, { persist: true, prewarm: false });
+  seed.seedOrMerge(id, messages);
+  const relay = await boot({ dataDir, persistTranscripts: true });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const viewer = await subscribedViewer(t, relay);
+  viewer.send({ type: "subscribe", room: id });
+  const first = await viewer.type("snapshot");
+  assert.equal(first.messages.length, messages.length);
+  assert.deepEqual(first.messages.at(-1), messages.at(-1));
+  assert.equal(first.truncated, false);
+  assert.ok(first.rev);
+  viewer.send({ type: "subscribe", room: id });
+  assert.equal((await viewer.type("snapshot")).messages.length, messages.length);
+});
+
+test("delayed index completion coalesces repeated requests and respects unsubscribe and room changes", async (t) => {
+  const relay = await boot({ persistTranscripts: true });
+  t.after(() => relay.close());
+  const store = relay.store;
+  const id = "delayed";
+  store.seedOrMerge(id, [{ role: "user", content: "one" }, { role: "assistant", content: "two" }]);
+  store.seedOrMerge("other", [{ role: "user", content: "other" }]);
+  const info = store.info.bind(store);
+  const rev = info(id).rev;
+  // Control completion order independently of the speed of the test filesystem.
+  let release;
+  const job = new Promise((resolve) => { release = resolve; });
+  store.info = (rid) => rid === id ? { ...info(rid), indexing: true } : info(rid);
+  store.whenIndexed = () => job;
+  const staying = await subscribedViewer(t, relay);
+  const leaving = await subscribedViewer(t, relay);
+  const switching = await subscribedViewer(t, relay);
+  for (const v of [staying, leaving, switching]) {
+    v.send({ type: "subscribe", room: id });
+    await v.type("subscribed");
+  }
+  staying.send({ type: "subscribe", room: id, since: { rev, seq: 1 } });
+  await staying.type("subscribed");
+  leaving.send({ type: "unsubscribe", room: id });
+  switching.send({ type: "subscribe", room: "other" });
+  await switching.type("snapshot", (s) => s.room === "other");
+  assert.ok(await until(() => relay.rooms.peek(id).viewers.size === 1));
+  assert.equal(relay.rooms.peek(id).snap, null);
+  store.info = info;
+  release();
+  const delta = await staying.type("snapshot");
+  assert.equal(delta.delta, true);
+  assert.equal(delta.messages.length, 1);
+  assert.equal(delta.messages[0].content, "two");
+  for (const v of [leaving, switching]) {
+    // A subsequent request on the same connection puts a barrier after queued sends.
+    v.send({ type: "subscribe", room: "other" });
+    await v.type("snapshot", (s) => s.room === "other");
+    assert.equal(v.frames.some((s) => s.type === "snapshot" && s.room === id), false);
+  }
+  assert.equal(staying.frames.filter((s) => s.type === "snapshot").length, 1);
+});
+
+for (const action of ["disconnect", "room_closed", "switch"]) {
+  test("resend: " + action + " resolves initial subscription with delivery finals and no pending spinner", async (t) => {
+    const relay = await boot({ resendSnapshotWaitMs: 5000 });
+    t.after(() => relay.close());
+    const local = await authedLocal(relay);
+    t.after(() => local.close());
+    const viewer = await subscribedViewer(t, relay);
+    const id = "pending";
+    local.send({ type: "room_register", room: { id, label: id, cwd: "/work" } });
+    await local.type("room_registered");
+    local.send({ type: "event", room: id, event: { type: "remote_message_delivered", cid: "queued-1" } });
+    assert.ok(await until(() => relay.rooms.peek(id).finalFrames?.size === 1));
+    viewer.send({ type: "subscribe", room: id });
+    await local.type("resend_snapshot");
+    if (action === "disconnect") local.close();
+    else if (action === "switch") local.send({ type: "room_register", room: { id: "next" } });
+    else local.send({ type: "room_closed", room: id });
+    await viewer.type("room_offline", (s) => s.room === id);
+    const snapshot = await viewer.type("snapshot", (s) => s.room === id);
+    assert.notEqual(snapshot.snapshotPending, true);
+    assert.equal(snapshot.busy, false);
+    assert.equal(snapshot.finalFrames[0].cid, "queued-1");
+    assert.equal(snapshot.finalFrames[0].disposition, "delivered");
+    const room = relay.rooms.peek(id);
+    assert.equal(room.resendTimer, null);
+    assert.deepEqual(room.resendWaiters, []);
+  });
+}
+
+test("short-lived receipt files isolate targets, retain only bounded metadata and respect explicit deletion", async t => {
+  const {DeliveryReceipts}=require("../relay/receipts.js");
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"delivery-meta-"));
+  t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));
+  let now=Date.now();
+  const make=()=>new DeliveryReceipts(dir,{now:()=>now});
+  const room={accountId:"a",deviceId:"device-1",id:"reports.rev1",label:"sensitive label"};
+  const store=make();
+  store.attach(room);
+  for(let i=0;i<215;i++) recordFinalFrame(room,"m"+i,"delivered",now);
+  store.save(room);
+  const f=store._file("a","device-1",room.id);
+  const body=fs.readFileSync(f,"utf8");
+  const raw=JSON.parse(body);
+  assert.equal(raw.entries.length,200);
+  assert.equal(raw.entries[0].cid,"m15");
+  assert.deepEqual(Object.keys(raw.entries[0]).sort(),["at","cid","disposition"]);
+  assert(!body.includes(room.id)&&!body.includes(room.label)&&!body.includes(room.deviceId));
+  if(process.platform!=="win32")assert.equal(fs.statSync(f).mode&0o777,0o600);
+  room.deviceId="device-2";
+  store.attach(room);
+  assert.deepEqual(finalFramesOf(room),[]);
+  recordFinalFrame(room,"m1","canceled",now);
+  store.save(room);
+  const restored=make();
+  restored.attach(room);
+  assert.equal(room.finalFrames.get("m1").disposition,"canceled");
+  room.accountId="b";
+  restored.attach(room);
+  assert.equal(room.finalFrames.size,0);
+  room.accountId="a";
+  room.deviceId="device-1";
+  restored.attach(room);
+  assert.equal(room.finalFrames.size,200);
+  restored.remove("a","device-1",[room.id]);
+  assert(!fs.existsSync(f));
+  const other=restored._file("a","device-2",room.id);
+  assert(fs.existsSync(other));
+  now=Math.max(now,Math.ceil(fs.statSync(other).mtimeMs))+FINAL_FRAMES_TTL_MS+1;
+  const expired=make();
+  // Even a single account can yield if opening the directory takes over 4ms.
+  await expired.sweeping;
+  assert(!fs.existsSync(other));
+  expired.attach({...room,deviceId:"device-2"});
+});
+
+test("receipt recovery retains the latest memory table, survives an unreadable previous file, and never revives removed records",t=>{
+  const {DeliveryReceipts}=require("../relay/receipts.js");
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"delivery-retry-"));
+  t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));
+  const room={accountId:"a",deviceId:"device",id:"original"};
+  const first=new DeliveryReceipts(dir);
+  first.attach(room);
+  recordFinalFrame(room,"first","delivered");
+  first.save(room);
+  const f=first._file("a","device",room.id);
+  const raw=fs.readFileSync(f,"utf8");
+  fs.writeFileSync(f,"{damaged");
+  const restored=new DeliveryReceipts(dir);
+  restored.attach(room);
+  assert.equal(restored.unavailable(room),true);
+  recordFinalFrame(room,"new","canceled");
+  restored.save(room);
+  assert.equal(fs.readFileSync(f,"utf8"),"{damaged");
+  fs.writeFileSync(f,raw);
+  const reports=[];
+  restored.retry((id,table,recovered)=>{
+    assert.equal(id,room.id);
+    assert.equal(table,room.finalFrames);
+    reports.push(recovered.map(e=>e.cid));
+  });
+  assert.equal(restored.unavailable(room),false);
+  assert.deepEqual(reports,[["first"]],"do not re-announce the live verdict");
+  assert.deepEqual(JSON.parse(fs.readFileSync(f,"utf8")).entries.map(e=>e.cid),["first","new"]);
+  const fail=t.mock.method(fs,"renameSync",()=>{throw new Error("temporary failure")});
+  recordFinalFrame(room,"third","failed");
+  restored.save(room);
+  assert.equal(restored.pending.size,1);
+  restored.remove("a","device",[room.id]);
+  fail.mock.restore();
+  restored.retry();
+  assert.equal(restored.pending.size,0);
+  assert(!fs.existsSync(f));
+});
+
+
+function handoffs(t) {
+  const { DeliveryReceipts } = require("../relay/receipts");
+  const { fileOf } = require("../relay/sendLedger");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-claim-"));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  let now = Date.now();
+  const room = { accountId: "a", id: "one", deviceId: "first" };
+  function restart() {
+    const store = new DeliveryReceipts(dir, { now: () => now });
+    store.attach(room);
+    return store;
+  }
+  const store = restart();
+  const file = store._file(room.accountId, room.deviceId, room.id);
+  return { room, store, file, ledger: fileOf(file), advance: ms => { now += ms; }, restart };
+}
+
+test("a pending send survives a restart, outlives the old 256-id cap and never saves the unconfirmed cid", t => {
+  const { room, store, advance, ledger, restart } = handoffs(t);
+  const old = store.reserveSend(room, "sample");
+  assert.equal(old.state, "reserved");
+  assert.equal(store.attach(room), false);
+  old.onResult({ ok: false, code: "result_unknown" });
+  assert.equal(store.reserveSend(room, "sample").state, "duplicate");
+  advance(FINAL_FRAMES_TTL_MS);
+  assert.equal(store.reserveSend(room, "sample").state, "reserved");
+  old.onResult({ ok: false, code: "room_offline" });
+  for (let i = 0; i < 256; i++) assert.equal(store.reserveSend(room, "new-" + i).state, "reserved");
+  assert.equal(store.reserveSend(room, "sample").state, "duplicate");
+  const raw = fs.readFileSync(ledger, "utf8");
+  assert(!raw.includes("sample") && !raw.includes("new-255"));
+  if (process.platform !== "win32") assert.equal(fs.statSync(ledger).mode & 0o777, 0o600);
+  const resumed = restart();
+  assert.equal(resumed.reserveSend(room, "sample").state, "duplicate");
+  assert.equal(resumed.reserveSend(room, "new-255").state, "duplicate");
+  recordFinalFrame(room, "new-255", "delivered", Date.now() + FINAL_FRAMES_TTL_MS);
+  resumed.save(room);
+  assert.equal(resumed.reserveSend(room, "new-255").state, "final");
+  assert.equal(resumed.reserveSend(room, "new-254").state, "duplicate");
+  room.deviceId = "second";
+  resumed.attach(room);
+  assert.equal(resumed.reserveSend(room, "new-254").state, "reserved");
+  room.accountId = "b";
+  resumed.attach(room);
+  assert.equal(resumed.reserveSend(room, "new-254").state, "reserved");
+});
+
+test("a negative command result permits retry but uncertainty, timeout and receipt eviction preserve a handoff", t => {
+  const { room, store, restart } = handoffs(t);
+  store.reserveSend(room, "declined").onResult({ ok: false, code: "bad_args" });
+  store.reserveSend(room, "maybe").onResult({ ok: false, code: "result_unknown" });
+  store.reserveSend(room, "late").onResult({ ok: false, code: "timeout" });
+  store.reserveSend(room, "m0").onResult({ ok: true });
+  for (let i = 0; i <= FINAL_FRAMES_MAX_PER_ROOM; i++) recordFinalFrame(room, "m" + i, "delivered");
+  store.save(room);
+  const resumed = restart();
+  assert.equal(resumed.reserveSend(room, "declined").state, "reserved");
+  assert.equal(resumed.reserveSend(room, "maybe").state, "duplicate");
+  assert.equal(resumed.reserveSend(room, "late").state, "duplicate");
+  assert.equal(room.finalFrames.has("m0"), false);
+  assert.equal(resumed.reserveSend(room, "m0").state, "duplicate");
+});
+
+test("removing a room invalidates old command hooks and receipt tables, including after re-registration", t => {
+  const { store, room, ledger, file } = handoffs(t);
+  const alias = { ...room };
+  const claim = store.reserveSend(room, "before");
+  store.attach(alias);
+  assert.equal(store.reserveSend(alias, "before").state, "duplicate");
+  assert(store.remove(room.accountId, room.deviceId, [room.id]));
+  recordFinalFrame(room, "stale", "delivered");
+  store.save(room);
+  assert(!fs.existsSync(ledger) && !fs.existsSync(file));
+  assert.equal(store.reserveSend(alias, "other").state, "unknown");
+  store.attach(alias);
+  assert.equal(store.reserveSend(alias, "before").state, "reserved");
+  claim.onResult({ ok: false, code: "busy" });
+  assert.equal(store.reserveSend(alias, "before").state, "duplicate");
+  assert.equal(alias.finalFrames.size, 0);
+});
+
+test("an incomplete last write is repaired without dropping previous sends, invalid interior rows fail closed", t => {
+  const { store, room, ledger, restart } = handoffs(t);
+  assert.equal(store.reserveSend(room, "a").state, "reserved");
+  const good = fs.readFileSync(ledger, "utf8");
+  fs.appendFileSync(ledger, good.slice(0, 12));
+  const repaired = restart();
+  assert.equal(repaired.reserveSend(room, "a").state, "duplicate");
+  assert.equal(fs.readFileSync(ledger, "utf8"), good);
+  assert.equal(repaired.reserveSend(room, "b").state, "reserved");
+  const body = fs.readFileSync(ledger, "utf8");
+  const bad = "corrupted\n" + body;
+  fs.writeFileSync(ledger, bad);
+  const unavailable = restart();
+  assert.equal(unavailable.reserveSend(room, "c").state, "unknown");
+  assert.equal(fs.readFileSync(ledger, "utf8"), bad);
+  fs.writeFileSync(ledger, body);
+  assert.equal(unavailable.reserveSend(room, "b").state, "duplicate");
+  assert.equal(unavailable.reserveSend(room, "c").state, "reserved");
+});
+
+test("receipt directory sync is part of a host's durable acknowledgement", t => {
+  if (process.platform === "win32") return;
+  const { store, room } = handoffs(t);
+  const ack = { cid: "m", eventType: "remote_message_delivered" };
+  const saved = [];
+  store.onSaved = (_, table, acks) => saved.push([table.get("m")?.disposition, acks.get("m")]);
+  const sync = fs.fsyncSync;
+  const fail = t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("fixture"), { code: "EIO" });
+    return sync(fd);
+  });
+  recordFinalFrame(room, "m", "delivered");
+  store.save(room);
+  assert(!store.canAcknowledge(room, ack));
+  assert.deepEqual(saved, []);
+  fail.mock.restore();
+  store.retry();
+  assert.deepEqual(saved, [["delivered", "remote_message_delivered"]]);
+  assert(store.canAcknowledge(room, ack));
+});
+
+test("a silent short handoff write cannot authorize dispatch and a missing newline preserves a prior ID", t => {
+  const { store, room, ledger, restart } = handoffs(t);
+  const original = fs.appendFileSync;
+  const partial = t.mock.method(fs, "appendFileSync", (file, value, ...args) => {
+    const target = file === ledger || (Number.isInteger(file) && fs.fstatSync(file).ino === fs.statSync(ledger).ino);
+    original(file, target ? value.slice(0, 10) : value, ...args);
+  });
+  assert.equal(store.reserveSend(room, "partial").state, "failed");
+  partial.mock.restore();
+  assert.equal(store.reserveSend(room, "partial").state, "reserved");
+  fs.truncateSync(ledger, fs.statSync(ledger).size - 1);
+  assert.equal(restart().reserveSend(room, "partial").state, "duplicate");
+  const foreign = "newer version or unrelated data";
+  fs.writeFileSync(ledger, foreign);
+  assert.equal(restart().reserveSend(room, "partial").state, "unknown");
+  assert.equal(fs.readFileSync(ledger, "utf8"), foreign);
+});
+
+test("receipt expiration checks stored timestamps as well as file times", async t => {
+  const { room, store, file, ledger, restart } = handoffs(t);
+  const old = (Date.now() - FINAL_FRAMES_TTL_MS - 30000) / 1000;
+  recordFinalFrame(room, "visible", "delivered", Date.now() - 1000);
+  store.save(room);
+  assert.equal(store.reserveSend(room, "in-flight").state, "reserved");
+  for (const entry of [file, ledger]) fs.utimesSync(entry, old, old);
+  const next = restart();
+  await next.sweeping;
+  assert.equal(next.reserveSend(room, "in-flight").state, "duplicate");
+  assert.equal(next.reserveSend(room, "visible").state, "final");
+  for (const entry of [file, ledger]) assert.ok(fs.existsSync(entry));
+});
+
+test("receipt sweeping yields, stops on shutdown and leaves a concurrent replacement intact", async t => {
+  const { DeliveryReceipts } = require("../relay/receipts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-receipt-sweep-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new DeliveryReceipts(dir, { deferSweep: true });
+  const old = (Date.now() - FINAL_FRAMES_TTL_MS - 5000) / 1000;
+  const candidate = id => store._file("a", "device", "expired-" + id);
+  fs.mkdirSync(path.dirname(candidate(0)), { recursive: true });
+  const seed = id => {
+    const file = candidate(id);
+    fs.writeFileSync(file, JSON.stringify({ v: 1, entries: [] }));
+    fs.utimesSync(file, old, old);
+    return file;
+  };
+  const files = Array.from({ length: 140 }, (_, i) => seed(i));
+  const stillPresent = () => files.filter(file => fs.existsSync(file)).length;
+  const first = store.sweep();
+  assert.equal(store.sweep(), first);
+  assert.ok(stillPresent() > 80);
+  await store.stopSweeping();
+  const left = stillPresent();
+  assert.ok(left > 80);
+  assert.equal(store.sweep(), null);
+  assert.equal(stillPresent(), left);
+  const changing = seed("changing");
+  const unknown = seed("unknown");
+  fs.writeFileSync(unknown, '{"v":2,"entries":[]}');
+  fs.utimesSync(unknown, old, old);
+  const orig = fs.readFileSync;
+  let swapped = false;
+  const reading = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const data = orig(file, ...args);
+    if (file === changing && !swapped) {
+      swapped = true;
+      fs.writeFileSync(file + ".next", "replacement");
+      fs.renameSync(file + ".next", file);
+    }
+    return data;
+  });
+  const next = new DeliveryReceipts(dir);
+  await next.sweeping;
+  reading.mock.restore();
+  assert.ok(swapped);
+  assert.equal(fs.readFileSync(changing, "utf8"), "replacement");
+  assert.ok(fs.existsSync(unknown));
+  assert.equal(stillPresent(), 0);
+});
+
+test("a replaced send file cannot erase a previous handoff, restoring the intact prefix permits a never-sent request", async t => {
+  const { store, room, ledger, restart } = handoffs(t);
+  assert.equal(store.reserveSend(room, "first").state, "reserved");
+  const stable = fs.readFileSync(ledger, "utf8");
+  const fsync = fs.fsync;
+  let flush;
+  const stop = t.mock.method(fs, "fsync", (fd, done) => { flush = () => fsync(fd, done); });
+  const pending = store.reserveSend(room, "second", true);
+  assert.equal(pending.state, "reserved");
+  assert.equal(store.reserveSend(room, "concurrent").state, "failed");
+  fs.writeFileSync(ledger + ".copy", stable);
+  fs.renameSync(ledger + ".copy", ledger);
+  flush();
+  assert.equal(await pending.ready, false);
+  stop.mock.restore();
+  assert.equal(fs.readFileSync(ledger, "utf8"), stable);
+  assert.equal(store.reserveSend(room, "first").state, "duplicate");
+  assert.equal(store.reserveSend(room, "second").state, "reserved");
+  const next = restart();
+  assert.equal(next.reserveSend(room, "first").state, "duplicate");
+  assert.equal(next.reserveSend(room, "second").state, "duplicate");
+});
+
+test("a missing or truncated send ledger pauses just this session until its recent handoffs are restored", t => {
+  const { store, room, ledger } = handoffs(t);
+  assert.equal(store.reserveSend(room, "kept").state, "reserved");
+  const previous = fs.readFileSync(ledger);
+  fs.renameSync(ledger, ledger + ".saved");
+  assert.equal(store.reserveSend(room, "fresh").state, "unknown");
+  assert.equal(fs.existsSync(ledger), false);
+  fs.writeFileSync(ledger, "");
+  assert.equal(store.reserveSend(room, "kept").state, "unknown");
+  assert.equal(fs.statSync(ledger).size, 0);
+  fs.renameSync(ledger + ".saved", ledger);
+  assert.equal(store.reserveSend(room, "kept").state, "duplicate");
+  assert.equal(store.reserveSend(room, "fresh").state, "reserved");
+  assert.ok(fs.readFileSync(ledger).subarray(0, previous.length).equals(previous));
+});
+
+test("changed receipt files suspend acknowledgements until both disk and memory are reconciled", t => {
+  const { store, room, file, restart } = handoffs(t);
+  const captured = store.now() - 1;
+  const first = { cid: "first", eventType: "remote_message_delivered" };
+  const other = { cid: "other", eventType: "remote_message_failed" };
+  recordFinalFrame(room, first.cid, "delivered", captured);
+  store.save(room);
+  assert.ok(store.canAcknowledge(room, first));
+  const previous = fs.readFileSync(file);
+  fs.renameSync(file, file + ".previous");
+  assert.equal(store.canAcknowledge(room, first), false);
+  recordFinalFrame(room, other.cid, "failed", captured);
+  store.save(room);
+  assert.equal(store.canAcknowledge(room, other), false);
+  const confirmed = [];
+  store.onSaved = (_, __, acks) => confirmed.push(...acks.keys());
+  const invalid = [
+    { v: 2, entries: [] },
+    { v: 1, entries: [{ cid: "invalid" }] },
+    { v: 1, entries: [{ cid: first.cid, disposition: "canceled", at: captured }] },
+  ];
+  for (const value of invalid) {
+    const contents = JSON.stringify(value);
+    fs.writeFileSync(file, contents);
+    store.retry();
+    assert.ok(store.unavailable(room));
+    assert.deepEqual(confirmed, []);
+    assert.equal(store.reserveSend(room, "blocked").state, "unknown");
+    assert.equal(fs.readFileSync(file, "utf8"), contents);
+  }
+  fs.writeFileSync(file, previous);
+  store.retry();
+  assert.equal(store.pending.size, 0);
+  assert.deepEqual(confirmed, [first.cid, other.cid]);
+  const resumed = restart();
+  assert.equal(resumed.reserveSend(room, first.cid).state, "final");
+  assert.equal(resumed.reserveSend(room, other.cid).state, "final");
+});
+
+test("a valid restored receipt blocks an asynchronous send even when the handoff itself was saved", async t => {
+  const { store, room, file } = handoffs(t);
+  const claim = store.reserveSend(room, "already-applied", true);
+  assert.equal(claim.state, "reserved");
+  const receipt = { cid: "already-applied", disposition: "failed", at: store.now() - 1 };
+  fs.writeFileSync(file, JSON.stringify({ v: 1, entries: [receipt] }));
+  assert.equal(await claim.ready, true);
+  assert.equal(claim.current(), false);
+  const recovered = [];
+  store.retry((_, __, entries) => recovered.push(...entries));
+  assert.deepEqual(recovered, [receipt]);
+  assert.equal(store.reserveSend(room, receipt.cid).state, "final");
+  assert.equal(store.reserveSend(room, "independent").state, "reserved");
+});
+
+test("a wall-clock rollback on restart preserves all dispositions without changing their original expiry", t => {
+  const { store, room, advance, restart } = handoffs(t);
+  const captured = store.now();
+  const kinds = ["delivered", "failed", "canceled"];
+  for (const kind of kinds) recordFinalFrame(room, kind, kind, captured);
+  store.save(room);
+  advance(-3600000);
+  const resumed = restart();
+  for (const kind of kinds) {
+    assert.equal(resumed.reserveSend(room, kind).state, "final");
+    assert.equal(room.finalFrames.get(kind).at, captured);
+  }
+  advance(3600000 + FINAL_FRAMES_TTL_MS - 1);
+  assert.equal(resumed.reserveSend(room, "failed").state, "final");
+  advance(1);
+  for (const kind of kinds) assert.equal(resumed.reserveSend(room, kind).state, "reserved");
+});

@@ -45,7 +45,7 @@ function commandTimeoutMs(command, args, harnessStartTimeoutMs) {
 /** Message-sending commands: args.cid (msg.cid) is validated here; other args are forwarded verbatim */
 const MESSAGE_COMMANDS = new Set(["prompt", "steer", "follow_up"]);
 /** Remote message events carrying cid: echo, delivered, failed */
-const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_delivered", "remote_message_failed"]);
+const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
 
 /** Device-level command allowlist. Message-sending commands must go through a room and never appear here. */
 const DEVICE_COMMANDS = new Set([
@@ -136,10 +136,63 @@ function finishWaiter(waiter) {
   waiter.timer = null;
 }
 
+// Budget the serialized result payload separately from the 2,000 compact
+// command records. Never let a large write response turn a retry into a new write.
+const DEDUPE_RESULT_MAX_BYTES = 256 * 1024;
+const DEDUPE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const EVICTED_RESULT = {
+  ok: false,
+  code: "result_unknown",
+  error: "The command finished but its result is no longer cached. Check the session before retrying.",
+};
+
+function repeatableRead(command) {
+  return /^(get_|list_)/.test(command) || SLOW_READ_COMMANDS.has(command) ||
+    command === "queue_get" || command === "export_session_file";
+}
+
+/** Completed entries retain neither the room graph, the host socket, nor post-hook closures. */
+function rememberCommandResult(rooms, entry, result, config) {
+  if (!entry.key || rooms.dedupe.get(entry.key) !== entry) return;
+  const read = repeatableRead(entry.command);
+  let size = Infinity;
+  try { size = Buffer.byteLength(JSON.stringify(result)); } catch {}
+  rooms.dedupe.delete(entry.key);
+  if (size > DEDUPE_RESULT_MAX_BYTES) {
+    if (read) return;
+    result = EVICTED_RESULT;
+    size = 0;
+  }
+  rooms.dedupe.set(entry.key, {
+    wireId: entry.wireId, done: true, result, at: Date.now(), waiters: [], read, resultBytes: size,
+  });
+  pruneDedupe(rooms, config);
+}
+
+/** A viewer that disconnected first will retry the original key on this same relay.
+ * Release socket references and hooks, but keep a small negative result for writes
+ * whose execution the host can no longer confirm. Only reads are safe to reissue. */
+function hostDisconnected(rooms, entry, config) {
+  const result = { ok: false, code: "result_unknown", error: "Host connection closed; command result is unknown" };
+  settleEntry(entry);
+  for (const waiter of entry.waiters) {
+    finishWaiter(waiter);
+    send(waiter.ws, ackFrame(waiter.origId, false, {
+      room: entry.room && entry.room.id, deviceId: entry.deviceId, code: result.code, error: result.error,
+    }), config);
+  }
+  entry.waiters = [];
+  rooms.commandWaiters.delete(entry.wireId);
+  if (!entry.key || rooms.dedupe.get(entry.key) !== entry) return;
+  rooms.dedupe.delete(entry.key);
+  if (repeatableRead(entry.command)) return;
+  rooms.dedupe.set(entry.key, { wireId: entry.wireId, done: true, result, at: Date.now(), waiters: [] });
+}
+
 function settleEntry(entry) {
-  if (!entry || entry._settled) return;
-  entry._settled = true;
-  // Fallback cleanup timer for unkeyed commands after viewer disconnect (see viewer close): cancel once settled/timed out.
+  if (!entry) return;
+  // A late result can arrive after the settle hook ran and armed a new
+  // reconciliation timer. Release it even though the hook must not run again.
   if (entry._orphanTimer) {
     clearTimeout(entry._orphanTimer);
     entry._orphanTimer = null;
@@ -148,6 +201,8 @@ function settleEntry(entry) {
     clearTimeout(entry._reconcileTimer);
     entry._reconcileTimer = null;
   }
+  if (entry._settled) return;
+  entry._settled = true;
   if (typeof entry.onSettle === "function") {
     try { entry.onSettle(); } catch (settleError) { log("command settle error:", settleError.message); }
   }
@@ -177,6 +232,11 @@ function armReconcileCleanup(rooms, entry) {
 }
 
 function armWaiter(rooms, entry, waiter, config) {
+  // A reconnect can attach a new waiter long after the original viewer left.
+  if (entry._orphanTimer) {
+    clearTimeout(entry._orphanTimer);
+    entry._orphanTimer = null;
+  }
   waiter.timer = setTimeout(() => {
     waiter.timer = null;
     const waiterIndex = entry.waiters.indexOf(waiter);
@@ -204,10 +264,24 @@ function armWaiter(rooms, entry, waiter, config) {
 
 function pruneDedupe(rooms, config) {
   const cutoff = Date.now() - config.dedupeTtlMs;
+  let bytes = 0;
   for (const [dedupeKey, entry] of rooms.dedupe) {
-    if (entry.at < cutoff && !entry.waiters.length) {
+    if (!entry.done || entry.waiters.length) continue;
+    if (entry.at < cutoff) {
       rooms.dedupe.delete(dedupeKey);
       if (rooms.commandWaiters.get(entry.wireId) === entry) rooms.commandWaiters.delete(entry.wireId);
+    } else bytes += entry.resultBytes || 0;
+  }
+  if (bytes > DEDUPE_CACHE_MAX_BYTES) {
+    for (const [key, entry] of rooms.dedupe) {
+      if (!entry.done || !entry.resultBytes || entry.waiters.length) continue;
+      bytes -= entry.resultBytes;
+      if (entry.read) rooms.dedupe.delete(key);
+      else {
+        entry.result = EVICTED_RESULT;
+        entry.resultBytes = 0;
+      }
+      if (bytes <= DEDUPE_CACHE_MAX_BYTES) break;
     }
   }
   // Only evict completed entries: zero waiters does not mean the command finished (it may still run
@@ -226,4 +300,4 @@ function pruneDedupe(rooms, config) {
   }
 }
 
-module.exports = { commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };
+module.exports = { rememberCommandResult, DEDUPE_CACHE_MAX_BYTES, commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, hostDisconnected, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };

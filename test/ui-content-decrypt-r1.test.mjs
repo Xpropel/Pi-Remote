@@ -87,3 +87,22 @@ test("roomKeyFromCandidates caches per (room, wrap): a later call reuses the res
   cache.clear()
   assert.equal(await cache.roomKeyFromCandidates("room1", wrap, []), null, "clear drops the candidate cache too")
 })
+
+test("room key lookups retry an earlier miss after a grant and bound both maps", async () => {
+  const cache = new RoomKeyCache()
+  const key = await webKey(ACK)
+  const wrap = await sealRoomKey(key, RCK)
+  assert.equal(await cache.roomKeyFromCandidates("r", wrap, []), null)
+  const initial = cache.roomKeyFromCandidates("r", wrap, [key])
+  assert.equal(initial, cache.roomKeyFromCandidates("r", wrap, [key]))
+  assert.ok(await initial)
+  for (let i = 0; i < 260; i++) {
+    assert.ok(await cache.roomKey("room-" + i, "fp", wrap, key))
+    assert.ok(await cache.roomKeyFromCandidates("room-" + i, wrap, [key]))
+  }
+  assert.equal(cache.entries.size, 128)
+  assert.equal(cache.candidateEntries.size, 128)
+  assert.equal(await cache.roomKeyFromCandidates("r", wrap, []), null)
+  cache.clear()
+  assert.equal(cache.entries.size + cache.candidateEntries.size, 0)
+})

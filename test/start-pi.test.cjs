@@ -32,6 +32,7 @@ test("start-pi.cmd checks PI_REMOTE_PI_BIN (executable validation) before PATH /
   const text = fs.readFileSync(SRC, "latin1");
   assert.match(text, /if defined PI_REMOTE_PI_BIN call :resolve_pinned_pi/);
   assert.match(text, /if exist "%PI_REMOTE_PI_BIN%\\"/, "directory is not an executable file");
+  assert.match(text, /if defined PI_REMOTE_PI_BIN if not defined PI_BIN goto :pi_missing/);
   assert.match(text, /PI_EXT/);
   for (const ext of [".exe", ".cmd", ".bat", ".com"]) assert.ok(text.includes(`"${ext}"`), "accepts " + ext);
   assert.match(text, /where pi\.cmd/);
@@ -189,7 +190,7 @@ for (const cp of [936, 65001]) {
   });
 }
 
-test("start-pi.cmd: prefers PI_REMOTE_PI_BIN (validated) and falls back to global npm on bad path", { skip: WINDOWS_ONLY }, () => {
+test("start-pi.cmd: uses file-relative PI_REMOTE_PI_BIN and rejects a broken pin before npm fallback", { skip: WINDOWS_ONLY }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-startpi-bin-"));
   try {
     fs.mkdirSync(path.join(root, "deploy"));
@@ -217,8 +218,17 @@ test("start-pi.cmd: prefers PI_REMOTE_PI_BIN (validated) and falls back to globa
     fs.writeFileSync(path.join(env.APPDATA, "npm", "pi.cmd"), "@echo off\r\necho FALLBACK\r\nexit /b 8\r\n", "ascii");
     env.PI_REMOTE_PI_BIN = path.join(root, "missing.cmd");
     run = spawnSync("cmd.exe", ["/d", "/c", driver], { env, encoding: "latin1" });
-    assert.match(run.stdout, /not an executable file/, "bad path emits warning");
-    assert.match(run.stdout, /FALLBACK/, "bad path falls back to %APPDATA%\\npm\\pi.cmd\n" + run.stdout);
+    assert.match(run.stdout, /not an executable file/);
+    assert.doesNotMatch(run.stdout, /FALLBACK/);
+    assert.match(run.stdout, /EXIT=127/);
+    fs.writeFileSync(path.join(root, ".env"), 'PI_REMOTE_PI_BIN="pinned dir\\my pi.cmd"\r\n', "ascii");
+    run = spawnSync("cmd.exe", ["/d", "/c", driver], { cwd: env.APPDATA, env, encoding: "latin1" });
+    assert.match(run.stdout, /PINNED/);
+    assert.match(run.stdout, /EXIT=7/);
+    delete env.PI_REMOTE_PI_BIN;
+    fs.writeFileSync(path.join(root, ".env"), "", "ascii");
+    run = spawnSync("cmd.exe", ["/d", "/c", driver], { env, encoding: "latin1" });
+    assert.match(run.stdout, /FALLBACK/);
     assert.match(run.stdout, /EXIT=8/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

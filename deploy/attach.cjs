@@ -9,14 +9,13 @@
  * Already-launched pi processes stay running -- the only exception is system operations
  * requested explicitly by the user from Settings to stop/restart processes in this window's ledger.
  *
- * Does not read model API keys. Reads the local session directory (PI_CODING_AGENT_SESSION_DIR,
+ * Reads the local session directory (PI_CODING_AGENT_SESSION_DIR,
  * default ~/.pi/agent/sessions) and relays manifests and archive summaries (in memory only);
  * directories come only from the allowlist, browse roots (P9 C), or CLI arguments.
  * Since P9, also handles device-level session deletion (trash preferred, reverse-syncing deleted files)
  * and listing subdirectories inside browse roots. When launching pi:
- *   Windows  cmd.exe /c start in a new console window (argv array, no shell string concatenation)
- *   macOS    new Terminal window by default (one-shot .command script, single-quoted paths); or tmux
- *   Linux    tmux background session (direct argv exec, no `sh -c`)
+ *   Pi starts in hidden RPC mode by default. Optional launchers are
+ *   Windows console, macOS Terminal and tmux on Linux or macOS.
  *
  * Domain modules under deploy/lib/:
  *   - config-bridge.cjs      device-level settings/models/auth/mcp/keep-awake read/write validation
@@ -28,20 +27,34 @@
  */
 "use strict";
 
+const { randomBytes } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { spawn, spawnSync } = require("node:child_process");
 
+const componentUpdate = require("./lib/component-update.cjs");
+if (require.main === module) {
+  try {
+    componentUpdate.recoverAtStartup(path.resolve(__dirname, ".."), process.env, process.argv.slice(2));
+  } catch (error) {
+    const detail = /^Another device update|^Files changed after|^Unreadable private|^Check the checkout/.test(error.message)
+      ? error.message : "Check the original Pi profile, permissions and private recovery record.";
+    console.error("Device update recovery stopped. " + detail);
+    process.exit(1);
+  }
+}
+
+const { isLegacyExtension, recoverManagedPi, checkRestart, restartSession, matchManagedRooms, stopTmuxProcess, stopWindowProcess } = require("./lib/managed-pi.cjs");
+const history = require("./lib/session-folders.cjs");
+const library = require("./lib/attach-library.cjs");
 const {
-  readArchive,
-  listSessionFiles,
-  manifestRow,
-  renameSessionFileOnDisk,
+  renameSessionFileAsync,
   exportSessionFileOnDisk,
-  forkSessionFileOnDisk,
+  forkSessionFileAsync,
 } = require("./session-library.cjs");
 
+const { redactDiagnosticText, appendPrivateLog } = require("./lib/diagnostic-text.cjs");
 const envMod = require("./lib/attach-env.cjs");
 const keysMod = require("./lib/attach-keys.cjs");
 const launchMod = require("./lib/attach-launch.cjs");
@@ -58,7 +71,6 @@ const {
   CLIENT_CAPS,
   LIBRARY_RESCAN_MS,
   LIBRARY_RESCAN_MIN_MS,
-  ARCHIVE_RESEND_MS,
   DIR_LIST_MAX,
   DIR_NAME_MAX,
   BROWSE_ROOTS_MAX,
@@ -68,7 +80,6 @@ const {
   TERMINAL_LAUNCH_WAIT_MS,
   WIN_LAUNCH_WAIT_MS,
   TERMINAL_CLAIM_GRACE_MS,
-  DEFAULT_MAX_HOURS,
   RECONNECT_MIN,
   RECONNECT_MAX,
   STATUS_MS,
@@ -122,6 +133,7 @@ const {
   printRemoteRelayWarning,
   splitProjects,
   loadConfig,
+  agentDirectory,
   defaultAttachFile,
   deviceKeyFilePath,
   resolveAttachFile,
@@ -178,6 +190,7 @@ const {
   defaultSessionLookup,
   findSessionFile,
   findSessionFileAnywhere,
+  locateForRemoval,
   sessionIdFromFileName,
   readSessionHeader,
   defaultSessionFindAnywhere,
@@ -188,7 +201,6 @@ const {
   sealAckText,
   archiveWireBody,
   manifestWireRow,
-  fallbackManifestRow,
   resolveLauncher,
   shellQuote,
   displayPathOf,
@@ -295,11 +307,57 @@ const {
   shareMain,
 } = localModeMod;
 
+const folderOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+function compareFolderNames(a, b) {
+  return folderOrder.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+// Pin configured aliases once. If the path is later replaced by a link,
+// a new directory must not silently inherit access from the old one.
+// Never return a command, terminal output or caller-supplied label. The
+// viewer can identify a waiting terminal from this generated name alone.
+function tmuxHint(name) {
+  return typeof name === "string" && name.length <= 64 && launchMod.LIVE_PI_NAME_RE.test(name)
+    ? { tmuxSession: name } : {};
+}
+
+function runningClaim(rec) {
+  const data = !rec.roomId && tmuxHint(rec.tmuxSession);
+  return { ok: true, status: "already_running", roomId: rec.roomId || null, ...(data?.tmuxSession ? { data } : {}) };
+}
+
+function pinDirectories(list, platform) {
+  if (!Array.isArray(list)) return [];
+  if (platform !== HOST_PLATFORM) return list.slice();
+  return [...new Set(list.map(item => {
+    try { return fs.realpathSync.native(item); } catch { return item; }
+  }))];
+}
+
+function activeDirectories(list, platform) {
+  if (platform !== HOST_PLATFORM) return list;
+  return list.filter(item => {
+    try { return path.resolve(item) === fs.realpathSync.native(item); }
+    catch { return false; }
+  });
+}
+
+// Do not copy arbitrary model output, log paths or terminal contents
+// into command replies. These messages only use process exit codes.
+function piExitHint(code) {
+  if (Number(code) === 127) return ": [error] pi not found. Check PI_REMOTE_PI_BIN on this computer";
+  if (Number(code) === 126) return ": check Pi executable permissions on this computer";
+  return ". Check the Pi startup log on this computer";
+}
+
 class AttachController {
   constructor(options = {}) {
     const now = Number(options.now) || Date.now();
     this.platform = options.platform || HOST_PLATFORM;
     this.relay = options.relay || "";
+    this.windowLease = options.windowLease || null;
+    this.verifyLocal = options.verifyLocal === true;
+    this.verifyTimer = null;
     this.token = options.token || "";
     this.deviceToken = options.deviceToken || "";
     /** Device identity keys (Phase 1): loaded by main(); enables challenge-response auth instead of tokens. */
@@ -313,10 +371,16 @@ class AttachController {
     this.accountId = options.accountId || "admin";
     this.deviceId = options.deviceId || "";
     this.deviceName = options.deviceName || defaultDeviceName(this.platform);
+    this.env = options.env || process.env;
+    this.launcherDefault = options.launcher || "";
+    this.customLaunchWaitMs = options.launchWaitMs;
     const savedLauncher = (() => {
-      if (options.launcher) return options.launcher;
+      const override = configBridge.profileRuntimeOverrides({
+        PI_REMOTE_LAUNCHER: options.childEnv?.PI_REMOTE_LAUNCHER ?? this.env.PI_REMOTE_LAUNCHER,
+      }).launcher;
+      if (override || options.launcher) return override || options.launcher;
       try {
-        const cfgDir = resolveConfigAgentDir(options.env || process.env, path.dirname(options.attachFile || defaultAttachFile()), !!options.agentDir);
+        const cfgDir = resolveConfigAgentDir(this.env, options.agentDir || path.dirname(options.attachFile || defaultAttachFile(this.env)), !!options.agentDir);
         const saved = attachReadJsonObjectFile(path.join(cfgDir, "settings.json"), "settings.json").data;
         const val = saved && saved.piRemote && typeof saved.piRemote === "object" ? saved.piRemote.launcher : "";
         return typeof val === "string" ? val : "";
@@ -330,17 +394,10 @@ class AttachController {
     this.terminalApp = options.terminalApp || "Terminal";
     this.scriptDir = options.scriptDir || null;
     /**
-     * Upper bound waiting for a session to appear after launching hidden/Terminal/console. Exit code 0 from `open`
-     * only confirms Terminal accepted the script; without waiting, failures stall the web UI for 60s and
-     * leave the directory claimed for 10 min. 0 disables waiting (tests / legacy behavior).
+     * Wait for the first room, subject to the caller's reply deadline.
+     * A slow hidden launch keeps its process record and can join later.
      */
-    this.launchWaitMs = options.launchWaitMs != null
-      ? Math.max(0, Number(options.launchWaitMs) || 0)
-      : picked.launcher === "hidden"
-        ? 15000
-        : this.platform === "win32"
-          ? WIN_LAUNCH_WAIT_MS
-          : (this.platform === "darwin" && picked.launcher === "terminal" ? TERMINAL_LAUNCH_WAIT_MS : 0);
+    this.launchWaitMs = this.launchTimeoutFor(picked.launcher);
     /** Pending launch waiters awaiting room arrival: { kind: "cwd"|"session", key, resolve }. */
     this.launchWaiters = new Set();
     this.claimGraceMs = options.claimGraceMs != null ? Math.max(0, Number(options.claimGraceMs) || 0) : TERMINAL_CLAIM_GRACE_MS;
@@ -350,20 +407,21 @@ class AttachController {
     this.keepAwake = options.keepAwake === true && (this.platform === "darwin" || this.platform === "linux");
     this.awakeChild = null;
     /** Exit-code persistence contract: this window's file + child pi dir (defaults to home; injectable in tests). */
-    this.env = options.env || process.env;
     this.exitFile = String(options.exitFile != null ? options.exitFile : this.env.PI_REMOTE_EXIT_FILE || "").trim();
     this.exitHome = options.exitHome || os.homedir();
     this._exitCodeWritten = false;
     /** tmux client locale probed once; undefined = unprobed, "" = no usable UTF-8 locale found. */
     this.tmuxLocale = undefined;
     this._tmuxEnv = null;
-    this.projects = Array.isArray(options.projects) ? options.projects.slice() : [];
+    this.projects = pinDirectories(options.projects, this.platform);
     /**
      * P9 C: browse roots allowed for web folder browsing and new sessions. Defaults to [] when
      * constructing AttachController directly (tests / Linux device.cjs) so home is never exposed accidentally.
      */
-    this.browseRoots = Array.isArray(options.browseRoots) ? options.browseRoots.slice(0, BROWSE_ROOTS_MAX) : [];
+    this.browseRoots = pinDirectories(options.browseRoots, this.platform).slice(0, BROWSE_ROOTS_MAX);
     /** P9 B: reverse-sync state -- last published session ids, mtimes, and rescan timer. */
+    this.publishedFiles = new Map();
+    this.publishedPaths = new Map();
     this.publishedIds = new Set();
     this.publishedMtimes = new Map();
     /** P1-1: timestamp of last session_archive send per session id (throttled to 10 min). */
@@ -372,15 +430,20 @@ class AttachController {
     const rescanRaw = Number(options.libraryRescanMs);
     this.libraryRescanMs = Number.isFinite(rescanRaw) && rescanRaw > 0 ? Math.max(LIBRARY_RESCAN_MIN_MS, rescanRaw) : LIBRARY_RESCAN_MS;
     this.dirs = Array.isArray(options.dirs) ? options.dirs.slice() : [];
-    this.attachFile = options.attachFile || defaultAttachFile();
+    this.attachFile = options.attachFile || defaultAttachFile(this.env);
     this.explicitAgentDir = !!options.agentDir;
     // Env handed to every pi this window launches (piChildEnv); empty in the
     // default layout, where start-pi reads the same env file attach did.
     this.childEnv = options.childEnv && typeof options.childEnv === "object" ? { ...options.childEnv } : {};
-    const rawMaxHours = options.maxHours;
-    this.maxHours = rawMaxHours != null && Number(rawMaxHours) > 0 ? Number(rawMaxHours) : DEFAULT_MAX_HOURS;
+    if (options.agentDir) {
+      // Keep the child in the same explicit profile as the settings editor.
+      this.childEnv.PI_CODING_AGENT_DIR = path.resolve(options.agentDir);
+    } else if (this.env.PI_CODING_AGENT_DIR && !this.childEnv.PI_CODING_AGENT_DIR) {
+      this.childEnv.PI_CODING_AGENT_DIR = agentDirectory(this.env);
+    }
+    this.maxHours = null;
     this.startedAt = now;
-    this.expiresAt = this.maxHours != null ? now + Math.round(this.maxHours * 3600 * 1000) : null;
+    this.expiresAt = null;
     // Configurable viewer port (--viewer-port / PI_REMOTE_VIEWER_PORT) so status hints stay accurate.
     this.viewerPort = Number(options.viewerPort) > 0 ? Number(options.viewerPort) : (Number(process.env.PI_REMOTE_VIEWER_PORT) > 0 ? Number(process.env.PI_REMOTE_VIEWER_PORT) : 7002);
     /** Serverless mode: viewer URL provider from keeper (tunnel/LAN URL changes dynamically). */
@@ -401,7 +464,7 @@ class AttachController {
      * P9 C: sessionId-form launches search the entire session root (reading cwd from header)
      * instead of only allowlisted projects; injectable for tests.
      */
-    this.sessionLookup = options.sessionLookup || ((id) => defaultSessionFindAnywhere(id, this.platform));
+    this.sessionLookup = options.sessionLookup || ((id) => history.find(this, id));
     this.existsDir = options.existsDir || ((p) => {
       try {
         return fs.statSync(p).isDirectory();
@@ -456,6 +519,8 @@ class AttachController {
      *  overwritten files are restored from the backup snapshot. */
     this.componentUpdateAddedFiles = [];
     this.operationSequence = 0;
+    this.operationHistory = new Map();
+    this.checkingUpdate = false;
     this.currentOperationId = null;
     /** Cached get_pi_update_info answer ({ at, info }); the registry half is the expensive part. */
     this.piUpdateCache = null;
@@ -467,6 +532,7 @@ class AttachController {
     this.opsExtractZip = typeof options.opsExtractZip === "function" ? options.opsExtractZip : null;
     this.opsRunCommand = typeof options.opsRunCommand === "function" ? options.opsRunCommand : null;
     this.opsDetectPi = typeof options.opsDetectPi === "function" ? options.opsDetectPi : null;
+    this.opsProcessIdentity = typeof options.opsProcessIdentity === "function" ? options.opsProcessIdentity : null;
     this.opsKillProcess = typeof options.opsKillProcess === "function" ? options.opsKillProcess : null;
     this.opsDelay = typeof options.opsDelay === "function" ? options.opsDelay : null;
     this.opsStopGraceMs = options.opsStopGraceMs != null ? Math.max(0, Number(options.opsStopGraceMs) || 0) : OPS_STOP_GRACE_MS;
@@ -478,18 +544,19 @@ class AttachController {
   }
 
   registerFrame() {
+    this.advertisedTrash = hasTrashCommand(this.platform);
     return deviceRegisterFrame({
       accountId: this.accountId,
       deviceId: this.deviceId,
       deviceName: this.deviceName,
       projects: this.projects,
       // P9 B/C: web UI uses `trash` for delete wording and `browse` to toggle folder browsing.
-      trash: hasTrashCommand(this.platform),
+      trash: this.advertisedTrash,
       features: CLIENT_CAPS.filter(
         (cap) => cap === "session.files" || cap === "fs.browse" || cap === "device.ops" || cap === "session.file_ops",
       ),
       browse: { roots: this.browseRoots },
-      windowExpiresAt: this.expiresAt,
+      windowExpiresAt: null,
       platform: this.platform,
     });
   }
@@ -501,7 +568,8 @@ class AttachController {
       accountId: this.accountId,
       relay: this.relay,
       startedAt: this.startedAt,
-      ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
+      ...(this.verifyLocal ? { verifyLocal: true } : {}),
+      ...(this.windowLease ? { windowId: this.windowLease.id, birth: this.windowLease.birth } : {}),
       ...(this.mode ? { mode: this.mode } : {}),
     });
   }
@@ -509,7 +577,7 @@ class AttachController {
   ownsStateFile() {
     try {
       const cur = JSON.parse(fs.readFileSync(this.attachFile, "utf8"));
-      return Number(cur.pid) === process.pid;
+      return Number(cur.pid) === process.pid && (!this.windowLease || cur.windowId === this.windowLease.id);
     } catch {
       return false;
     }
@@ -537,13 +605,7 @@ class AttachController {
     }
     const pid = Number(cur.pid);
     if (!Number.isInteger(pid) || pid <= 0) return;
-    let alive = false;
-    try {
-      process.kill(pid, 0);
-      alive = true;
-    } catch (e) {
-      alive = !!(e && e.code === "EPERM"); // Owned by another user: treat as alive.
-    }
+    const alive = attachPidAlive(pid, cur.birth);
     if (!alive) removeQuiet(this.attachFile);
   }
 
@@ -551,7 +613,6 @@ class AttachController {
     return statusText({
       connected: this.connected && this.authed,
       reconnecting: this.reconnecting,
-      ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
       now,
       activeCount: this.activeSessionCount(),
       viewer: this.viewerUrlProvider ? this.viewerUrlProvider() : viewerUrlFromRelay(this.relay, this.viewerPort),
@@ -598,9 +659,14 @@ class AttachController {
     }
     if (this.launcherWarning) this.writeOut(this.launcherWarning);
     // Defer writing state file until auth succeeds so failed boots never look "open".
+    if (this.windowLease) {
+      this.stopWatchingWindow = this.windowLease.watch(() => {
+        this.shutdown("Stopped by local request");
+      });
+      if (this.windowLease.stopped()) { this.shutdown("Stopped before connecting"); return; }
+    }
     this.clearStaleState();
     this.armKeepAwake();
-    this.armExpiry();
     this.armStatus();
     this.armLiveness();
     this.armProcessExit();
@@ -690,23 +756,6 @@ class AttachController {
     }
   }
 
-  armExpiry() {
-    if (this.expiresAt == null) return;
-    const wait = Math.max(0, this.expiresAt - Date.now());
-    // setTimeout clamps delays above 2^31-1 ms to 1 ms; chain chunks if longer.
-    // Keep ref'd so the foreground window stays alive across reconnects.
-    const delay = Math.min(wait, 0x7fffffff);
-    this.expiryTimer = setTimeout(() => {
-      this.expiryTimer = null;
-      if (Date.now() >= this.expiresAt) this.onExpire();
-      else this.armExpiry();
-    }, delay);
-  }
-
-  onExpire() {
-    this.shutdown("Attach window reached its time limit and disconnected");
-  }
-
   armStatus() {
     if (!this.statusEnabled) return;
     this.paintStatus();
@@ -715,7 +764,12 @@ class AttachController {
 
   bindProcessSignals() {
     if (!this.bindSignals) return;
-    this._onSignal = () => this.shutdown("Disconnected");
+    this._onSignal = signal => {
+      if (signal === "SIGINT" || signal === "SIGBREAK") {
+        try { this.windowLease?.close(); } catch { this.writeOut("Could not preserve the manual stop setting."); }
+      }
+      this.shutdown("Disconnected");
+    };
     process.on("SIGINT", this._onSignal);
     process.on("SIGBREAK", this._onSignal);
     process.on("SIGHUP", this._onSignal);
@@ -732,6 +786,7 @@ class AttachController {
   }
 
   clearTimers() {
+    clearTimeout(this.verifyTimer);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -739,10 +794,6 @@ class AttachController {
     if (this.statusTimer) {
       clearInterval(this.statusTimer);
       this.statusTimer = null;
-    }
-    if (this.expiryTimer) {
-      clearTimeout(this.expiryTimer);
-      this.expiryTimer = null;
     }
     if (this.bootFallbackTimer) {
       clearTimeout(this.bootFallbackTimer);
@@ -774,9 +825,10 @@ class AttachController {
         return;
       }
     }
-    let ws;
+    let ws, check;
     try {
-      ws = new WS(this.relay);
+      if (this.verifyLocal) check = require("../relay/readiness").socketCheck(this.relay, this.token);
+      ws = check ? new WS(check.url, { handshakeTimeout: 5000 }) : new WS(this.relay);
     } catch (e) {
       this.writeOut("Connection failed: " + (e && e.message ? e.message : e));
       this.scheduleReconnect();
@@ -785,9 +837,15 @@ class AttachController {
     this.ws = ws;
     const onOpen = () => {
       if (this.ws !== ws || this.closing) return;
+      if (check) {
+        this.verifyTimer = setTimeout(() => {
+          if (this.ws === ws && check) ws.terminate();
+        }, 3000);
+        this.verifyTimer.unref?.();
+        return;
+      }
       this.connected = true;
       this.reconnecting = false;
-      this.backoff = RECONNECT_MIN;
       this.lastSeen = Date.now();
       this.paintStatus();
       if (this.deviceKeys && this.deviceId) {
@@ -798,13 +856,19 @@ class AttachController {
       }
     };
     const onMessage = (data) => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || this.closing) return;
       this.lastSeen = Date.now();
       let frame;
       try {
         frame = JSON.parse(typeof data === "string" ? data : String(data));
       } catch {
         return;
+      }
+      if (check) {
+        clearTimeout(this.verifyTimer);
+        if (!check.accepts(frame)) { ws.terminate(); return; }
+        check = null;
+        return onOpen();
       }
       this.handleMessage(frame);
     };
@@ -851,9 +915,11 @@ class AttachController {
   }
 
   onSocketClose() {
+    clearTimeout(this.verifyTimer);
     this.connected = false;
     this.authed = false;
     this.ws = null;
+    library.cancelLibrary(this);
     // Online rooms are stale immediately on disconnect; clear before reconnecting.
     this.onlineRooms = [];
     if (this.launchWaiters.size) this.abandonLaunchWaiters();
@@ -870,8 +936,6 @@ class AttachController {
     if (this.livenessTimer) return;
     this.lastTick = Date.now();
     this.livenessTimer = setInterval(() => this.checkLiveness(), LIVENESS_TICK_MS);
-    // Keep livenessTimer ref'd when unlimited; unref only when expiryTimer keeps the loop alive.
-    if (this.expiresAt != null && typeof this.livenessTimer.unref === "function") this.livenessTimer.unref();
   }
 
   /** Runs every LIVENESS_TICK_MS; returns status string for tests. */
@@ -883,6 +947,9 @@ class AttachController {
       this.dropConnection(`timer was ${Math.round((now - prev) / 1000)}s late (likely woke from sleep)`);
       return "wake";
     }
+    // Keep an elapsed silence deadline after an OS clock correction.
+    // The user's absolute access window is checked separately.
+    if (this.lastSeen > now) this.lastSeen = now;
     const silent = now - (this.lastSeen || now);
     if (silent >= SILENCE_DEAD_MS) {
       this.dropConnection(`no traffic from relay for ${Math.round(silent / 1000)}s`);
@@ -922,7 +989,7 @@ class AttachController {
 
   /** Local session root: honors PI_CODING_AGENT_SESSION_DIR (matches pi and the extension, P9 §4.5.2). */
   sessionRoot() {
-    return sessionRootFromEnv();
+    return sessionRootFromEnv(history.environment(this));
   }
 
   /**
@@ -961,71 +1028,7 @@ class AttachController {
   }
 
   publishLibrary() {
-    if (!this.authed || !this.deviceId) return;
-    const root = this.sessionRoot();
-    let files = [];
-    try {
-      files = listSessionFiles(root);
-    } catch (e) {
-      this.writeOut("Failed to read local session directory: " + (e && e.message ? e.message : e));
-      return;
-    }
-    const sessions = [];
-    const archives = [];
-    /** P9 B: record emitted ids and mtimes so reverse-sync detects deletions, additions, and edits. */
-    const ids = new Set();
-    const mtimes = new Map();
-    for (const file of files) {
-      const fallbackId = sessionIdFromFileName(file);
-      try {
-        const archive = readArchive(file);
-        if (!archive.id) continue;
-        sessions.push(this.manifestWire(archive));
-        archives.push(archive);
-        ids.add(String(archive.id));
-        try {
-          mtimes.set(String(archive.id), fs.statSync(file).mtimeMs);
-        } catch {}
-      } catch (e) {
-        this.writeOut("Skipping session file " + file + ": " + (e && e.message ? e.message : e));
-        // P1-4: keep unreadable files in the manifest as minimal rows so reconciliation doesn't tombstone them.
-        if (!fallbackId) continue;
-        let mtimeMs = 0;
-        try {
-          mtimeMs = fs.statSync(file).mtimeMs;
-        } catch {}
-        sessions.push(fallbackManifestRow(file, fallbackId, mtimeMs));
-        ids.add(fallbackId);
-        mtimes.set(fallbackId, mtimeMs);
-      }
-    }
-    this.publishedIds = ids;
-    this.publishedMtimes = mtimes;
-    // scope/root marks this as a device-wide full manifest so relay tombstones only rows under root.
-    const sentManifest = this.send({
-      type: "session_manifest",
-      deviceId: this.deviceId,
-      full: true,
-      scope: "device",
-      root,
-      updatedAt: Date.now(),
-      sessions,
-    });
-    if (!sentManifest) return;
-    let index = 0;
-    const step = () => {
-      if (!this.authed) return;
-      const archive = archives[index++];
-      if (!archive) {
-        this.writeOut("Synced " + archives.length + " local session(s)");
-        return;
-      }
-      this.send({ type: "session_archive", deviceId: this.deviceId, session: this.archiveWire(archive) });
-      // P1-1: count full sync toward the 10-minute per-session archive throttle.
-      this.archiveSentAt.set(String(archive.id), Date.now());
-      setTimeout(step, 30);
-    };
-    step();
+    return library.runScan(this, true);
   }
 
   /**
@@ -1042,88 +1045,18 @@ class AttachController {
   }
 
   stopRescan() {
+    library.cancelLibrary(this);
     if (!this.rescanTimer) return;
     clearInterval(this.rescanTimer);
     this.rescanTimer = null;
   }
 
   async rescanOnce() {
-    if (!this.authed || !this.deviceId) return;
-    let files = [];
-    try {
-      files = listSessionFiles(this.sessionRoot());
-    } catch {
-      return;
-    }
-    /** Current files on disk: id from filename -> { file, mtimeMs }. */
-    const now = new Map();
-    for (const file of files) {
-      const id = sessionIdFromFileName(file);
-      if (!id) continue;
-      let st;
-      try {
-        st = fs.statSync(file);
-      } catch {
-        continue;
-      }
-      if (!st.isFile()) continue;
-      now.set(id, { file, mtimeMs: st.mtimeMs });
-    }
-    const removed = [];
-    for (const id of [...this.publishedIds]) if (!now.has(id)) removed.push(id);
-    if (removed.length) this.sendRemoved(removed);
-    const nowAt = Date.now();
-    const onlineIds = new Set((this.onlineRooms || []).map((room) => String(room && room.id)));
-    for (const [id, info] of now) {
-      // P9 R2 BUG-4: skip live sessions because the extension streams updates in real time.
-      if (onlineIds.has(id)) continue;
-      const known = this.publishedIds.has(id);
-      if (known && this.publishedMtimes.get(id) === info.mtimeMs) continue;
-      // Stat first; read file body only when mtime changed or session is new.
-      let archive = null;
-      try {
-        archive = readArchive(info.file);
-      } catch {
-        // Temporarily unreadable (mid-write/permissions): keep previous state and retry next tick.
-        continue;
-      }
-      if (!archive.id) continue;
-      this.publishedIds.add(id);
-      this.publishedMtimes.set(id, info.mtimeMs);
-      // Drop `active` (manifestRow defaults it to false) so active sessions aren't cleared (BUG-4).
-      const row = this.manifestWire(archive);
-      delete row.active;
-      this.send({
-        type: "session_manifest",
-        deviceId: this.deviceId,
-        full: false,
-        updatedAt: nowAt,
-        sessions: [row],
-      });
-      const last = this.archiveSentAt.get(id) || 0;
-      if (known && nowAt - last < ARCHIVE_RESEND_MS) continue;
-      this.send({ type: "session_archive", deviceId: this.deviceId, session: this.archiveWire(archive) });
-      this.archiveSentAt.set(id, nowAt);
-    }
+    return library.runScan(this, false);
   }
 
-  /** Notify relay that sessions were removed (P9 B): clear local ledger first, then emit `removed`. */
   sendRemoved(ids) {
-    const gone = (Array.isArray(ids) ? ids : []).map((id) => String(id)).filter(Boolean);
-    if (!gone.length) return;
-    for (const id of gone) {
-      this.publishedIds.delete(id);
-      this.publishedMtimes.delete(id);
-      this.archiveSentAt.delete(id);
-    }
-    this.send({
-      type: "session_manifest",
-      deviceId: this.deviceId,
-      full: false,
-      updatedAt: Date.now(),
-      sessions: [],
-      removed: gone,
-    });
+    return library.sendRemoved(this, ids);
   }
 
   send(obj) {
@@ -1152,12 +1085,21 @@ class AttachController {
     }
     if (frame.type === "auth_result") {
       if (!frame.ok) {
+        if (frame.code === "server_error" && frame.retryable === true) {
+          this.writeOut("Device records are temporarily unavailable. The connection will retry.");
+          this.ws?.close();
+          return;
+        }
         const reason = "Relay authentication failed: " + (frame.error || "Incorrect token");
         const repair = frame.code === "device_revoked" || frame.code === "device_mismatch" || ((this.deviceToken || this.deviceKeys) && frame.code === "auth_failed");
         this.shutdown(repair ? `${reason}. Generate a pairing code in the web UI and run: ${pairHint(this.platform)}` : reason, 1);
         return;
       }
       this.authed = true;
+      this.trackLaunch = Array.isArray(frame.caps) && frame.caps.includes("session.launch");
+      this.resyncEnabled = Array.isArray(frame.caps) && frame.caps.includes("session.resync");
+      this.previewOnDemand = Array.isArray(frame.caps) && frame.caps.includes("session.preview");
+      this.legacyPreviews = false;
       this.authMode = typeof frame.auth === "string" ? frame.auth : null;
       // Write state on initial auth; on reconnect only overwrite if missing or owned by this window.
       if (!this.stateWritten || this.ownsStateFile() || !fs.existsSync(this.attachFile)) {
@@ -1194,7 +1136,26 @@ class AttachController {
       this.shutdown("Replaced by another attach window");
       return;
     }
+    if (frame.type === "session_resync" && this.authed && this.resyncEnabled) {
+      if (frame.deviceId === this.deviceId && typeof frame.resyncId === "string" && /^[a-f0-9]{32}$/.test(frame.resyncId) &&
+          !this.libraryScan) void library.runScan(this, true, frame.resyncId);
+      return;
+    }
+    if (frame.type === "session_preview" && this.authed && this.previewOnDemand) {
+      library.preview(this, frame);
+      return;
+    }
+    if (frame.type === "error" && frame.code === "profile_mismatch") {
+      this.shutdown("This device belongs to a different personal profile. Check the relay account on this computer.", 1);
+      return;
+    }
+    if (frame.type === "error" && frame.code === "server_error" && frame.deviceId === this.deviceId) {
+      this.writeOut("Device records are temporarily unavailable. The connection will retry.");
+      return;
+    }
     if (frame.type === "room_list") {
+      // A TCP handshake can succeed while registration is still failing.
+      if (this.authed) this.backoff = RECONNECT_MIN;
       this.observeRooms(frame.rooms);
       this.paintStatus();
       if (this.bootFallbackTimer) {
@@ -1262,7 +1223,7 @@ class AttachController {
    */
   armLaunchWaiter(kind, key, timeoutMs, options = {}) {
     if (!(timeoutMs > 0) || !key) return null;
-    const waiter = { kind, key, resolve: null };
+    const waiter = { kind, key, launchId: options.launchId, resolve: null };
     let timer = null;
     const promise = new Promise((resolve) => {
       waiter.resolve = (value) => {
@@ -1270,19 +1231,20 @@ class AttachController {
         this.launchWaiters.delete(waiter);
         if (timer) clearTimeout(timer);
         resolve(value);
+        return true;
       };
     });
     timer = setTimeout(() => {
       if (options.timeoutIsFailure) {
-        // Windows console: `start` returning 0 only confirms a window opened. Report failure and release the claim.
+        // A console may return immediately even when Pi cannot start.
         waiter.resolve({ failed: options.timeoutMessage || `Session did not come online within ${Math.round(timeoutMs / 1000)}s` });
         return;
       }
-      // Soft timeout: `open` succeeded; keep script and claim (reaped by claimGrace).
+      // Hand off to the room roster. Preserve ownership of the running child.
       waiter.resolve({ pending: true });
     }, timeoutMs);
     this.launchWaiters.add(waiter);
-    return { promise, fail: (why) => waiter.resolve({ failed: why }) };
+    return { promise, fail: (why) => waiter.resolve({ failed: why }), ready: roomId => waiter.resolve({ roomId }) };
   }
 
   /** On room_list arrival, resolve matching launch waiters with their room id. */
@@ -1290,7 +1252,7 @@ class AttachController {
     for (const waiter of [...this.launchWaiters]) {
       const hit = waiter.kind === "session"
         ? online.find((r) => String(r.id) === waiter.key)
-        : online.find((r) => normalizeDir(r.cwd, this.platform) === waiter.key);
+        : online.find((r) => (!waiter.launchId || r.launchId === waiter.launchId) && normalizeDir(r.cwd, this.platform) === waiter.key);
       if (hit) waiter.resolve({ roomId: hit.id ? String(hit.id) : null });
     }
   }
@@ -1306,8 +1268,11 @@ class AttachController {
     const cwdKey = plan.sessionId ? "" : normalizeDir(plan.cwd, this.platform);
     const mapKey = sessionKey ? `session:${sessionKey}` : `cwd:${cwdKey}`;
     const claim = sessionKey ? this.spawnedBySession.get(sessionKey) : this.spawnedByCwd.get(cwdKey);
-    if (!claim) return;
+    if (!claim || (claim.hidden && claim.runnerPid)) return;
+    const prior = this.claimGraces.get(mapKey);
+    if (prior) clearTimeout(prior.timer);
     const timer = setTimeout(() => {
+      if (this.claimGraces.get(mapKey)?.claim !== claim) return;
       this.claimGraces.delete(mapKey);
       // Identity check so we never delete a claim created by a newer launch.
       const current = sessionKey ? this.spawnedBySession.get(sessionKey) : this.spawnedByCwd.get(cwdKey);
@@ -1328,26 +1293,40 @@ class AttachController {
     const tagged = list.some((r) => r.deviceId);
     const mine = tagged ? list.filter((r) => String(r.deviceId) === String(this.deviceId)) : list;
     const online = mine.filter((r) => r.online);
-    const onlineCwd = new Set(online.map((r) => normalizeDir(r.cwd, this.platform)).filter(Boolean));
-    for (const r of online) if (r && r.id != null) this.spawnedBySession.delete(String(r.id));
-    for (const cwd of [...this.spawnedByCwd.keys()]) {
-      if (onlineCwd.has(cwd)) {
-        const room = online.find((r) => normalizeDir(r.cwd, this.platform) === cwd);
-        const rec = this.spawnedByCwd.get(cwd);
-        if (rec && room && room.id) rec.roomId = String(room.id);
-        this.seenOnline.add(cwd);
-      } else if (this.seenOnline.has(cwd)) {
-        const rec = this.spawnedByCwd.get(cwd);
-        // B-4: relay room state flaps during reconnect churn; an adopted pi
-        // that is still alive in tmux keeps its claim (only its room id is
-        // stale), so a later launch cannot spawn a twin beside it.
-        if (rec && rec.adopted && rec.tmuxSession && this.claimAlive(rec)) {
-          rec.roomId = null;
-          this.seenOnline.delete(cwd);
-        } else {
-          this.spawnedByCwd.delete(cwd);
-          this.seenOnline.delete(cwd);
+    const managed = matchManagedRooms(this, online);
+    // A hidden child remains live during network churn. A room in the
+    // same directory can belong to another Pi, so keep the process claim
+    // tied to this launch until its runner exits.
+    for (const r of online) {
+      if (r.id == null) continue;
+      const key = String(r.id);
+      const claim = this.spawnedBySession.get(key);
+      if (managed.has(claim) || claim?.process?.instance) continue;
+      if (claim?.runnerPid) {
+        claim.roomId = key;
+        claim.process ??= readPidFile(claim.pidFile);
+      } else this.spawnedBySession.delete(key);
+    }
+    const byCwd = new Map();
+    const byLaunch = new Map();
+    for (const r of online) {
+      const key = normalizeDir(r.cwd, this.platform);
+      if (key && !byCwd.has(key)) byCwd.set(key, r);
+      if (r.launchId) byLaunch.set(r.launchId, r);
+    }
+    for (const [cwd, rec] of this.spawnedByCwd) {
+      const room = managed.get(rec) || (rec?.process?.instance ? null : rec?.launchId ? byLaunch.get(rec.launchId)
+        : rec?.sessionId ? online.find(r => r.id === rec.sessionId) : byCwd.get(cwd));
+      if (room && normalizeDir(room.cwd, this.platform) === cwd) {
+        if (rec && room.id) {
+          rec.roomId = String(room.id);
+          rec.sessionId = rec.roomId;
+          if (rec.runnerPid) rec.process ??= readPidFile(rec.pidFile);
         }
+        this.seenOnline.add(cwd);
+      } else if (this.seenOnline.delete(cwd)) {
+        if ((rec?.runnerPid || rec?.process?.instance || rec?.tmuxSession) && this.claimAlive(rec)) rec.roomId = null;
+        else this.spawnedByCwd.delete(cwd);
       }
     }
     this.onlineRooms = online;
@@ -1357,7 +1336,8 @@ class AttachController {
       for (const [key, entry] of [...this.claimGraces]) {
         const hit = key.startsWith("session:")
           ? online.find((r) => String(r.id) === key.slice("session:".length))
-          : online.find((r) => normalizeDir(r.cwd, this.platform) === key.slice("cwd:".length));
+          : online.find((r) => (!entry.claim.launchId || r.launchId === entry.claim.launchId) &&
+            normalizeDir(r.cwd, this.platform) === key.slice("cwd:".length));
         if (!hit) continue;
         clearTimeout(entry.timer);
         this.claimGraces.delete(key);
@@ -1375,6 +1355,7 @@ class AttachController {
     // B-4: reclaim pis a previous window left running before launching
     // anything, so a restart never spawns an empty twin beside a live pi.
     this.adoptLivePi();
+    recoverManagedPi(this);
     // Serialize any boot-completed component-update pi restart BEFORE launching
     // dirs so bootDirs() and restartAllLaunchedPi() never race on this.launch()
     // and newly-launched pis are never immediately restarted. When dirs is empty,
@@ -1407,7 +1388,12 @@ class AttachController {
 
   async onHarness(frame) {
     const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const result = await this.launch({ cwd: args.cwd, sessionId: args.sessionId, source: "remote" });
+    // The relay already started its command timer. Reserve time for
+    // transit and the reply, including time spent locating a session.
+    const limit = Number(frame.timeoutMs);
+    const replyBy = Number.isFinite(limit) && limit > 0
+      ? performance.now() + limit - Math.min(2000, limit / 4) : Infinity;
+    const result = await this.launch({ cwd: args.cwd, sessionId: args.sessionId, source: "remote", replyBy });
     this.reply(frame && frame.id, result);
   }
 
@@ -1448,32 +1434,19 @@ class AttachController {
     if ((this.onlineRooms || []).some((room) => String(room && room.id) === sessionId)) {
       return this.reply(frame.id, { ok: false, code: "session_running", error: "Session is running and can’t be deleted" });
     }
-    const root = this.sessionRoot();
-    const file = findSessionFileAnywhere(root, sessionId, this.platform);
+    const scope = history.folders(this);
+    const hint = typeof frame.args?.pathHint === "string" ? frame.args.pathHint.trim() : "";
+    if (hint && !history.flatFile(scope, hint) && this.pathHintOutsideRoot(hint, sessionId, scope.root)) {
+      return this.reply(frame.id, { ok: false, code: "session_outside_root", error: PROTOCOL.errors.session_outside_root.message });
+    }
+    const found = history.locate(scope, sessionId, hint);
+    if (!found.ok) return this.reply(frame.id, found);
+    const file = found.file;
     if (!file) {
-      // P1-3: if relay's pathHint points to a matching real file outside sessionRoot, return
-      // session_outside_root without emitting `removed` so the server keeps its entry.
-      const hint = frame.args && typeof frame.args.pathHint === "string" ? frame.args.pathHint.trim() : "";
-      if (hint && this.pathHintOutsideRoot(hint, sessionId, root)) {
-        const message = (PROTOCOL.errors.session_outside_root && PROTOCOL.errors.session_outside_root.message) || "This session is not in the device's session directory. Please delete it in pi.";
-        return this.reply(frame.id, { ok: false, code: "session_outside_root", error: message });
-      }
-      // Already gone (idempotent): notify relay to clean up its copy.
       this.sendRemoved([sessionId]);
       return this.reply(frame.id, { ok: true, status: "already_deleted", data: { method: null } });
     }
-    let realFile;
-    let realRoot;
-    try {
-      realFile = fs.realpathSync.native(file);
-      realRoot = fs.realpathSync.native(root);
-    } catch (e) {
-      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) });
-    }
-    if (!insideDir(realFile, realRoot, this.platform)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Session path is out of bounds" });
-    }
-    const response = deleteLikePi(file, this.platform);
+    const response = deleteLikePi(file, this.platform, process.env, this.advertisedTrash || frame.args?.requireTrash === true);
     if (!response.ok) return this.reply(frame.id, { ok: false, code: "internal", error: response.error });
     this.writeOut("Deleted session " + sessionId + " (" + response.method + ")");
     this.sendRemoved([sessionId]);
@@ -1487,7 +1460,12 @@ class AttachController {
     if (unsafePath(raw, this.platform)) return { ok: false, code: "bad_args", error: "Session path contains disallowed characters" };
     const abs = path.resolve(raw);
     if (!abs.toLowerCase().endsWith(".jsonl")) return { ok: false, code: "bad_args", error: "Only .jsonl session files are supported" };
-    const root = this.sessionRoot();
+    const scope = history.folders(this);
+    if (history.flatFile(scope, abs)) return { ok: true, file: abs, realFile: fs.realpathSync.native(abs) };
+    const root = scope.tree;
+    if (!root || scope.flat.has(path.dirname(abs))) {
+      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
+    }
     const rootAbs = path.resolve(root);
     let realRoot;
     try {
@@ -1512,7 +1490,8 @@ class AttachController {
     } catch (e) {
       return { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) };
     }
-    if (!insideDir(realFile, realRoot, this.platform)) {
+    const [folder] = path.relative(realRoot, realFile).split(path.sep);
+    if (!insideDir(realFile, realRoot, this.platform) || scope.excluded.has(folder)) {
       return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
     }
     return { ok: true, file: abs, realFile };
@@ -1522,6 +1501,7 @@ class AttachController {
   pushSessionFileUpdate(res) {
     if (!res) return null;
     const wireSession = res.archive ? this.manifestWire(res.archive) : res.session;
+    if (wireSession?.id) this.libraryScan?.changed.add(wireSession.id);
     if (wireSession) {
       this.send({
         type: "session_manifest",
@@ -1558,7 +1538,15 @@ class AttachController {
     }
     let res;
     try {
-      res = renameSessionFileOnDisk(resolved.file, args.name);
+      const owner = this.ws;
+      res = await renameSessionFileAsync(resolved.realFile, args.name, {
+        sessionId: args.sessionId || header?.id,
+        ensureCurrent: () => {
+          if (this.ws !== owner || (this.onlineRooms || []).some(room => idCandidates.has(room?.id))) {
+            throw Object.assign(new Error("Session is running and cannot be renamed directly"), { code: "session_running" });
+          }
+        },
+      });
     } catch (e) {
       return this.reply(frame.id, { ok: false, code: (e && e.code) || "internal", error: (e && e.message) || String(e) });
     }
@@ -1583,7 +1571,7 @@ class AttachController {
     if (!resolved.ok) return this.reply(frame.id, { ok: false, code: resolved.code, error: resolved.error });
     let res;
     try {
-      res = exportSessionFileOnDisk(resolved.file, args.format, { maxBytes: args.maxBytes });
+      res = exportSessionFileOnDisk(resolved.realFile, args.format, { maxBytes: args.maxBytes, sessionId: args.sessionId });
     } catch (e) {
       return this.reply(frame.id, { ok: false, code: (e && e.code) || "internal", error: (e && e.message) || String(e) });
     }
@@ -1609,7 +1597,12 @@ class AttachController {
     if (!resolved.ok) return this.reply(frame.id, { ok: false, code: resolved.code, error: resolved.error });
     let res;
     try {
-      res = forkSessionFileOnDisk(resolved.file, {
+      const owner = this.ws;
+      res = await forkSessionFileAsync(resolved.realFile, {
+        sessionId: args.sessionId,
+        ensureCurrent: () => {
+          if (this.ws !== owner) throw Object.assign(new Error("Session changed"), { code: "session_switched" });
+        },
         entryId: typeof args.entryId === "string" ? args.entryId : undefined,
         position: args.position,
       });
@@ -1667,9 +1660,14 @@ class AttachController {
    */
   onListDirs(frame) {
     const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const roots = this.browseRoots || [];
+    const roots = activeDirectories(this.browseRoots, this.platform);
     if (!roots.length) {
       return this.reply(frame.id, { ok: false, code: "browse_disabled", error: "Folder browsing is not enabled on this device" });
+    }
+    const after = args.after === undefined ? "" : args.after;
+    if (typeof after !== "string" || after.length > DIR_NAME_MAX || CONTROL_CHARS.test(after) ||
+        after.includes("/") || (this.platform === "win32" && after.includes("\\"))) {
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Invalid folder position. Reopen the folder." });
     }
     let target = args.path == null ? "" : String(args.path).trim();
     if (!target) target = roots[0];
@@ -1707,37 +1705,29 @@ class AttachController {
     } catch (e) {
       return this.replyPathError(frame.id, e);
     }
+    // Re-scan for every page, so a removed directory or a changed link
+    // never keeps old permissions. The last name is an ordering boundary,
+    // not a path. A deterministic tie break handles File1/file01 on Linux.
+    const names = dirents.filter(entry =>
+      (entry.isDirectory() || entry.isSymbolicLink()) &&
+      entry.name && (showHidden || !entry.name.startsWith(".")) &&
+      entry.name.length <= DIR_NAME_MAX && !CONTROL_CHARS.test(entry.name) &&
+      !unsafePath(entry.name, this.platform) && (!after || compareFolderNames(entry.name, after) > 0));
+    names.sort((a, b) => compareFolderNames(a.name, b.name));
     const entries = [];
-    for (const dirent of dirents) {
-      const name = String((dirent && dirent.name) || "");
-      if (!name) continue;
-      if (name.startsWith(".") && !showHidden) continue;
-      if (CONTROL_CHARS.test(name) || name.length > DIR_NAME_MAX) continue;
+    let truncated = false;
+    for (const dirent of names) {
+      const name = dirent.name;
       const full = pApi.join(real, name);
-      if (dirent.isDirectory()) {
-        entries.push({ name, path: full });
-        continue;
+      if (dirent.isSymbolicLink()) {
+        try {
+          const linked = fs.realpathSync.native(full);
+          if (!insideRoots(linked, roots, this.platform) || !fs.statSync(linked).isDirectory()) continue;
+        } catch { continue; }
       }
-      if (!dirent.isSymbolicLink()) continue;
-      // Symlinks are included only when pointing to a directory inside browse roots (path stays the link itself).
-      let linked;
-      try {
-        linked = fs.realpathSync.native(full);
-      } catch {
-        continue;
-      }
-      let linkedStat;
-      try {
-        linkedStat = fs.statSync(linked);
-      } catch {
-        continue;
-      }
-      if (!linkedStat.isDirectory()) continue;
-      if (!insideRoots(linked, roots, this.platform)) continue;
+      if (entries.length === DIR_LIST_MAX) { truncated = true; break; }
       entries.push({ name, path: full });
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
-    const truncated = entries.length > DIR_LIST_MAX;
     const atRoot = rootCompareKey(real, this.platform) === rootCompareKey(root, this.platform);
     this.reply(frame.id, {
       ok: true,
@@ -1746,8 +1736,9 @@ class AttachController {
         root,
         path: real,
         parent: atRoot ? null : pApi.dirname(real),
-        entries: truncated ? entries.slice(0, DIR_LIST_MAX) : entries,
+        entries,
         truncated,
+        ...(truncated ? { nextAfter: entries.at(-1).name } : {}),
       },
     });
   }
@@ -1785,6 +1776,9 @@ class AttachController {
       } catch {
         found = null;
       }
+      if (!found || found.deleted || !found.cwd) {
+        return this.reply(frame.id, { ok: false, code: "session_not_found", error: "This session does not exist on this device" });
+      }
       if (found && !found.deleted && found.cwd) {
         if (wantCwd && normalizeDir(wantCwd, this.platform) !== normalizeDir(found.cwd, this.platform)) {
           return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "This path is outside the current session directory" });
@@ -1808,9 +1802,7 @@ class AttachController {
           root = matchedRoot(realDir(parentDir, this.platform), [...(this.projects || []), ...(this.browseRoots || [])], this.platform) || parentDir;
         }
       }
-      if (!root && this.projects && this.projects.length > 0) {
-        root = this.projects[0];
-      }
+      if (!root && this.projects.length && this.launchAllowed(this.projects[0])) root = this.projects[0];
     }
 
     if (!root) {
@@ -1831,25 +1823,27 @@ class AttachController {
 
   /** P9 C: directories permitted for remote/local launches (allowlist or inside browseRoots). */
   launchAllowed(cwd) {
-    if (cwdAllowed(cwd, this.projects, this.platform)) return true;
-    if (!this.browseRoots || !this.browseRoots.length) return false;
-    try {
-      return insideRoots(realDir(String(cwd), this.platform), this.browseRoots, this.platform);
-    } catch {
-      return false;
-    }
+    if (cwdAllowed(cwd, activeDirectories(this.projects, this.platform), this.platform)) return true;
+    const roots = activeDirectories(this.browseRoots, this.platform);
+    if (!roots.length) return false;
+    try { return insideRoots(realDir(String(cwd), this.platform), roots, this.platform); }
+    catch { return false; }
   }
 
   /**
    * source=remote: cwd must be allowlisted (or under browseRoots). source=cli: allows unlisted paths.
    * Returns already_running if an online room or recent launch claim already covers the target.
    */
-  async planLaunch({ cwd, sessionId, source }) {
+  async planLaunch({ cwd, sessionId, source, resume }) {
     const parsed = parseHarnessArgs({ cwd, sessionId });
     if (!parsed.ok) return parsed;
     // B-4: pick up pis left running by a previous window before deciding
     // anything; relay room state alone missed them during reconnect churn.
     this.adoptLivePi();
+    if (!this.checkedWorkers) {
+      launchMod.cleanLaunchValues(exitCodeDir(this.exitHome, this.childEnv));
+      this.checkedWorkers = true;
+    }
     let targetCwd = parsed.cwd || "";
     let sessionPath = null;
     if (parsed.sessionId) {
@@ -1858,11 +1852,16 @@ class AttachController {
       if (byId) return { ok: true, status: "already_running", roomId: String(byId.id) };
       let found = null;
       try {
-        found = await this.sessionLookup(parsed.sessionId, this.projects);
+        if (resume) {
+          found = restartSession(this, parsed.sessionId, resume);
+          if (!found.ok) return found;
+        } else {
+          found = await this.sessionLookup(parsed.sessionId, this.projects);
+        }
       } catch (e) {
         return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + (e && e.message ? e.message : e) };
       }
-      if (!found || found.deleted || !found.path) {
+      if (!found || found.deleted || (!found.path && !(resume && found.emptySession))) {
         return { ok: false, code: "session_not_found", error: "This session does not exist on this device" };
       }
       targetCwd = found.cwd;
@@ -1891,38 +1890,57 @@ class AttachController {
       const online = this.findOnline(resolved);
       if (online) return { ok: true, status: "already_running", roomId: online.id ? String(online.id) : null };
     }
+    // Session lookup may have yielded while a previous launch wrote its
+    // marker or reconnected. The diagnostics cache cannot decide a launch.
+    if (!recoverManagedPi(this, { beforeLaunch: true })) {
+      return { ok: false, code: "busy", error: "Could not check for running Pi sessions. Check the Pi data folder on the computer and try again." };
+    }
     if (parsed.sessionId) {
       // sessionId-form launches track claims per session id so sibling sessions in the same cwd don't collide.
       const sid = String(parsed.sessionId);
+      if (this.onlineRooms.some(room => String(room.id) === sid)) {
+        return { ok: true, status: "already_running", roomId: sid };
+      }
+      for (const claim of this.spawnedByCwd.values()) {
+        if (claim?.hidden && claim.sessionId === sid && this.claimAlive(claim)) {
+          return { ok: true, status: "already_running", roomId: claim.roomId || null };
+        }
+      }
       const rec = this.spawnedBySession.get(sid);
-      // B-4: an adopted claim tracks a pi verifiably alive in tmux; its age
-      // says nothing (a previous window may have started it hours ago), so
-      // liveness alone decides. A dead adopted claim is dropped at once.
-      if (rec && rec.adopted && rec.tmuxSession) {
-        if (this.claimAlive(rec)) return { ok: true, status: "already_running", roomId: null };
+      // An adopted process can still be alive after many hours. Claim age
+      // is irrelevant when process liveness is available, so
+      // drop a dead claim as soon as the process exits.
+      if (rec?.runnerPid || rec?.tmuxSession) {
+        if (this.claimAlive(rec)) return runningClaim(rec);
         this.spawnedBySession.delete(sid);
       } else if (rec && Date.now() - (rec.at || 0) < SPAWN_CLAIM_MS && this.claimAlive(rec)) {
         return { ok: true, status: "already_running", roomId: null };
       } else {
         this.spawnedBySession.delete(sid);
       }
-      return { ok: true, status: "spawn", cwd: resolved, sessionPath, sessionId: sid, source: source || "remote" };
+      return { ok: true, status: "spawn", cwd: resolved, sessionPath, sessionId: sid,
+        ...(resume?.emptySession && !sessionPath ? { emptySessionId: sid } : {}), source: source || "remote" };
     }
     const key = normalizeDir(resolved, this.platform);
+    for (const rec of this.spawnedBySession.values()) {
+      if (rec?.hidden && rec.cwd && normalizeDir(rec.cwd, this.platform) === key && this.claimAlive(rec)) {
+        return { ok: true, status: "already_running", roomId: rec.roomId || null };
+      }
+    }
     if (key && this.spawnedByCwd.has(key)) {
       const rec = this.spawnedByCwd.get(key) || {};
       // B-4: same rule for adopted cwd claims -- liveness, not claim age.
-      if (rec.adopted && rec.tmuxSession) {
+      if (rec.runnerPid || rec.tmuxSession) {
         if (this.claimAlive(rec)) {
-          return { ok: true, status: "already_running", roomId: rec.roomId ? rec.roomId : null };
+          return runningClaim(rec);
         }
         this.spawnedByCwd.delete(key);
         this.seenOnline.delete(key);
       } else {
         const age = Date.now() - (rec.at || 0);
-        // Allow retry after SPAWN_CLAIM_MS (or immediately if tmux confirms pi exited) so failed starts do not stick forever.
+        // Fall back to the claim age only when we cannot probe a process or terminal.
         if (age < SPAWN_CLAIM_MS && this.claimAlive(rec)) {
-          return { ok: true, status: "already_running", roomId: rec.roomId ? rec.roomId : null };
+          return runningClaim(rec);
         }
         this.spawnedByCwd.delete(key);
         this.seenOnline.delete(key);
@@ -1931,17 +1949,25 @@ class AttachController {
     return { ok: true, status: "spawn", cwd: resolved, sessionPath, source: source || "remote" };
   }
 
-  async launch({ cwd, sessionId, source }) {
+  async launch({ cwd, sessionId, source, resume, replyBy = Infinity }) {
     // Return harness_busy so the web UI can prompt retry while a tmux launch settles (~1.5s).
     if (this.starting) return { ok: false, code: "harness_busy", error: "Another session is starting. Please wait." };
     this.starting = true;
     try {
-      const plan = await this.planLaunch({ cwd, sessionId, source });
+      const plan = await this.planLaunch({ cwd, sessionId, source, resume });
       if (!plan.ok || plan.status !== "spawn") return plan;
       // Terminal waits for room arrival; tmux waits for new-session and early-exit settle.
-      const spawned = await this.spawnPlanned(plan);
-      if (spawned && spawned.failed) return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + spawned.failed };
-      return { ok: true, status: "started", roomId: spawned && spawned.roomId ? spawned.roomId : undefined };
+      const track = this.trackLaunch && source === "remote" && !plan.sessionId;
+      const legacy = track && isLegacyExtension(this.extensionSyncTargetPath());
+      const launchId = track && !legacy ? randomBytes(16).toString("hex") : null;
+      const spawned = await this.spawnPlanned(plan, { launchId, replyBy, legacy });
+      if (spawned?.unconfirmed) {
+        return { ok: false, code: "result_unknown",
+          error: "Pi started but its session could not be confirmed. Check the session list and update the Pi extension." };
+      }
+      if (spawned?.failed) return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + spawned.failed };
+      const data = { ...(launchId ? { launchId } : {}), ...tmuxHint(spawned?.tmuxSession) };
+      return { ok: true, status: "started", roomId: spawned?.roomId || undefined, ...(launchId || data.tmuxSession ? { data } : {}) };
     } catch (e) {
       return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + (e && e.message ? e.message : e) };
     } finally {
@@ -1949,8 +1975,34 @@ class AttachController {
     }
   }
 
+  runtimeEnv() {
+    return {
+      PI_REMOTE_IDLE_TIMEOUT_MINUTES: this.childEnv.PI_REMOTE_IDLE_TIMEOUT_MINUTES ?? this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES,
+      PI_REMOTE_LAUNCHER: this.childEnv.PI_REMOTE_LAUNCHER ?? this.env.PI_REMOTE_LAUNCHER,
+    };
+  }
+
+  launchTimeoutFor(mode) {
+    if (this.customLaunchWaitMs != null) return Math.max(0, Number(this.customLaunchWaitMs) || 0);
+    if (mode === "hidden") return 15000;
+    if (this.platform === "win32") return WIN_LAUNCH_WAIT_MS;
+    return this.platform === "darwin" && mode === "terminal" ? TERMINAL_LAUNCH_WAIT_MS : 0;
+  }
+
+  refreshLauncher(saved) {
+    const override = configBridge.profileRuntimeOverrides(this.runtimeEnv());
+    const picked = resolveLauncher(override.launcher || saved?.launcher || this.launcherDefault, this.platform);
+    if (picked.launcher !== this.launcher) this.launchWaitMs = this.launchTimeoutFor(picked.launcher);
+    this.launcher = picked.launcher;
+    this.launcherWarning = picked.warning;
+    return override;
+  }
+
   /** Returns null when launched immediately, or a Promise<{failed?}|{roomId?}> for async launchers. */
-  spawnPlanned(plan) {
+  spawnPlanned(plan, { launchId = null, replyBy = Infinity, legacy = false } = {}) {
+    // A different Pi process may have saved the preference since attach started.
+    const saved = attachReadJsonObjectFile(path.join(this.configAgentDir(), "settings.json"), "settings.json").data;
+    this.refreshLauncher(saved.piRemote);
     if (this.launcher !== "hidden" && !fs.existsSync(this.startPi)) throw new Error("Not found: " + this.startPi);
     let tmux = null;
     if (this.launcher === "tmux") {
@@ -1960,6 +2012,7 @@ class AttachController {
     const spec = buildSpawnSpec({
       cwd: plan.cwd,
       sessionPath: plan.sessionPath,
+      emptySessionId: plan.emptySessionId,
       startPi: this.startPi,
       platform: this.platform,
       launcher: this.launcher,
@@ -1967,106 +2020,119 @@ class AttachController {
       scriptDir: this.scriptDir,
       keepFailed: !!(tmux && tmux.keepFailed),
       exitHome: this.exitHome,
-      childEnv: this.childEnv,
+      childEnv: launchId ? { ...this.childEnv, PI_REMOTE_LAUNCH_ID: launchId } : this.childEnv,
     });
     if (spec.script) {
       // wx: fail if file already exists rather than following a planted symlink.
       fs.writeFileSync(spec.script.path, spec.script.text, { mode: spec.script.mode, flag: "wx" });
     }
+    // An older installed extension cannot echo launchId. For a hidden
+    // child ask that exact Pi over RPC, never infer the target from cwd.
+    const probe = spec.hidden && legacy;
+    if (probe) spec.options.stdio = ["ignore", "ignore", "ignore", "ipc"];
+    const bySession = !!plan.sessionId;
+    const key = bySession ? String(plan.sessionId) : normalizeDir(plan.cwd, this.platform);
+    const claims = bySession ? this.spawnedBySession : this.spawnedByCwd;
+    const graceKey = (bySession ? "session:" : "cwd:") + key;
+    const claim = {
+      at: Date.now(), source: plan.source || "remote", cwd: plan.cwd,
+      ...(!bySession ? { roomId: null } : {}),
+      ...(launchId ? { launchId } : {}),
+      ...(spec.tmuxSession ? { tmuxSession: spec.tmuxSession } : {}),
+      ...(spec.hidden ? { hidden: true } : {}),
+      ...(spec.exitFile ? { exitFile: spec.exitFile } : {}),
+      ...(spec.logFile ? { logFile: spec.logFile } : {}),
+      ...(spec.pidFile ? { pidFile: spec.pidFile } : {}),
+    };
     let released = false;
-    // Clear the claim immediately on failure so subsequent retries aren't blocked by already_running.
     const release = (why) => {
       if (released) return;
       released = true;
-      this.writeOut("Launch failed: " + why);
+      if (why) this.writeOut("Launch failed: " + why);
+      if (spec.envFile) removeQuiet(spec.envFile.path);
       if (spec.script) removeQuiet(spec.script.path);
-      // Exit code was already read (tmuxEarlyExit); clean up so a future run cannot read stale state.
       if (spec.exitFile) removeQuiet(spec.exitFile);
       if (spec.pidFile) {
         removeQuiet(spec.pidFile);
-        removeQuiet(`${spec.pidFile}.stop`);
+        removeQuiet(spec.pidFile + ".stop");
       }
-      if (plan.sessionId) {
-        this.spawnedBySession.delete(String(plan.sessionId));
-        return;
+      // Delayed exit and error events from an old runner may arrive
+      // after an explicit stop and a replacement launch.
+      const grace = this.claimGraces.get(graceKey);
+      if (grace?.claim === claim) {
+        clearTimeout(grace.timer);
+        this.claimGraces.delete(graceKey);
       }
-      const k = normalizeDir(plan.cwd, this.platform);
-      if (k) {
-        this.spawnedByCwd.delete(k);
-        this.seenOnline.delete(k);
-      }
+      const current = bySession && claim.sessionId ? claim.sessionId : key;
+      if (!current || claims.get(current) !== claim) return;
+      claims.delete(current);
+      if (!bySession) this.seenOnline.delete(key);
     };
-    // Hidden / Terminal / Windows console return 0 before pi starts; arm a waiter to detect room arrival.
+    // A successful spawn does not imply readiness. If the command budget
+    // runs out first, the viewer continues watching for the matching room.
+    const wait = Math.min(this.launchWaitMs || (probe ? 8000 : 0), Math.max(1, Math.floor(replyBy - performance.now())));
     const waiter = (spec.hidden || spec.script || this.platform === "win32")
-      ? this.armLaunchWaiter(
-          plan.sessionId ? "session" : "cwd",
-          plan.sessionId ? String(plan.sessionId) : normalizeDir(plan.cwd, this.platform),
-          this.launchWaitMs,
-          spec.hidden
-            ? { timeoutIsFailure: true, timeoutMessage: `Hidden session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s${spec.logFile ? ` (check log: ${spec.logFile})` : ""}` }
-            : this.platform === "win32"
-              ? { timeoutIsFailure: true, timeoutMessage: `Session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s (window may still be starting; check the new console for errors if pi is missing or failed)` }
-              : {},
-        )
+      ? this.armLaunchWaiter(bySession ? "session" : "cwd", key, wait, {
+          launchId: probe ? "awaiting-rpc" : launchId,
+          timeoutIsFailure: !spec.hidden && this.platform === "win32" && wait >= this.launchWaitMs,
+          timeoutMessage: "Session did not come online. Check the new console for errors.",
+        })
       : null;
-    const child = this.spawnImpl(spec.file, spec.args, spec.options);
-    if (child && typeof child.unref === "function") child.unref();
-    // Record tmux session name (or standalone PID file) and launch source for liveness checks and restarts.
-    const claimSource = plan.source || "remote";
-    const claim = spec.tmuxSession
-      ? { at: Date.now(), tmuxSession: spec.tmuxSession, source: claimSource }
-      : {
-          at: Date.now(),
-          source: claimSource,
-          ...(spec.hidden ? { hidden: true } : {}),
-          ...(spec.exitFile ? { exitFile: spec.exitFile } : {}),
-          ...(spec.logFile ? { logFile: spec.logFile } : {}),
-          ...(spec.pidFile ? { pidFile: spec.pidFile } : {}),
-        };
-    if (plan.sessionId) this.spawnedBySession.set(String(plan.sessionId), claim);
-    else {
-      const key = normalizeDir(plan.cwd, this.platform);
-      if (key) this.spawnedByCwd.set(key, { ...claim, roomId: null });
+    let child;
+    try {
+      launchMod.stageLaunchValues(spec);
+      child = this.spawnImpl(spec.file, spec.args, spec.options);
+    } catch (e) {
+      const why = e?.message || String(e);
+      waiter?.fail(why);
+      release(why);
+      throw e;
     }
+    if (child && typeof child.unref === "function") child.unref();
+    if (probe) {
+      child.once("message", message => {
+        const id = message?.sessionId;
+        if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(id)) return;
+        claim.roomId = claim.sessionId = id;
+        waiter?.ready(id);
+      });
+    }
+    if (spec.hidden && Number.isInteger(child?.pid) && child.pid > 0) claim.runnerPid = child.pid;
+    if (key) claims.set(key, claim);
     if (spec.tmuxSession) {
-      return this.watchTmuxLaunch(child, spec.tmuxSession, tmux, release).then((why) => (why ? { failed: why } : {}));
+      return this.watchTmuxLaunch(child, spec.tmuxSession, tmux, release).then(why => why ? { failed: why } : { tmuxSession: spec.tmuxSession });
     }
     if (child && typeof child.on === "function") {
       child.on("error", (e) => {
         const why = e && e.message ? e.message : String(e);
         release(why);
-        if (waiter) waiter.fail(why);
+        waiter?.fail(why);
       });
-      // `open` / `cmd` return immediately; hidden runner exits non-zero on startup failure.
-      child.on("exit", (code) => {
-        if (!code) return;
-        let detail = "";
-        if (spec.hidden && spec.logFile) {
-          try {
-            const lines = fs.readFileSync(spec.logFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
-            if (lines.length) detail = `: ${lines[lines.length - 1].slice(0, 200)}`;
-          } catch {}
-        }
-        const why = spec.hidden ? `pi exited (code ${code})${detail}` : `${spec.file} exited with code ${code}`;
-        release(why);
-        if (waiter) waiter.fail(why);
+      child.on("exit", (code, signal) => {
+        // open / cmd return normally once the terminal opens. The hidden
+        // runner stays attached, so any early exit cancels its waiter.
+        if (!spec.hidden && !code) return;
+        const status = signal ? "signal " + signal : "code " + code;
+        const why = spec.hidden
+          ? "pi exited (" + status + ")" + piExitHint(code)
+          : spec.file + " exited with code " + code;
+        const early = waiter?.fail(why);
+        release(early || (code && ![129, 130, 143].includes(code)) ? why : "");
       });
     }
-    if (waiter) {
-      return waiter.promise.then((out) => {
-        if (out && out.failed) {
-          release(out.failed);
-          return { failed: out.failed };
-        }
-        if (out && out.pending) {
-          this.scheduleClaimGrace(plan);
-          this.writeOut(`Terminal opened, but no session appeared within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s; treating as started -- check the web UI shortly`);
-          return { roomId: null, pending: true };
-        }
-        return { roomId: out && out.roomId ? out.roomId : null };
-      });
-    }
-    return null;
+    if (!waiter) return null;
+    return waiter.promise.then((out) => {
+      if (out?.failed) {
+        release(out.failed);
+        return { failed: out.failed };
+      }
+      if (out?.pending) {
+        if (!released && claims.get(key) === claim) this.scheduleClaimGrace(plan);
+        this.writeOut("Pi launch requested. Waiting for the session to appear in the web UI.");
+        return { roomId: null, pending: true, ...(probe ? { unconfirmed: true } : {}) };
+      }
+      return { roomId: out?.roomId || null };
+    });
   }
 
   /** Probe tmux version once; if missing, re-probe next time so installing tmux requires no restart. */
@@ -2108,7 +2174,12 @@ class AttachController {
     if (rec.exitFile && readExitCodePath(rec.exitFile) !== null) return false;
     if (rec.hidden && rec.pidFile) {
       const info = readPidFile(rec.pidFile);
-      if (info && Number.isInteger(info.pid) && info.pid > 0) return pidAlive(info.pid);
+      if (info && Number.isInteger(info.pid) && info.pid > 0) {
+        if (rec.process?.instance && info.instance !== rec.process.instance) return false;
+        return pidAlive(info.pid, info.birth);
+      }
+      if (rec.adopted) return false;
+      if (rec.runnerPid) return pidAlive(rec.runnerPid);
       // Grace period before the extension writes pidFile right after spawn.
       return Date.now() - (rec.at || 0) < 15000;
     }
@@ -2181,17 +2252,22 @@ class AttachController {
     let adopted = 0;
     for (const pane of this.discoverLivePi()) {
       const key = this.adoptableCwdKey(pane.cwd);
+      if (!key) continue;
       const source = this.isBootDir(pane.cwd) ? "cli" : "remote";
-      if (key && !this.spawnedByCwd.has(key)) {
-        this.spawnedByCwd.set(key, { at: now, tmuxSession: pane.tmuxSession, adopted: true, roomId: null, source });
+      const file = pane.marked ? pidFilePath(pane.tmuxSession, this.exitHome, this.childEnv) : "";
+      const record = file ? readPidFile(file) : null;
+      if (file && (!record || (record.deviceId && record.deviceId !== this.deviceId) ||
+          normalizeDir(record.cwd, this.platform) !== key)) continue;
+      const sid = record?.sessionId || (pane.sessionPath ? sessionIdFromSessionPath(pane.sessionPath) : "");
+      const identity = record ? { pidFile: file, process: record, cwd: record.cwd, sessionId: sid } : {};
+      const shared = { at: now, tmuxSession: pane.tmuxSession, adopted: true, source, ...identity };
+      if (!this.spawnedByCwd.has(key)) {
+        this.spawnedByCwd.set(key, { ...shared, roomId: null });
         adopted++;
       }
-      if (pane.sessionPath) {
-        const sid = sessionIdFromSessionPath(pane.sessionPath);
-        if (sid && !this.spawnedBySession.has(sid)) {
-          this.spawnedBySession.set(sid, { at: now, tmuxSession: pane.tmuxSession, adopted: true, source });
-          adopted++;
-        }
+      if (sid && !this.spawnedBySession.has(sid)) {
+        this.spawnedBySession.set(sid, shared);
+        adopted++;
       }
     }
     if (adopted) this.writeOut(`Found ${adopted} running pi process(es) from a previous attach window; adopted without relaunching`);
@@ -2249,14 +2325,14 @@ class AttachController {
     });
   }
 
-  /** If the newly launched pi already exited, return reason (exit code + last pane line); else null. */
+  /** Exit codes are safe to report. A console line can contain credentials. */
   tmuxEarlyExit(session, tmux) {
     const r = this.tmuxRun(["list-panes", "-s", "-t", "=" + session, "-F", "#{pane_dead} #{pane_dead_status}"]);
     if (!r) return null;
     if (r.status !== 0) {
       const why = tmux && tmux.keepFailed ? "" : "; tmux < 3.2 cannot preserve failed panes -- run start-pi.sh manually to inspect";
       // Read the persisted exit code even when the session closed before remain-on-exit took effect.
-      const code = readExitCode(session, this.exitHome);
+      const code = readExitCode(session, this.exitHome, this.childEnv);
       return `pi exited immediately after launch (tmux session ${session} ended${code == null ? "" : `, exit code ${code}`}${why})`;
     }
     const dead = String(r.stdout || "")
@@ -2266,13 +2342,8 @@ class AttachController {
     if (!dead) return null;
     // tmux 3.4 drops #{pane_dead_status} ~40% of the time: fall back to persisted exit file.
     const paneCode = dead[1] == null || dead[1] === "" ? null : dead[1];
-    const code = paneCode != null ? paneCode : readExitCode(session, this.exitHome);
-    // Include scrollback (-S) because earlier output often scrolls off when the pane dies.
-    const shot = this.tmuxRun(["capture-pane", "-p", "-J", "-S", "-200", "-t", `=${session}:`]);
-    // Skip tmux's trailing "Pane is dead (status N, ...)" line to keep pi's last output line.
-    const lines = shot && shot.status === 0 ? String(shot.stdout || "").split("\n").map((l) => l.trim()) : [];
-    const last = lines.filter((l) => l && !/^Pane is dead\b/.test(l)).pop() || "";
-    return `pi exited (code ${code == null ? "?" : code})${last ? ": " + last.slice(0, 160) : ""}. Run \`tmux attach -t ${session}\` to inspect`;
+    const code = paneCode != null ? paneCode : readExitCode(session, this.exitHome, this.childEnv);
+    return `pi exited (code ${code == null ? "?" : code})${piExitHint(code)}. Run \`tmux attach -t ${session}\` to inspect`;
   }
 
   /* ================= System operations ================= */
@@ -2284,10 +2355,21 @@ class AttachController {
 
   /** Start tracking a mutating operation; returns its operationId for the accepted reply. */
   beginOperation(kind) {
+    // Keep a small, memory-only summary for viewers which poll just
+    // after another command was accepted. Do not retain subprocess output.
+    const previous = this.operationStatus;
+    if (previous.operationId && ["succeeded", "failed"].includes(previous.state)) {
+      const { operationId, kind, state, startedAt, finishedAt } = previous;
+      this.operationHistory.set(operationId, {
+        operationId, kind, state, startedAt, finishedAt, phase: null,
+        detail: previous.detail?.slice(0, 512) || null, error: previous.error?.slice(0, 512) || null,
+      });
+      if (this.operationHistory.size > 16) this.operationHistory.delete(this.operationHistory.keys().next().value);
+    }
     this.operationSequence += 1;
-    const operationId = `op-${Date.now().toString(36)}-${this.operationSequence}`;
+    const operationId = `op-${randomBytes(12).toString("hex")}-${this.operationSequence}`;
     this.currentOperationId = operationId;
-    this.operationStatus = { state: "running", kind, phase: null, startedAt: Date.now(), finishedAt: null, detail: null, error: null };
+    this.operationStatus = { operationId, state: "running", kind, phase: null, startedAt: Date.now(), finishedAt: null, detail: null, error: null };
     return operationId;
   }
 
@@ -2341,8 +2423,12 @@ class AttachController {
     removeQuiet(this.operationPendingFile);
     if (!marker || typeof marker !== "object") return;
     const startedAt = Number(marker.startedAt) > 0 ? Number(marker.startedAt) : null;
+    const operation = typeof marker.operationId === "string" && /^op-[a-z0-9]+-[0-9]+$/.test(marker.operationId)
+      ? { operationId: marker.operationId } : {};
+    this.currentOperationId = operation.operationId || null;
     if (marker.kind === "restart_host") {
       this.operationStatus = {
+        ...operation,
         state: "succeeded",
         kind: "restart_host",
         phase: null,
@@ -2356,6 +2442,7 @@ class AttachController {
     if (marker.kind === "update_components") {
       if (!this.extensionInSync()) {
         this.operationStatus = {
+          ...operation,
           state: "failed",
           kind: "update_components",
           phase: null,
@@ -2376,6 +2463,7 @@ class AttachController {
       // detail, so a polling reader never adopts a terminal state whose
       // detail is still missing its pi segment.
       this.operationStatus = {
+        ...operation,
         state: "running",
         kind: "update_components",
         phase: "restarting",
@@ -2437,7 +2525,7 @@ class AttachController {
   /** The extension sync destination, mirroring deploy/sync-extension.sh. */
   extensionSyncTargetPath() {
     if (this.extensionSyncFile) return this.extensionSyncFile;
-    const agentRoot = String(this.env.PI_CODING_AGENT_DIR || "").trim() || path.join(os.homedir(), ".pi", "agent");
+    const agentRoot = this.configAgentDir();
     return path.join(agentRoot, "extensions", "pi-remote-sync.ts");
   }
 
@@ -2490,10 +2578,11 @@ class AttachController {
    */
   detectPiInstallation() {
     if (this.opsDetectPi) return this.opsDetectPi();
-    const info = findPiInfo(this.spawnSyncImpl, this.env, this.platform);
+    const selected = this.childEnv.PI_REMOTE_PI_BIN || this.env.PI_REMOTE_PI_BIN;
+    const info = findPiInfo(this.spawnSyncImpl, { ...this.env, PI_REMOTE_PI_BIN: selected }, this.platform);
     let packageInfo = null;
     const starts = [];
-    if (info && info.path && info.path !== "pi") starts.push(info.path);
+    if (info?.path && info.path !== "pi" && !piBinaryProblem(info.path, this.platform)) starts.push(info.path);
     if (info && info.path === "pi") {
       const onPath = findOnPath(this.platform === "win32" ? ["pi.exe", "pi.cmd", "pi.bat", "pi"] : ["pi"], this.platform, this.env);
       if (onPath) starts.push(onPath);
@@ -2520,32 +2609,36 @@ class AttachController {
     const fetchJson = this.opsFetchJson || httpsGetJson;
     const json = await fetchJson(url);
     const version = json && typeof json.version === "string" ? json.version.trim() : "";
-    if (!version) throw new Error("the npm registry did not return a version for " + PI_PACKAGE_NAME);
+    if (!sysopsMod.piRelease(version)) throw new Error("The npm registry did not return a valid Pi version.");
     return version;
   }
 
   /** get_pi_update_info payload, with the registry answer cached for PI_UPDATE_CACHE_MS. */
-  async piUpdateInfo() {
-    const now = Date.now();
-    if (this.piUpdateCache && now - this.piUpdateCache.at < PI_UPDATE_CACHE_MS) return this.piUpdateCache.info;
-    const detected = this.detectPiInstallation();
+  async piUpdateInfo({ refresh = false } = {}) {
     let latestVersion = null;
     let checkError = null;
-    try {
-      latestVersion = await this.fetchLatestPiVersion();
-    } catch (e) {
-      checkError = e && e.message ? e.message : String(e);
+    const age = Date.now() - (this.piUpdateCache?.at || 0);
+    if (!refresh && this.piUpdateCache && age >= 0 && age < PI_UPDATE_CACHE_MS) {
+      latestVersion = this.piUpdateCache.version;
+    } else {
+      try {
+        latestVersion = await this.fetchLatestPiVersion();
+        this.piUpdateCache = { at: Date.now(), version: latestVersion };
+      } catch (e) {
+        checkError = redactDiagnosticText(e?.message || String(e));
+      }
     }
-    const info = {
+    // The npm prefix or installation may have changed since the last
+    // lookup. Never reuse a cached path for an installation.
+    const detected = this.detectPiInstallation();
+    return {
       currentVersion: detected.currentVersion,
       latestVersion,
       installMethod: detected.installMethod,
       updatePrefix: detected.updatePrefix || null,
-      canUpdate: detected.installMethod === "npm-global" && !!latestVersion && latestVersion !== detected.currentVersion,
+      canUpdate: detected.installMethod === "npm-global" && sysopsMod.piUpgradeAvailable(detected.currentVersion, latestVersion),
       checkError,
     };
-    this.piUpdateCache = { at: now, info };
-    return info;
   }
 
   async onPiUpdateInfo(frame) {
@@ -2573,7 +2666,10 @@ class AttachController {
    *  direct route, so UI progress polling never depends on which side answers
    *  get_host_diag (the extension's fixed-shape reply has no such field). */
   onOperationStatus(frame) {
-    this.reply(frame.id, { ok: true, status: "ok", data: { operationStatus: { ...this.operationStatus } } });
+    const id = frame.args?.operationId;
+    const status = id == null || id === this.operationStatus.operationId ? this.operationStatus : this.operationHistory.get(id);
+    const data = status ? { operationStatus: { ...status } } : { operationUnavailable: true };
+    this.reply(frame.id, { ok: true, status: "ok", data });
   }
 
   /**
@@ -2597,7 +2693,6 @@ class AttachController {
           active: true,
           version: ATTACH_VERSION,
           deviceId: this.deviceId,
-          ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
         },
         piInstallMethod: detected.installMethod,
         supervised: this.supervised,
@@ -2659,19 +2754,17 @@ class AttachController {
       const dir = this.configAgentDir();
       const raw = attachReadJsonObjectFile(path.join(dir, "settings.json"), "settings.json").data;
       const saved = raw && raw.piRemote && typeof raw.piRemote === "object" && !Array.isArray(raw.piRemote) ? raw.piRemote : {};
-      const envIdle = this.env && this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES !== undefined && String(this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES).trim() !== ""
-        ? Number(this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES)
-        : NaN;
-      const idleTimeoutMinutes = Number.isSafeInteger(envIdle) && envIdle >= 0 && envIdle <= 1440
-        ? envIdle
-        : Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= 1440
-          ? saved.idleTimeoutMinutes
-          : 30;
+      const override = this.refreshLauncher(saved);
+      const idleTimeoutMinutes = override.idleTimeoutMinutes ??
+        (Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= 1440
+          ? saved.idleTimeoutMinutes : 0);
       const merged = {
         ...attachRedactDeep(raw),
         piRemote: {
           idleTimeoutMinutes,
           launcher: this.launcher,
+          ...(override.idleTimeoutMinutes !== undefined ? { idleTimeoutLocked: true } : {}),
+          ...(override.launcher ? { launcherLocked: true } : {}),
         },
       };
       return { settings: merged, fallbackSource: "device" };
@@ -2681,13 +2774,11 @@ class AttachController {
   onSettingsSet(frame) {
     this.runConfigCommand(frame, () => {
       const dir = this.configAgentDir();
-      const res = attachWriteSettingsPatch(dir, frame.args || {});
+      const res = attachWriteSettingsPatch(dir, frame.args || {}, this.runtimeEnv());
       const appliedKeys = Object.keys(res.applied || {});
       const onlyPiRemote = appliedKeys.length > 0 && appliedKeys.every((k) => k.startsWith("piRemote."));
       if (typeof res.applied["piRemote.launcher"] === "string") {
-        const picked = resolveLauncher(res.applied["piRemote.launcher"], this.platform);
-        this.launcher = picked.launcher;
-        this.launcherWarning = picked.warning;
+        this.refreshLauncher({ launcher: res.applied["piRemote.launcher"] });
       }
       const hasLiveRooms = this.activeSessionCount() > 0;
       return {
@@ -2720,8 +2811,9 @@ class AttachController {
       } catch {
         loaded = null;
       }
-      if (!loaded || !loaded.registry) return fb;
-      const regAll = typeof loaded.registry.getAll === "function" ? loaded.registry.getAll() : [];
+      const compact = frame.args?.availableOnly === true;
+      if (!loaded || !loaded.registry) return compact ? { ...fb, models: [] } : fb;
+      const regAll = !compact && typeof loaded.registry.getAll === "function" ? loaded.registry.getAll() : [];
       const regAvail = typeof loaded.registry.getAvailable === "function" ? loaded.registry.getAvailable() : [];
       const allMap = new Map();
       const availMap = new Map();
@@ -2730,7 +2822,7 @@ class AttachController {
         if (!proj) continue;
         allMap.set(`${proj.provider}\0${proj.id}`, proj);
       }
-      for (const proj of fb.models) {
+      for (const proj of compact ? [] : fb.models) {
         const key = `${proj.provider}\0${proj.id}`;
         if (!allMap.has(key)) allMap.set(key, proj);
       }
@@ -2995,6 +3087,7 @@ class AttachController {
    */
   launchedPiTargets() {
     this.adoptLivePi();
+    recoverManagedPi(this);
     const targets = [];
     const seenTmuxSessions = new Set();
     const roomOnline = (roomId) => !!(roomId && (this.onlineRooms || []).some((room) => String(room && room.id) === String(roomId)));
@@ -3003,7 +3096,7 @@ class AttachController {
         this.spawnedBySession.delete(sessionId);
         continue;
       }
-      const alive = claim.tmuxSession ? this.claimAlive(claim) : roomOnline(sessionId);
+      const alive = claim.tmuxSession || claim.runnerPid ? this.claimAlive(claim) : roomOnline(sessionId);
       if (!alive) {
         this.spawnedBySession.delete(sessionId);
         continue;
@@ -3011,7 +3104,9 @@ class AttachController {
       if (claim.tmuxSession) seenTmuxSessions.add(claim.tmuxSession);
       targets.push({
         sessionId: String(sessionId),
-        cwd: null,
+        cwd: claim.cwd || null,
+        process: claim.process || readPidFile(claim.pidFile),
+        hostInstance: (this.onlineRooms || []).find(r => r.id === sessionId)?.hostInstance,
         tmuxSession: claim.tmuxSession || null,
         pidFile: claim.pidFile || null,
         roomId: String(sessionId),
@@ -3025,7 +3120,7 @@ class AttachController {
         continue;
       }
       const room = claim.roomId ? (this.onlineRooms || []).find((entry) => String(entry && entry.id) === String(claim.roomId)) : null;
-      const alive = claim.tmuxSession
+      const alive = claim.tmuxSession || claim.runnerPid
         ? this.claimAlive(claim)
         : !!room || (this.onlineRooms || []).some((entry) => entry && entry.online && normalizeDir(entry.cwd, this.platform) === key);
       if (!alive) {
@@ -3033,7 +3128,7 @@ class AttachController {
         this.seenOnline.delete(key);
         continue;
       }
-      const resolvedCwd = room ? String(room.cwd) : key;
+      const resolvedCwd = room ? String(room.cwd) : claim.cwd || key;
       const resolvedSource = claim.source || (this.isBootDir(resolvedCwd) ? "cli" : "remote");
       if (claim.tmuxSession && seenTmuxSessions.has(claim.tmuxSession)) {
         // The same pi already has a session-form target; merge the ledger
@@ -3049,8 +3144,10 @@ class AttachController {
       }
       if (claim.tmuxSession) seenTmuxSessions.add(claim.tmuxSession);
       targets.push({
-        sessionId: claim.roomId ? String(claim.roomId) : null,
+        sessionId: claim.roomId ? String(claim.roomId) : claim.sessionId || null,
         cwd: resolvedCwd,
+        process: claim.process || readPidFile(claim.pidFile),
+        hostInstance: room?.hostInstance,
         tmuxSession: claim.tmuxSession || null,
         pidFile: claim.pidFile || null,
         roomId: claim.roomId ? String(claim.roomId) : null,
@@ -3082,102 +3179,8 @@ class AttachController {
     } catch {}
   }
 
-  /**
-   * Stop one launched pi:
-   *  - tmux launch: SIGTERM -> grace -> SIGKILL -> kill-session + reap .code file.
-   *  - Window launch (Windows console / macOS Terminal) with a recorded pidFile:
-   *    write <pidFile>.stop so pi-remote-sync exits cleanly (and SIGTERM on POSIX),
-   *    poll until exited, then fall back to taskkill /T /F (Windows) or SIGKILL (POSIX).
-   *  - Window launch without a pidFile: cannot signal; report per process.
-   */
   async stopLaunchedPi(target) {
-    if (!target.tmuxSession) {
-      if (!target.pidFile) {
-        return { ok: false, error: "pi was launched in a separate window (Terminal/console) that attach cannot signal" };
-      }
-      const info = readPidFile(target.pidFile);
-      if (!info) {
-        return { ok: false, error: "pi was launched in a separate window (Terminal/console) that attach cannot signal" };
-      }
-      const kill = this.opsKillProcess || ((p, sig) => process.kill(p, sig));
-      const isPidRunning = (pid) => {
-        try {
-          kill(pid, 0);
-          return true;
-        } catch (e) {
-          return !(e && e.code === "ESRCH");
-        }
-      };
-      const cleanPidFiles = () => {
-        removeQuiet(target.pidFile);
-        removeQuiet(`${target.pidFile}.stop`);
-      };
-      if (!isPidRunning(info.pid)) {
-        cleanPidFiles();
-        return { ok: true };
-      }
-      writeStopSignalFile(target.pidFile, info.pid);
-      if (this.platform !== "win32") {
-        try {
-          kill(info.pid, "SIGTERM");
-        } catch {}
-      }
-      const deadline = Date.now() + this.opsStopGraceMs;
-      while (Date.now() < deadline) {
-        if (!isPidRunning(info.pid)) {
-          cleanPidFiles();
-          return { ok: true };
-        }
-        await this.opsDelayImpl(200);
-      }
-      if (!isPidRunning(info.pid)) {
-        cleanPidFiles();
-        return { ok: true };
-      }
-      if (this.platform === "win32" && !this.opsKillProcess) {
-        try {
-          this.spawnSyncImpl("taskkill", ["/PID", String(info.pid), "/T", "/F"], {
-            encoding: "utf8",
-            windowsHide: true,
-            timeout: 5000,
-          });
-        } catch {}
-        if (isPidRunning(info.pid)) {
-          try {
-            kill(info.pid, "SIGKILL");
-          } catch {}
-        }
-      } else {
-        try {
-          kill(info.pid, "SIGKILL");
-        } catch {}
-      }
-      await this.opsDelayImpl(250);
-      cleanPidFiles();
-      return isPidRunning(info.pid) ? { ok: false, error: "pi did not exit after SIGKILL" } : { ok: true };
-    }
-    const session = target.tmuxSession;
-    const reapDeadSession = () => {
-      this.tmuxRun(["kill-session", "-t", "=" + session]);
-      if (this.exitHome) removeQuiet(exitCodePath(session, this.exitHome));
-    };
-    for (const pid of this.tmuxPanePids(session)) this.signalProcessTree(pid, "SIGTERM");
-    const deadline = Date.now() + this.opsStopGraceMs;
-    while (Date.now() < deadline) {
-      if (!this.tmuxAlive(session)) {
-        reapDeadSession();
-        return { ok: true };
-      }
-      await this.opsDelayImpl(200);
-    }
-    if (!this.tmuxAlive(session)) {
-      reapDeadSession();
-      return { ok: true };
-    }
-    for (const pid of this.tmuxPanePids(session)) this.signalProcessTree(pid, "SIGKILL");
-    reapDeadSession();
-    await this.opsDelayImpl(200);
-    return this.tmuxAlive(session) ? { ok: false, error: "pi did not exit after SIGKILL" } : { ok: true };
+    return target.tmuxSession ? stopTmuxProcess(this, target) : stopWindowProcess(this, target);
   }
 
   /**
@@ -3186,6 +3189,8 @@ class AttachController {
    * wait for its room to re-register.
    */
   async restartLaunchedPi(target) {
+    const check = checkRestart(this, target);
+    if (!check.ok) return { ok: false, roomId: target.roomId || null, error: check.error };
     const stopped = await this.stopLaunchedPi(target);
     if (!stopped.ok) return { ok: false, roomId: target.roomId || null, error: stopped.error };
     // Clear the ledger entries and stale onlineRooms cache first, or the
@@ -3206,7 +3211,7 @@ class AttachController {
       return true;
     });
     const source = target.source || "remote";
-    const launchArgs = target.sessionId ? { sessionId: target.sessionId, source } : { cwd: target.cwd, source };
+    const launchArgs = target.sessionId ? { sessionId: target.sessionId, source, resume: check.resume } : { cwd: target.cwd, source };
     let waiter = this.armLaunchWaiter(
       target.sessionId ? "session" : "cwd",
       target.sessionId ? String(target.sessionId) : normalizeDir(target.cwd, this.platform),
@@ -3214,8 +3219,8 @@ class AttachController {
       {},
     );
     let launched = await this.launch(launchArgs);
-    // Brand-new empty session may not have flushed a .jsonl file yet: fall back to relaunching its cwd.
-    if (!launched.ok && launched.code === "session_not_found" && target.sessionId && target.cwd) {
+    // Older, unmarked launchers have no per-session recovery information.
+    if (!check.resume && !launched.ok && launched.code === "session_not_found" && target.sessionId && target.cwd) {
       if (waiter) waiter.fail("session_not_found_fallback");
       waiter = this.armLaunchWaiter("cwd", normalizeDir(target.cwd, this.platform), this.opsRoomWaitMs, {});
       launched = await this.launch({ cwd: target.cwd, source });
@@ -3249,12 +3254,13 @@ class AttachController {
   }
 
   async onHarnessRestart(frame) {
-    if (this.operationStatus.state === "running") return this.operationBusy(frame);
+    if (this.checkingUpdate || this.operationStatus.state === "running") return this.operationBusy(frame);
+    if (this.starting) return this.reply(frame.id, { ok: false, code: "harness_busy", error: "Another session is starting. Please wait." });
     if (!this.launchedPiTargets().length) {
       return this.reply(frame.id, { ok: false, code: "no_launched_pi", error: "No Pi processes launched by Pi-Remote are running on this device" });
     }
     const operationId = this.beginOperation("harness_restart");
-    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
+    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId, operationStatusById: true } });
     void this.runHarnessRestart();
   }
 
@@ -3312,12 +3318,23 @@ class AttachController {
   }
 
   async onUpdatePi(frame) {
-    if (this.operationStatus.state === "running") return this.operationBusy(frame);
+    if (this.checkingUpdate || this.operationStatus.state === "running") return this.operationBusy(frame);
+    // Claim the device before awaiting the registry, and abandon the
+    // request if the connection that requested it is no longer current.
+    this.checkingUpdate = true;
+    const connection = this.ws;
+    const started = performance.now();
     let info;
     try {
-      info = await this.piUpdateInfo();
-    } catch (e) {
-      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read Pi update info: " + (e && e.message ? e.message : e) });
+      info = await this.piUpdateInfo({ refresh: true });
+    } catch {
+      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read Pi update information" });
+    } finally {
+      this.checkingUpdate = false;
+    }
+    if (this.closing || this.ws !== connection) return;
+    if (frame.timeoutMs > 0 && performance.now() - started >= frame.timeoutMs) {
+      return this.reply(frame.id, { ok: false, code: "timeout", error: "Update check timed out. Pi installation was not started." });
     }
     if (info.installMethod !== "npm-global") {
       return this.reply(frame.id, { ok: false, code: "unsupported_install_method", error: "Pi on this device was not installed globally via npm and cannot be updated here" });
@@ -3325,11 +3342,14 @@ class AttachController {
     if (!info.latestVersion) {
       return this.reply(frame.id, { ok: false, code: "update_check_failed", error: "Unable to check the latest Pi version: " + (info.checkError || "registry did not respond") });
     }
-    if (info.latestVersion === info.currentVersion) {
-      return this.reply(frame.id, { ok: false, code: "already_latest", error: "Pi is already on the latest version " + info.currentVersion });
+    if (!info.canUpdate) {
+      return this.reply(frame.id, { ok: false, code: "already_latest", error: "No newer Pi version is available for this installation." });
+    }
+    if (frame.args?.expectedVersion && frame.args.expectedVersion !== info.latestVersion) {
+      return this.reply(frame.id, { ok: false, code: "update_version_changed", error: "The available Pi version changed. Check again before updating." });
     }
     const operationId = this.beginOperation("update_pi");
-    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
+    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId, operationStatusById: true } });
     void this.runUpdatePi(info);
   }
 
@@ -3337,14 +3357,12 @@ class AttachController {
     try {
       this.setOperationPhase("checking");
       this.setOperationPhase("installing");
-      // Fixed command only: the package spec is a module constant, never request
-      // input. The one variable part is --prefix, and it only ever carries the
-      // prefix probed from the local file system layout by detectPiInstallation
-      // (pi installed with `npm i -g --prefix <dir>` must be updated into that
-      // same prefix, not into the PATH npm's default one).
+      // Pin the version just verified by this device. The optional prefix
+      // is always probed locally and never comes from a remote argument.
       const installArgs = ["install", "-g"];
       if (info.updatePrefix) installArgs.push("--prefix", info.updatePrefix);
-      installArgs.push(PI_UPDATE_SPEC);
+      if (!sysopsMod.piRelease(info.latestVersion)) throw new Error("Invalid Pi version");
+      installArgs.push(PI_PACKAGE_NAME + "@" + info.latestVersion);
       const command =
         this.platform === "win32"
           ? { file: "cmd.exe", args: ["/c", "npm", ...installArgs] }
@@ -3352,23 +3370,24 @@ class AttachController {
       const result = await this.runOpsCommand(command.file, command.args, { timeoutMs: OPS_INSTALL_TIMEOUT_MS });
       if (result.code !== 0) {
         // Install failed: the existing pi stays installed and running; no restart.
-        this.failOperation((result.stderrTail || result.stdoutTail || `npm exited with code ${result.code}`).trim());
+        this.failOperation(sysopsMod.piInstallFailure(result));
         return;
       }
       this.piUpdateCache = null;
-      this.setOperationPhase("restarting");
-      const summary = await this.restartAllLaunchedPi();
-      if (summary.failed.length) {
-        this.failOperation(summary.failed[0].error, `Pi updated to ${info.latestVersion}, but ${summary.failed.length} pi process(es) did not restart`, { result: summary });
-        return;
-      }
       this.setOperationPhase("verifying");
       const detected = this.detectPiInstallation();
       if (detected.currentVersion !== info.latestVersion) {
         this.failOperation(`installed pi version is ${detected.currentVersion || "unknown"}, expected ${info.latestVersion}`);
         return;
       }
-      this.completeOperation(`Pi updated, ${info.latestVersion} running`, { result: summary });
+      this.setOperationPhase("restarting");
+      const summary = await this.restartAllLaunchedPi();
+      if (summary.failed.length) {
+        this.failOperation(summary.failed[0].error, `Pi updated to ${info.latestVersion}, but ${summary.failed.length} pi process(es) did not restart`, { result: summary, installedVersion: info.latestVersion });
+        return;
+      }
+      const detail = summary.restarted ? `Pi updated, ${info.latestVersion} running` : `Pi ${info.latestVersion} installed. No managed Pi processes needed a restart.`;
+      this.completeOperation(detail, { result: summary, installedVersion: info.latestVersion });
     } catch (e) {
       this.failOperation(e && e.message ? e.message : String(e));
     }
@@ -3378,10 +3397,10 @@ class AttachController {
    * Write the pending marker, let the accepted reply flush, then exit with
    * the supervisor's relaunch code. Only reachable when supervised.
    */
-  async exitForSupervisedRestart(kind) {
+  async exitForSupervisedRestart(kind, markerReady = false) {
     this.setOperationPhase("restarting");
     try {
-      writeJsonAtomic(this.operationPendingFile, { kind, startedAt: this.operationStatus.startedAt });
+      if (!markerReady) writeJsonAtomic(this.operationPendingFile, { kind, startedAt: this.operationStatus.startedAt, operationId: this.currentOperationId });
     } catch (e) {
       this.failOperation("could not write the pending-operation marker: " + (e && e.message ? e.message : e));
       return;
@@ -3391,135 +3410,58 @@ class AttachController {
   }
 
   async onRestartHost(frame) {
-    if (this.operationStatus.state === "running") return this.operationBusy(frame);
+    if (this.checkingUpdate || this.operationStatus.state === "running") return this.operationBusy(frame);
     if (!this.supervised) {
       return this.reply(frame.id, { ok: false, code: "not_supervised", error: "This device's attach window is not managed by a supervisor script and cannot restart remotely" });
     }
     const operationId = this.beginOperation("restart_host");
-    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
+    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId, operationStatusById: true } });
     void this.exitForSupervisedRestart("restart_host");
   }
 
-  /** Copy the current deploy/ tree and extension source into the backup slot for this operation. */
   backupComponentFiles() {
-    const backupDir = path.join(this.agentDir, "component-backup", String(this.operationStatus.startedAt || Date.now()));
-    fs.rmSync(backupDir, { recursive: true, force: true });
-    fs.mkdirSync(backupDir, { recursive: true });
-    const deployDir = path.join(this.deployRoot, "deploy");
-    if (fs.existsSync(deployDir)) fs.cpSync(deployDir, path.join(backupDir, "deploy"), { recursive: true });
-    const extensionSource = path.join(this.deployRoot, "extension", "pi-remote-sync.ts");
-    if (fs.existsSync(extensionSource)) fs.copyFileSync(extensionSource, path.join(backupDir, "extension-pi-remote-sync.ts"));
-    return backupDir;
+    const dest = componentUpdate.copyBackup(this.deployRoot, this.agentDir, this.extensionSyncTargetPath());
+    this.componentBackupDir = dest;
+    return dest;
   }
 
-  /**
-   * Merge the extracted package over deploy/ and replace the extension
-   * source. Package files overwrite or are added one by one; files the
-   * package does not carry are never deleted — the release package ships a
-   * curated subset of deploy/, while a repository-tree install carries the
-   * full set, including files attach itself needs at runtime (start-pi.sh).
-   * Added files are recorded as they land (even if the copy dies midway)
-   * so restoreComponentBackup can remove exactly those again.
-   */
-  installComponentFiles(extractedDir) {
-    const deploySource = path.join(extractedDir, "deploy");
-    const deployTarget = path.join(this.deployRoot, "deploy");
-    const addedFiles = [];
-    const addedDirs = [];
-    this.componentUpdateAddedFiles = addedFiles;
-    this.componentUpdateAddedDirs = addedDirs;
-    const mergeTree = (sourceDir, targetDir, relativeDir) => {
-      if (relativeDir && !fs.existsSync(targetDir)) {
-        addedDirs.push(relativeDir);
-      }
-      fs.mkdirSync(targetDir, { recursive: true });
-      for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
-        const sourcePath = path.join(sourceDir, entry.name);
-        const targetPath = path.join(targetDir, entry.name);
-        const relPath = relativeDir ? path.join(relativeDir, entry.name) : entry.name;
-        if (entry.isDirectory()) {
-          mergeTree(sourcePath, targetPath, relPath);
-        } else {
-          if (!fs.existsSync(targetPath)) {
-            addedFiles.push(relPath);
-          }
-          fs.copyFileSync(sourcePath, targetPath);
-        }
-      }
+  /** Stage the project, installed extension and restart marker together.
+   * The marker always lands last, after every required runtime file. */
+  installComponentFiles(extractedDir, names = null, restart = null) {
+    const paths = {
+      root: this.deployRoot, installed: this.extensionSyncTargetPath(), marker: this.operationPendingFile,
     };
-    mergeTree(deploySource, deployTarget, "");
-    const extensionTarget = path.join(this.deployRoot, "extension", "pi-remote-sync.ts");
-    fs.mkdirSync(path.dirname(extensionTarget), { recursive: true });
-    fs.copyFileSync(path.join(extractedDir, "extension", "pi-remote-sync.ts"), extensionTarget);
-    if (this.platform !== "win32") {
-      // Zip extraction does not always preserve exec bits; entry scripts need them.
-      const restoreExecBits = (dir) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) restoreExecBits(full);
-          else if (entry.name.endsWith(".sh")) {
-            try {
-              fs.chmodSync(full, 0o755);
-            } catch {}
-          }
-        }
-      };
-      restoreExecBits(deployTarget);
-    }
-  }
-
-  /**
-   * Undo a half-finished swap from the backup made by backupComponentFiles.
-   * The snapshot is merged back over the live tree (restoring every file
-   * the swap overwrote) and the files and newly created directories the swap
-   * added — recorded by installComponentFiles — are deleted again; anything
-   * else on disk was never the update's to touch and stays untouched.
-   */
-  restoreComponentBackup(backupDir) {
-    const deployBackup = path.join(backupDir, "deploy");
-    const deployTarget = path.join(this.deployRoot, "deploy");
-    if (fs.existsSync(deployBackup)) {
-      fs.mkdirSync(deployTarget, { recursive: true });
-      fs.cpSync(deployBackup, deployTarget, { recursive: true });
-    }
-    for (const relativePath of this.componentUpdateAddedFiles || []) {
-      removeQuiet(path.join(deployTarget, relativePath));
-    }
-    this.componentUpdateAddedFiles = [];
-    // Prune newly created nested directories deepest-first (e.g. deploy/lib/...)
-    // so rolling back a kit that introduced deploy/lib leaves no stray empty dirs.
-    const dirsToPrune = (this.componentUpdateAddedDirs || []).slice().sort((a, b) => b.length - a.length);
-    for (const relativeDir of dirsToPrune) {
-      try {
-        fs.rmdirSync(path.join(deployTarget, relativeDir));
-      } catch {}
-    }
-    this.componentUpdateAddedDirs = [];
-    const extensionBackup = path.join(backupDir, "extension-pi-remote-sync.ts");
-    if (fs.existsSync(extensionBackup)) {
-      fs.copyFileSync(extensionBackup, path.join(this.deployRoot, "extension", "pi-remote-sync.ts"));
-    }
-  }
-
-  /**
-   * The extension sync step of the component update (deploy/sync-extension.sh
-   * equivalent): copy the repository extension into the pi extensions
-   * directory atomically; a destination that already IS the source is skipped.
-   */
-  syncExtensionFile() {
-    const source = path.join(this.deployRoot, "extension", "pi-remote-sync.ts");
-    const target = this.extensionSyncTargetPath();
-    let sameFile = false;
+    const files = names || componentUpdate.filesUnder(extractedDir, true);
+    const plan = componentUpdate.prepare(paths, extractedDir, files, restart);
+    this.componentUpdateAddedFiles = plan.record.entries
+      .filter(row => row.name.startsWith("deploy/") && row.before === null)
+      .map(row => row.name.slice("deploy/".length).split("/").join(path.sep));
+    plan.begin();
+    this.componentPlan = plan;
     try {
-      const sourceStat = fs.statSync(source);
-      const targetStat = fs.statSync(target);
-      sameFile = sourceStat.dev === targetStat.dev && sourceStat.ino === targetStat.ino;
-    } catch {}
-    if (sameFile) return;
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const tempPath = `${target}.tmp.${process.pid}`;
-    fs.copyFileSync(source, tempPath);
-    fs.renameSync(tempPath, target);
+      plan.apply("source");
+      if (restart) {
+        this.syncExtensionFile();
+        plan.apply("@restart");
+      }
+      plan.commit();
+    } catch (e) {
+      this.restoreComponentBackup(this.componentBackupDir);
+      throw e;
+    }
+    if (restart) this.componentPlan = null;
+  }
+
+  restoreComponentBackup(backupDir) {
+    if (backupDir !== this.componentBackupDir || !this.componentPlan) throw new Error("No matching component update to undo.");
+    this.componentPlan.restore();
+    this.componentPlan = null;
+    this.componentUpdateAddedFiles = [];
+  }
+
+  syncExtensionFile() {
+    this.componentPlan.apply("@installed");
+    if (!this.extensionInSync()) throw new Error("The installed extension does not match the device package.");
   }
 
   releaseApiUrl() {
@@ -3527,22 +3469,22 @@ class AttachController {
   }
 
   async onUpdateComponents(frame) {
-    if (this.operationStatus.state === "running") return this.operationBusy(frame);
+    if (this.checkingUpdate || this.operationStatus.state === "running") return this.operationBusy(frame);
     // Supervision is validated before anything is downloaded or changed:
     // without a supervising launcher the post-swap restart cannot happen.
     if (!this.supervised) {
       return this.reply(frame.id, { ok: false, code: "not_supervised", error: "This device's attach window is not managed by a supervisor script and cannot update components remotely" });
     }
     const operationId = this.beginOperation("update_components");
-    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
+    this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId, operationStatusById: true } });
     void this.runUpdateComponents();
   }
 
   async runUpdateComponents() {
-    const stagingDir = path.join(this.agentDir, "component-update");
+    let stagingDir = null;
     const cleanupStaging = () => {
       try {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
+        if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true });
       } catch {}
     };
     try {
@@ -3555,18 +3497,18 @@ class AttachController {
       if (!zipAsset || !sumsAsset) {
         throw new Error(`release ${(release && release.tag_name) || "?"} has no device package for ${platformTag}`);
       }
-      cleanupStaging();
-      fs.mkdirSync(stagingDir, { recursive: true });
-      const downloadFile = this.opsDownloadFile || ((url, dest) => loadCloudflaredLib().downloadHttps(url, dest));
+      fs.mkdirSync(this.agentDir, { recursive: true, mode: 0o700 });
+      stagingDir = fs.mkdtempSync(path.join(this.agentDir, "component-update-"));
+      const downloadFile = this.opsDownloadFile || sysopsMod.downloadDeviceAsset;
       const sumsPath = path.join(stagingDir, "SHA256SUMS.txt");
-      const zipPath = path.join(stagingDir, zipAsset.name);
+      const zipPath = path.join(stagingDir, "device.zip");
       await downloadFile(sumsAsset.browser_download_url, sumsPath);
       await downloadFile(zipAsset.browser_download_url, zipPath);
       this.setOperationPhase("verifying");
       const sums = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"));
       const expected = sums.get(zipAsset.name);
       if (!expected) throw new Error(`SHA256SUMS.txt has no entry for ${zipAsset.name}`);
-      const sha256File = this.opsSha256File || ((file) => loadCloudflaredLib().sha256File(file));
+      const sha256File = this.opsSha256File || sysopsMod.deviceAssetChecksum;
       const actual = String(await sha256File(zipPath)).toLowerCase();
       if (actual !== expected) {
         // Verification failed before the swap: no device file has been touched.
@@ -3575,20 +3517,15 @@ class AttachController {
       const extractedDir = path.join(stagingDir, "extracted");
       const extractZip = this.opsExtractZip || extractZipArchive;
       await extractZip(zipPath, extractedDir, { platform: this.platform, spawnSyncImpl: this.spawnSyncImpl });
-      if (!fs.existsSync(path.join(extractedDir, "deploy", "attach.cjs")) || !fs.existsSync(path.join(extractedDir, "extension", "pi-remote-sync.ts"))) {
-        throw new Error("the device package is missing deploy/attach.cjs or extension/pi-remote-sync.ts");
-      }
+      const incoming = componentUpdate.validatePackage(this.deployRoot, extractedDir);
+      if (this.closing) throw new Error("The device is shutting down. Component update canceled.");
       this.setOperationPhase("swapping");
-      const backupDir = this.backupComponentFiles();
-      try {
-        this.installComponentFiles(extractedDir);
-        this.syncExtensionFile();
-      } catch (swapError) {
-        this.restoreComponentBackup(backupDir);
-        throw swapError;
-      }
+      this.backupComponentFiles();
+      this.installComponentFiles(extractedDir, incoming, {
+        kind: "update_components", startedAt: this.operationStatus.startedAt, operationId: this.currentOperationId,
+      });
       cleanupStaging();
-      await this.exitForSupervisedRestart("update_components");
+      await this.exitForSupervisedRestart("update_components", true);
     } catch (e) {
       cleanupStaging();
       this.failOperation(e && e.message ? e.message : String(e));
@@ -3601,10 +3538,11 @@ class AttachController {
     this.clearTimers();
     if (this.launchWaiters.size) this.abandonLaunchWaiters();
     this.releaseKeepAwake();
+    this.stopWatchingWindow?.();
+    let closing;
     if (this.onShutdown) {
-      try {
-        this.onShutdown();
-      } catch {}
+      try { closing = this.onShutdown(); }
+      catch { this.writeOut("The local background service could not be stopped cleanly."); code = code || 1; }
     }
     this.unbindProcessSignals();
     if (this._onExit) {
@@ -3622,78 +3560,62 @@ class AttachController {
       } catch {}
     }
     if (reason) this.writeOut(reason);
-    this.writeOwnExitCode(code);
-    // Reflect failures in the exit code so callers (attach.cmd / deploy scripts) detect errors.
-    if (this.exit) this.exit(code);
+    const finish = () => {
+      this.windowLease?.release();
+      this.writeOwnExitCode(code);
+      if (this.exit) this.exit(code);
+    };
+    if (!closing || typeof closing.then !== "function") return finish();
+    return Promise.resolve(closing).catch(() => {
+      this.writeOut("The local background service could not be stopped cleanly.");
+      code = code || 1;
+    }).then(finish);
   }
 }
 
-function createBackgroundLogger(logFile) {
-  const MAX_BYTES = 2 * 1024 * 1024;
-  let calls = 0;
+function createBackgroundLogger(logFile, credentials = {}) {
+  const limit = 2 * 1024 * 1024;
+  const secrets = [credentials.token, credentials.deviceToken, process.env.PI_REMOTE_ADMIN_TOKEN, process.env.PI_REMOTE_VIEWER_TOKEN]
+    .filter(value => typeof value === "string" && value.length >= 4).sort((a, b) => b.length - a.length);
   return (...parts) => {
     try {
-      fs.mkdirSync(path.dirname(logFile), { recursive: true });
-      if (++calls % 50 === 0) {
-        try {
-          if (fs.statSync(logFile).size > MAX_BYTES) fs.renameSync(logFile, logFile + ".old");
-        } catch {}
-      }
-      const msg = parts.map((p) => (typeof p === "string" ? p : p instanceof Error ? p.message : JSON.stringify(p))).join(" ");
-      fs.appendFileSync(logFile, `${new Date().toISOString()} [attach] ${msg}\n`, "utf8");
+      const msg = parts.map(p => typeof p === "string" ? p : p instanceof Error ? p.message : JSON.stringify(p)).join(" ");
+      const text = redactDiagnosticText(msg, "***", secrets);
+      const line = `${new Date().toISOString()} [attach] ${Buffer.byteLength(text) > 8192 ? "[oversized diagnostic entry omitted]" : text}\n`;
+      fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+      appendPrivateLog(logFile, line, limit);
     } catch {}
   };
-}
-
-function formatDurationMs(ms) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m`;
-  return `${totalSec}s`;
 }
 
 function statusMain(envPath) {
   const attachFile = resolveAttachFile(envPath);
   const info = inspectAttachWindow(attachFile);
   if (!info.running) {
-    console.log("Pi-Remote attach is not running" + (info.stale ? " (stale or expired state file detected)" : ""));
+    const { pauseHint, liveOwner } = require("./lib/window-control.cjs");
+    const hint = pauseHint(attachFile, loadConfig(envPath).deviceId);
+    if (liveOwner(attachFile)) console.log("Pi-Remote attach is starting or stopping.");
+    else console.log("Pi-Remote attach is not running" + (info.stale ? " (stale or expired state file detected)" : ""));
+    if (hint) console.log(hint);
     return 0;
   }
   const st = info.state || {};
+  const selected = loadConfig(envPath);
+  if ((selected.deviceId && selected.deviceId !== st.deviceId) || (selected.relay && st.relay && selected.relay !== st.relay)) {
+    console.error("Another device or relay is using this Pi profile. Check PI_CODING_AGENT_DIR.");
+    return 1;
+  }
   const modeLabel = st.mode === "auto-background" ? "auto-background" : "foreground";
   console.log(`Pi-Remote attach running (${modeLabel})`);
   console.log(`  PID        : ${st.pid}`);
   console.log(`  Device ID  : ${st.deviceId || "(unknown)"}`);
-  console.log(`  Relay      : ${st.relay || "(unknown)"}`);
-  if (info.remainingMs != null) console.log(`  Remaining  : ${formatDurationMs(info.remainingMs)}`);
+  console.log(`  Relay      : ${redactDiagnosticText(st.relay || "(unknown)")}`);
   console.log(`  State file : ${attachFile}`);
   return 0;
 }
 
 function stopMain(envPath) {
-  const attachFile = resolveAttachFile(envPath);
-  const info = inspectAttachWindow(attachFile);
-  if (!info.running) {
-    if (info.stale) removeQuiet(attachFile);
-    console.log("Pi-Remote attach is not currently running" + (info.stale ? " (cleaned up stale state file)" : ""));
-    return 0;
-  }
-  const pid = Number(info.state && info.state.pid);
-  try {
-    process.kill(pid, "SIGTERM");
-    console.log(`Sent stop signal to Pi-Remote attach (pid=${pid})`);
-    return 0;
-  } catch (e) {
-    if (e && e.code === "ESRCH") {
-      removeQuiet(attachFile);
-      console.log("Pi-Remote attach already exited; cleaned up state file");
-      return 0;
-    }
-    console.error(`Failed to stop Pi-Remote attach (pid=${pid}): ${e && e.message ? e.message : e}`);
-    return 1;
-  }
+  return require("./lib/window-control.cjs").controlWindow("stop", envPath);
 }
 
 function maybeSyncAutoProfile(envPath, envInfo) {
@@ -3701,7 +3623,9 @@ function maybeSyncAutoProfile(envPath, envInfo) {
   if (envInfo && envInfo.explicit && !process.env.PI_CODING_AGENT_DIR) return;
   try {
     writeAutoProfile({ rootDir: ROOT, envFile: envPath, attachScript: __filename });
-  } catch {}
+  } catch {
+    console.error("Pi profile was not updated. Check pi-remote.json and PI_CODING_AGENT_DIR before relying on auto-attach.");
+  }
 }
 
 async function main(argv) {
@@ -3715,6 +3639,7 @@ async function main(argv) {
   const envPath = envInfo.path;
   if (args.status) return statusMain(envPath);
   if (args.stop) return stopMain(envPath);
+  if (args.pause || args.resume) return require("./lib/window-control.cjs").controlWindow(args.pause ? "pause" : "resume", envPath);
   if (envInfo.explicit && !fs.existsSync(envPath)) {
     console.error("Env file specified by --env/ATTACH_ENV_FILE not found: " + envPath);
     return 1;
@@ -3723,13 +3648,14 @@ async function main(argv) {
   let bgLogger = null;
   if (args.autoBackground) {
     args.noBrowser = true;
-    bgLogger = createBackgroundLogger(path.join(path.dirname(attachFile), "pi-remote-attach.log"));
+    bgLogger = createBackgroundLogger(path.join(path.dirname(attachFile), "pi-remote-attach.log"), loadConfig(envPath));
     console.log = (...p) => bgLogger(...p);
     console.warn = (...p) => bgLogger("[warn]", ...p);
     console.error = (...p) => bgLogger("[error]", ...p);
   }
   if (envInfo.explicit) console.log(`[attach] env file: ${envPath} (source: ${envInfo.source})`);
   else console.log(`[attach] env file: ${envPath} (source: default repo-root .env; use --env or ATTACH_ENV_FILE for local tests)`);
+  if (args.ignoredMaxHours) console.warn("--max-hours is ignored. Attach stays online until stopped.");
   if (args.doctor) return doctorMain(args, envPath);
   if (args.upgradeToKey) {
     const code = await upgradeMain(args, envPath, { enforceSafety: true });
@@ -3772,14 +3698,6 @@ async function main(argv) {
     }
     config.projects = merged;
   }
-  // If --auto-background and a live attach window already owns remote-attach.json for this device, exit 0 cleanly without fighting it.
-  if (args.autoBackground && config.deviceId) {
-    const existingWin = inspectAttachWindow(attachFile);
-    if (existingWin.running && existingWin.state && existingWin.state.deviceId === config.deviceId) {
-      console.log(`Live attach window already running (pid=${existingWin.state.pid}); auto-background exiting`);
-      return 0;
-    }
-  }
   // The pi sessions this window launches must resolve the SAME config from
   // piChildEnv (F2 / A3-F1). Both sides read the same sources, so a mismatch
   // here means the propagation contract itself broke: stop loudly instead of
@@ -3819,6 +3737,20 @@ async function main(argv) {
   let qrWin = null;
   let ctl = null;
   const modeInfo = localModeInfo(config.relay);
+  if (modeInfo.invalid && isLocalRelayHost(relayHostOf(config.relay) || "")) {
+    console.error("Cannot read relay/config.json. Restore the configuration before starting local access.");
+    return 1;
+  }
+  if (modeInfo.config?.personalAccess && isLocalRelayHost(relayHostOf(config.relay) || "") &&
+      (!modeInfo.local || config.token !== String(modeInfo.config.localToken || "").trim())) {
+    console.error("Personal relay settings do not match the device. Check PI_REMOTE_RELAY and PI_REMOTE_TOKEN against relay/config.json.");
+    return 1;
+  }
+  const { claimWindow, releaseLaunchLock } = require("./lib/window-control.cjs");
+  let windowLease;
+  try { windowLease = claimWindow(attachFile, config, args); }
+  finally { releaseLaunchLock(attachFile, process.env); }
+  if (!windowLease) return 0;
   if (modeInfo.local) {
     const terminalWidth = (process.stdout && process.stdout.columns) || 80;
     const urlOnlyQr = !!args.urlOnlyQr;
@@ -3841,10 +3773,18 @@ async function main(argv) {
       else fn();
     };
     keeper = createLocalKeeper({
+      attachFile,
+      stateFile: keeperStatePath({ PI_REMOTE_ATTACH_FILE: attachFile }),
       config: modeInfo.config,
       relay: config.relay,
       viewerPort: args.viewerPort || undefined,
       out: (line) => writeClean(() => console.log(line)),
+      onLan: next => {
+        localQrState.lanUrl = "";
+        localQrState.lanCandidates = [];
+        localQrState.lanHint = next.hint;
+        localQrState._svgCache = {};
+      },
       onTunnel: (t) => {
         localQrState.tunnel.status = t.status;
         if (t.url) localQrState.tunnel.url = t.url;
@@ -3866,8 +3806,11 @@ async function main(argv) {
         });
       },
     });
+    let ending = null;
+    const cancelBoot = windowLease.watch(() => { ending ??= keeper.stop(); });
     try {
       const ensured = await keeper.ensureRelay();
+      if (ending || windowLease.stopped()) throw new Error("Startup canceled.");
       console.log(
         ensured.owned
           ? "Serverless mode: local relay started by attach (stops automatically when this window closes)"
@@ -3875,8 +3818,9 @@ async function main(argv) {
       );
       const lan = keeper.lanInfo();
       localQrState.lanUrl = lan.origin;
+      localQrState.lanHint = lan.hint;
       localQrState.lanCandidates = lan.alternatives;
-      if (wantQrUi) {
+      if (wantQrUi && (lan.origin || args.tunnel)) {
         qrWin = await startShareWindowServer(localQrState);
         if (args.qr) {
           printShareOffer(localQrState, {
@@ -3896,11 +3840,13 @@ async function main(argv) {
       }
       if (args.tunnel) Promise.resolve(keeper.startTunnel()).catch(() => {});
     } catch (e) {
-      console.error("Failed to start local relay: " + (e && e.message ? e.message : e));
+      const canceled = !!ending || windowLease.stopped();
+      if (!canceled) console.error("Failed to start local relay: " + (e && e.message ? e.message : e));
       if (qrWin) qrWin.close();
-      await keeper.stop();
-      return 1;
-    }
+      await (ending || keeper.stop());
+      windowLease.release();
+      return canceled ? 0 : 1;
+    } finally { cancelBoot(); }
     process.on("exit", () => keeper.killAllSync());
   }
   // Identity key (Phase 1): use challenge-response auth if intact; warn loudly and fall back to token if corrupt.
@@ -3911,7 +3857,10 @@ async function main(argv) {
     console.error("Device key file unavailable; falling back to token auth for this window: " + (e && e.message ? e.message : e));
   }
   ctl = new AttachController({
+    windowLease,
+    now: windowLease.at,
     relay: config.relay,
+    verifyLocal: !!keeper && !!config.token && config.token === String(modeInfo.config?.localToken || "").trim(),
     token: config.token,
     deviceToken: config.deviceToken,
     deviceKeys,
@@ -3932,13 +3881,12 @@ async function main(argv) {
     })(),
     launchWaitMs: config.launchWaitMs !== "" && Number.isFinite(Number(config.launchWaitMs)) ? Number(config.launchWaitMs) : undefined,
     dirs: args.dirs,
-    maxHours: args.maxHours,
     viewerPort: args.viewerPort,
     viewerUrlProvider: keeper ? () => keeper.origin() : undefined,
     onShutdown: keeper
       ? () => {
           if (qrWin) qrWin.close();
-          keeper.stop();
+          return keeper.stop();
         }
       : undefined,
     attachFile,
@@ -3960,6 +3908,7 @@ module.exports = {
   loadConfig,
   initEnvFile,
   macComputerName,
+  agentDirectory,
   defaultAttachFile,
   encodeCwdDir,
   normalizeDir,

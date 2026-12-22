@@ -1,80 +1,99 @@
-# Deploying the relay with Docker
+# Run a personal relay with Docker Compose
 
-This is an optional way to run the relay with Docker Compose, as an alternative to the systemd deployment in [deploy/README.md](../README.md). The image contains only the relay itself, the prebuilt web UI, and production dependencies (`ws`), running as the non-root `node` user. Device-side `pi` and `attach` are not included in the image; run them locally by following the Quick Start in the main README.
+The image runs the relay and prebuilt web UI as the unprivileged `node` user. Start Pi and the device connection on the computer that owns the projects. For a single computer, [the personal installer](../../README.md) also builds the web app and sets up automatic connections.
 
 ## First start
 
-From this directory (`deploy/docker/`), run:
+Use Docker Compose v2 with BuildKit. Run these commands in `deploy/docker`. Keep an existing `.env` when upgrading.
 
-```bash
-cp .env.example .env
-# Edit .env and fill in the three tokens (see comments in .env.example for how to generate them)
-docker compose up -d
-curl -s http://127.0.0.1:7002/healthz
+```sh
+umask 077
+test -f .env || cp .env.example .env
 ```
 
-`docker compose up -d` builds the image first and then starts the container. Once `/healthz` returns `{"ok":true,...}`, the relay is ready. Open `http://<server-address>:7002` in your browser and enter the viewer token from `.env` to sign in.
+Open `.env` in a text editor. Generate three different random strings by running `openssl rand -hex 24` separately for each token. Keep them private.
 
-All configuration is injected via `.env` and documented in `.env.example`: `PI_REMOTE_LOCAL_TOKEN` and `PI_REMOTE_VIEWER_TOKEN` are required (Compose refuses to start if either is missing), `PI_REMOTE_ADMIN_TOKEN` is strongly recommended (without it you cannot generate pairing codes or revoke devices from the web UI), and the rest are optional. Real tokens live only in `.env` (gitignored), never in the image or repository.
+| Key | Where to use it |
+| --- | --- |
+| `PI_REMOTE_LOCAL_TOKEN` | The device connection on this host |
+| `PI_REMOTE_VIEWER_TOKEN` | Sign in to the web page or phone app |
+| `PI_REMOTE_ADMIN_TOKEN` | Pair and revoke devices or approve a viewer identity |
 
-## Local deployment: temporary random domain + mobile QR join (no cloud server)
+The first two are required. Administrative actions are unavailable without the third. Validate the configuration without printing the expanded tokens, then start the service.
 
-If you run the relay in Docker on your own computer without a fixed public domain, use any of the options below to generate a one-scan QR code for your phone (automatically fills in the random domain and viewer token so you do not have to type them):
-
-1. **Recommended (one-command host temporary tunnel + auto-opened 127.0.0.1 high-res QR page)**:
-   ```bash
-   docker compose up -d
-   # Run from the repository root (requests a temporary Cloudflare random domain forwarding only viewer port 7002):
-   node deploy/qr.cjs --tunnel --env deploy/docker/.env
-   ```
-   A text QR code is printed directly in the terminal and a local `127.0.0.1` QR page opens in your browser (with toggles for one-scan join, `pi-remote://` app deep link, URL-only, and one-click copy).
-2. **Containerized Cloudflare temporary tunnel (`tunnel` profile)**:
-   ```bash
-   docker compose --profile tunnel up -d
-   docker compose logs tunnel | grep trycloudflare.com
-   # Pass the printed https://xxxx.trycloudflare.com URL to the built-in QR script:
-   docker compose exec relay node deploy/qr.cjs https://xxxx.trycloudflare.com
-   ```
-3. **Bring your own temporary random domain (ngrok / cpolar / frp, etc.)**:
-   Set `PI_REMOTE_QR=1` and `PI_REMOTE_PUBLIC_URL=https://<your-temp-domain>` in `deploy/docker/.env`, run `docker compose up -d`, and then run `docker compose logs relay` to scan directly (add `PI_REMOTE_QR_INCLUDE_TOKEN=0` if you do not want to embed the token).
-
-## Ports
-
-| Container port | Host mapping (default) | Description |
-|---|---|---|
-| 7002 | `7002` (all interfaces) | Web UI and viewer WebSocket, including `/healthz` |
-| 7001 | `127.0.0.1:7001` (host loopback only) | Extension channel. Closed to the network by default: usable directly from same-host `attach` or an SSH tunnel; if `pi` runs on another machine, change this line in compose to `"7001:7001"` and restrict source IPs with a firewall |
-
-Public exposure and TLS considerations are the same as for systemd deployment; see [deploy/README.md](../README.md) (section 1.1).
-
-## Data
-
-All state is stored in a single named volume, `pi-remote-data`, mounted at `/app/data` inside the container:
-
-| Path in volume | Contents |
-|---|---|
-| `data/accounts/` | Accounts, device roster, and session manifests (never expire; must be kept across upgrades) |
-| `data/rooms/` | Session transcripts (not written by default; set `PI_REMOTE_PERSIST_TRANSCRIPTS=1` in `.env` to persist, retained for 30 days) |
-
-A named volume is used instead of a host bind mount so behavior is consistent across Linux, macOS, and Windows and the data cannot be accidentally deleted with the code directory. `docker compose down` does not remove the volume; only `docker compose down -v` deletes it, so avoid `-v` during normal operation.
-
-Back up (archive the entire data volume):
-
-```bash
-docker run --rm -v pi-remote-data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/pi-remote-data-$(date +%F).tgz -C /data .
+```sh
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+curl -fsS http://127.0.0.1:7002/healthz
 ```
 
-Restore: stop the relay, extract the archive back into an empty volume, and start it again.
+When the health check returns `"ok":true`, open [the viewer](http://127.0.0.1:7002/) on this computer. Enter the viewer token. Verify that your own device appears and send a short message.
 
-```bash
-docker compose down
-docker run --rm -v pi-remote-data:/data -v "$PWD":/backup alpine \
-  sh -c 'rm -rf /data/* && tar xzf /backup/pi-remote-data-<date>.tgz -C /data'
-docker compose up -d
+The build uses the public npm registry and verifies each package against its lockfile. For another compatible registry, run `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`. Keep credentials out of build arguments. After the base image and all required packages have been cached on this builder, `docker compose build --build-arg NPM_CONFIG_OFFLINE=true` can reuse those downloads.
+
+## Connect a phone on your private network
+
+| Service | Host mapping in the new template | Purpose |
+| --- | --- | --- |
+| Viewer | `127.0.0.1:7002` | Web app, viewer WebSocket and health check |
+| Local | `127.0.0.1:7001` | Pi and device connections on the host |
+
+1. Find the computer's private IPv4 address on the same trusted network as the phone. For example, if it is `192.168.1.42`, set `PI_REMOTE_VIEWER_BIND=192.168.1.42` in `.env`. Leave the local channel on loopback.
+2. Run `docker compose up -d` and check the new address with `docker compose port relay 7002`. If you changed `PI_REMOTE_VIEWER_PORT`, use that host port. A viewer bound only to the LAN address must also be reached at that address from the host.
+3. Open `http://192.168.1.42:7002/` using your own address, or run `docker compose exec relay node deploy/qr.cjs` and scan the QR code. Enter the viewer token on the phone.
+4. To return to this computer only, set `PI_REMOTE_VIEWER_BIND=127.0.0.1`, rerun `docker compose up -d` and check the binding again.
+
+**Existing installations** that omit or clear `PI_REMOTE_VIEWER_BIND` keep the original all-interface port mapping. To make one local, add the loopback value explicitly. The relay still listens inside Docker so the published ports can reach it. HTTP on the LAN is unencrypted. Use trusted networks, restrict the firewall, and use HTTPS when crossing network boundaries.
+
+## QR codes and optional tunnels
+
+The template sets `PI_REMOTE_QR_INCLUDE_TOKEN=0`. This keeps the reusable credential out of QR codes written to persistent logs. For a private, one-scan code in an interactive terminal, run `docker compose exec -e PI_REMOTE_QR_INCLUDE_TOKEN=1 relay node deploy/qr.cjs`. Treat the resulting code like a password. A host command using `--env` reads the selected profile by itself.
+
+A temporary tunnel makes the viewer accessible over the internet even if its host port is on loopback. Use it only when you intend that exposure. The optional tunnel profile forwards the viewer channel only.
+
+```sh
+docker compose --profile tunnel up -d
+docker compose logs tunnel | grep trycloudflare.com
+docker compose exec relay node deploy/qr.cjs https://YOUR-ASSIGNED-HOST
+docker compose --profile tunnel stop tunnel
 ```
 
-To use a host directory instead, replace `pi-remote-data:/app/data` in compose with `./data:/app/data` and remove the top-level `volumes:` section; ensure the directory ownership allows the container `node` user (uid 1000) to read and write.
+Alternatively, run `node deploy/qr.cjs --tunnel --env deploy/docker/.env` from the project root on the host for a temporary tunnel with a local QR page. Close it with Ctrl+C. A reverse proxy or your own temporary domain can use `PI_REMOTE_PUBLIC_URL` in the Compose file's `.env`. See [deployment guidance](../README.md) for TLS and access restrictions.
+
+## Back up and restore
+
+Compose mounts the logical volume `pi-remote-data` at `/app/data`. Docker normally prefixes it with a project name, such as `docker_pi-remote-data`. A bare volume name in a separate `docker run` can select a different, empty volume. The included POSIX shell helper checks the stopped relay container and reads its actual mount.
+
+- `/app/data/accounts` contains device and session indexes and other account state.
+- `/app/data/rooms` holds relay room data. To retain chat transcripts, set `PI_REMOTE_PERSIST_TRANSCRIPTS=1` in `.env` and restart Compose. Local Pi history stays on the Pi computer.
+- Store the archive privately. Back up `.env` and the original Pi files separately. A regular `docker compose down` keeps named volumes. Adding `-v` can delete them.
+
+Stop the relay briefly to get a consistent copy. Choose a fresh archive name. If you previously removed the container, run `docker compose create relay` in the same Compose project first.
+
+```sh
+docker compose stop relay
+sh data.sh backup ./backup/relay.tgz
+docker compose start relay
+```
+
+To recover on a machine with the relay image already built, first copy a trusted archive and restore the required `.env` settings. The helper creates a separate Docker volume and runs the pre-upgrade check there. A corrupt archive or an existing output file stops the operation. The original volume stays in place.
+
+```sh
+sh data.sh restore ./backup/relay.tgz ./backup/recovered.yml
+docker compose -f docker-compose.yml -f backup/recovered.yml config --quiet
+```
+
+After the check succeeds, select the recovered volume and verify the expected sessions and a test reply.
+
+```sh
+docker compose -f docker-compose.yml -f backup/recovered.yml up -d
+docker compose -f docker-compose.yml -f backup/recovered.yml ps
+```
+
+Keep using both files for subsequent operations on the recovered volume. If you had other override files, include them before the recovery file. On a standard installation, return to the original volume with `docker compose -f docker-compose.yml up -d`. Changes written while using the recovery copy stay on that copy. Keep it until you have checked which version you want to retain.
+
+For a host bind mount, set the service's volume entry to `./data:/app/data` and ensure user ID 1000 can read and write the directory. The recovery override above assumes the standard named-volume configuration.
 
 ## Upgrading
 

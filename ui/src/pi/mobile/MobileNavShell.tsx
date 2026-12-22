@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { IconMore, IconTerminal } from "./icons"
 import { MobileDrawerNav } from "./MobileDrawerNav"
 import { MobileListHome } from "./MobileListHome"
@@ -44,6 +44,13 @@ export function MobileNavShell({
     onDrawerOpenChange?.(next)
   }
   const edge = useRef<{ x: number; y: number } | null>(null)
+  // A navigation or a mode change from a peer can unmount an open drawer
+  // before its closing animation runs. Do not reopen it on the next chat.
+  const canShowDrawer = mode === "drawer" && page === "session" && !data.search.open
+  if (!canShowDrawer && innerDrawer) setInnerDrawer(false)
+  useEffect(() => {
+    if (!canShowDrawer) edge.current = null
+  }, [canShowDrawer])
   const rootProps = {
     className: "pi-mobile pm-mobile-shell",
     "data-pi-sidebar": "",
@@ -86,6 +93,7 @@ export function MobileNavShell({
         if (mode !== "drawer" || open || event.clientX > 24) return
         edge.current = { x: event.clientX, y: event.clientY }
       }}
+      onPointerCancel={() => { edge.current = null }}
       onPointerUp={(event) => {
         const start = edge.current
         edge.current = null

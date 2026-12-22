@@ -361,6 +361,7 @@ test("lastEvent: cleared on agent_settled and clearSessionState", () => {
   const room = { lastTurnEnd: null, turnOutcome: null, turnSettled: false, lastEvent: null };
   observeRoomTurnEvent(room, { type: "message_update" }, 1000);
   assert.ok(room.lastEvent);
+  observeRoomTurnEvent(room, { type: "message_end", message: { role: "assistant", stopReason: "stop" } }, 1500);
   observeRoomTurnEvent(room, { type: "agent_settled" }, 2000);
   assert.equal(room.lastEvent, null, "cleared on settle so status falls back to lastTurnEnd");
   assert.deepEqual(room.lastTurnEnd, { kind: "done", at: 2000 }, "settlement summary remains updated");
@@ -383,4 +384,85 @@ test("roomsViewFor: strips lastEvent without room.activity and keeps it when dec
   const bare = { _state: { caps: new Set() } };
   const [cleanest] = roomsViewFor(bare, [entry]);
   assert.ok(!("lastEvent" in cleanest) && !("lastTurnEnd" in cleanest) && !("waiting" in cleanest), "zero-cap connection gets the cleanest entry");
+});
+
+test("room.storage: retry status follows the viewer capability without sharing inbox payloads", async t => {
+  const relay = await boot();
+  const { store } = relay;
+  const original = store._appendBatch;
+  t.after(async () => {
+    store._appendBatch = original;
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  await extensionRoom(relay, R1);
+  store._appendBatch = () => ({ ok: false, writtenLines: 0, error: new Error("outage") });
+  store.record(R1, { type: "remote_message", text: "retry this write" });
+  store.flushAll();
+  const compat = await viewer(relay, ["room.inbox"]);
+  const next = await viewer(relay, ["room.storage"]);
+  const target = msg => msg.rooms.find(r => r.id === R1);
+  assert.equal(target(compat.auth).writePending, undefined);
+  assert.equal(target(next.auth).writePending, true);
+  relay.rooms.broadcastRoomList();
+  const compatList = await compat.v.type("room_list");
+  const nextList = await next.v.type("room_list");
+  assert.equal(target(compatList).writePending, undefined);
+  assert.ok(Array.isArray(compatList.inbox));
+  assert.equal(target(nextList).writePending, true);
+  assert.equal(nextList.inbox, undefined);
+  store._appendBatch = original;
+  store.flushAll();
+  await next.v.type("room_list", msg => !target(msg)?.writePending);
+});
+
+test("receipt warnings follow the affected room and clear on retry even with transcripts disabled", async t => {
+  const dir = tmpDir();
+  const relay = await boot({ dataDir: dir, persistTranscripts: false });
+  const rename = fs.renameSync;
+  let file;
+  const close = [];
+  t.after(async () => {
+    fs.renameSync = rename;
+    if (file && relay.rooms.receipts.readPending) fs.rmSync(file, { force: true });
+    close.forEach(c => c.close());
+    await relay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const host = await extensionRoom(relay, R1);
+  close.push(host, await extensionRoom(relay, R2));
+  const room = relay.rooms.peek(R1);
+  const receipts = relay.rooms.receipts;
+  file = receipts._file(room.accountId, room.deviceId, room.id);
+  const report = id => host.send({ type: "event", room: R1, event: { type: "remote_message_delivered", cid: id } });
+  const { v, auth } = await viewer(relay, ["room.storage"]);
+  close.push(v);
+  const row = (message, id = R1) => message.rooms.find(item => item.id === id);
+  assert.equal(row(auth).receiptState, undefined);
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error("outage"), { code: "ENOSPC" });
+    return rename(from, to);
+  };
+  report("unsaved");
+  const pending = await v.type("room_list", f => row(f)?.receiptState === "pending");
+  assert.equal(row(pending, R2).receiptState, undefined);
+  assert.equal(row(pending).writePending, undefined);
+  const compat = await viewer(relay, ["room.inbox"]);
+  const modern = await viewer(relay, ["room.storage"]);
+  close.push(compat.v, modern.v);
+  assert.equal(row(compat.auth).receiptState, undefined);
+  assert.equal(row(modern.auth).receiptState, "pending");
+  fs.renameSync = rename;
+  receipts.retry();
+  await v.type("room_list", f => row(f) && !row(f).receiptState);
+  const saved = fs.readFileSync(file);
+  fs.writeFileSync(file, "{incomplete");
+  report("unreadable");
+  await v.type("room_list", f => row(f)?.receiptState === "unavailable");
+  assert.equal(fs.readFileSync(file, "utf8"), "{incomplete");
+  fs.writeFileSync(file, saved);
+  receipts.retry();
+  await v.type("room_list", f => row(f) && !row(f).receiptState);
+  assert.equal(JSON.parse(fs.readFileSync(file)).entries.length, 2);
+  assert.ok(compat.v.frames.filter(f => f.rooms).every(f => !row(f)?.receiptState));
 });

@@ -296,3 +296,126 @@ test("restart reconciliation: unread turn survives, waiting restores; confirmed 
   assert.equal(after.includes("dialog:room-inbox-1:dlg-lost"), false);
   assert.ok(after.some((k) => k.startsWith(`turn:${R1}:`)), "turn is untouched by sweep");
 });
+
+test("a full inbox keeps live deltas consistent with a reconnect snapshot after a completed turn", async (t) => {
+  const { INBOX_PENDING_MAX } = require("../relay/inbox.js");
+  const relay = await boot();
+  t.after(() => relay.close());
+  const ext = await extensionRoom(relay, R1);
+  t.after(() => ext.close());
+  const accountId = relay.rooms.peek(R1).accountId;
+  for (let i = 0; i < INBOX_PENDING_MAX; i++) {
+    relay.inbox.upsertScheduleError({ accountId, key: "sched:" + i, roomId: R1, at: 1000 + i });
+  }
+  relay.inbox.drainChanges();
+  const { v, auth } = await viewer(relay, CAPS);
+  t.after(() => v.close());
+  assert.equal(auth.inbox.length, INBOX_PENDING_MAX);
+  await settleTurn(ext, R1);
+  await v.type("room_attention", (f) => f.room === R1 && f.lastTurnEnd?.kind === "done");
+  // A higher-priority entry must still be sent and provides a barrier for all earlier deltas.
+  ext.send(ev(R1, dialogOpen("next")));
+  await v.type("inbox_update", (f) => f.upserts.some((entry) => entry.kind === "waiting"));
+  const live = new Map(auth.inbox.map((entry) => [entry.key, entry]));
+  for (const delta of v.frames.filter((f) => f.type === "inbox_update")) {
+    for (const key of delta.removed) live.delete(key);
+    for (const entry of delta.upserts) live.set(entry.key, entry);
+  }
+  const fresh = await viewer(relay, CAPS);
+  t.after(() => fresh.v.close());
+  assert.equal(live.size, INBOX_PENDING_MAX);
+  assert.equal(live.has("sched:0"), false);
+  assert.deepEqual([...live.values()].sort((a, b) => a.at - b.at), fresh.auth.inbox);
+});
+
+test("dismissing a turn clears matching attention on peers and on a new login without hiding newer turns", async (t) => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const ext = await extensionRoom(relay, R1);
+  t.after(() => ext.close());
+  const { v } = await viewer(relay, CAPS);
+  t.after(() => v.close());
+  const { v: peer } = await viewer(relay, ["room.attention"]);
+  t.after(() => peer.close());
+  await settleTurn(ext, R1);
+  const update = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+  const entry = update.upserts.find(e => e.subkind === "turn");
+  await peer.type("room_attention", f => f.room === R1 && f.lastTurnEnd?.at === entry.at);
+  v.send({ type: "inbox_dismiss", key: entry.key });
+  await v.type("inbox_update", f => f.removed.includes(entry.key));
+  const fresh = await viewer(relay, CAPS);
+  t.after(() => fresh.v.close());
+  assert.deepEqual(fresh.auth.inbox, []);
+  assert.equal(fresh.auth.rooms.find(room => room.id === R1).lastTurnEnd, null);
+  await peer.type("room_attention", f => f.room === R1 && f.lastTurnEnd === null);
+  await settleTurn(ext, R1);
+  const next = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+  const current = next.upserts.find(e => e.subkind === "turn");
+  v.send({ type: "inbox_dismiss", key: entry.key });
+  const later = await viewer(relay, CAPS);
+  t.after(() => later.v.close());
+  assert.equal(later.auth.rooms.find(room => room.id === R1).lastTurnEnd.at, current.at);
+  assert.equal(later.auth.inbox[0].key, current.key);
+});
+
+test("receipts from a visible chat protect pending turns over hidden subscriptions and ignore stale reads", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const ext = await extensionRoom(relay, R1);
+  t.after(() => ext.close());
+  const { v } = await viewer(relay, [...CAPS, "inbox.dismiss", "inbox.read"]);
+  t.after(() => v.close());
+  const turn = async () => {
+    await settleTurn(ext, R1);
+    const update = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+    return update.upserts.find(e => e.subkind === "turn");
+  };
+  const seen = async (id, row, room = R1) => {
+    v.send({ type: "inbox_dismiss", id, key: row.key, expectedAt: row.at, seenIn: room });
+    return v.type("ack", f => f.id === id);
+  };
+  const first = await turn();
+  assert.equal((await seen("before", first)).ok, false);
+  for (let i = 0; i < 2; i++) {
+    v.send({ type: "subscribe", room: R1 });
+    await v.type("subscribed");
+    assert.equal(relay.inbox.snapshot()[0].key, first.key);
+  }
+  assert.equal((await seen("wrong", first, "other")).ok, false);
+  const second = await turn();
+  assert.notEqual(second.key, first.key);
+  assert.equal((await seen("old", first)).ok, true);
+  assert.equal(relay.inbox.snapshot()[0].key, second.key);
+  assert.equal((await seen("current", second)).ok, true);
+  assert.deepEqual(relay.inbox.snapshot(), []);
+  assert.equal(relay.rooms.peek(R1).lastTurnEnd, null);
+  assert.equal((await seen("again", second)).ok, true);
+});
+
+test("manual clear is scoped to the displayed reminder and publishes only after successful persistence", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const { v } = await viewer(relay, [...CAPS, "inbox.dismiss"]);
+  t.after(() => v.close());
+  const key = "sched:sch_inboxcheck";
+  const alert = { key, roomId: R1, accountId: "admin", at: Date.now() };
+  relay.inbox.upsertScheduleError(alert);
+  relay.inbox.drainChanges();
+  const request = async (id, expectedAt) => {
+    v.send({ type: "inbox_dismiss", id, key, expectedAt });
+    return v.type("ack", frame => frame.id === id);
+  };
+  assert.equal((await request("old", alert.at - 1)).code, "queue_conflict");
+  const original = fs.renameSync;
+  const badDisk = t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.basename(dest) === "inbox.json") throw Object.assign(new Error("temporary failure"), { code: "EROFS" });
+    return original(src, dest);
+  });
+  assert.equal((await request("failed", alert.at)).code, "server_error");
+  assert.equal(relay.inbox.snapshot()[0].key, key);
+  assert.equal(relay.inbox.drainChanges(), null);
+  badDisk.mock.restore();
+  assert.equal((await request("ok", alert.at)).ok, true);
+  await v.type("inbox_update", frame => frame.removed.includes(key));
+  assert.deepEqual(relay.inbox.snapshot(), []);
+});

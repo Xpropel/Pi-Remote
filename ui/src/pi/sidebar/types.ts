@@ -235,8 +235,7 @@ export interface PiSidebarData {
   /** Device menu open state (controlled, host/component state) */
   deviceMenuOpen?: boolean
   groups: PiSidebarGroup[]
-  /** Inbox entry (design D §1): needs-reply badge = waiting+error+done from attention list
-   *  (identical to ledger pending count, single attention exit); omitted = don't render inbox row. */
+  /** Number of pending rows in the ledger. Omit to hide the inbox entry. */
   inboxCount?: number
   /** Codex extension slot: local page entries (nullable) */
   localPages?: PiSidebarLocalPage[]

@@ -8,6 +8,7 @@ const ZH_GENERAL = "\u901a\u7528"
 const ZH_STARTUP = "\u542f\u52a8\u4e0e\u5bfc\u822a"
 const ZH_LANG_LABEL = "\u754c\u9762\u8bed\u8a00"
 const ZH_CONNECT_HEADING = "\u8fde\u63a5 Pi-Remote"
+const LANGUAGE_NAMES = { en: "English", "zh-CN": "\u7b80\u4f53\u4e2d\u6587" }
 
 async function relayFixture(page: Page) {
   await page.routeWebSocket(/ws:\/\/.*/, (socket) => {
@@ -25,7 +26,28 @@ async function relayFixture(page: Page) {
 async function openSettings(page: Page, layout: "desktop" | "phone", language: "en" | "zh-CN" = "en") {
   await page.getByRole("button", { name: language === "en" ? "Settings" : ZH_SETTINGS, exact: true }).click()
   if (layout === "phone") await page.getByRole("button", { name: language === "en" ? "General" : ZH_GENERAL, exact: true }).click()
-  await expect(page.locator('[data-settings-page="general"], [data-sm-page="general"]')).toBeVisible()
+  const general = page.locator(layout === "phone" ? '[data-sm-page="general"]' : '[data-settings-page="general"]')
+  await expect(general).toBeVisible()
+  if (layout === "phone") {
+    // Clicking during the slide-in can scroll the page and dismiss the newly opened menu.
+    await general.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
+    })
+  }
+}
+
+async function changeSettingsLanguage(page: Page, layout: "desktop" | "phone", from: "en" | "zh-CN", to: "en" | "zh-CN") {
+  const name = from === "en" ? "Interface language" : ZH_LANG_LABEL
+  if (layout === "desktop") {
+    const picker = page.getByRole("combobox", { name, exact: true })
+    await expect(picker).toHaveValue(from)
+    await picker.selectOption(to)
+    return
+  }
+  await page.getByRole("button", { name, exact: true }).click()
+  const menu = page.getByRole("listbox", { name, exact: true })
+  await expect(menu.getByRole("option", { name: LANGUAGE_NAMES[from], exact: true, selected: true })).toBeVisible()
+  await menu.getByRole("option", { name: LANGUAGE_NAMES[to], exact: true }).click()
 }
 
 for (const layout of ["desktop", "phone"] as const) {
@@ -46,16 +68,14 @@ for (const layout of ["desktop", "phone"] as const) {
     await openSettings(page, layout)
     await expect(page.getByText(new RegExp(SERVER_NAME_ZH)).first()).toContainText(SERVER_NAME_ZH)
     await expect(page.getByText("Startup and navigation", { exact: true })).toBeVisible()
-    const picker = page.getByRole("combobox", { name: "Interface language", exact: true })
-    await expect(picker).toHaveValue("en")
-    await picker.selectOption("zh-CN")
+    await changeSettingsLanguage(page, layout, "en", "zh-CN")
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
     await page.reload()
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
     expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).prefs.language, SETTINGS)).toBe("zh-CN")
     await openSettings(page, layout, "zh-CN")
     await expect(page.getByText(ZH_STARTUP, { exact: true })).toBeVisible()
-    await page.getByRole("combobox", { name: ZH_LANG_LABEL, exact: true }).selectOption("en")
+    await changeSettingsLanguage(page, layout, "zh-CN", "en")
     await expect(page.locator("html")).toHaveAttribute("lang", "en")
     await openSettings(page, layout)
     await expect(page.getByText("Startup and navigation", { exact: true })).toBeVisible()
@@ -73,3 +93,50 @@ for (const layout of ["desktop", "phone"] as const) {
     await page.screenshot({ path: `node_modules/.tmp/i18n-results/login-${layout}-en.png`, fullPage: true })
   })
 }
+
+test.describe("Chinese browser without an interface language preference", () => {
+  test.use({ locale: "zh-CN" })
+  for (const layout of ["desktop", "phone"] as const) {
+    test(`${layout}: first launch and clearing the language preference use English`, async ({ page }) => {
+      await page.setViewportSize(layout === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 960 })
+      await page.goto("/")
+      expect(await page.evaluate(() => navigator.language)).toBe("zh-CN")
+      const heading = page.getByRole("heading", { name: "Connect to Pi-Remote" })
+      await expect(heading).toBeVisible()
+      await expect(page.locator("html")).toHaveAttribute("lang", "en")
+      await page.getByLabel("Interface language", { exact: true }).selectOption("zh-CN")
+      await expect(page.getByRole("heading", { name: ZH_CONNECT_HEADING })).toBeVisible()
+      await page.reload()
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+      await page.evaluate((key) => localStorage.removeItem(key), SETTINGS)
+      await page.reload()
+      await expect(heading).toBeVisible()
+      await expect(page.getByLabel("Interface language", { exact: true })).toHaveValue("en")
+    })
+  }
+})
+
+test("phone language menu tolerates a pending scroll and dismisses when its trigger moves", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 })
+  await relayFixture(page)
+  await page.goto("/")
+  await page.getByLabel("Viewer token", { exact: true }).fill("test-viewer")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  await openSettings(page, "phone")
+  const picker = page.getByRole("button", { name: "Interface language", exact: true })
+  const menu = page.getByRole("listbox", { name: "Interface language", exact: true })
+  await picker.click()
+  await expect(menu).toBeVisible()
+  // A scroll queued while the browser revealed the focused button may arrive
+  // after the dropdown opened, without changing the position of the button.
+  await picker.evaluate(button => button.closest(".sm-main")!.dispatchEvent(new Event("scroll")))
+  await expect(menu.getByRole("option", { name: "English", selected: true })).toBeVisible()
+  await picker.evaluate(button => {
+    const main = button.closest(".sm-main")!
+    main.scrollTop += main.scrollTop ? -20 : 20
+  })
+  await expect(menu).toBeHidden()
+  await picker.click()
+  await menu.getByRole("option", { name: LANGUAGE_NAMES["zh-CN"] }).click()
+  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+})

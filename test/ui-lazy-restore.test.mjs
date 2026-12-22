@@ -129,16 +129,11 @@ test("useRelay wiring: reload restore falls back roomId to stored unloaded sessi
 })
 
 test("useRelay wiring: restored draft owner and initial draft point to the unloaded session", () => {
-  assert.match(
-    relay,
-    /draftOwnerRef = useRef\(safeStore\.session\.get\("pi_room"\) \|\| readStoredLazySelection\(\)\?\.id \|\| ""\)/,
-    "initial draftOwnerRef falls back to unloaded session id so debounced saves write to the right slot",
-  )
-  assert.match(
-    relay,
-    /if \(safeStore\.session\.get\("pi_room"\)\) return ""\s*\n\s*const lazy = readStoredLazySelection\(\)\s*\n\s*return lazy \? readRoomDraft\(lazy\.id\) : ""/,
-    "when pi_room is absent, initial draft loads from the unloaded session's persisted slot (never woken by subscribe)",
-  )
+  const drafts = readFileSync(new URL("../ui/src/relay/useRelayDrafts.ts", import.meta.url), "utf8")
+  assert.match(relay, /useRelayDrafts\(roomId, selectionNonce, lazySession \? sessionDraftKey\(lazySession\.id, roomTarget\(lazySession, relayId\)\)/)
+  assert.match(drafts, /draftOwnerRef = useRef\(initialLazyId \|\| ""\)/)
+  assert.match(drafts, /initialLazyId \? readEditorDraft\(initialLazyId\) : ""/)
+  assert.match(drafts, /draftHydratedRef = useRef\(!!initialLazyId\)/)
 })
 
 test("useRelay wiring: restored device becomes initial selected device (applyRoster can still correct it)", () => {
@@ -151,7 +146,9 @@ test("useRelay wiring: restored device becomes initial selected device (applyRos
 
 test("useRelay wiring: auth_result lazy branch does not subscribe to another room and marks device online when online", () => {
   const at = relay.indexOf("if (lazySessionRef.current) {")
-  const body = relay.slice(at, relay.indexOf("} else if (!deviceModeRef.current) {", at))
+  const end = relay.indexOf("} else if (", at)
+  assert.ok(at >= 0 && end > at, "the preview branch has an explicit end")
+  const body = relay.slice(at, end)
   assert.match(body, /if \(lazyDevice\?\.online\)\s*(?:\{[\s\S]*?setOnline\(true\)[\s\S]*?\}|setOnline\(true\))/)
   assert.doesNotMatch(body, /subscribeRef\.current/, "lazy branch must not subscribe to any room")
 })

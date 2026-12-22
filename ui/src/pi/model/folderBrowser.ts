@@ -19,7 +19,9 @@ export interface FolderBrowserState {
   /** Parent directory; null at root */
   parent: string | null
   entries: DirEntry[]
-  /** attach returned only the first 500 */
+  nextAfter?: string
+  pages?: string[]
+  /** More folders may be available. An older host may omit nextAfter. */
   truncated: boolean
   loading: boolean
   /** Normalized localized reason (folderErrorText); omitted = no error */
@@ -32,11 +34,14 @@ export function emptyFolderBrowserState(patch: Partial<FolderBrowserState> = {})
   return { path: "", root: "", parent: null, entries: [], truncated: false, loading: false, error: null, showHidden: false, ...patch }
 }
 
-/** Display path: normalize backslashes to / and strip trailing slash (preserving case). Display only; compare via pathKeyOf and never send in commands */
-function displayPath(value: string): string {
-  return String(value || "")
-    .replace(/\\/g, "/")
-    .replace(/\/+$/, "")
+/** Keep filesystem roots usable. A backslash can be a literal on POSIX. */
+function displayPath(value: string, platform?: string | null): string {
+  const raw = String(value || "")
+  const posix = ["linux", "darwin", "macos", "mac", "osx"].includes(platform?.toLowerCase() ?? "")
+  const path = posix ? raw : raw.replace(/\\/g, "/")
+  if (/^\/+$/.test(path)) return "/"
+  if (!posix && /^[A-Za-z]:\/+$/.test(path)) return path.slice(0, 3)
+  return path.replace(/\/+$/, "")
 }
 
 /** Breadcrumb: from browse root to current directory, each segment carries full path for jump navigation */
@@ -50,17 +55,17 @@ export interface FolderCrumb {
  * If path is outside root, return root segment only (normally impossible: root returned by list_dirs is always an ancestor).
  */
 export function breadcrumbOf(path: string, root: string, platform?: string | null): FolderCrumb[] {
-  const want = displayPath(path)
-  const base = displayPath(root)
+  const want = displayPath(path, platform)
+  const base = displayPath(root, platform)
   if (!want) return []
   if (!base) return [{ label: baseName(want) || want, path: want }]
   if (!underRoots([root], path, platform)) return [{ label: "~", path: base }]
   const crumbs: FolderCrumb[] = [{ label: "~", path: base }]
   if (pathKeyOf(path, platform) === pathKeyOf(root, platform)) return crumbs
-  const parts = want.slice(base.length + 1).split("/").filter(Boolean)
+  const parts = want.slice(base.length).split("/").filter(Boolean)
   let current = base
   for (const part of parts) {
-    current = `${current}/${part}`
+    current = current.endsWith("/") ? current + part : current + "/" + part
     crumbs.push({ label: part, path: current })
   }
   return crumbs

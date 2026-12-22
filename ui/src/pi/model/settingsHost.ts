@@ -430,6 +430,7 @@ export interface AutoArchiveSessionCandidate {
  * Never auto-archive the open session, online/running sessions, pinned sessions, or sessions missing valid timestamps.
  */
 export function effectiveSidebarArchivesOf(input: {
+  restored?: Readonly<Record<string, number>>
   manualArchives: readonly string[]
   autoArchive: SettingsPrefs["autoArchive"]
   now: number
@@ -446,7 +447,8 @@ export function effectiveSidebarArchivesOf(input: {
     if (session.active || session.online || session.pinned || pinnedSet.has(session.key)) continue
     const at = session.updatedAt
     if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue
-    if (at < cutoff) {
+    const restoredAt = input.restored?.[session.key] ?? 0
+    if (at < cutoff && (restoredAt < cutoff || restoredAt > input.now + 60_000)) {
       seen.add(session.key)
       out.push(session.key)
     }

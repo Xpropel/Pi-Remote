@@ -48,7 +48,8 @@ export type PiDevice = {
   /** Connection window expiry timestamp (sent while window is online; null when offline or on older relays) */
   windowExpiresAt: number | null
   /** Auth mode of current online connection: token = device token, legacy = shared localToken; null when offline or on older relays */
-  auth: "token" | "legacy" | null
+  auth: "token" | "key" | "legacy" | null
+  pairRef?: string
   /** Whether a valid device token exists (paired and not revoked) */
   paired: boolean
 }
@@ -213,9 +214,12 @@ export type PiUserItem = {
   timestamp?: number
   echo?: string
   remote?: boolean
+  deliveryUnknown?: boolean
+  outboxOrigin?: boolean
   failed?: string
   from?: "local" | "remote"
   cid?: string
+  expectedSelection?: import("../../../relay/initialPrompt.ts").PromptSelection
   status?: PiSendStatus
   /** Display only: queued in local outbox while offline (§1.12); gray text below card reads "Waiting to reconnect" */
   outbox?: boolean

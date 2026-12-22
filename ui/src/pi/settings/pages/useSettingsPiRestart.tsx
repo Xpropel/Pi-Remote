@@ -5,7 +5,8 @@
  * keeping per-device state at module scope so all settings entry points (sidebar, inline notes,
  * general, model & session) see a consistent restarting / succeeded / failed state with a single poller.
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { sameSettingsSession, settingsSessionKey, useSettingsOperationTarget } from "./useSettingsOperationTarget.ts"
+import { useCallback, useEffect, useRef, useLayoutEffect, useSyncExternalStore } from "react"
 import { notifySettingsPiRestarted, useSettingsPendingRestart } from "./settingsWriteHooks.ts"
 import {
   SETTINGS_PI_RESTART_TIMEOUT_TEXT,
@@ -17,7 +18,10 @@ import {
 import { SystemOpsConfirm } from "./SystemOpsConfirm.tsx"
 import {
   isFreshTerminalOperationStatus,
+  restartFailureTextOf,
   operationErrorTextOf,
+  trackedOperationId,
+  requestedStatusOf,
   operationStatusReplyOf,
   systemOpsDiagOf,
   type OperationStatus,
@@ -85,7 +89,9 @@ function startPoller({
   deviceId,
   roomId,
   baseline,
+  operationId,
 }: {
+  operationId?: string
   deviceId: string
   roomId: string | null | undefined
   baseline: OperationStatusBaseline | null
@@ -93,6 +99,8 @@ function startPoller({
   stopPoller(deviceId)
   let cancelled = false
   let inFlight = false
+  const session = latestRelay
+  const canPoll = () => sameSettingsSession(session, latestRelay) && latestRelay?.authed !== false
   const startedAt = Date.now()
   let seenRunning = false
 
@@ -103,7 +111,7 @@ function startPoller({
     window.clearInterval(timer)
     setEntry(deviceId, { phase, error, startedAt })
     if (phase === "succeeded") {
-      notifySettingsPiRestarted(deviceId, roomId)
+      notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner)
       latestNotify?.(t("Pi has restarted. Saved settings are now in effect"))
     } else if (error) {
       latestNotify?.(error, "bad")
@@ -112,7 +120,7 @@ function startPoller({
 
   const tick = async () => {
     if (cancelled || inFlight) return
-    if (latestRelay?.authed === false) {
+    if (!sameSettingsSession(session, latestRelay)) {
       stopPoller(deviceId)
       return
     }
@@ -120,6 +128,7 @@ function startPoller({
       finish("failed", SETTINGS_PI_RESTART_TIMEOUT_TEXT)
       return
     }
+    if (!canPoll()) return
     const runDevice = latestRelay?.runDeviceCommand
     if (typeof runDevice !== "function") return
 
@@ -127,11 +136,13 @@ function startPoller({
     try {
       let nextStatus: OperationStatus | null = null
       try {
-        nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
+        const reply = await runDevice(deviceId, "get_operation_status", operationId ? { operationId } : undefined)
+        nextStatus = requestedStatusOf(reply, "harness_restart", operationId)
       } catch {
         // Device may be unresponsive during restart or brief disconnect; fall back to host_diag below or retry next tick.
       }
-      if (!nextStatus && !cancelled) {
+      if (!canPoll()) return
+      if (!nextStatus && !cancelled && !operationId) {
         try {
           const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
           if (diag) nextStatus = diag.operationStatus
@@ -139,13 +150,13 @@ function startPoller({
           // Expected restart disconnect window; wait for next tick.
         }
       }
-      if (cancelled || !nextStatus) return
+      if (cancelled || !canPoll() || !nextStatus) return
       if (nextStatus.kind !== "harness_restart") return
       if (nextStatus.state === "running") {
         seenRunning = true
         return
       }
-      if (!isFreshTerminalOperationStatus(nextStatus, "harness_restart", seenRunning, baseline)) return
+      if (!operationId && !isFreshTerminalOperationStatus(nextStatus, "harness_restart", seenRunning, baseline)) return
       lastHostStatuses.set(deviceId, {
         kind: nextStatus.kind,
         startedAt: nextStatus.startedAt,
@@ -156,7 +167,7 @@ function startPoller({
         return
       }
       if (nextStatus.state === "failed") {
-        finish("failed", nextStatus.error || nextStatus.detail || t("Failed to restart Pi"))
+        finish("failed", restartFailureTextOf(nextStatus) || nextStatus.error || nextStatus.detail || t("Failed to restart Pi"))
       }
     } finally {
       inFlight = false
@@ -191,18 +202,29 @@ export function useSettingsPiRestart(
 ): UseSettingsPiRestartResult {
   useSyncExternalStore(subscribeStore, epochSnapshot, epochSnapshot)
   const relayRef = useRef(relay)
-  relayRef.current = relay
-  latestRelay = relay
-  if (notify) latestNotify = notify
-
-  useEffect(() => {
-    if (relay?.authed === false) stopAllPollers()
-  }, [relay?.authed])
+  useLayoutEffect(() => {
+    relayRef.current = relay
+    const changed = settingsSessionKey(relay) !== settingsSessionKey(latestRelay)
+    latestRelay = relay
+    // Session-aware clients keep observing a restart through temporary
+    // disconnects. Older hosts expose only the authentication bit.
+    if (!relay?.settingsSession?.current()) {
+      if (relay?.authed === false) stopAllPollers()
+    }
+    if (changed) {
+      stopAllPollers()
+      entries.clear()
+      lastHostStatuses.clear()
+      latestNotify = undefined
+      emitStore()
+    }
+    if (notify) latestNotify = notify
+  }, [relay, notify])
 
   const target = settingsPiRestartTargetOf(relay)
   const pendingRestart = useSettingsPendingRestart(relay ?? {})
   const entry = entryFor(target.deviceId)
-  const [confirmOpen, setConfirmOpen] = useState(false)
+  const { confirmOpen, setConfirmOpen, checkTarget } = useSettingsOperationTarget(relay, target.deviceId)
 
   // Clear prior "succeeded" state once another write becomes pending restart (pendingRestart flips false -> true).
   const prevPendingRef = useRef(pendingRestart)
@@ -219,9 +241,10 @@ export function useSettingsPiRestart(
   const requestRestart = useCallback(() => {
     if (!target.canRestart || entry.phase === "running") return
     setConfirmOpen(true)
-  }, [entry.phase, target.canRestart])
+  }, [entry.phase, target.canRestart, setConfirmOpen])
 
   const confirmRestart = useCallback(async () => {
+    checkTarget()
     const currentRelay = relayRef.current
     const currentTarget = settingsPiRestartTargetOf(currentRelay)
     const deviceId = currentTarget.deviceId
@@ -231,6 +254,7 @@ export function useSettingsPiRestart(
     let baseline: OperationStatusBaseline | null = lastHostStatuses.get(deviceId) ?? null
     try {
       const prev = operationStatusReplyOf(await currentRelay.runDeviceCommand(deviceId, "get_operation_status"))
+      checkTarget()
       if (prev && prev.kind === "harness_restart" && prev.state !== "idle") {
         baseline = { kind: prev.kind, startedAt: prev.startedAt, finishedAt: prev.finishedAt }
         lastHostStatuses.set(deviceId, baseline)
@@ -238,8 +262,14 @@ export function useSettingsPiRestart(
     } catch {
       // Best-effort baseline capture; proceed with restart if unavailable.
     }
+    checkTarget()
+    if (!sameSettingsSession(currentRelay, latestRelay) || settingsPiRestartTargetOf(relayRef.current).deviceId !== deviceId) {
+      throw new Error(t("The selected computer changed. Review the target before continuing."))
+    }
+    let operationId: string | undefined
     try {
-      await currentRelay.runDeviceCommand(deviceId, "harness_restart")
+      operationId = trackedOperationId(await currentRelay.runDeviceCommand(deviceId, "harness_restart"))
+      if (!sameSettingsSession(currentRelay, latestRelay)) return
     } catch (error: unknown) {
       throw new Error(operationErrorTextOf(error))
     }
@@ -248,8 +278,9 @@ export function useSettingsPiRestart(
       deviceId,
       roomId: currentRelay.roomId,
       baseline,
+      operationId,
     })
-  }, [])
+  }, [checkTarget])
 
   const resetFeedback = useCallback(() => {
     if (!target.deviceId) return

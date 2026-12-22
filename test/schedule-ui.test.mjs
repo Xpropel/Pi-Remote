@@ -3,7 +3,7 @@
 // and status line copy (once / interval / terminal states).
 import test from "node:test"
 import assert from "node:assert/strict"
-import { parseScheduleCid, parseScheduleEntries, parseScheduleTextData, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
+import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, parseScheduleTextData, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
 
 const NOW = new Date(2026, 9, 29, 14, 0, 0).getTime() // local 2026-10-29 14:00
 
@@ -94,7 +94,7 @@ test("status line: once reports time, interval reports cadence/count/next, termi
   const beat = entry({ kind: "every", at: undefined, intervalMs: 20 * 60000, firedCount: 3, nextAt: new Date(2026, 9, 29, 14, 25).getTime() })
   assert.equal(scheduleStatusLine(beat, NOW), "🔁 Every 20 minutes · Triggered 3 times · Next Today 14:25")
   const fresh = entry({ kind: "every", at: undefined, intervalMs: 3600000, firedCount: 0, nextAt: NOW + 3600000 })
-  assert.match(scheduleStatusLine(fresh, NOW), /Every 1 hours · Not triggered/)
+  assert.match(scheduleStatusLine(fresh, NOW), /Every hour · Not triggered/)
   assert.equal(scheduleStatusLine(entry({ state: "retired", retireReason: "canceled" }), NOW), "Canceled")
   assert.equal(scheduleStatusLine(entry({ state: "retired", retireReason: "missed" }), NOW), "Invalidated · delivery window missed")
   assert.equal(scheduleStatusLine(entry({ state: "failed", retireReason: "delivery_failed", lastError: "Queue full" }), NOW), "Delivery failed · Queue full")
@@ -102,4 +102,85 @@ test("status line: once reports time, interval reports cadence/count/next, termi
     scheduleStatusLine(entry({ kind: "every", at: undefined, intervalMs: 600000, state: "retired", retireReason: "max_fires", firedCount: 5 }), NOW),
     "Trigger limit reached · 5 times total",
   )
+})
+
+test("schedule labels use singular units and local calendar days at both daylight saving boundaries", () => {
+  assert.equal(formatInterval(60000), "Every minute")
+  assert.equal(formatInterval(3600000), "Every hour")
+  assert.equal(formatInterval(7200000), "Every 2 hours")
+  const once = entry({ kind: "every", intervalMs: 60000, firedCount: 1 })
+  assert.match(scheduleStatusLine(once, NOW), /Triggered once/)
+  assert.equal(scheduleStatusLine({ ...once, state: "retired", retireReason: "max_fires" }, NOW), "Trigger limit reached · 1 run")
+  const previous = process.env.TZ
+  try {
+    process.env.TZ = "America/New_York"
+    for (const [month, day] of [[2, 8], [10, 1]]) {
+      const now = new Date(2026, month, day, 9).getTime()
+      const next = new Date(2026, month, day + 1, 10).getTime()
+      assert.equal(formatDayTime(next, now), "Tomorrow 10:00")
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
+})
+
+test("pending delivery and unsaved cancel do not show misleading terminal status", () => {
+  const [queued, unsaved] = parseScheduleEntries([
+    entry({ state: "retired", retireReason: "max_fires", deliveryPending: true }),
+    entry({ lastError: "Cancellation could not be saved" }),
+  ])
+  assert.equal(scheduleStatusLine(queued, NOW), "Waiting for delivery confirmation")
+  assert.equal(scheduleStatusLine(unsaved, NOW), "Cancellation could not be saved")
+})
+
+test("an unknown schedule verdict does not say delivery failed or imply that an interval resumed", () => {
+  const [lost,late] = parseScheduleEntries([
+    entry({ state:"failed",retireReason:"delivery_failed",deliveryUnknown:true }),
+    entry({ state:"retired",retireReason:"confirmed_late" }),
+  ])
+  assert.equal(scheduleStatusLine(lost,NOW),"Delivery unconfirmed. Check the session before retrying.")
+  assert.equal(scheduleStatusLine(late,NOW),"Delivery confirmed late. The schedule remains stopped.")
+})
+
+test("recurring pending run shows its pause and distinguishes a stopped timer from a canceled delivery", () => {
+  const task=entry({kind:"every",intervalMs:60000,firedCount:1,deliveryPending:true})
+  const [waiting,stopped]=parseScheduleEntries([task,{...task,state:"retired",retireReason:"canceled"}])
+  assert.equal(scheduleStatusLine(waiting,NOW),"Waiting for delivery confirmation. Further runs are paused.")
+  assert.equal(scheduleStatusLine(stopped,NOW),"Timer stopped. The last run may still be in the host queue.")
+})
+
+test("a pending recurring run has a distinct stop-timer control, with the message named for screen readers", () => {
+  const waiting = entry({ kind: "every", deliveryPending: true })
+  assert.equal(scheduleCancelAction(waiting).text, "Stop timer")
+  assert.equal(scheduleCancelAction(waiting).label, "Stop timer for Remember weekly report")
+  assert.equal(scheduleCancelAction({ ...waiting, deliveryPending: false }).text, "Cancel")
+  assert.equal(scheduleCancelAction(entry()).text, "Cancel")
+})
+
+test("local schedule minutes reject gaps and preserve both offsets including half-hour transitions", async () => {
+  const { localScheduleTimes, toLocalInputValue, utcOffset } = await import("../ui/src/relay/schedule.ts")
+  const tz = process.env.TZ
+  try {
+    for (const [zone, gap, fold, offsets] of [
+      ["America/New_York", "2027-03-14T02:30", "2027-11-07T01:30", ["-04:00", "-05:00"]],
+      ["Australia/Lord_Howe", "2027-10-03T02:15", "2027-04-04T01:45", ["+11:00", "+10:30"]],
+      ["Europe/Berlin", "2027-03-28T02:15", "2027-10-31T02:45", ["+02:00", "+01:00"]],
+    ]) {
+      process.env.TZ = zone
+      assert.deepEqual(localScheduleTimes(gap), [])
+      const both = localScheduleTimes(fold)
+      assert.deepEqual(both, offsets.map(offset => Date.parse(fold + offset)))
+      for (const at of both) {
+        assert.equal(toLocalInputValue(at), fold)
+        assert.ok(formatDayTime(at, at).includes(utcOffset(at)))
+      }
+    }
+    process.env.TZ = "Asia/Kathmandu"
+    assert.deepEqual(localScheduleTimes("2027-04-04T01:45"), [Date.parse("2027-04-04T01:45+05:45")])
+    assert.deepEqual(localScheduleTimes("2027-02-30T10:00"), [])
+  } finally {
+    if (tz === undefined) delete process.env.TZ
+    else process.env.TZ = tz
+  }
 })

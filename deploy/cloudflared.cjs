@@ -434,6 +434,8 @@ function startTunnel(options = {}) {
   let url = "";
   let child = null;
   let stopped = false;
+  let stopping = null;
+  let exited = false;
   let pollTimer = null;
   let readyResolve;
   let readyReject;
@@ -461,23 +463,24 @@ function startTunnel(options = {}) {
     url: () => url,
     state: () => state,
     child: () => child,
-    async stop() {
-      if (stopped) return;
-      stopped = true;
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = null;
-      const wasStarting = state === "starting";
-      if (state === "starting" || state === "ready") state = "stopped";
-      if (wasStarting) readyReject(new Error("cloudflared tunnel stopped"));
-      if (!child) return;
-      killChildTree(child, "SIGTERM", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
-      const exited = await waitChildExit(child, 2500);
-      if (!exited) {
-        killChildTree(child, "SIGKILL", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
-        await waitChildExit(child, 1500);
-      }
-    },
+    stop() { return stopping ??= stopChild(); },
   };
+
+  async function stopChild() {
+    stopped = true;
+    url = "";
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    const wasStarting = state === "starting";
+    if (state === "starting" || state === "ready") state = "stopped";
+    if (wasStarting) readyReject(new Error("cloudflared tunnel stopped"));
+    if (!child || exited) return;
+    killChildTree(child, "SIGTERM", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
+    if (!await waitChildExit(child, 2500)) {
+      killChildTree(child, "SIGKILL", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
+      await waitChildExit(child, 1500);
+    }
+  }
 
   (async () => {
     try {
@@ -500,6 +503,7 @@ function startTunnel(options = {}) {
       });
       if (typeof child.unref === "function") child.unref();
       const onData = (chunk) => {
+        if (stopped || state === "failed") return;
         pushTail(chunk);
         if (!url) {
           const found = extractTunnelUrl(tailLines.join("\n"));
@@ -529,6 +533,8 @@ function startTunnel(options = {}) {
         }
       });
       child.on("exit", (code, signal) => {
+        exited = true;
+        url = "";
         if (pollTimer) clearInterval(pollTimer);
         pollTimer = null;
         if (stopped) return;

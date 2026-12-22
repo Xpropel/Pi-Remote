@@ -2,7 +2,7 @@
 
 > Scope: everything on the device side (connect command, pi extension, `.env`, scripts).
 > Shared conventions for frames and commands are in `DOC/50-protocol-delta.md` and `readyUI/data-interface.md`.
-> Originally Windows-only; macOS is now complete (launcher wrapper + spawn modes + path rules, see §3.4.1 and §9), and Linux uses tmux (see `deploy/README.md` for headless Linux server setup, window usage, and ops). The protocol and logic in this document are unchanged across platforms.
+> Windows, macOS and Linux default to a hidden Pi RPC process. Optional interactive launchers are described in §3.4.1. The Linux device supervisor can use tmux independently of the Pi launch mode.
 
 ## 1. Component Overview
 
@@ -16,12 +16,14 @@
 ## 2. `.env` Additions (Single Configuration Entry on Device)
 
 ```
-PI_REMOTE_ACCOUNT=admin                    # Fixed to admin for now (defaults to admin)
+PI_REMOTE_ACCOUNT=admin
 PI_REMOTE_DEVICE_ID=<uuid, generated once and never changed>
 PI_REMOTE_DEVICE_NAME=Windows
-PI_REMOTE_PROJECTS=D:\pi-myself;D:\work\app   # Directory allowlist (new/resume sessions can only pick from here)
+PI_REMOTE_PROJECTS=D:\pi-myself;D:\work\app
+PI_REMOTE_BROWSE_ROOTS=off
 ```
 
+- Use `off` for exact folders only. For a workspace including subfolders, use `npm run personal -- --workspace="../My project"`. Review the list with `--plan` first. Each command with `--workspace` replaces the list. See [the personal guide](../README.md) for existing installations.
 - First-time bootstrap helper: `deploy/attach.cjs --init` generates the local `.env` snippet (uuid + name + default relay) and leaves existing entries untouched.
 - `PI_REMOTE_LABEL` is no longer used: session titles fall back along session name -> first message -> workspace name, and the device display name uses `PI_REMOTE_DEVICE_NAME`.
 
@@ -30,12 +32,12 @@ PI_REMOTE_PROJECTS=D:\pi-myself;D:\work\app   # Directory allowlist (new/resume 
 ### 3.1 Command Form
 
 ```
-pi-remote attach [project-dir...] [--max-hours 12] [--init]
+node deploy/attach.cjs [project-dir...] [--init]
 ```
 
-- No args = open the window only (do not spawn sessions); with directories = open the window **and** launch one pi instance in each directory (equivalent to running `start-pi.cmd` multiple times).
+- With no directories the command opens a window only. With directories it also launches a Pi process in each directory.
 - `--init` generates the `.env` snippet and exits only when `deviceId` is not yet configured (one-time bootstrap).
-- Runs in the foreground; the terminal acts as the status panel; Ctrl+C / closing the terminal / expiry -> clean shutdown.
+- Run the command in the foreground to see connection status. Personal setup also supports automatic attach when Pi starts. `--stop` ends the current window. `--pause` blocks automatic attach for this profile until `--resume`. No duration limit applies.
 
 ### 3.2 Lifecycle (What It Does)
 
@@ -44,15 +46,15 @@ Startup
  ├─ Read .env (RELAY/TOKEN/ACCOUNT/DEVICE_ID/NAME/PROJECTS)
  │    └─ Missing deviceId -> prompt user to run --init and exit (never fail silently)
  ├─ Write window state file %USERPROFILE%\.pi\agent\remote-attach.json
- │    { deviceId, accountId, relay, startedAt, expiresAt }
+ │    { deviceId, accountId, relay, startedAt, windowId }
  ├─ Connect to 7001 (role=local + localToken) -> send device_register
  │    └─ Replaced (received device_replaced) -> print "Another window is already open" and exit
  ├─ For each directory argument: spawn a pi instance (§3.4)
  ├─ Status loop (refresh terminal every 5s):
- │    Device connected · Remaining xx:xx · N active sessions (observed from room_list/room_register)
+ │    Device connected · N active sessions (observed from room_list/room_register)
  │    · viewer URL http://<relay-host>:7002/
  ├─ Listen for harness_start commands from relay -> §3.5
- └─ Exit (Ctrl+C / expiry / disconnect choice):
+ └─ Exit (Ctrl+C / manual stop or pause):
       delete state file -> send device_detach (optional for now; disconnect directly) -> close ws -> exit
       (spawned pi processes are NOT killed: they are independent processes, only mirroring stops)
 ```
@@ -60,12 +62,20 @@ Startup
 ### 3.3 Window State File (Single Signal for Extension Gating)
 
 - Path: `%USERPROFILE%\.pi\agent\remote-attach.json` (Windows).
-- Contents: `{ deviceId, accountId, relay, startedAt, expiresAt }`.
-- Semantics: **exists and not expired = window is open**; `attach` deletes it on exit or expiry.
+- Contents: `{ deviceId, accountId, relay, startedAt, windowId }`.
+- Semantics: the record must belong to a live device window. A user pause blocks auto-attach across restarts.
 - The extension watches this file with `fs.watch`: appears -> (re)connect immediately; disappears -> disconnect immediately and stop reconnecting.
-- Dual-check expiry: `attach` deletes the file via its local timer when due; the extension also validates `expiresAt` when reading the file (safeguard against clock drift / stale file).
+- A window stays open until stopped. The extension validates the owner process and reads the adjacent private control file. The legacy expiration field is only used with older launchers.
 
-### 3.4 Launching pi (Windows Spawn Rules)
+### 3.4 Launching Pi
+
+The default on Windows, macOS and Linux is `hidden`. The device runs `deploy/run-pi-hidden.cjs` with Pi in RPC mode and waits up to 15 seconds for the room to appear. This startup check places no limit on usage. Managed sessions stay open between replies unless you set **Settings → General → Background execution → Idle auto-stop**. Select **Never auto-stop** to remove an earlier value. An explicit `PI_REMOTE_IDLE_TIMEOUT_MINUTES` takes priority. Set it to `0` to disable the timer.
+
+A new remote launch by folder can carry a temporary `launchId`. Only the first room echoes that value. The browser checks the device, canonical directory and matching launch before sending a waiting draft. A previous generated extension may lack this feature. For a hidden launch, the runner can ask that Pi's RPC connection for its session ID. If it cannot confirm the session, the draft stays with the user. Repeatedly pressing Start during a slow launch should not create duplicate workers.
+
+A private process file under `pi-remote-exit/` tracks a managed worker after startup. A current extension updates the session ID on a switch. Maintenance compares the process record with the device-only instance in the roster and, on Linux, the OS process start time. A different session in the same folder does not establish ownership. A new attach owner can recover matching hidden workers. Tmux adoption also checks the configured workspace. Restart is refused if a tmux session has additional panes or ownership cannot be established.
+
+The following table describes the optional Windows `console` launcher.
 
 | Rule | Value |
 |---|---|
@@ -75,41 +85,36 @@ Startup
 | Online wait | Also arms room-online wait after spawn (default 6000ms): timeout returns `spawn_failed` and releases the directory slot; non-zero exit from `cmd.exe` / `start` likewise releases the slot and reports the failure instead of silently treating it as success |
 | Serial | Only one `harness_start` / startup arg is handled at a time (in-command `starting` lock) to prevent concurrent double-launch |
 | Dedupe | Before launching, checks whether this cwd already has a process it just spawned (in-memory `spawnedByCwd`) plus the relay's `already_running` pre-check; local process scanning is display-only, not authoritative |
-| Argument injection | **Never** interpolate user input into command lines; directories come only from the `projects` allowlist (validated by `attach`) or local CLI args |
+| Directory check | Remote launches require a listed project or a permitted folder under a browse root. Local CLI arguments are separate. |
 
 ### 3.4.1 macOS / Linux Launch Rules
 
 | Platform / `PI_REMOTE_LAUNCHER` | Form | Notes |
 |---|---|---|
-| macOS `terminal` (default) | Write one-shot `<tmp>/pi-remote-*.command` (`0700`, created exclusively with `wx`) -> `open -a <PI_REMOTE_TERMINAL_APP or Terminal> <script>` | First line of the script deletes itself, then `cd -- '<cwd>' && exec /bin/bash '<start-pi.sh>' [--session '<path>']`; all paths use POSIX single-quote escaping. Non-zero `open` exit -> delete script, release slot, log `Launch failed` |
-| macOS / Linux `tmux` | `tmux new-session -d -s pi-<dir-name>-<rand> -c <cwd> /usr/bin/env PI_REMOTE_EXIT_FILE=<exit-code-file> /bin/bash <start-pi.sh> [--session <path>]`; on tmux >= 3.2 append `; set-option -w -t =<session>: remain-on-exit failed` in the same command | Args are split as argv and executed directly by tmux without `sh -c`; trailing `;` is escaped as `\;`; session name allows only `[A-Za-z0-9_-]`. Missing tmux immediately returns `spawn_failed`; waits for tmux response before returning `started`, and if pi exits within ~1.5s also returns `spawn_failed` (with exit code and last pane line, keeping the failed pane alive); exit code reads pane status first and falls back to the exit-code file if tmux dropped `pane_dead_status` (even after the session closes). Same-cwd / same-session occupancy is checked against live tmux session state. Attach via `tmux ls` / `tmux attach -t …` |
-| Linux `terminal` | Unsupported; falls back to tmux and logs a one-time notice in the window | Desktop terminals vary widely; can be added later as needed |
+| macOS `terminal` | Write one-shot `<tmp>/pi-remote-*.command` (`0700`, created exclusively with `wx`) -> `open -a <PI_REMOTE_TERMINAL_APP or Terminal> <script>` | First line of the script deletes itself, then `cd -- '<cwd>' && exec /bin/bash '<start-pi.sh>' [--session '<path>']`; all paths use POSIX single-quote escaping. Non-zero `open` exit -> delete script, release slot, log `Launch failed` |
+| macOS / Linux `tmux` | `tmux new-session` with a unique name, the project directory and a direct argument vector | Passes process and exit record names to `start-pi.sh`. Credentials supplied only in the parent environment use a one-time private file. On tmux 3.2 or later a failed pane stays available for local inspection. Remote errors include an exit code when available. Pane contents stay local. |
+| Linux `terminal` | Unsupported | Logs a warning and uses the default hidden launcher. |
 
 - Missing-tmux hints match the platform/distro: macOS prints `brew install tmux`; Linux detects `apt` / `dnf` / `yum` / `pacman` / `zypper` / `apk` and prints the matching command, falling back to `apt`+`dnf` if undetected (never suggests `brew` on Linux).
 - Dangerous characters: Windows still rejects `" & | < > ^ %` and control characters; POSIX rejects only `\0 \r \n` (paths are not parsed by a shell).
 - Path comparison: **case-insensitive** on Windows and macOS (default APFS), case-sensitive on Linux; POSIX local paths are passed through `realpath` first (pi's cwd comes from `getcwd()`, so macOS `/tmp` is `/private/tmp`), letting allowlist symlinks match the same directory; session directory names encode the real path to match pi.
 - `start-pi.sh`: `.env` parsing matches `parseEnv` in `attach.cjs` (cross-checked in tests), exporting values without executing them; compatible with macOS system bash 3.2; pi lookup order is `PI_REMOTE_PI_BIN` -> `PATH` -> nvm (`~/.nvm/versions/node/*/bin`, newest by version) -> `/opt/homebrew/bin`, `/usr/local/bin`, etc. Because pi is a `#!/usr/bin/env node` script, after finding pi its sibling `node` directory is prepended to `PATH` (both Homebrew and nvm co-locate them), so background tmux sessions and launchd launches work even without `node` in default `PATH`; if symlinked, it follows the link to locate its own `.env`. When `PI_REMOTE_EXIT_FILE` is set it skips `exec`, writing the exit code to disk on normal exit, 127, or signal termination.
-- Keep awake (macOS / Linux): while the attach window is open, runs `caffeinate -i -w <attach-pid>` (macOS) or `systemd-inhibit --what=idle:sleep` (Linux, tracking the attach process) to prevent idle sleep — sleeping drops the relay connection and marks the device and all sessions offline on the web. Display sleep and lid-close sleep still work normally; closing the window, expiring, or force-killing attach releases the inhibitor. The status line shows "Keep awake"; set `PI_REMOTE_KEEP_AWAKE=0` in `.env` to disable. On Linux non-login sessions without polkit permission, `systemd-inhibit` refuses and `attach` prints a single notice line without affecting the connection.
+- Keep awake (macOS / Linux): while the attach window is open, runs `caffeinate -i -w <attach-pid>` (macOS) or `systemd-inhibit --what=idle:sleep` (Linux, tracking the attach process) to prevent idle sleep — sleeping drops the relay connection and marks the device and all sessions offline on the web. Display sleep and lid-close sleep still work normally; closing the window or force-killing attach releases the inhibitor. The status line shows "Keep awake"; set `PI_REMOTE_KEEP_AWAKE=0` in `.env` to disable. On Linux non-login sessions without polkit permission, `systemd-inhibit` refuses and `attach` prints a single notice line without affecting the connection.
 - Platform identifiers: `device_register.platform` / `room_register.platform` are standardized to `windows` / `macos` / `linux` (shared mapping table in attach and extension; relay also normalizes legacy `darwin` to `macos`). Default device names by platform: `Windows` / `Mac` / `Linux`.
 
 ### 3.5 Handling `harness_start` (Remote Launch Within Window)
 
 ```
 Receive command{command:"harness_start", args:{cwd|sessionId}}
- ├─ Validate: cwd in projects (else ack false cwd_not_allowed)
+ ├─ Validate working directory for new and resumed sessions against projects and active browse roots
  │            sessionId present in local manifest and not deleted (else ack false session_not_found)
  ├─ starting lock: busy -> ack false "Another session is starting, please wait" (no queuing)
  ├─ already_running pre-check: online room exists for cwd (relay may already pre-check) — local checks spawnedByCwd again
- ├─ Launch:
- │    cwd       -> start-pi.cmd (new session)
- │    sessionId -> start-pi.cmd, then extension/local selects session file via --session <path>
- └─ Reply command_result: {ok:true, status:"started"} (does NOT wait for session to come online)
-      Failure -> {ok:false, code:"spawn_failed", error:<readable reason>}
+ ├─ Start the selected launcher, including --session <path> when resuming
+ └─ Report started, already_running or a failure and reason
 ```
 
-> `--session <path>` requires the pi CLI to support booting directly into a specified session file (currently `start-pi.cmd` only runs `pi %*`;
-> if pi lacks that flag at implementation time, the fallback is "start a new pi and have the extension run `switch_session{sessionPath}`" —
-> choose at implementation time; the contract is unchanged).
+The web UI checks for the room to come online. A startup failure or a retry does not change the idle preference.
 
 ### 3.6 Disconnects and Errors
 
@@ -117,7 +122,7 @@ Receive command{command:"harness_start", args:{cwd|sessionId}}
 |---|---|
 | Relay unreachable | Exponential backoff reconnect (1s -> 20s); terminal shows `"Reconnecting…"`; **do not delete state file** (window is still open) |
 | Replaced | Receive `device_replaced` -> print notice and exit (delete state file) |
-| `--max-hours` reached | Terminal prints `"Window expired, disconnected"`, delete state file, disconnect, exit |
+| `--stop` or `--pause` | Close this window and respect the selected restart policy |
 | pi launch failed | ack `spawn_failed` + reason; window stays open |
 | User runs `pi` directly in terminal (no window) | Extension gate is closed -> does not connect to relay (terminal works normally, no mirroring) |
 
@@ -128,7 +133,7 @@ Receive command{command:"harness_start", args:{cwd|sessionId}}
 ```
 shouldConnect():
   read attachFile; missing -> false
-  JSON.parse failure / expiresAt < now -> false
+  invalid, stale or paused -> false
   deviceId mismatches .env -> false (prevents copied state files)
 Connect loop (adaptation of existing backoff logic):
   !shouldConnect() -> if connected, close actively + stop reconnecting; otherwise keep waiting
@@ -177,7 +182,7 @@ On receiving `{type:"resend_snapshot", room}` -> immediately push a fresh `snaps
 3. `attach D:\pi-myself` -> new console launches pi -> room comes online -> viewer sees it and can send messages.
 4. Run `attach D:\pi-myself` again -> receives `device_replaced` and exits; the old window's rooms **stay online**.
 5. Ctrl+C -> state file deleted -> extension disconnects -> device flips to disconnected; pi processes keep running.
-6. `--max-hours 0.02` (~1 minute) -> automatically disconnects on expiry.
+6. Leave a window running, pause it with `--pause`, then use `--resume`. Check that each Pi session reappears exactly once.
 7. Fake viewer sends `harness_start{cwd}` -> spawns pi in new console; `{sessionId}` -> spawns specified session; two concurrent requests -> second is blocked by `starting` lock.
 8. E2E regression: all 72 existing tests pass with the window open.
 

@@ -280,6 +280,7 @@ export type AutoSwitchDecision =
 export function pickAutoSwitchRoom(input: {
   list: readonly RoomInfo[]
   devices: readonly Device[]
+  deviceId?: string | null
   currentRoomId: string
   cwd: string | null | undefined
   pendingSwitch: boolean
@@ -293,6 +294,7 @@ export function pickAutoSwitchRoom(input: {
     (room) =>
       room.online &&
       !!cwd &&
+      (!input.deviceId || roomDeviceId(room) === input.deviceId) &&
       samePath(room.cwd, cwd, devicePlatformOf(devices, roomDeviceId(room))) &&
       room.id !== currentRoomId,
   )
@@ -331,10 +333,11 @@ export function parseRenameFileReply(data: unknown, fallbackName: string) {
 }
 
 /** Extract normalized metadata from `pair_create` replies. */
-export function parsePairCreateReply(data: unknown, now = Date.now()): { code: string; expiresAt: number } | null {
+export function parsePairCreateReply(data: unknown, now = Date.now()): { code: string; expiresAt: number; pairRef?: string } | null {
   const rec = isRecord(data) ? data : {}
   if (typeof rec.code !== "string" || !rec.code) return null
   return {
+    ...(typeof rec.pairRef === "string" && /^[0-9a-f-]{36}$/.test(rec.pairRef) ? { pairRef: rec.pairRef } : {}),
     code: rec.code,
     expiresAt: typeof rec.expiresAt === "number" ? rec.expiresAt : now + PAIR_CODE_TTL_MS,
   }

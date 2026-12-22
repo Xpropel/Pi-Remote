@@ -8,6 +8,7 @@
 import type { PiGrouping } from "./sidebarGroups.ts"
 import type { PiDensity } from "./toolWeight.ts"
 import { PI_MOBILE_NAV_DEFAULT, PI_MOBILE_NAV_MODES, type PiMobileNavMode } from "../mobile/types.ts"
+import { writePreferenceRecord } from "./localPreferences.ts"
 import { clampSidebarWidth } from "../sidebar/storage.ts"
 
 export const PI_PREFS_KEY = "pi_remote_pi_prefs"
@@ -151,6 +152,28 @@ export function migratePiPrefs(stored: unknown, legacy?: unknown, legacyTheme?: 
     approvalGateEnabled: bool(old?.approvalGateEnabled, DEFAULT_PI_PREFS.approvalGateEnabled),
     approvalGateTier: pick(old?.approvalGateTier, PI_APPROVAL_GATE_TIERS, DEFAULT_PI_PREFS.approvalGateTier),
   }
+}
+
+/** Merge only the fields changed by this tab. Themes adopted through a
+ * storage event belong to the originating tab, even on a batched update. */
+export function persistPiPrefs(
+  storage: Pick<Storage, "getItem" | "setItem"> | null,
+  prev: PiPrefs | null,
+  next: PiPrefs,
+  adoptedTheme: PiThemePref | null = null,
+) {
+  const changed = (Object.keys(next) as (keyof PiPrefs)[]).filter(key =>
+    (!prev || prev[key] !== next[key]) && (key !== "theme" || next.theme !== adoptedTheme))
+  if (changed.length === 0) return { ok: true } as const
+  return writePreferenceRecord(storage, PI_PREFS_KEY, PI_PREFS_VERSION, current => {
+    const output: Record<string, unknown> = current ? { ...current } : { ...next }
+    for (const key of changed) output[key] = next[key]
+    delete output.ui
+    delete output.uiPlatformTab
+    delete output.deviceByPlatform
+    output.v = PI_PREFS_VERSION
+    return output
+  }, { initialize: !prev, unversioned: true })
 }
 
 /** Update one preference: changing groupBy requires clearing "Show N more" expansion state (§3.3) in usePiUiState.expanded by caller */

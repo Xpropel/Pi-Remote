@@ -151,7 +151,8 @@ export function modelMetaFrom(value: unknown, fallbackId?: string): ModelMeta | 
 /** After switching models, the old name must not overwrite the new model; for the same model, keep the display name from get_state. */
 export function mergeModelMeta(prev: ModelMeta, next: ModelMeta | null): ModelMeta {
   if (!next) return prev
-  const changed = !!prev.modelId && !!next.modelId && prev.modelId !== next.modelId
+  const changed = (!!prev.modelId && !!next.modelId && prev.modelId !== next.modelId) ||
+    (!!prev.provider && !!next.provider && prev.provider !== next.provider)
   if (changed) return next
   const merged: ModelMeta = { ...prev, ...next }
   if (!next.name && prev.name) merged.name = prev.name

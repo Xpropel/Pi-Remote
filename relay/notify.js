@@ -19,6 +19,7 @@
  *  - Delivery failures log one line (without the URL), do not retry, and never block the event stream.
  */
 
+const { turnTransition } = require("./turn");
 const EVENT_KINDS = ["turn_done", "turn_error", "dialog_waiting"];
 
 /** Sanitize preference matrix: accepts only the three event keys and boolean true. Returns a new object. */
@@ -142,14 +143,6 @@ function createWebhookChannel({ url, fetchImpl, timeoutMs = 5000, log } = {}) {
 const DIALOG_DEDUPE_TTL_MS = 30 * 60 * 1000;
 const MAX_DIALOG_KEYS_PER_ROOM = 64;
 const MAX_ROOM_STATES = 1000;
-// Assistant terminal-state rule shared with the UI: stopReason present and not intermediate (toolUse / pending / deferred).
-// A matching copy lives in observeRoomTurnEvent in relay/rooms.js (summary channel); equivalence is enforced by
-// test/notify.test.js, so update both places together (round 3 review A-3).
-const NON_TERMINAL_STOP_REASONS = new Set(["toolUse", "pending", "deferred"]);
-// These events start a new turn of activity, clearing the prior notified flag and outcome.
-const TURN_ACTIVITY_TYPES = new Set(["agent_start", "turn_start", "message_start", "before_agent_start"]);
-// Stop flags (turn_stopped / stopped:true / assistant aborted) clear only on a new run so trailing turns after stop do not re-trigger.
-const RUN_START_TYPES = new Set(["agent_start", "before_agent_start"]);
 
 function createNotifier(config, dependencies = {}) {
   const log = typeof dependencies.log === "function" ? dependencies.log : () => {};
@@ -169,15 +162,13 @@ function createNotifier(config, dependencies = {}) {
       : "out-of-page notifications: webhook configured, but all event switches are off; nothing will be sent");
   }
 
-  // roomId -> { lastOutcome: "ok" | "error" | null, settledNotified: bool,
-  //             sawMessage: bool (whether any message_end was observed this turn), stopped: bool (stopped by user),
-  //             dialogs: Map<key, expiresAt> }
+  // Per-room settlement and bounded dialog notification state.
   const roomStates = new Map();
 
   function stateFor(roomId) {
     let roomState = roomStates.get(roomId);
     if (!roomState) {
-      roomState = { lastOutcome: null, settledNotified: false, sawMessage: false, stopped: false, dialogs: new Map() };
+      roomState = { dialogs: new Map() };
       roomStates.set(roomId, roomState);
       if (roomStates.size > MAX_ROOM_STATES) {
         // Room state is short-lived dedupe/outcome memory; evict the oldest entry when full.
@@ -214,39 +205,9 @@ function createNotifier(config, dependencies = {}) {
     if (!roomId) return;
     const roomState = stateFor(roomId);
 
-    if (type === "turn_stopped" || event.stopped === true) roomState.stopped = true;
-    else if (RUN_START_TYPES.has(type)) roomState.stopped = false;
-    if (TURN_ACTIVITY_TYPES.has(type)) {
-      roomState.settledNotified = false;
-      roomState.lastOutcome = null;
-      roomState.sawMessage = false;
-      return;
-    }
-    if (type === "message_end") {
-      roomState.sawMessage = true;
-      const assistantMessage = event.message;
-      if (assistantMessage && typeof assistantMessage === "object" && assistantMessage.role === "assistant") {
-        const stopReason = typeof assistantMessage.stopReason === "string" ? assistantMessage.stopReason : "";
-        if (stopReason && !NON_TERMINAL_STOP_REASONS.has(stopReason)) {
-          // Track aborted separately (C-2): a user interrupt is neither done nor error, so suppress
-          // notification instead of alerting "turn complete" right after stopping.
-          roomState.lastOutcome = stopReason === "aborted" ? "aborted" : (stopReason === "error" || !!assistantMessage.errorMessage ? "error" : "ok");
-          if (stopReason === "aborted") roomState.stopped = true;
-        }
-      }
-      return;
-    }
-    if (type === "agent_settled") {
-      if (roomState.settledNotified) return;
-      roomState.settledNotified = true;
-      const outcome = roomState.lastOutcome;
-      roomState.lastOutcome = null;
-      if (outcome === "aborted" || roomState.stopped) return; // C-2: suppress notifications for interrupted/stopped turns
-      // low-24: if no message_end arrived before settlement (e.g., extension failed before model output
-      // or stream dropped), do not report a false turn_done. Keeps existing behavior for intermediate/missing
-      // stopReason (matching the rooms summary equivalence test) while blocking zero-message false positives.
-      if (!outcome && !roomState.sawMessage) return;
-      dispatch(outcome === "error" ? "turn_error" : "turn_done", room);
+    const transition = turnTransition(roomState, event);
+    if (transition === "done" || transition === "error") {
+      dispatch(transition === "error" ? "turn_error" : "turn_done", room);
       return;
     }
     if (type === "dialog_open") {

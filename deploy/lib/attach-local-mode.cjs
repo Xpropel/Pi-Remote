@@ -11,6 +11,7 @@ const os = require("node:os");
 const dgram = require("node:dgram");
 const http = require("node:http");
 const { spawn, spawnSync } = require("node:child_process");
+const { redactDiagnosticText } = require("./diagnostic-text.cjs");
 const localQr = require("./local-qr.cjs");
 
 const {
@@ -37,8 +38,10 @@ const {
   attachRelaySafetyError,
   printRemoteRelayWarning,
   loadConfig,
+  agentDirectory,
   defaultAttachFile,
   resolveAttachFile,
+  inspectAttachWindow,
   restrictEnvFileMode,
   writeEnvVars,
   removeEnvVars,
@@ -109,9 +112,21 @@ async function doctorMain(args, envPath, options = {}) {
   if (major < 22 || (major === 22 && minor < 18)) add("fail", "Node version is too old", "Requires Node >= 22.18 (frontend tests and pi rely on built-in type stripping)");
 
   const config = loadConfig(envPath, options.env || process.env, platform);
+  const modeInfo = localModeInfo(config.relay, options.root || ROOT);
+  let validRelay = false;
+  try {
+    const url = new URL(config.relay);
+    validRelay = ["ws:", "wss:"].includes(url.protocol) && !url.username && !url.password && !config.relay.includes("#");
+  } catch {}
+  const personal = modeInfo.local && !!modeInfo.config.personalAccess;
+  if (modeInfo.invalid) add("fail", "Local configuration", "Cannot read relay/config.json. Check the JSON and file permissions.");
+  if (personal && config.token !== String(modeInfo.config.localToken || "").trim()) {
+    add("fail", "Local credentials", "The device and relay configuration do not match. Run npm run personal -- --diagnose.");
+  }
   if (!fs.existsSync(envPath)) add("fail", ".env not found", envPath + "; run node deploy/setup.cjs <relay-url> first");
   else add("ok", ".env", envPath);
   if (!config.relay) add("fail", "Missing PI_REMOTE_RELAY", "Set ws://<server>:7001 in .env");
+  else if (!validRelay) add("fail", "Invalid relay URL", "Use ws:// or wss:// without credentials or a # fragment. Set tokens separately in .env.");
   else add("ok", "Relay URL", config.relay);
   if (!config.deviceId) add("fail", "Missing device ID", "Run " + initHint(platform) + ", " + pairHint(platform) + ", or " + linkHint(platform));
   else add("ok", "Device ID", config.deviceId);
@@ -152,7 +167,7 @@ async function doctorMain(args, envPath, options = {}) {
   else if (posture.upgrade === "blocked-corrupt") add("warn", "Upgrade to key mode", "Blocked by corrupted key file: follow the hint above, then run " + upgradeHint(platform));
   else add("info", "Upgrade to key mode", "Pair once first (" + pairHint(platform) + "); pairing registers a key and stops issuing tokens");
 
-  if (config.relay) {
+  if (validRelay && !modeInfo.local) {
     const safety = attachRelaySafetyError(config.relay, { allowRemote: args.allowRemote });
     if (safety) add("warn", "Non-local relay (--doctor only runs a TCP probe without auth)", "For local live tests use 127.0.0.1 + --env; pass --allow-remote when remote is intentional");
     const r = await probe(config.relay);
@@ -160,7 +175,7 @@ async function doctorMain(args, envPath, options = {}) {
     else add("fail", "Relay unreachable", `${config.relay}: ${r.error || "Unknown error"}; check the URL, firewall/security group, and relay service`);
   }
 
-  const piInfo = findPiInfo(spawnSyncImpl, options.env || process.env, platform);
+  const piInfo = findPiInfo(spawnSyncImpl, { ...(options.env || process.env), PI_REMOTE_PI_BIN: config.piBin }, platform);
   if (!piInfo) add("fail", "pi not found", "Install pi or set PI_REMOTE_PI_BIN");
   else {
     // P13 deploy low-6: validate existence and execute permissions for explicit paths (plus extension on Windows).
@@ -170,7 +185,7 @@ async function doctorMain(args, envPath, options = {}) {
       let version = "";
       try {
         const r = spawnSyncImpl(piInfo.path, ["--version"], { encoding: "utf8", timeout: 4000 });
-        if (r && r.status === 0) version = String(r.stdout || "").trim().split("\n")[0];
+        if (r && r.status === 0) version = /^(?:pi\s+)?v?(\d{1,5}\.\d{1,5}\.\d{1,5})(?=$|[-+])/i.exec(String(r.stdout || "").trim())?.[1] || "";
       } catch {}
       if (version) add("ok", "pi", `${piInfo.path} · ${version}`);
       else if (piInfo.from === "PATH") add("fail", "pi failed to run", `${piInfo.path} --version did not exit cleanly; reinstall pi or update PI_REMOTE_PI_BIN`);
@@ -178,7 +193,8 @@ async function doctorMain(args, envPath, options = {}) {
     }
   }
 
-  const extDir = path.join(options.env && options.env.PI_CODING_AGENT_DIR ? String(options.env.PI_CODING_AGENT_DIR) : path.join(os.homedir(), ".pi", "agent"), "extensions");
+  const profileDir = agentDirectory(options.env || process.env);
+  const extDir = path.join(profileDir, "extensions");
   const extFile = path.join(extDir, "pi-remote-sync.ts");
   const repoExt = path.join(ROOT, "extension", "pi-remote-sync.ts");
   if (!fs.existsSync(extFile)) add("fail", "pi extension not installed", "Run deploy/sync-extension.sh" + (platform === "win32" ? " (Windows: deploy\\sync-extension.ps1)" : ""));
@@ -192,27 +208,16 @@ async function doctorMain(args, envPath, options = {}) {
   // Same resolution as the window itself: an override that lives only in the
   // --env file must not make doctor report "no window" for a running window.
   const stateFile = resolveAttachFile(envPath, options.env || process.env);
-  let state = null;
-  try {
-    state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  } catch {}
-  if (!state) add("ok", "Attach window", "Not running (device offline)");
-  else {
-    const pid = Number(state.pid);
-    let alive = false;
-    try {
-      process.kill(pid, 0);
-      alive = true;
-    } catch (e) {
-      alive = !!(e && e.code === "EPERM");
-    }
-    const hasExp = state.expiresAt != null && state.expiresAt !== "";
-    const remain = hasExp ? Number(state.expiresAt) - Date.now() : Infinity;
-    if (!alive) add("warn", "Stale attach state file", `pid ${pid} is gone; the next attach run will clean it up`);
-    else if (hasExp && Number.isFinite(remain) && remain <= 0) add("warn", "Attach window expired", "attach will disconnect automatically; run attach again");
-    else if (hasExp && Number.isFinite(remain)) add("ok", "Attach window", `pid ${pid} · ${formatRemain(remain)} remaining`);
-    else add("ok", "Attach window", `pid ${pid}`);
-  }
+  const state = inspectAttachWindow(stateFile);
+  if (state.running) {
+    if (state.state.deviceId !== config.deviceId || (state.state.relay && state.state.relay !== config.relay)) {
+      add("fail", "Attach profile", "Another device or relay is using this profile. Check PI_CODING_AGENT_DIR.");
+    } else add("ok", "Attach window", "pid " + state.state.pid);
+  } else if (state.stale) {
+    add("warn", "Stale attach state file", "The recorded process is no longer the active window.");
+  } else if (fs.existsSync(stateFile)) {
+    add("warn", "Unreadable attach state", "Check the Pi profile directory and file permissions.");
+  } else add("ok", "Attach window", "Not running (device offline)");
 
   const picked = resolveLauncher(config.launcher, platform);
   if (platform === "darwin" && picked.launcher === "terminal") {
@@ -290,19 +295,35 @@ async function doctorMain(args, envPath, options = {}) {
   const rescanMs = Number(config.libraryRescanMs) > 0 ? Math.max(LIBRARY_RESCAN_MIN_MS, Number(config.libraryRescanMs)) : LIBRARY_RESCAN_MS;
   add("info", "Manifest rescan", `Every ${Math.round(rescanMs / 1000)}s (PI_REMOTE_LIBRARY_RESCAN_MS, min 5s)`);
 
-  const viewerPort = Number((options.env && options.env.PI_REMOTE_VIEWER_PORT) || process.env.PI_REMOTE_VIEWER_PORT) || 7002;
+  const viewerPort = modeInfo.local ? modeInfo.viewerPort : Number((options.env || process.env).PI_REMOTE_VIEWER_PORT) || 7002;
   const viewer = viewerUrlFromRelay(config.relay, viewerPort);
-  if (config.relay) add("ok", "Viewer URL", viewer);
+  if (validRelay) add("ok", "Viewer URL", viewer);
 
   // Serverless (local) mode checks: config consistency, local relay health, cloudflared status,
   // and verification of any recorded running tunnel args (design §5.3: viewer port only).
-  const modeInfo = localModeInfo(config.relay, options.root || ROOT);
-  if (modeInfo.configExists) {
+  if (modeInfo.configExists && (modeInfo.localPort === modeInfo.viewerPort ||
+      ![modeInfo.localPort, modeInfo.viewerPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535))) {
+    add("fail", "Local ports", "Check localPort and viewerPort in relay/config.json.");
+  } else if (modeInfo.configExists) {
     if (modeInfo.local) add("ok", "Serverless mode", "Local relay config present (" + modeInfo.configPath + "); attach manages the local relay");
     else add("warn", "Local relay config mismatch", "relay/config.json exists, but PI_REMOTE_RELAY in .env does not point to its loopback port; attach will not manage it");
-    const healthy = await (options.healthProbe || ((port) => httpHealthz(port, 1500)))(modeInfo.viewerPort);
-    if (healthy) add("ok", "Local relay", `http://127.0.0.1:${modeInfo.viewerPort}/healthz OK`);
-    else add("info", "Local relay", "Not currently running (started automatically when attach opens)");
+    const { inspectRelay, conflictMessage } = require("../../relay/readiness");
+    const inspected = options.healthProbe ? { state: await options.healthProbe(modeInfo.viewerPort) ? "ready" : "offline" }
+      : await inspectRelay(modeInfo.config, { root: options.root || ROOT });
+    if (inspected.state === "conflict") add("fail", "Local relay", conflictMessage(modeInfo.config, inspected));
+    else if (inspected.state === "ready") {
+      add("ok", "Local relay", "Device and viewer listeners verified for this installation");
+      if (inspected.webReady === false) add("fail", "Web app", "The viewer page or its entry script is unavailable. Run npm run personal to repair it.");
+      if (modeInfo.config.personalAccess && modeInfo.config.personalAccess !== "local" && !inspected.lanReady) {
+        add("warn", "LAN access", "Selected address is unavailable. Use npm run personal -- --status.");
+      }
+    } else if (modeInfo.local && state.running) {
+      add("fail", "Local relay", "The window is open but the local relay is unavailable. Check --status after startup.");
+    } else if (modeInfo.local) {
+      const hint = require("./window-control.cjs").pauseHint(stateFile, config.deviceId);
+      add("info", "Local relay", "Stopped. " + (hint || "The local relay starts with the next attach window."));
+    } else add("info", "Local relay", "Not currently running.");
+
     const cfLib = loadCloudflaredLib();
     let cfDetail = "";
     if (cfLib) {
@@ -315,7 +336,7 @@ async function doctorMain(args, envPath, options = {}) {
     else add("info", "cloudflared", "Not installed yet: downloaded automatically from the pinned GitHub Release with SHA256 check on first --tunnel / --share (~40 MB)");
     let keeperRec = null;
     try {
-      keeperRec = JSON.parse(fs.readFileSync(keeperStatePath(options.env || process.env), "utf8"));
+      keeperRec = JSON.parse(fs.readFileSync(keeperStatePath({ PI_REMOTE_ATTACH_FILE: stateFile }), "utf8"));
     } catch {}
     if (keeperRec && Array.isArray(keeperRec.tunnelArgs) && keeperRec.tunnelArgs.length) {
       const verdict = cfLib ? cfLib.verifyTunnelArgsSafe(keeperRec.tunnelArgs, { viewerPort: modeInfo.viewerPort, localPort: modeInfo.localPort }) : "cloudflared module missing; unable to verify";
@@ -324,15 +345,20 @@ async function doctorMain(args, envPath, options = {}) {
     }
   }
 
-  const logFile = path.join(os.homedir(), ".pi", "agent", "pi-remote-sync.log");
+  const logFile = (options.env || process.env).PI_REMOTE_LOG || path.join(profileDir, "pi-remote-sync.log");
   try {
-    const tail = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).slice(-3);
-    if (tail.length) add("info", "Extension log (last 3 lines)", tail.join(" / ").slice(0, 300));
+    // Never copy arbitrary legacy log lines to a terminal or read a
+    // multi-megabyte file to display its last three lines.
+    const log = fs.lstatSync(logFile);
+    if (log.isFile() && log.nlink === 1) add("info", "Extension log", log.size + " bytes. Review locally in Settings → Device → Diagnostics.");
+    else add("warn", "Extension log", "Not a regular private file. Check PI_REMOTE_LOG.");
   } catch {}
 
   const icon = { ok: "✓", warn: "!", fail: "✗", info: "·" };
   out(`pi-remote doctor · ${platformLabel(platform)}`);
-  for (const row of rows) out(`${icon[row.level]} ${row.name}${row.detail ? ": " + row.detail : ""}`);
+  const sensitive = [config.token, config.deviceToken, modeInfo.config?.localToken, modeInfo.config?.viewerToken, modeInfo.config?.adminToken]
+    .filter(value => typeof value === "string" && value.length >= 4).sort((a, b) => b.length - a.length);
+  for (const row of rows) out(redactDiagnosticText(`${icon[row.level]} ${row.name}${row.detail ? ": " + row.detail : ""}`, "***", sensitive));
   out(fails ? `${fails} issue(s) need attention` : "All checks passed");
   return fails ? 1 : 0;
 }
@@ -585,6 +611,15 @@ function escapeHtml(s) {
 /** Terminal output: half-block QR code (4-module quiet zone) + full URL + formatted code + check digits + warning.
  *  Degrades to URL + code if version is too high or terminal is too narrow. */
 function printLinkOffer(state, { out, terminalWidth }) {
+  if (state.localOnly) {
+    state.qrSvg = "";
+    out("Open this link on the same computer to approve the device.");
+    out("  " + state.url);
+    out("Device pairing code: " + state.codeFormatted);
+    if (state.checkDigits) out("Check the verification digits before approval. " + state.checkDigits);
+    out("The code is private and single-use. To connect a phone, enable LAN access first.");
+    return;
+  }
   const qr = loadQrLib();
   let svg = "";
   let lines = null;
@@ -622,6 +657,7 @@ function linkWindowStateJson(state) {
     platformLabel: state.platformLabel,
     codeFormatted: state.codeFormatted || "",
     checkDigits: state.checkDigits || "",
+    localOnly: !!state.localOnly,
     qrSvg: state.qrSvg || "",
     url: state.url || "",
     expiresAt: state.expiresAt || 0,
@@ -758,7 +794,7 @@ function renderLinkPage(state) {
     <div class="whead">
       <div class="tt">
         <h1>Link this device</h1>
-        <div class="sub">Scan with your phone or enter the code on mobile to link this pi host to your account.</div>
+        <div class="sub" id="linkintro">Approve this device in a signed-in browser.</div>
       </div>
       <button class="xbtn" title="Close" aria-label="Close" onclick="doneClose()">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -785,9 +821,10 @@ function renderLinkPage(state) {
             <div class="vs">Just a moment</div>
           </div>
         </div>
-        <div class="qr-hint"><b>Scan</b> the QR code above with your phone camera or browser</div>
+        <div class="qr-hint" id="scanhint"><b>Scan</b> the QR code above with your phone camera or browser</div>
+        <div class="qr-hint" id="localhint" hidden><a id="localapprove" target="_blank" rel="noopener noreferrer">Open on this computer to approve</a></div>
         <div class="divider"></div>
-        <div class="codelab"><span class="lb">Device code</span><span class="alt">Enter on mobile if you cannot scan</span></div>
+        <div class="codelab"><span class="lb">Device code</span><span class="alt">Enter in a signed-in browser</span></div>
         <div class="coderow">
           <div class="code paircode">····<span class="dash">-</span>····</div>
           <button class="copybtn" title="Copy pairing code" aria-label="Copy pairing code" onclick="copyCode()">
@@ -921,7 +958,21 @@ function renderLinkPage(state) {
   function stopCloseCountdown(){ if (closeTimer){ clearInterval(closeTimer); closeTimer = null; } }
   function applyState(s){
     S = s;
-    if (s.qrSvg) all('.qrbox').forEach(function(b){
+    var local = !!s.localOnly;
+    el('scanhint').style.display = local ? 'none' : '';
+    el('localhint').hidden = !local;
+    el('localhint').style.display = local ? '' : 'none';
+    el('linkintro').textContent = local ? 'Only this computer can open this link.' : 'Approve this device in a signed-in browser.';
+    el('localapprove').removeAttribute('href');
+    if (local && s.url) {
+      try {
+        var target = new URL(s.url);
+        if (target.protocol === 'http:' && target.hostname === '127.0.0.1') el('localapprove').href = target.href;
+      } catch {}
+    }
+    all('.qrcard').forEach(function(c){ c.style.display = local && s.phase === 'waiting' ? 'none' : ''; });
+    all('.qrbox').forEach(function(b){
+      if (!s.qrSvg) { b.textContent = ''; b.removeAttribute('data-svg'); return; }
       if (b.getAttribute('data-svg') !== s.qrSvg){ b.innerHTML = s.qrSvg; b.setAttribute('data-svg', s.qrSvg); }
     });
     if (s.codeFormatted){
@@ -1277,7 +1328,8 @@ async function linkMain(args, envPath, options = {}) {
         const next = keeper.origin() + "#pair=" + state.code;
         if (next === state.url) return;
         state.url = next;
-        out("Access URL updated (public tunnel is ready); scan the new QR code for the same link code:");
+        state.localOnly = !!keeper.lanInfo?.().hint && isLocalRelayHost(relayHostOf(next));
+        out("The access address changed. Use the updated link for the same device code.");
         printLinkOffer(state, { out, terminalWidth });
       });
       if (args.tunnel) Promise.resolve(keeper.startTunnel()).catch(() => {});
@@ -1322,6 +1374,7 @@ async function linkMain(args, envPath, options = {}) {
           state.issuedAt = Date.now();
           state.ttlMs = Math.max(0, info.expiresAt - state.issuedAt);
           state.url = (keeper ? keeper.origin() : viewer) + "#pair=" + info.code;
+          state.localOnly = !!keeper?.lanInfo?.().hint && isLocalRelayHost(relayHostOf(state.url));
           printLinkOffer(state, { out, terminalWidth });
         },
       });
@@ -1420,7 +1473,7 @@ function keeperStatePath(environ = process.env) {
 /** Read relay/config.json (produced by setup --local); returns null if missing or invalid. */
 function readLocalRelayConfig(root = ROOT) {
   try {
-    const config = JSON.parse(fs.readFileSync(path.join(root, "relay", "config.json"), "utf8"));
+    const config = JSON.parse(fs.readFileSync(path.join(root, "relay", "config.json"), "utf8").replace(/^\uFEFF/, ""));
     return config && typeof config === "object" && !Array.isArray(config) ? config : null;
   } catch {
     return null;
@@ -1435,19 +1488,22 @@ function localModeInfo(relayUrl, root = ROOT) {
   const configPath = path.join(root, "relay", "config.json");
   const config = readLocalRelayConfig(root);
   const info = {
+    invalid: !config && fs.existsSync(configPath),
     local: false,
     configExists: !!config,
     configPath,
     config,
-    localPort: config ? Number(config.localPort) || 7001 : 7001,
-    viewerPort: config ? Number(config.viewerPort) || 7002 : 7002,
+    localPort: config?.localPort === undefined ? 7001 : config.localPort,
+    viewerPort: config?.viewerPort === undefined ? 7002 : config.viewerPort,
   };
   if (!config || !relayUrl) return info;
   const host = relayHostOf(relayUrl);
   if (!host || !isLocalRelayHost(host)) return info;
   let port = 7001;
   try {
-    port = Number(new URL(relayUrl).port) || 7001;
+    const url = new URL(relayUrl);
+    if (url.protocol !== "ws:" || url.username || url.password || relayUrl.includes("#")) return info;
+    port = Number(url.port) || 80;
   } catch {
     return info;
   }
@@ -1528,8 +1584,7 @@ async function lanOrigin(viewerPort, deps = {}) {
   const routeAddress = deps.defaultRouteAddress !== undefined ? deps.defaultRouteAddress : await defaultRouteAddress(deps);
   const interfaces = deps.networkInterfaces ? deps.networkInterfaces() : os.networkInterfaces();
   const ranked = rankLanCandidates(interfaces, routeAddress || "");
-  let chosen = ranked.find((c) => routeAddress && c.address === routeAddress) || ranked[0] || null;
-  if (!chosen && routeAddress) chosen = { name: "(default route)", address: routeAddress, score: 0 };
+  const chosen = ranked[0] || null;
   const toOrigin = (address) => `http://${address}:${port}/`;
   return {
     address: chosen ? chosen.address : "",
@@ -1571,15 +1626,8 @@ function httpHealthz(port, timeoutMs = 1500, httpImpl = http) {
   });
 }
 
-function pidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === "EPERM");
-  }
+function pidAlive(pid, birth) {
+  return require("../../relay/dirLock").processActive(Number(pid), birth);
 }
 
 /** Read process command line to verify stale PIDs before killing: /proc on Linux, ps on macOS, "" elsewhere. */
@@ -1594,6 +1642,28 @@ function processCmdline(pid, platform = HOST_PLATFORM, spawnSyncImpl = spawnSync
     }
   } catch {}
   return "";
+}
+
+/** Linux start ticks identify PID reuse without relying on wall time.
+ * Cmdline verification remains necessary for legacy installations. */
+function processBirth(pid, platform = HOST_PLATFORM) {
+  return require("../../relay/dirLock").processIdentity(pid, platform)?.birth || "";
+}
+
+function ownsCommand(pid, executable, args, born, platform, spawnSyncImpl) {
+  if (!pidAlive(pid) || pid === process.pid) return false;
+  if (born && processBirth(pid, platform) !== born) return false;
+  if (platform === "linux") {
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0$/, "").split("\0");
+      const bin = argv.shift();
+      return path.basename(bin) === executable && argv.length === args.length && argv.every((arg, i) => arg === args[i]);
+    } catch { return false; }
+  }
+  if (platform !== "darwin") return false;
+  const cmd = processCmdline(pid, platform, spawnSyncImpl).trim();
+  const suffix = " " + args.join(" ");
+  return cmd.endsWith(suffix) && path.basename(cmd.slice(0, -suffix.length)) === executable;
 }
 
 /** Kill process group (POSIX spawns detached children; negative pid reaps the group). Falls back to single-pid kill on win32. */
@@ -1649,20 +1719,35 @@ function createLocalKeeper(options = {}) {
   const relay = options.relay || `ws://127.0.0.1:${localPort}`;
   const out = typeof options.out === "function" ? options.out : (line) => console.log(line);
   const spawnImpl = options.spawnImpl || spawn;
-  const healthz = options.healthz || ((port) => httpHealthz(port, 1500, options.httpImpl));
+  const probe = async () => {
+    if (options.healthz) return { state: await options.healthz(viewerPort) ? "ready" : "offline", webReady: true };
+    return require("../../relay/readiness").inspectRelay(config, { root, timeout: options.probeTimeoutMs });
+  };
+  function conflict(status) {
+    const error = new Error(require("../../relay/readiness").conflictMessage(config, status));
+    error.code = "PORT_CONFLICT";
+    return error;
+  }
+  let pending = null;
+  let launched = false;
   const readyTimeoutMs = options.readyTimeoutMs != null ? Number(options.readyTimeoutMs) : LOCAL_RELAY_READY_TIMEOUT_MS;
   const stateFile = options.stateFile || keeperStatePath(options.env || process.env);
   const relayEntry = path.join(root, "relay", "server.js");
 
   let active = false;
   let stopped = false;
+  let stopping = null;
+  let terminating = null;
+  let startingTunnel = null;
   let relayChild = null;
   let relayOwned = false;
   let foreignOwner = false;
   let relayExitInfo = null;
+  const ownerId = require("node:crypto").randomUUID();
   let outputTail = [];
   let restartTimer = null;
   let restartDelay = RELAY_RESTART_MIN_MS;
+  let stopWatching = () => {};
   let lan = { address: "", origin: "", candidates: [], alternatives: [] };
   let tunnel = null;
   let tunnelUrlValue = "";
@@ -1697,9 +1782,14 @@ function createLocalKeeper(options = {}) {
     }
   }
   function writeState() {
+    if (stopped) return;
     try {
       writeJsonAtomic(stateFile, {
         ownerPid: process.pid,
+        ownerId,
+        ownerBirth: processBirth(process.pid, platform),
+        relayBirth: processBirth(relayChild?.pid, platform),
+        tunnelBirth: processBirth(tunnel?.child?.()?.pid, platform),
         root,
         localPort,
         viewerPort,
@@ -1716,49 +1806,48 @@ function createLocalKeeper(options = {}) {
 
   /** §5.4 Stale cleanup: reap orphan relay/cloudflared after verifying cmdline; mark foreign if owner is alive. */
   async function cleanupStale() {
-    let rec = null;
+    let rec, raw;
     try {
-      rec = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    } catch {
-      return;
-    }
-    if (!rec || typeof rec !== "object") {
-      removeQuiet(stateFile);
-      return;
-    }
-    if (Number(rec.ownerPid) === process.pid) return;
-    if (pidAlive(rec.ownerPid)) {
+      raw = fs.readFileSync(stateFile, "utf8");
+      rec = JSON.parse(raw);
+    } catch { return; }
+    if (!rec || typeof rec !== "object") return;
+    if (Number(rec.ownerPid) === process.pid && rec.ownerId === ownerId) return;
+    if (pidAlive(rec.ownerPid) && (!rec.ownerBirth || rec.ownerBirth === processBirth(Number(rec.ownerPid), platform))) {
       foreignOwner = true;
       return;
     }
     const killed = [];
+    const matching = (!rec.root || rec.root === root) && (!rec.localPort || rec.localPort === localPort) &&
+      (!rec.viewerPort || rec.viewerPort === viewerPort);
     const relayPid = Number(rec.relayPid);
-    if (pidAlive(relayPid)) {
-      const cmd = processCmdline(relayPid, platform, options.spawnSyncImpl || spawnSync);
-      if (cmd && cmd.includes(relayEntry)) {
-        try {
-          process.kill(relayPid, "SIGTERM");
-          killed.push(relayPid);
-          out(`Cleaned up stale local relay (pid ${relayPid}; previous attach window is gone)`);
-        } catch {}
-      }
+    if (matching && rec.relayOwned === true &&
+        ownsCommand(relayPid, path.basename(process.execPath), [relayEntry], rec.relayBirth, platform, options.spawnSyncImpl)) {
+      try {
+        process.kill(relayPid, "SIGTERM");
+        killed.push(relayPid);
+        out(`Cleaned up stale local relay (pid ${relayPid}, previous attach window is gone)`);
+      } catch {}
     }
     const tunnelPid = Number(rec.tunnelPid);
-    if (pidAlive(tunnelPid)) {
-      const cmd = processCmdline(tunnelPid, platform, options.spawnSyncImpl || spawnSync);
-      if (cmd && cmd.includes("cloudflared")) {
+    if (matching && rec.root === root && Array.isArray(rec.tunnelArgs) && rec.tunnelArgs.length &&
+        ownsCommand(tunnelPid, "cloudflared", rec.tunnelArgs, rec.tunnelBirth, platform, options.spawnSyncImpl)) {
+      const cf = loadCloudflaredLib();
+      if (cf && !cf.verifyTunnelArgsSafe(rec.tunnelArgs, { viewerPort, localPort })) {
         try {
           process.kill(tunnelPid, "SIGTERM");
           killed.push(tunnelPid);
         } catch {}
       }
     }
-    removeQuiet(stateFile);
-    // Wait for orphan processes to exit so probes/spawns do not race a shutting-down process.
+    // A process still shutting down may briefly answer readiness probes.
+    // Never adopt that process as a separately managed live relay.
     for (const pid of killed) {
-      const deadline = Date.now() + 3000;
+      const deadline = Date.now() + 5500;
       while (pidAlive(pid) && Date.now() < deadline) await sleep(100);
+      if (pidAlive(pid)) throw new Error("The previous service has not stopped. Check --status before retrying.");
     }
+    try { if (fs.readFileSync(stateFile, "utf8") === raw) removeQuiet(stateFile); } catch {}
   }
 
   async function spawnRelayChild() {
@@ -1768,19 +1857,26 @@ function createLocalKeeper(options = {}) {
       cwd: root,
       detached: platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...(options.env || process.env) },
+      env: { ...(options.env || process.env), PI_REMOTE_ATTACH_FILE: options.attachFile || path.join(path.dirname(stateFile), "remote-attach.json") },
     });
     relayChild = child;
     relayOwned = true;
     if (child.stdout && typeof child.stdout.on === "function") child.stdout.on("data", pushTail);
     if (child.stderr && typeof child.stderr.on === "function") child.stderr.on("data", pushTail);
-    if (typeof child.unref === "function") child.unref();
-    child.on("error", () => {});
-    child.on("exit", (code, signal) => {
-      if (relayChild === child) relayChild = null;
+    // Keep the owner alive until the child's exit is observed. Its pipes
+    // can close first, and reconnecting clients may all be offline.
+    child.once("error", error => {
+      if (relayChild !== child) return;
+      relayExitInfo = { code: error.code || "spawn" };
+      relayChild = null;
+      if (!stopped && active && launched) scheduleRestart();
+    });
+    child.once("exit", (code, signal) => {
+      if (relayChild !== child) return;
+      relayChild = null;
       relayExitInfo = { code, signal };
       writeState();
-      if (!stopped && active && relayOwned) scheduleRestart();
+      if (!stopped && active && launched && relayOwned) scheduleRestart();
     });
     writeState();
     return child;
@@ -1790,8 +1886,13 @@ function createLocalKeeper(options = {}) {
     const deadline = Date.now() + readyTimeoutMs;
     for (;;) {
       if (relayExitInfo) throw new Error(`Local relay exited immediately after start (code ${relayExitInfo.code}):\n${tailText()}`);
-      if (await healthz(viewerPort)) return;
-      if (Date.now() > deadline) throw new Error(`Local relay was not ready within ${Math.round(readyTimeoutMs / 1000)}s (http://127.0.0.1:${viewerPort}/healthz did not respond):\n${tailText()}`);
+      if (stopped) throw new Error("Relay startup canceled.");
+      const result = await probe();
+      if (result.state === "ready") return result;
+      if (Date.now() > deadline) {
+        if (result.state === "conflict") throw conflict(result);
+        throw new Error(`Local relay was not ready within ${Math.round(readyTimeoutMs / 1000)}s. Check device port ${localPort} and viewer port ${viewerPort}.\n${tailText()}`);
+      }
       await sleep(250);
     }
   }
@@ -1805,62 +1906,113 @@ function createLocalKeeper(options = {}) {
       restartTimer = null;
       if (stopped || !active) return;
       try {
-        await spawnRelayChild();
-        await waitRelayReady();
+        const current = await probe();
+        if (stopped || !active) return;
+        if (current.state === "conflict") throw conflict(current);
+        if (current.state === "ready") {
+          relayOwned = false;
+          launched = false;
+          writeState();
+        } else {
+          await spawnRelayChild();
+          await waitRelayReady();
+        }
+        await updateLan();
         restartDelay = RELAY_RESTART_MIN_MS;
         out("Local relay recovered");
       } catch (e) {
         out("Local relay restart failed: " + (e && e.message ? e.message : e));
-        if (relayChild) {
-          try {
-            relayChild.kill("SIGKILL");
-          } catch {}
-          relayChild = null;
-        }
+        await killRelayChild();
         scheduleRestart();
       }
     }, delay);
-    if (restartTimer.unref) restartTimer.unref();
+    // The retry itself is work. Keep its timer referenced until stop()
+    // cancels it, including between a crash and the next listener.
   }
 
-  async function killRelayChild() {
+  function killRelayChild() {
+    if (terminating) return terminating;
     const child = relayChild;
     relayChild = null;
-    if (!child) return;
+    if (!child) return Promise.resolve();
+    terminating = terminateRelay(child).finally(() => { terminating = null; });
+    return terminating;
+  }
+
+  async function terminateRelay(child) {
     killProcessGroup(child, "SIGTERM", platform, options.killImpl);
     const exited = await waitForExit(child, 3000);
     if (!exited) {
       killProcessGroup(child, "SIGKILL", platform, options.killImpl);
-      await waitForExit(child, 1000);
+      if (!await waitForExit(child, 1000)) {
+        // A stuck child must not delay an explicit stop forever.
+        child.unref?.();
+        child.stdout?.destroy?.();
+        child.stderr?.destroy?.();
+      }
     }
   }
 
-  async function ensureRelay() {
-    if (active) return { owned: relayOwned, healthy: await healthz(viewerPort), foreignOwner };
+  async function updateLan() {
+    const cfg = { ...config, viewerPort };
+    lan = await localQr.lanForViewer(cfg, options.lanDeps, lanOrigin);
+    if (stopped) return;
+    stopWatching();
+    stopWatching = localQr.watchLan(cfg, lan, next => {
+      lan = next;
+      out(next.hint);
+      options.onLan?.(next);
+      fireOriginChange();
+    }, options.lanDeps);
+  }
+
+  function ensureRelay() {
+    if (!pending) pending = startOrReuse().finally(() => { pending = null; });
+    return pending;
+  }
+
+  async function startOrReuse() {
+    if (stopped) throw new Error("This attach window has stopped.");
+    if (options.viewerPort && Number(options.viewerPort) !== Number(config.viewerPort)) {
+      throw new Error("The viewer port must match relay/config.json. Change both listeners with npm run personal -- --ports=7101,7102.");
+    }
+    if (!active) await cleanupStale();
+    if (stopped) throw new Error("Relay startup canceled.");
+    let result = await probe();
+    if (stopped) throw new Error("Relay startup canceled.");
+    if (result.state !== "ready") {
+      if (active || foreignOwner) {
+        if (foreignOwner) out("Waiting for the other attach window to finish starting the local relay.");
+        result = await waitRelayReady();
+      } else {
+        if (result.state === "conflict") throw conflict(result);
+        try {
+          await spawnRelayChild();
+          result = await waitRelayReady();
+        } catch (error) {
+          await killRelayChild();
+          relayOwned = false;
+          throw error;
+        }
+      }
+    }
+    if (stopped) throw new Error("Relay startup canceled.");
     active = true;
-    await cleanupStale();
-    lan = await lanOrigin(viewerPort, options.lanDeps);
-    if (await healthz(viewerPort)) {
-      relayOwned = false;
-      return { owned: false, healthy: true, foreignOwner };
-    }
-    if (foreignOwner) {
-      out("Another attach window is already managing the local relay; waiting for it without starting a duplicate");
-      return { owned: false, healthy: false, foreignOwner: true };
-    }
-    await spawnRelayChild();
-    try {
-      await waitRelayReady();
-    } catch (e) {
-      await killRelayChild();
-      relayOwned = false;
-      throw e;
-    }
-    return { owned: true, healthy: true, foreignOwner: false };
+    launched = relayOwned;
+    await updateLan();
+    if (!result.webReady) out("The local relay is ready, but the web app needs repair. Run npm run personal to restore it.");
+    return { owned: relayOwned, healthy: true, foreignOwner, webReady: result.webReady };
   }
 
-  async function startTunnel() {
-    if (tunnel) return { status: tunnelStatus, url: tunnelUrlValue };
+  function startTunnel() {
+    if (!startingTunnel) {
+      startingTunnel = Promise.resolve().then(openTunnel).finally(() => { startingTunnel = null; });
+    }
+    return startingTunnel;
+  }
+
+  async function openTunnel() {
+    if (stopped || tunnel) return { status: tunnelStatus, url: tunnelUrlValue };
     const cf = loadCloudflaredLib();
     if (!cf) {
       tunnelStatus = "failed";
@@ -1873,12 +2025,14 @@ function createLocalKeeper(options = {}) {
     try {
       resolved = await (options.resolveCloudflared || ((o) => cf.resolveCloudflared(o)))({ log: out });
     } catch (e) {
+      if (stopped) return { status: "off", url: "" };
       tunnelStatus = "failed";
       notifyTunnel({ status: "failed", url: "", error: e && e.message ? e.message : String(e) });
       return { status: "failed", url: "" };
     }
-    if (stopped) return { status: "failed", url: "" };
+    if (stopped) return { status: "off", url: "" };
     out(`Starting tunnel (cloudflared ${resolved.version || cf.CLOUDFLARED_VERSION}, source: ${resolved.source === "path" ? "installed on system" : resolved.source})...`);
+    let ended = false;
     tunnel = (options.tunnelStartImpl || ((o) => cf.startTunnel(o)))({
       bin: resolved.bin,
       viewerPort,
@@ -1886,23 +2040,26 @@ function createLocalKeeper(options = {}) {
       home: options.tunnelHome || path.join(os.homedir(), ".pi-remote", "cloudflared", "tunnel-home"),
       spawnImpl: options.tunnelSpawnImpl,
       onUrl: (url) => {
+        if (stopped || ended) return;
         tunnelUrlValue = url;
         writeState();
         fireOriginChange();
       },
       onReady: (url) => {
+        if (stopped || ended) return;
         tunnelStatus = "ready";
         notifyTunnel({ status: "ready", url: url || tunnelUrlValue });
       },
       onExit: () => {
-        if (stopped) return;
+        if (stopped || ended) return;
+        ended = true;
         const had = tunnelUrlValue;
         tunnelUrlValue = "";
         writeState();
         // Report post-ready exits here; startup exits are reported by the `ready` rejection with log tail.
         if (tunnelStatus === "ready") {
           tunnelStatus = "failed";
-          notifyTunnel({ status: "failed", url: "", error: "Tunnel process exited; fell back to LAN URL" });
+          notifyTunnel({ status: "failed", url: "", error: "Tunnel process exited. Check the local access settings." });
         }
         if (had) fireOriginChange();
       },
@@ -1913,6 +2070,10 @@ function createLocalKeeper(options = {}) {
       (e) => {
         if (stopped) return;
         if (tunnelStatus === "failed") return; // Already reported via onExit (post-ready drop)
+        ended = true;
+        const had = tunnelUrlValue;
+        tunnelUrlValue = "";
+        if (had) { writeState(); fireOriginChange(); }
         tunnelStatus = "failed";
         notifyTunnel({ status: "failed", url: "", error: e && e.message ? e.message : String(e) });
       },
@@ -1924,9 +2085,17 @@ function createLocalKeeper(options = {}) {
     return currentViewerOrigin({ relay, viewerPort, tunnelUrl: tunnelUrlValue, lan: lan.origin });
   }
 
-  async function stop() {
-    if (stopped) return;
+  // Signal handlers and the device window can stop the same service at
+  // once. All callers wait for the same ports and state file to be released.
+  function stop() {
+    return stopping ??= shutdown();
+  }
+
+  async function shutdown() {
     stopped = true;
+    tunnelStatus = "off";
+    tunnelUrlValue = "";
+    stopWatching();
     active = false;
     if (restartTimer) {
       clearTimeout(restartTimer);
@@ -1936,15 +2105,17 @@ function createLocalKeeper(options = {}) {
     if (tunnel) {
       const t = tunnel;
       tunnel = null;
-      tunnelUrlValue = "";
       try {
         await t.stop();
       } catch {}
     }
-    if (relayOwned) await killRelayChild();
+    if (relayOwned || terminating) await killRelayChild();
     relayOwned = false;
     if (wroteState) {
-      removeQuiet(stateFile);
+      try {
+        const current = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        if (current.ownerId === ownerId && current.ownerPid === process.pid) removeQuiet(stateFile);
+      } catch {}
       wroteState = false;
     }
   }
@@ -1982,7 +2153,7 @@ function createLocalKeeper(options = {}) {
 function tunnelStatusLine(t) {
   if (!t) return "";
   if (t.status === "ready") return `Public tunnel ready: ${t.url} (URL changes on every restart; closes with this window)`;
-  if (t.status === "failed") return `Public tunnel failed to start: ${t.error || "Unknown reason"} (LAN access still works on the same Wi-Fi)`;
+  if (t.status === "failed") return `Public tunnel failed to start: ${t.error || "Unknown reason"}`;
   if (t.status === "starting") return "Starting public tunnel...";
   return "";
 }
@@ -1990,6 +2161,7 @@ function tunnelStatusLine(t) {
 /** Print LAN access URLs on local-mode startup (primary + alternatives + fallback hint). */
 function printLocalAccessLines(keeper, out) {
   const lan = keeper.lanInfo();
+  if (lan.hint) return out(lan.hint + " Open http://127.0.0.1:" + keeper.viewerPort + "/ here.");
   if (lan.origin) {
     out(`LAN URL (open on your phone on the same Wi-Fi): ${lan.origin}`);
     if (lan.alternatives && lan.alternatives.length) out(`  Alternatives if unreachable: ${lan.alternatives.join(", ")}`);
@@ -2050,7 +2222,7 @@ function printShareOffer(state, { out, terminalWidth, viewerToken, serverName, u
     });
   } else {
     out("");
-    out("No LAN address detected (not connected to Wi-Fi/Ethernet?); use the public URL below.");
+    out(state.lanHint || "No LAN address detected. Check Wi-Fi or Ethernet.");
   }
 }
 
@@ -2118,6 +2290,12 @@ async function shareMain(args, envPath, options = {}) {
     resolveCloudflared: options.resolveCloudflared,
     tunnelSpawnImpl: options.tunnelSpawnImpl,
     tunnelHome: options.tunnelHome,
+    onLan: next => {
+      state.lanUrl = "";
+      state.lanCandidates = [];
+      state.lanHint = next.hint;
+      state._svgCache = {};
+    },
     onTunnel: (t) => {
       state.tunnel.status = t.status;
       if (t.url) state.tunnel.url = t.url;
@@ -2157,6 +2335,7 @@ async function shareMain(args, envPath, options = {}) {
     }
     const lan = keeper.lanInfo();
     state.lanUrl = lan.origin;
+    state.lanHint = lan.hint;
     state.lanCandidates = lan.alternatives;
     out(ensured.owned ? "Serverless mode: local relay started" : "Serverless mode: local relay is already running (not managed by this window)");
     if (options.shareWindow !== false) {
@@ -2169,7 +2348,7 @@ async function shareMain(args, envPath, options = {}) {
     if (win) out(`Share window: ${win.url} (127.0.0.1 only; switch join / App link / URL only, auto-updates when tunnel is ready)`);
     state.tunnel.status = "starting";
     await keeper.startTunnel();
-    out("Sharing active: both URLs above work while this window stays open. Press Ctrl-C to stop (stops tunnel and local relay).");
+    out("Keep this window open while sharing. Press Ctrl-C to stop the tunnel and any relay started here.");
     await waitPromise;
   } finally {
     if (bindSignals) {

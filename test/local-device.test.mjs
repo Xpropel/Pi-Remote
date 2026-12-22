@@ -815,3 +815,105 @@ test("backoff resets only after auth succeeds: onopen and gate poll leave it int
     bridge.stop();
   }
 });
+
+test("clock change: Pi's in-flight probe has a bounded lifetime after a backward clock correction", async () => {
+  const origWS = globalThis.WebSocket;
+  const realNow = Date.now;
+  const sockets = [];
+  let now = realNow();
+  globalThis.WebSocket = fakeSocketClass(sockets);
+  Date.now = () => now;
+  const { bridge, ws } = await livenessBridge(sockets);
+  try {
+    bridge.roomId = "r1";
+    ws.deliver({ type: "room_registered", room: "r1", msgCount: 0 });
+    bridge.lastTick = now;
+    bridge.lastInbound = now - 65000;
+    assert.equal(bridge.checkLiveness(), "probe");
+    now -= 3600000;
+    assert.equal(bridge.checkLiveness(), "probing");
+    now += 10000;
+    assert.equal(bridge.checkLiveness(), "probing");
+    now += 10000;
+    assert.equal(bridge.checkLiveness(), "dead");
+    assert.equal(ws.closed, 1);
+    assert.equal(sockets.length, 2);
+  } finally {
+    Date.now = realNow;
+    globalThis.WebSocket = origWS;
+    silence(bridge);
+    bridge.stop();
+  }
+});
+
+test("a live activity update uses Pi entries and bounds retained history to delivered rows", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "local-manifest-"));
+  const env = { PI_REMOTE_DEVICE_ID: "manifest-device", PI_CODING_AGENT_DIR: home };
+  const bridge = new ext.Bridge();
+  for (const [key, value] of Object.entries(env)) {
+    const saved = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (saved == null) delete process.env[key]; else process.env[key] = saved; });
+  }
+  t.after(() => { silence(bridge); fs.rmSync(home, { recursive: true, force: true }); });
+  bridge.connected = bridge.authed = true;
+  const sent = [];
+  bridge.ws = fakeWs(sent);
+  bridge.cwd = home;
+  bridge.roomId = "live";
+  let reads = 0;
+  bridge.collectSessions = async () => {
+    reads++;
+    return Array.from({ length: 800 }, (_, i) => ({ id: i ? "closed-" + i : "live", cwd: home, updatedAt: i + 1, messageCount: 1 }));
+  };
+  const flush = change => {
+    bridge.enqueueManifest(change);
+    silence(bridge);
+    return bridge.flushManifest();
+  };
+  await flush({ full: true });
+  assert.equal(bridge.indexCache.size, 200);
+  assert.equal(bridge.sentStamp.size, 200);
+  assert.ok(bridge.indexCache.has("live"), "retain active session outside the most recent page");
+  bridge.ctx = { sessionManager: {
+    getHeader: () => ({ type: "session", id: "live", cwd: home }),
+    getEntries: () => [
+      { type: "message", message: { role: "user", content: "First question" } },
+      { type: "model_change", modelId: "test" },
+      { type: "message", message: { role: "assistant", content: "Answer" } },
+    ],
+  } };
+  await flush({ ids: ["live"], activity: true });
+  const live = sent.at(-1).sessions[0];
+  assert.equal(live.messageCount, 2);
+  assert.equal(live.firstMessage, "First question");
+  await flush({ removed: ["closed-799"] });
+  assert.equal(bridge.indexCache.has("closed-799"), false);
+  assert.equal(bridge.sentStamp.has("closed-799"), false);
+  assert.equal(reads, 1);
+});
+
+test("a pending full list cannot reverse a later deletion or rename", async t => {
+  const saved = process.env.PI_REMOTE_DEVICE_ID;
+  process.env.PI_REMOTE_DEVICE_ID = "manifest-owner";
+  t.after(() => { if (saved == null) delete process.env.PI_REMOTE_DEVICE_ID; else process.env.PI_REMOTE_DEVICE_ID = saved; });
+  const bridge = new ext.Bridge(), sent = [];
+  bridge.connected = bridge.authed = true;
+  bridge.ws = fakeWs(sent);
+  bridge.roomId = "current";
+  const stale = ["gone", "updated"].map(id => ({ id, name: "old name", path: "", cwd: "/project" }));
+  let release;
+  bridge.collectSessions = () => new Promise(done => { release = done; });
+  bridge.enqueueManifest({ full: true });
+  silence(bridge);
+  const first = bridge.flushManifest();
+  bridge.enqueueManifest({ ids: ["updated"], rows: [{ ...stale[1], name: "new name" }], removed: ["gone"] });
+  silence(bridge);
+  const second = bridge.flushManifest();
+  release(stale);
+  await Promise.all([first, second]);
+  assert.deepEqual(sent.flatMap(frame => frame.sessions.map(r => r.name)), ["new name"]);
+  assert.deepEqual(sent.flatMap(frame => frame.removed || []), ["gone"]);
+  assert.equal(bridge.indexCache.has("gone"), false);
+  assert.equal(bridge.indexCache.get("updated").name, "new name");
+});

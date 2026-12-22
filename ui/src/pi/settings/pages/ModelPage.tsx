@@ -21,6 +21,7 @@ import {
   configuredModelChoicesOf,
   defaultModelGroupsOf,
   isBuiltInUnconfiguredProvider,
+  modelChangeWarning,
   providerModelOverflowOf,
   providerRowsOf,
   splitSettingsProviders,
@@ -322,26 +323,36 @@ export function ModelPage() {
     }
   }
 
+  const reportModelChange = (result: unknown, success: string) => {
+    const warning = modelChangeWarning(result)
+    if (warning) act.notify(warning, "warn")
+    else act.notify(success)
+  }
+
   const handleImportFetchedModels = async (models: FetchedProviderModel[]) => {
     const providerId = fetchModal.result?.provider
     if (!providerId || models.length === 0) return
     try {
       let added = models.length
+      let warning = ""
       try {
         const res = (await settingsRunCommand(relay, "upsert_provider_models", { provider: providerId, models })) as { added?: number } | undefined
+        warning = modelChangeWarning(res)
         if (typeof res?.added === "number") added = res.added
       } catch (err) {
         const msg = commandErrorText(err)
         if (/unknown_command|unsupported|not supported/i.test(msg)) {
           for (const model of models) {
-            await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
+            const item = await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
+            warning ||= modelChangeWarning(item)
           }
         } else {
           throw err
         }
       }
       reloadAllCatalog()
-      act.notify(added > 0 ? t("Imported {1} models for \"{0}\"", [fetchModal.providerLabel || providerId, added]) : tpl`Selected models for "${fetchModal.providerLabel || providerId}" already exist; existing settings were kept`)
+      if (warning) act.notify(warning, "warn")
+      else act.notify(added > 0 ? t("Imported {1} models for \"{0}\"", [fetchModal.providerLabel || providerId, added]) : tpl`Selected models for "${fetchModal.providerLabel || providerId}" already exist; existing settings were kept`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -349,9 +360,9 @@ export function ModelPage() {
 
   const handleSaveProvider = async (payload: UpsertProviderPayload) => {
     try {
-      await settingsRunCommand(relay, "upsert_model_provider", payload)
+      const res = await settingsRunCommand(relay, "upsert_model_provider", payload)
       reloadAllCatalog()
-      act.notify(tpl`Saved provider “${payload.id}”`)
+      reportModelChange(res, tpl`Saved provider “${payload.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -362,7 +373,7 @@ export function ModelPage() {
       const res = (await settingsRunCommand(relay, "delete_model_provider", { id: providerId })) as { deleted?: boolean } | undefined
       reloadAllCatalog()
       if (res?.deleted === false) act.notify(t("This provider comes from an environment variable or built-in directory and cannot be deleted from the config file"), "warn")
-      else act.notify(tpl`Deleted provider “${providerId}”`)
+      else reportModelChange(res, tpl`Deleted provider “${providerId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -370,9 +381,9 @@ export function ModelPage() {
 
   const handleSaveModel = async (payload: UpsertModelPayload) => {
     try {
-      await settingsRunCommand(relay, "upsert_provider_model", payload)
+      const res = await settingsRunCommand(relay, "upsert_provider_model", payload)
       reloadAllCatalog()
-      act.notify(tpl`Saved model “${payload.model.id}”`)
+      reportModelChange(res, tpl`Saved model “${payload.model.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -380,9 +391,9 @@ export function ModelPage() {
 
   const handleDeleteModel = async (providerId: string, modelId: string) => {
     try {
-      await settingsRunCommand(relay, "delete_provider_model", { provider: providerId, modelId })
+      const res = await settingsRunCommand(relay, "delete_provider_model", { provider: providerId, modelId })
       reloadAllCatalog()
-      act.notify(tpl`Deleted model “${modelId}”`)
+      reportModelChange(res, tpl`Deleted model “${modelId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }

@@ -109,9 +109,13 @@ rename(tmp, settings.json) // same directory; atomic replace on POSIX/Windows
 fsync(dir)                // best-effort; ignore failures on Windows
 ```
 
-- Failure at any step: close `fd`, unlink tmp, throw `internal`; **the original file is never truncated**.
-- Directory/file modes: newly created directories are `0700`; final file is `0600` (even an existing `0644` file is tightened to `0600`).
-- Concurrency: pi's own `FileSettingsStorage.withLock` uses `proper-lockfile` + `writeFileSync` (non-atomic). The write bridge **does not contend for that lock** and instead performs a short read-modify-atomic-replace; rare concurrent writes are last-writer-wins (never half-written JSON). The write bridge runs no shell commands and accesses no other files.
+The extension and attach share the writer in `extension/src/config-io.ts`. Run `npm run build:extension` to regenerate both the single-file extension and `deploy/lib/config-io.cjs`. Newly created directories use mode `0700` and files use `0600` on POSIX.
+
+- Acquire the same `<file>.lock` directory used by Pi before reading. For a provider edit, take the authentication and model locks in stable order. An occupied lock produces a retryable message. Only stale empty lock directories are eligible for recovery.
+- Refuse malformed UTF-8, incompatible containers, symlinks and output larger than 1 MiB. Prepare all outputs, then verify lock ownership and original bytes again before replacement. Editors that ignore the lock can still race the final rename.
+- Each replacement is atomic. Two separate files do not form one atomic filesystem operation. If the second replacement fails, restore the first only while its content still matches this writer. An uncertain rollback or directory flush returns `result_unknown`. A power loss between two renames can still require checking both files.
+- For a provider already using an API key from `auth.json`, an explicit replacement updates that entry and removes the shadowed key from `models.json`. Clearing an API key cannot clear an OAuth login. Configure command-based credentials locally. Model discovery uses the configured origin, supports environment references, and rejects cross-origin redirects.
+- The web viewer addresses the selected computer or the active room on that computer. It never falls back to another computer when the selection is unavailable. Confirmed changes are scoped by relay, account and device. A reply with `restartRequired: false` shows the saved value without a restart prompt until the next valid read.
 
 ### 3.4 Security Boundaries
 

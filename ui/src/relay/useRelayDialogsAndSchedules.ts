@@ -2,9 +2,10 @@
  * Dialog answering, inbox dismissal, and per-room schedule operations
  * extracted from `useRelay.ts`.
  */
-import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
+import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import type { DialogAnswer, DialogAnswerResult, DialogCard, DialogReceipt } from "@/chat/composer/promptModel"
 import { RelayError, errorCode } from "./devices.ts"
+import { hasCap, type ServerInfo } from "./protocol.ts"
 import { dialogAnswerFrame } from "./dialogCrypto.ts"
 import {
   parseScheduleEntries,
@@ -17,6 +18,8 @@ import { t } from "../i18n/index.ts"
 
 export interface UseRelayDialogsAndSchedulesArgs {
   roomRef: MutableRefObject<string>
+  targetOf: (room: string) => { deviceId: string; accountId: string; clearedAt?: number } | null
+  serverRef: MutableRefObject<ServerInfo>
   wsRef: MutableRefObject<WebSocket | null>
   dialogsRef: MutableRefObject<DialogCard[]>
   schedulesRef: MutableRefObject<Record<string, ScheduleEntry[]>>
@@ -30,6 +33,8 @@ export interface UseRelayDialogsAndSchedulesArgs {
 export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArgs) {
   const {
     roomRef,
+    targetOf,
+    serverRef,
     wsRef,
     dialogsRef,
     schedulesRef,
@@ -90,26 +95,61 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
   )
 
   const dismissInbox = useCallback(
-    (key: string) => {
+    (key: string, expectedAt: number, seenIn?: string) => {
+      if (!key) return
+      if (seenIn !== undefined) {
+        if (seenIn !== roomRef.current || !hasCap(serverRef.current, "inbox.read")) return
+        // A passive read receipt can be retried on the next focus. Do not
+        // interrupt the conversation if the link drops during page changes.
+        void sendQuery({ type: "inbox_dismiss", key, expectedAt, seenIn }).catch(() => {})
+        return
+      }
+      const report = (error?: unknown) => {
+        pushNotice({ level: "error", title: error instanceof Error && error.message
+          ? error.message : t("Connection lost. Try again later") })
+      }
       const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN || !key) return
+      if (!ws || ws.readyState !== WebSocket.OPEN) return report()
+      if (hasCap(serverRef.current, "inbox.dismiss")) {
+        void sendQuery({ type: "inbox_dismiss", key, expectedAt }).catch(report)
+        return
+      }
       try {
         ws.send(JSON.stringify({ type: "inbox_dismiss", key }))
-      } catch {}
+      } catch { report() }
     },
-    [wsRef],
+    [sendQuery, serverRef, wsRef, pushNotice, roomRef],
   )
 
+  // Keep an ambiguous result with its form. Never replay a creation against
+  // a server that did not guarantee deduplication on both attempts.
+  const uncertain = useRef(new WeakMap<ScheduleCreateInput, boolean>())
   const createSchedule = useCallback(
-    (input: ScheduleCreateInput): Promise<ScheduleEntry | null> => {
+    async (input: ScheduleCreateInput, expectedRoom?: string): Promise<ScheduleEntry | null> => {
       const room = roomRef.current
-      if (!room) return Promise.reject(new RelayError("no_room", t("No session is open")))
-      return sendQuery({ type: "schedule_create", roomId: room, ...input }).then((msg) => {
-        const entries = parseScheduleEntries([msg.data])
-        return entries[0] ?? null
-      })
+      if (!room) throw new RelayError("no_room", t("No session is open"))
+      if (expectedRoom !== undefined && room !== expectedRoom) {
+        throw new RelayError("no_room", t("Target session changed; operation was not executed"))
+      }
+      const supported = !!input.creationKey && hasCap(serverRef.current, "schedule.createKey")
+      const prior = uncertain.current.get(input)
+      const unknown = () => new RelayError("result_unknown", t("Creation unconfirmed. Check the schedule list before creating another task."))
+      if (prior === false || (prior && !supported)) throw unknown()
+      try {
+        const target = targetOf(room)
+        const msg = await sendQuery({ ...input, type: "schedule_create", roomId: room, expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId, expectedClearedAt: target ? target.clearedAt || 0 : undefined })
+        const [entry] = parseScheduleEntries([msg.data])
+        if (!entry || entry.roomId !== room) throw unknown()
+        uncertain.current.delete(input)
+        return entry
+      } catch (error) {
+        if (!["offline", "timeout", "closed", "result_unknown"].includes(errorCode(error))) throw error
+        uncertain.current.set(input, supported)
+        if (!supported) throw unknown()
+        throw new RelayError("result_unknown", t("Creation unconfirmed. Retry with the same settings to check this schedule."))
+      }
     },
-    [roomRef, sendQuery],
+    [roomRef, sendQuery, serverRef, targetOf],
   )
 
   const cancelSchedule = useCallback(
@@ -120,7 +160,10 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
   const fetchScheduleText = useCallback(
     (scheduleId: string): Promise<string | null> =>
       sendQuery({ type: "schedule_text", scheduleId }).then(
-        (msg) => parseScheduleTextData(msg.data)?.text ?? null,
+        (msg) => {
+          const body = parseScheduleTextData(msg.data)
+          return body?.id === scheduleId ? body.text : null
+        },
         () => null,
       ),
     [sendQuery],

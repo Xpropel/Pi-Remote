@@ -57,9 +57,13 @@ function HostDiagBody(props: PiContainerProps & { deviceId: string }) {
   const unavailable = hostDiagUnavailableOf({ authed: relay.authed, browserOnline: relay.browserOnline, device })
   const res = useHostDiag(relay.runDeviceCommand, unavailable ? null : deviceId)
   const view = hostDiagViewOf({ unavailable, phase: res.phase, data: res.data, error: res.error, last: res.last })
+  const [copied, setCopied] = useState<{ data: unknown; text: string } | null>(null)
   const copy = () => {
     if (view.kind !== "ready") return
-    void copyToClipboard(formatHostDiag(view.diag)).then((ok) => relay.notify(ok ? t("Host diagnostics copied") : t("Copy failed: browser does not allow clipboard access"), ok ? "warn" : "bad"))
+    setCopied(null)
+    void copyToClipboard(formatHostDiag(view.diag)).then((ok) => {
+      setCopied({ data: res.data, text: ok ? t("Host diagnostics copied") : t("Copy failed: browser does not allow clipboard access") })
+    })
   }
   return (
     <PiHostDiagDialog
@@ -68,6 +72,7 @@ function HostDiagBody(props: PiContainerProps & { deviceId: string }) {
       view={view}
       onRetry={res.reload}
       onRefresh={res.reload}
+      copyNote={copied && res.data && copied.data === res.data ? copied.text : undefined}
       onCopy={copy}
       onOpenChange={(next) => {
         if (!next) closePiDialog(props)
@@ -80,5 +85,5 @@ function HostDiagBody(props: PiContainerProps & { deviceId: string }) {
 export function HostDiagContainer(props: PiContainerProps) {
   const open = piDialogOf(props)
   if (open?.id !== PI_UI_IDS.hostDiag || !open.arg) return null
-  return <HostDiagBody key={open.arg} {...props} deviceId={open.arg} />
+  return <HostDiagBody key={JSON.stringify([props.relay.relayUrl, open.arg])} {...props} deviceId={open.arg} />
 }

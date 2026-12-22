@@ -235,3 +235,96 @@ test("mcp.json upsert/read/toggle/delete and URL/secret redaction match across a
     readJson(path.join(dirB, "mcp.json")),
   );
 });
+
+test("profile edits respect Pi locks, changed files, encoding, and size limits", t => {
+  const { dirA, dirB } = mkPairDirs(t);
+  const patch = { steeringMode: "all" };
+  for (const dir of [dirA, dirB]) {
+    const file = path.join(dir, "settings.json");
+    const lock = file + ".lock";
+    const write = () => dir === dirA ? deployBridge.attachWriteSettingsPatch(dir, patch) : extBridge.settingsWritePatch(file, patch);
+    const reject = (prior, reason) => {
+      fs.writeFileSync(file, prior);
+      assert.throws(write, reason);
+      assert.ok(fs.readFileSync(file).equals(Buffer.from(prior)));
+    };
+    fs.mkdirSync(lock);
+    reject('{"mine":true}', /being edited/);
+    assert.ok(fs.statSync(lock).isDirectory());
+    // An abandoned empty lock can be recovered after Pi's own stale period.
+    fs.utimesSync(lock, new Date(0), new Date(0));
+    write();
+    assert.equal(readJson(file).mine, true);
+    assert.equal(fs.existsSync(lock), false);
+    reject(Buffer.concat([Buffer.from('{"text":"'), Buffer.from([255]), Buffer.from('"}')]), /valid JSON/);
+    reject(JSON.stringify({ filler: "x".repeat(1024*1024-22) }), /1 MiB/);
+    assert.deepEqual(fs.readdirSync(dir), ["settings.json"]);
+  }
+  const file = path.join(dirB, "settings.json");
+  fs.writeFileSync(file, "{}");
+  const io = Object.create(fs);
+  io.chmodSync = (tmp, mode) => {
+    fs.chmodSync(tmp, mode);
+    fs.writeFileSync(file, '{"otherEditor":true}');
+  };
+  assert.throws(() => extBridge.settingsWritePatch(file, patch, { fs: io }), /changed during this edit/);
+  assert.deepEqual(readJson(file), { otherEditor: true });
+  assert.deepEqual(fs.readdirSync(dirB), ["settings.json"]);
+});
+
+test("provider key precedence, partial write recovery, and unrelated login preservation", t => {
+  const { dirA, dirB, envB } = mkPairDirs(t);
+  for (const dir of [dirA, dirB]) {
+    const models = path.join(dir, "models.json"), auth = path.join(dir, "auth.json");
+    const save = args => dir === dirA ? deployBridge.attachUpsertModelProvider(dir, args) : extBridge.upsertModelProviderConfig(args, envB);
+    const view = () => dir === dirA ? deployBridge.attachModelsReadConfig(dir) : extBridge.modelsReadConfig(envB);
+    const prior = JSON.stringify({ providers: { local: { apiKey: "test-model-value", models: [{ id: "one" }] } } });
+    const stored = JSON.stringify({ local: { type: "api_key", key: "test-auth-value", extra: true } });
+    fs.writeFileSync(models, prior);
+    fs.writeFileSync(auth, stored);
+    assert.equal(view().providers[0].apiKeySource, "auth.json");
+    if (dir === dirB) {
+      const io = Object.create(fs);
+      io.renameSync = (src, dst) => {
+        if (dst === auth) throw Object.assign(new Error("write failed"), { code: "EIO" });
+        fs.renameSync(src, dst);
+      };
+      assert.throws(() => extBridge.upsertModelProviderConfig({ id: "local", clearApiKey: true }, envB, dirB, io), /original file was not modified/);
+      assert.equal(fs.readFileSync(models, "utf8"), prior);
+      assert.equal(fs.readFileSync(auth, "utf8"), stored);
+    }
+    save({ id: "local", apiKey: "test-next-value" });
+    assert.deepEqual(readJson(auth).local, { type: "api_key", key: "test-next-value", extra: true });
+    assert.deepEqual(readJson(models).providers.local, { models: [{ id: "one" }] });
+    assert.ok(!JSON.stringify(view()).includes("test-next-value"));
+    const login = JSON.stringify({ local: { type: "oauth", expires: 0 } });
+    fs.writeFileSync(auth, login);
+    for (const fields of [{ clearApiKey: true }, { apiKey: "test-next-value" }]) {
+      assert.throws(() => save({ id: "local", ...fields }), /Manage this sign-in/);
+    }
+    assert.equal(fs.readFileSync(auth, "utf8"), login);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["auth.json", "models.json"]);
+  }
+});
+
+test("malformed nested lists and name collisions cannot silently replace models or MCP entries", t => {
+  const { dirA, dirB, envB } = mkPairDirs(t);
+  for (const dir of [dirA, dirB]) {
+    const models = path.join(dir, "models.json"), mcp = path.join(dir, "mcp.json");
+    const model = () => {
+      const args = { provider: "offline", originalId: "one", model: { id: "two" } };
+      return dir === dirA ? deployBridge.attachUpsertProviderModel(dir, args) : extBridge.upsertProviderModelConfig(args, envB);
+    };
+    for (const values of [[], { offline: { models: { old: true } } }, { offline: { models: [{ id: "one" }, { id: "two" }] } }]) {
+      const original = JSON.stringify({ providers: values });
+      fs.writeFileSync(models, original);
+      assert.throws(model, /format|already in use/);
+      assert.equal(fs.readFileSync(models, "utf8"), original);
+    }
+    const args = { name: "b", originalName: "a", transport: "stdio", command: "unused" };
+    const original = JSON.stringify({ mcpServers: { a: {}, b: {} } });
+    fs.writeFileSync(mcp, original);
+    assert.throws(() => dir === dirA ? deployBridge.attachUpsertMcpServer(dir, args) : extBridge.upsertMcpServerConfig(args, envB), /already in use/);
+    assert.equal(fs.readFileSync(mcp, "utf8"), original);
+  }
+});

@@ -19,7 +19,7 @@ export const SESSION_REMOVED_MAX_IDS = 200
 
 /**
  * Validate a session_removed frame: non-empty deviceId and deduplicated array of valid session ids
- * (alphanumeric, `_`, `-`, length 1-200).
+ * (including dotted room IDs accepted by the relay, excluding standalone path segments).
  */
 export function parseSessionRemoved(msg: { deviceId?: unknown; ids?: unknown }): SessionRemoved | null {
   const deviceId = typeof msg.deviceId === "string" ? msg.deviceId.trim() : ""
@@ -30,7 +30,7 @@ export function parseSessionRemoved(msg: { deviceId?: unknown; ids?: unknown }):
   for (const item of raw) {
     if (ids.length >= SESSION_REMOVED_MAX_IDS) break
     if (typeof item !== "string" || !item || seen.has(item)) continue
-    if (!/^[A-Za-z0-9_-]{1,200}$/.test(item)) continue
+    if (item === "." || item === ".." || !/^[A-Za-z0-9._-]{1,200}$/.test(item)) continue
     seen.add(item)
     ids.push(item)
   }
@@ -153,4 +153,49 @@ export function removalTargetOf(
 ): RemovalTarget {
   const id = fallbackSessionOf(sessions, knownRoomIds, removed)
   return id ? { kind: "switch", id } : { kind: "new-session" }
+}
+
+/** Only an authoritative state change or a new connection retires a
+ * deletion fence. A partial get_sessions snapshot cannot do this. */
+export function restoreSessions(table: PurgedSessionTable, restored: SessionRemoved): PurgedSessionTable {
+  const current = table.get(restored.deviceId)
+  if (!current || !restored.ids.some(id => current.has(id))) return table
+  const next = new Map(table)
+  const retained = new Set(current)
+  for (const id of restored.ids) retained.delete(id)
+  if (retained.size) next.set(restored.deviceId, retained)
+  else next.delete(restored.deviceId)
+  return next
+}
+
+type StoredBindings = { readonly byRoom: Readonly<Record<string, readonly {
+  roomId: string; deviceId?: string; accountId?: string; relayId?: string
+}[]>> }
+
+export function sessionChecks(keys: string[], queue: StoredBindings, relay: string, account: string) {
+  const groups = new Map<string, Set<string>>()
+  const add = (id: unknown, device: unknown, owner: unknown, endpoint: unknown) => {
+    if (!relay || relay !== endpoint || !account || account !== owner) return
+    if (typeof device !== "string" || !device || device.length > 256) return
+    if (typeof id !== "string" || !/^[\w.-]{1,128}$/.test(id) || id === "." || id === "..") return
+    if (!groups.has(device)) groups.set(device, new Set())
+    groups.get(device)!.add(id)
+  }
+  for (const key of keys) {
+    try {
+      const v = JSON.parse(key)
+      if (Array.isArray(v) && (v.length === 4 || v.length === 5)) add(v[0], v[1], v[2], v[3])
+    } catch { /* Old, unscoped drafts cannot establish ownership. */ }
+  }
+  for (const entries of Object.values(queue.byRoom)) {
+    for (const item of entries) add(item.roomId, item.deviceId, item.accountId, item.relayId)
+  }
+  const frames: Array<{ type: "session_check"; deviceId: string; ids: string[] }> = []
+  for (const [deviceId, ids] of groups) {
+    const ordered = [...ids].sort()
+    for (let i = 0; i < ordered.length; i += SESSION_REMOVED_MAX_IDS) {
+      frames.push({ type: "session_check", deviceId, ids: ordered.slice(i, i + SESSION_REMOVED_MAX_IDS) })
+    }
+  }
+  return frames
 }

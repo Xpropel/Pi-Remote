@@ -229,9 +229,11 @@ function toggleSidebarFlag(ctx: ShortcutContext, kind: "pin" | "archive"): boole
 
 function cycleModel(ctx: ShortcutContext): boolean {
   const { relay } = ctx
+  const editor = relay.captureDraft("model")
   void relay
-    .runCommand("get_available_models")
+    .runCommand("get_available_models", { availableOnly: true })
     .then(async (data) => {
+      if (!editor.active()) return
       const rows = modelRowsOf(data, { model: relay.model, modelMeta: relay.modelMeta }).filter((row) => !row.unconfigured)
       if (!rows.length) {
         relay.notify(t("Unable to load model list right now; not switched"), "warn")
@@ -244,17 +246,20 @@ function cycleModel(ctx: ShortcutContext): boolean {
       const current = rows.findIndex((row) => row.current)
       const next = rows[(current + 1 + rows.length) % rows.length]
       await relay.runCommand("set_model", { provider: next.provider, modelId: next.modelId })
+      if (!editor.active()) return
       relay.notify(tpl`Switched to ${next.name}`)
     })
-    .catch((error: unknown) => relay.notify(tpl`Failed to switch model: ${errorTextOf(error, t("Command failed"))}`, "warn"))
+    .catch((error: unknown) => editor.active() && relay.notify(tpl`Failed to switch model: ${errorTextOf(error, t("Command failed"))}`, "warn"))
   return true
 }
 
 function cycleThinkingLevel(ctx: ShortcutContext): boolean {
   const { relay } = ctx
+  const editor = relay.captureDraft("thinking")
   void relay
     .runCommand("get_available_thinking_levels")
     .then(async (data) => {
+      if (!editor.active()) return
       const levels = thinkingSegmentsOf(data).map((segment) => segment.value)
       if (!levels.length) {
         relay.notify(t("No reasoning levels available for the current model"), "warn")
@@ -263,9 +268,10 @@ function cycleThinkingLevel(ctx: ShortcutContext): boolean {
       const current = levels.indexOf(relay.thinkingLevel)
       const next = levels[(current + 1) % levels.length]
       await relay.runCommand("set_thinking_level", { level: next })
+      if (!editor.active()) return
       relay.notify(tpl`Thinking level: ${next}`)
     })
-    .catch((error: unknown) => relay.notify(tpl`Failed to switch thinking level: ${errorTextOf(error, t("Command failed"))}`, "warn"))
+    .catch((error: unknown) => editor.active() && relay.notify(tpl`Failed to switch thinking level: ${errorTextOf(error, t("Command failed"))}`, "warn"))
   return true
 }
 
@@ -325,7 +331,7 @@ function useShortcutDispatch(options: {
   keyboardOpen: boolean
 }): void {
   const { relay, ui, act, prefs, enabled, keyboardOpen } = options
-  const sidebar = useSidebarLocalState(relay.serverName || "local", relay.selectedDeviceId ?? "")
+  const sidebar = useSidebarLocalState(relay.serverName || "local", relay.selectedDeviceId ?? "", relay.sidebarOwner)
   const latest = useRef({ relay, ui, act, prefs, sidebar, keyboardOpen })
   useLayoutEffect(() => {
     latest.current = { relay, ui, act, prefs, sidebar, keyboardOpen }
@@ -434,7 +440,7 @@ function useAttentionState(relay: Relay): { waiting: number; waitingKeys: readon
 function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: boolean): void {
   const effectiveScope =
     prefs.approvalScope === "full" && !prefs.approvalUnlockHighRisk ? "workspace" : prefs.approvalScope
-  const allowlistKey = prefs.approvalUseAllowlist ? prefs.approvalAllowlist.join("\n") : ""
+  const allowlistKey = JSON.stringify(prefs.approvalUseAllowlist ? prefs.approvalAllowlist : [])
   const canSync =
     enabled &&
     settingsRoomReady({
@@ -447,14 +453,33 @@ function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: bool
     typeof relay.runCommand === "function"
 
   const runCommand = relay.runCommand
+  const revision = relay.rooms.find(room => room.id === relay.roomId)?.hostRevision
+  const sent = useRef(new Map<string, { policy: string }>())
+  const notify = relay.notify
   useEffect(() => {
-    if (!canSync || typeof runCommand !== "function") return
-    const allowlist = prefs.approvalUseAllowlist ? [...prefs.approvalAllowlist] : []
-    void runCommand("set_approval_policy", { scope: effectiveScope, allowlist })
-      .catch(() => {
-        /* Silently ignore when older extensions do not support set_approval_policy */
+    if (!relay.authed) sent.current.clear()
+    const live = new Set(relay.rooms.map(room => room.hostRevision))
+    for (const tag of sent.current.keys()) if (!live.has(tag)) sent.current.delete(tag)
+  }, [relay.authed, relay.rooms])
+  useEffect(() => {
+    if (!canSync || !relay.roomId || typeof runCommand !== "function") return
+    const allowlist = JSON.parse(allowlistKey) as string[]
+    // A preference write is not a metadata read. Do not send another
+    // copy simply because a user looked at this running session again.
+    const current = { policy: JSON.stringify([effectiveScope, allowlist]) }
+    if (revision && sent.current.get(revision)?.policy === current.policy) return
+    if (revision) sent.current.set(revision, current)
+    let active = true
+    void runCommand("set_approval_policy", { scope: effectiveScope, allowlist }, relay.roomId)
+      .catch((error: unknown) => {
+        if (revision && sent.current.get(revision) !== current) return
+        if (revision) sent.current.delete(revision)
+        if (active && (error as { code?: unknown } | null)?.code !== "unknown_command") {
+          notify(t("Approval settings were not confirmed. Check them before continuing."), "warn")
+        }
       })
-  }, [canSync, runCommand, relay.roomId, effectiveScope, allowlistKey])
+    return () => { active = false }
+  }, [canSync, runCommand, relay.roomId, revision, effectiveScope, allowlistKey, notify])
 }
 
 export interface PiSettingsHostProps {

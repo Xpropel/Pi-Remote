@@ -129,7 +129,11 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const [indexQuery, setIndexQuery] = useState("")
   const { toast, show: showToast } = useSettingsToast()
   const [prefs, prefActions] = useSettingsLocalState({
-    onPersistError: (next, prev) => {
+    onPersistError: (next, prev, reason) => {
+      if (reason !== "unavailable") {
+        showToast(t("Could not safely update existing settings. Check the app version and try again."), "bad")
+        return
+      }
       showToast(
         next.language !== prev.language ? t("Unable to save language. Allow browser storage and try again.") : t("Unable to save settings. Please allow browser storage."),
         "bad",

@@ -4,18 +4,65 @@
  *
  * Pure logic with no React dependency (imported directly by node --test): .ts imports with explicit extensions.
  *
- * Deduplication is enforced client-side (relay only dedupes (room, dedupeKey) in memory for 10 minutes, not by cid, lost on restart):
+ * Client-side ordering complements relay command deduplication and short-lived delivery receipts.
  *  - An entry is claimed once on queued -> replaying; replaying entries are never auto-sent again;
  *  - B-3: command_result only confirms the device accepted the call, so entries move to awaiting (reached device, awaiting pi confirmation);
  *    only remote_message_delivered removes them; remote_message_failed or exceeding OUTBOX_DELIVERY_CONFIRM_MS -> failed (keeps text for retry);
- *  - If the page closes during replaying/awaiting, recover turns entries into failed (outcome unknown) on next load;
+ *  - Fresh flights may belong to another tab. Only expired ones recover as failed (outcome unknown).
  *  - Retry assigns a fresh cid + dedupeKey so the old cid never hits the wire twice.
  */
+import type { SendMode } from "../../chat/composerTools.ts"
+import { sameOwner, sameTarget, type SessionTarget } from "../../relay/sessionTarget.ts"
 import { isCid } from "../../relay/protocol.ts"
 import { t } from "../../i18n/index.ts"
 
 export const OUTBOX_STORAGE_KEY = "pi_remote_outbox_v1"
-/** Max queued entries per session: localStorage quota is finite; extra enqueues are rejected and text stays in composer */
+export const OUTBOX_DISCARD_KEY = "pi_remote_outbox_discard_v1"
+const CANCEL_INTENTS_KEY = "pi_remote_outbox_cancels_v1"
+
+/**
+ * If the main queue cannot be changed, keep the cancel intent in memory
+ * and, when available, in this tab's sessionStorage. No text or tokens.
+ * The safe storage adapter catches blocked-storage and quota errors.
+ */
+export function createOutboxCancellationGuard(store: {
+  get(key: string): string | null
+  set(key: string, value: string): boolean
+  remove(key: string): void
+}, shared?: { prefix: string; open: () => StorageLike | null }) {
+  const pending = new Set<string>()
+  try {
+    const raw: unknown = JSON.parse(store.get(CANCEL_INTENTS_KEY) ?? "[]")
+    if (Array.isArray(raw)) for (const cid of raw) if (isCid(cid)) pending.add(cid)
+  } catch { /* Ignore a corrupt tab-local marker. */ }
+  const persist = () => {
+    if (pending.size) store.set(CANCEL_INTENTS_KEY, JSON.stringify([...pending]))
+    else store.remove(CANCEL_INTENTS_KEY)
+  }
+  return {
+    has(cid: string) {
+      if (pending.has(cid)) return true
+      try { return !!shared && shared.open()?.getItem(shared.prefix + cid) === "1" }
+      catch { return false }
+    },
+    add(cid: string) {
+      if (!isCid(cid)) return
+      try { shared?.open()?.setItem(shared.prefix + cid, "1") } catch { /* Retain the tab-local intent. */ }
+      pending.add(cid)
+      persist()
+    },
+    delete(cid: string) {
+      try { shared?.open()?.removeItem(shared.prefix + cid) } catch { /* Inert after cancellation. */ }
+      if (pending.delete(cid)) persist()
+    },
+    clear() {
+      pending.clear()
+      persist()
+    },
+  }
+}
+
+/** Reject excess messages before writing to IndexedDB and keep the text in the composer. */
 export const OUTBOX_ROOM_MAX = 50
 /**
  * B-3: after the command result comes back the message is only known to have
@@ -29,6 +76,8 @@ export const OUTBOX_ROOM_MAX = 50
  * the same horizon.
  */
 export const OUTBOX_DELIVERY_CONFIRM_MS = 10 * 60 * 1000
+/** Covers the command acceptance retry, response deadline and reconnect grace. */
+export const OUTBOX_CLAIM_MS = 90_000
 /** Max single message length, matching composer COMPOSER_TEXT_MAX */
 export const OUTBOX_TEXT_MAX = 100_000
 const DEDUPE_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/
@@ -36,16 +85,20 @@ const DEDUPE_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/
 export type OutboxStatus = "queued" | "replaying" | "awaiting" | "failed"
 
 /** Structurally compatible with P5.1 PiOutboxItemView (cid / text / status) */
-export type OutboxEntry = {
+export type OutboxEntry = Partial<SessionTarget> & {
   cid: string
   /** Command frame dedupeKey: relay merges/replays duplicates on channel resend without double execution */
   dedupeKey: string
   roomId: string
   /** Wire payload text (quoted lines already expanded) */
   text: string
+  /** Preserve the user’s choice even if another tab replays the item. */
+  mode?: SendMode
   /** Enqueue timestamp (ms) */
   at: number
   status: OutboxStatus
+  /** Start of a replay attempt. Enqueue time may be hours earlier. */
+  claimedAt?: number
   /** Handoff timestamp (ms) while awaiting: command accepted by device, waiting for pi receipt confirmation */
   handedAt?: number
   /** Failure reason */
@@ -54,7 +107,7 @@ export type OutboxEntry = {
   unknown?: boolean
   /**
    * Replay claimant (per-tab random id; low-risk UI guard for cross-tab claims).
-   * Present only while replaying: written to localStorage when this tab claims an entry so other tabs'
+   * Stored in the replay transaction so other tabs'
    * sent/fail/requeue with a different owner cannot clobber it; cleared on recover at load.
    */
   claim?: string
@@ -64,9 +117,9 @@ export type OutboxState = { readonly byRoom: Readonly<Record<string, readonly Ou
 
 export type OutboxAction =
   /** Enqueue; no-op if cid/dedupeKey already exists in any room or room is full */
-  | { type: "enqueue"; roomId: string; cid: string; dedupeKey: string; text: string; at: number }
+  | { type: "enqueue"; target?: SessionTarget; mode?: SendMode; roomId: string; cid: string; dedupeKey: string; text: string; at: number }
   /** Claim for replay: queued -> replaying (at most one in flight per room to preserve order). owner = claiming tab id */
-  | { type: "replay"; roomId: string; cid: string; owner?: string }
+  | { type: "replay"; target?: SessionTarget; roomId: string; cid: string; owner?: string; at?: number }
   /** Replay succeeded: remove from outbox (ignored if owner mismatches claimant to prevent cross-tab deletion) */
   | { type: "sent"; roomId: string; cid: string; owner?: string }
   /**
@@ -78,6 +131,7 @@ export type OutboxAction =
    * B-3: device confirmed pi consumed the message (remote_message_delivered matched by cid): remove from outbox.
    * Device-side fact so any tab may settle it without checking owner; also accepts failed (late confirmation after sweep timeout).
    */
+  | { type: "canceled"; roomId: string; cid: string }
   | { type: "delivered"; roomId: string; cid: string }
   /** B-3: device explicitly reported injection failure (remote_message_failed matched by cid): awaiting / replaying -> failed, keeps text */
   | { type: "delivery-failed"; roomId: string; cid: string; error: string }
@@ -88,11 +142,13 @@ export type OutboxAction =
   /** Frame never left the client (disconnected / host offline): replaying -> queued with same cid */
   | { type: "requeue"; roomId: string; cid: string; owner?: string }
   /** User retry: failed -> queued with fresh cid + dedupeKey */
-  | { type: "retry"; roomId: string; cid: string; nextCid: string; nextDedupeKey: string }
+  | { type: "retry"; reviewed?: boolean; target?: SessionTarget; roomId: string; cid: string; nextCid: string; nextDedupeKey: string }
+  /** Device-confirmed session deletion invalidates every local attempt for those sessions. */
+  | { type: "purge"; roomIds: ReadonlySet<string>; target?: SessionTarget; legacyIds?: ReadonlySet<string>; retainFrom?: ReadonlyMap<string, number> }
   /** User cancel: remove queued / failed; replaying is already in flight and cannot be cancelled */
-  | { type: "cancel"; roomId: string; cid: string }
-  /** Called once on load: move entries left in replaying / awaiting when the page closed to failed (unknown outcome) */
-  | { type: "recover"; error: string }
+  | { type: "cancel"; target?: SessionTarget; roomId: string; cid: string }
+  /** Load / periodic sweep. Fresh claims and handoffs must continue to block the next send. */
+  | { type: "recover"; error: string; now: number }
 
 export const EMPTY_OUTBOX: OutboxState = { byRoom: {} }
 
@@ -101,9 +157,9 @@ export const EMPTY_OUTBOX: OutboxState = { byRoom: {} }
  * snapshots (additive `finalFrames` field). A viewer that was not
  * subscribed when the delivered / failed frame first went out settles
  * its pending entries from these instead of waiting for the confirm
- * sweep: same cids, same two dispositions as the live frames.
+ * sweep: same cids and dispositions as the live frames.
  */
-export type FinalFrame = { cid: string; disposition: "delivered" | "failed"; at: number }
+export type FinalFrame = { cid: string; disposition: "delivered" | "failed" | "canceled"; at: number }
 
 /**
  * Validate a snapshot's `finalFrames` field. Anything malformed is
@@ -117,14 +173,17 @@ export function finalFramesOf(raw: unknown): FinalFrame[] {
     if (!isRecord(item)) continue
     const { cid, disposition, at } = item
     if (!isCid(cid)) continue
-    if (disposition !== "delivered" && disposition !== "failed") continue
+    if (disposition !== "delivered" && disposition !== "failed" && disposition !== "canceled") continue
     out.push({ cid, disposition, at: typeof at === "number" && Number.isFinite(at) ? at : 0 })
   }
   return out
 }
 
-export function outboxOf(state: OutboxState, roomId: string | null | undefined): readonly OutboxEntry[] {
-  return (roomId && state.byRoom[roomId]) || []
+export function outboxOf(state: OutboxState, roomId: string | null | undefined, target?: SessionTarget | null): readonly OutboxEntry[] {
+  if (!roomId || !Object.hasOwn(state.byRoom, roomId) || target === null) return []
+  const rows = state.byRoom[roomId] ?? []
+  // Unbound v1 entries are adopted on their first successful claim.
+  return target ? rows.filter(row => !row.deviceId || sameTarget(row, target)) : rows
 }
 
 export function outboxSize(state: OutboxState): number {
@@ -138,15 +197,30 @@ export function newOutboxOwner(): string {
   return `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 }
 
-/** Whether this replaying entry is currently claimed by owner (checked when re-reading shared storage; false if missing claim or not replaying). */
+/** Use the row returned by the committed transaction. Another tab may
+ * have saved an edit while this page was waiting for write access. */
+export function claimedOutboxEntry(
+  state: OutboxState, roomId: string, cid: string, owner: string, target?: SessionTarget,
+): OutboxEntry | null {
+  const entry = outboxOf(state, roomId).find(item => item.cid === cid)
+  return entry?.status === "replaying" && entry.claim === owner && (!target || sameTarget(entry, target)) ? entry : null
+}
+
 export function outboxClaimedBy(state: OutboxState, roomId: string, cid: string, owner: string): boolean {
-  const entry = outboxOf(state, roomId).find((item) => item.cid === cid)
-  return !!entry && entry.status === "replaying" && entry.claim === owner
+  return claimedOutboxEntry(state, roomId, cid, owner) !== null
+}
+
+export function outboxFlightExpired(entry: OutboxEntry, now: number): boolean {
+  if (entry.status !== "replaying" && entry.status !== "awaiting") return false
+  const since = entry.status === "replaying" ? entry.claimedAt : (entry.handedAt ?? entry.at)
+  const limit = entry.status === "replaying" ? OUTBOX_CLAIM_MS : OUTBOX_DELIVERY_CONFIRM_MS
+  // Legacy claims have no start time. An invalid future timestamp cannot block a room indefinitely.
+  return since === undefined || since > now + limit || now - since >= limit
 }
 
 /** Next entry to replay: first queued entry in the room, or null if one is already in flight (replaying / awaiting) to preserve strict order. */
-export function nextReplay(state: OutboxState, roomId: string | null | undefined): OutboxEntry | null {
-  const list = outboxOf(state, roomId)
+export function nextReplay(state: OutboxState, roomId: string | null | undefined, target?: SessionTarget | null): OutboxEntry | null {
+  const list = outboxOf(state, roomId, target)
   if (list.some((entry) => entry.status === "replaying" || entry.status === "awaiting")) return null
   return list.find((entry) => entry.status === "queued") ?? null
 }
@@ -160,7 +234,7 @@ function hasId(state: OutboxState, cid: string, dedupeKey: string): boolean {
 
 function withRoom(state: OutboxState, roomId: string, list: readonly OutboxEntry[]): OutboxState {
   const byRoom = { ...state.byRoom }
-  if (list.length) byRoom[roomId] = list
+  if (list.length) Object.defineProperty(byRoom, roomId, { value: list, enumerable: true, configurable: true })
   else delete byRoom[roomId]
   return { byRoom }
 }
@@ -188,7 +262,7 @@ function patchEntry(
 function settled(entry: OutboxEntry, status: OutboxStatus): OutboxEntry {
   // handedAt only means something while awaiting; every transition out of a
   // handoff (or into a fresh attempt) drops it along with error/unknown/claim.
-  const { error: _error, unknown: _unknown, claim: _claim, handedAt: _handedAt, ...rest } = entry
+  const { error: _error, unknown: _unknown, claim: _claim, claimedAt: _claimedAt, handedAt: _handedAt, ...rest } = entry
   return { ...rest, status }
 }
 
@@ -200,18 +274,20 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
       if (!isCid(action.cid) || !DEDUPE_KEY_RE.test(action.dedupeKey)) return state
       if (hasId(state, action.cid, action.dedupeKey)) return state
       const list = outboxOf(state, action.roomId)
-      if (list.length >= OUTBOX_ROOM_MAX) return state
-      const entry: OutboxEntry = { cid: action.cid, dedupeKey: action.dedupeKey, roomId: action.roomId, text, at: action.at, status: "queued" }
+      if (outboxOf(state, action.roomId, action.target).length >= OUTBOX_ROOM_MAX) return state
+      const entry: OutboxEntry = { ...action.target, ...(action.mode ? { mode: action.mode } : {}), cid: action.cid, dedupeKey: action.dedupeKey, roomId: action.roomId, text, at: action.at, status: "queued" }
       return withRoom(state, action.roomId, [...list, entry])
     }
     case "replay": {
       // Claim only the next entry: never skip ahead while an earlier queued or in-flight entry exists (enforces order + single flight)
-      const next = nextReplay(state, action.roomId)
+      const next = nextReplay(state, action.roomId, action.target)
       if (!next || next.cid !== action.cid) return state
       const owner = action.owner ? action.owner.trim().slice(0, 128) : ""
       return patchEntry(state, action.roomId, action.cid, ["queued"], (entry) => ({
         ...settled(entry, "replaying"),
+        ...action.target,
         ...(owner ? { claim: owner } : {}),
+        ...(action.at !== undefined ? { claimedAt: action.at } : {}),
       }))
     }
     case "sent":
@@ -226,6 +302,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
         (entry) => ({ ...settled(entry, "awaiting"), handedAt: action.at }),
         action.owner,
       )
+    case "canceled":
     case "delivered":
       // Device-side fact, no owner check: handles race before handoff settles and late confirmation after sweep timeout
       return patchEntry(state, action.roomId, action.cid, ["replaying", "awaiting", "failed"], () => null)
@@ -261,22 +338,40 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
     case "requeue":
       return patchEntry(state, action.roomId, action.cid, ["replaying"], (entry) => settled(entry, "queued"), action.owner)
     case "retry": {
+      const failed = outboxOf(state, action.roomId, action.target).find(entry => entry.cid === action.cid)
+      if (!failed || (failed.unknown && !action.reviewed)) return state
       if (!isCid(action.nextCid) || !DEDUPE_KEY_RE.test(action.nextDedupeKey)) return state
       if (hasId(state, action.nextCid, action.nextDedupeKey)) return state
       return patchEntry(state, action.roomId, action.cid, ["failed"], (entry) => ({
         ...settled(entry, "queued"),
+        ...action.target,
         cid: action.nextCid,
         dedupeKey: action.nextDedupeKey,
       }))
     }
+    case "purge": {
+      let next = state
+      for (const id of action.roomIds) {
+        const entries = outboxOf(state, id)
+        const keep = entries.filter(entry => {
+          if (!action.target) return false
+          if (!entry.deviceId) return action.legacyIds ? !action.legacyIds.has(id) : false
+          const keep = action.retainFrom?.get(id)
+          return !sameOwner(entry, action.target) || (keep !== undefined && (entry.clearedAt || 0) >= keep)
+        })
+        if (keep.length !== entries.length) next = withRoom(next, id, keep)
+      }
+      return next
+    }
     case "cancel":
+      if (!outboxOf(state, action.roomId, action.target).some(entry => entry.cid === action.cid)) return state
       return patchEntry(state, action.roomId, action.cid, ["queued", "failed"], () => null)
     case "recover": {
       let changed = false
-      const byRoom: Record<string, readonly OutboxEntry[]> = {}
+      const byRoom: Record<string, readonly OutboxEntry[]> = { ...state.byRoom }
       for (const [roomId, list] of Object.entries(state.byRoom)) {
         byRoom[roomId] = list.map((entry) => {
-          if (entry.status !== "replaying" && entry.status !== "awaiting") return entry
+          if (!outboxFlightExpired(entry, action.now)) return entry
           changed = true
           return { ...settled(entry, "failed"), error: action.error, unknown: true }
         })
@@ -286,7 +381,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
   }
 }
 
-// -- Persistence (localStorage, grouped by room under one key) --
+// -- Queue serialization shared by IndexedDB and legacy localStorage imports --
 
 export type StorageLike = {
   getItem(key: string): string | null
@@ -306,6 +401,24 @@ function parseEntry(raw: unknown, roomId: string): OutboxEntry | null {
   if (typeof at !== "number" || !Number.isFinite(at)) return null
   if (status !== "queued" && status !== "replaying" && status !== "awaiting" && status !== "failed") return null
   const entry: OutboxEntry = { cid, dedupeKey, roomId, text, at, status }
+  if ("mode" in raw) {
+    if (raw.mode !== "auto" && raw.mode !== "steer" && raw.mode !== "follow_up") return null
+    entry.mode = raw.mode
+  }
+  // A partially corrupted binding must never become an unbound, sendable legacy row.
+  if ("deviceId" in raw || "accountId" in raw || "relayId" in raw) {
+    if (typeof raw.deviceId !== "string" || !raw.deviceId || typeof raw.accountId !== "string" || !raw.accountId || typeof raw.relayId !== "string") return null
+    entry.deviceId = raw.deviceId
+    entry.accountId = raw.accountId
+    if (raw.clearedAt !== undefined) {
+      if (typeof raw.clearedAt !== "number" || !Number.isSafeInteger(raw.clearedAt) || raw.clearedAt <= 0) return null
+      entry.clearedAt = raw.clearedAt
+    }
+    entry.relayId = raw.relayId
+  }
+  if (status === "replaying" && typeof raw.claimedAt === "number" && Number.isFinite(raw.claimedAt)) {
+    entry.claimedAt = raw.claimedAt
+  }
   if (status === "replaying" || status === "awaiting") {
     const claim = (raw as { claim?: unknown }).claim
     if (typeof claim === "string" && claim && claim.length <= 128) entry.claim = claim
@@ -337,20 +450,25 @@ export function parseOutbox(raw: string | null | undefined): OutboxState {
   for (const [roomId, list] of Object.entries(data.rooms)) {
     if (!roomId || !Array.isArray(list)) continue
     const entries: OutboxEntry[] = []
+    const copies = new Map<string, number>()
     for (const item of list) {
       const entry = parseEntry(item, roomId)
-      if (!entry || cids.has(entry.cid) || keys.has(entry.dedupeKey) || entries.length >= OUTBOX_ROOM_MAX) continue
+      if (!entry || cids.has(entry.cid) || keys.has(entry.dedupeKey)) continue
+      const destination = JSON.stringify([entry.relayId, entry.accountId, entry.deviceId, entry.clearedAt])
+      const count = copies.get(destination) ?? 0
+      if (count >= OUTBOX_ROOM_MAX) continue
+      copies.set(destination, count + 1)
       cids.add(entry.cid)
       keys.add(entry.dedupeKey)
       entries.push(entry)
     }
-    if (entries.length) byRoom[roomId] = entries
+    if (entries.length) Object.defineProperty(byRoom, roomId, { value: entries, enumerable: true, configurable: true })
   }
   return { byRoom }
 }
 
 export function serializeOutbox(state: OutboxState): string {
-  const rooms: Record<string, unknown[]> = {}
+  const rooms: Record<string, unknown[]> = Object.create(null)
   for (const [roomId, list] of Object.entries(state.byRoom)) {
     // roomId is the grouping key; omit from each serialized entry
     if (list.length) rooms[roomId] = list.map(({ roomId: _roomId, ...rest }) => rest)
@@ -358,14 +476,18 @@ export function serializeOutbox(state: OutboxState): string {
   return JSON.stringify({ v: 1, rooms })
 }
 
-/** Treat unreadable storage (private mode / disabled) as empty outbox */
-export function loadOutbox(storage: StorageLike | null | undefined): OutboxState {
-  if (!storage) return EMPTY_OUTBOX
+/** A failed read must never be mistaken for an empty queue during a mutation. */
+export function readStoredOutbox(storage: StorageLike | null | undefined): OutboxState | null {
+  if (!storage) return null
   try {
     return parseOutbox(storage.getItem(OUTBOX_STORAGE_KEY))
   } catch {
-    return EMPTY_OUTBOX
+    return null
   }
+}
+
+export function loadOutbox(storage: StorageLike | null | undefined): OutboxState {
+  return readStoredOutbox(storage) ?? EMPTY_OUTBOX
 }
 
 /** Persist outbox; returns false on quota/storage failure (caller rejects enqueue and leaves text in composer) */
@@ -378,4 +500,163 @@ export function saveOutbox(storage: StorageLike | null | undefined, state: Outbo
   } catch {
     return false
   }
+}
+
+/**
+ * A failed logout delete must not make a previous login's queue sendable.
+ * Persist only ids, never messages or credentials. Retry the delete before
+ * any read or mutation, preserving newer messages added by another tab.
+ */
+export function createOutboxLoginGuard(getStorage: () => StorageLike | null, session: {
+  get(key: string): string | null
+  set(key: string, value: string): boolean
+  remove(key: string): void
+}) {
+  let pending: string | null = null
+  const forget = (storage: StorageLike) => {
+    pending = null
+    session.remove(OUTBOX_DISCARD_KEY)
+    if (session.get(OUTBOX_DISCARD_KEY)) session.set(OUTBOX_DISCARD_KEY, "")
+    try { storage.removeItem(OUTBOX_DISCARD_KEY) } catch {
+      // Some private modes allow replacing a value but reject removal.
+      try { storage.setItem(OUTBOX_DISCARD_KEY, "") } catch { /* Retain the guard. */ }
+    }
+  }
+  return {
+    logout(): boolean {
+      const storage = getStorage()
+      if (storage && saveOutbox(storage, EMPTY_OUTBOX)) {
+        forget(storage)
+        return true
+      }
+      const previous = readStoredOutbox(storage)
+      pending = previous ? JSON.stringify(Object.values(previous.byRoom).flat().map(entry => entry.cid)) : "*"
+      session.set(OUTBOX_DISCARD_KEY, pending)
+      try { storage?.setItem(OUTBOX_DISCARD_KEY, pending) } catch { /* Session and memory guards remain. */ }
+      return false
+    },
+    open(): StorageLike | null {
+      const storage = getStorage()
+      if (!storage) return null
+      try {
+        const markers = [pending, session.get(OUTBOX_DISCARD_KEY), storage.getItem(OUTBOX_DISCARD_KEY)]
+        if (!markers.some(Boolean)) return storage
+        const current = readStoredOutbox(storage)
+        if (!current) return null
+        const removeAll = markers.includes("*")
+        const discarded = new Set<string>()
+        for (const raw of markers) {
+          if (raw && raw !== "*") {
+            const ids: unknown = JSON.parse(raw)
+            if (!Array.isArray(ids)) return null
+            for (const cid of ids) if (isCid(cid)) discarded.add(cid)
+          }
+        }
+        let next = current
+        for (const [room, rows] of Object.entries(current.byRoom)) {
+          const keep = rows.filter(entry => !removeAll && !discarded.has(entry.cid))
+          if (keep.length !== rows.length) next = withRoom(next, room, keep)
+        }
+        if (next !== current && !saveOutbox(storage, next)) return null
+        forget(storage)
+        // An unresolved whole-queue clear would also erase new work. Keep
+        // storage unavailable until that marker can actually be removed.
+        if (removeAll && (session.get(OUTBOX_DISCARD_KEY) === "*" || storage.getItem(OUTBOX_DISCARD_KEY) === "*")) return null
+        return storage
+      } catch {
+        return null
+      }
+    },
+  }
+}
+
+type ReceiptAction = Extract<OutboxAction, { type: "delivered" | "canceled" | "delivery-failed" }>
+
+function isReceipt(action: OutboxAction): action is ReceiptAction {
+  return action.type === "delivered" || action.type === "canceled" || action.type === "delivery-failed"
+}
+
+/**
+ * localStorage read-modify-write is not atomic across browser processes.
+ * A stale handoff, claim or storage event cannot overturn a terminal receipt
+ * already seen by this tab. Retain no message text or failure details.
+ */
+export function createOutboxReceipts(now = Date.now) {
+  type Result = { cid: string; roomId: string; failed: boolean; at: number }
+  const known = new Map<string, Result>()
+  const latest = new Map<string, Result>()
+  const keyOf = (cid: string, room: string, target: Partial<SessionTarget> | null) =>
+    JSON.stringify([cid, room, target?.deviceId, target?.accountId, target?.relayId, target?.clearedAt])
+  function remember(cid: string, roomId: string, target: SessionTarget | null, failed: boolean) {
+    const key = keyOf(cid, roomId, target)
+    const record = { cid, roomId, failed, at: now() }
+    known.delete(key)
+    known.set(key, record)
+    latest.set(cid, record)
+    if (known.size > 512) {
+      const [oldKey, old] = known.entries().next().value!
+      known.delete(oldKey)
+      if (latest.get(old.cid) === old) latest.delete(old.cid)
+    }
+  }
+  function receiptFor(entry: OutboxEntry): Result | null {
+    // Legacy entries have no target until their first successful claim.
+    const result = entry.deviceId ? known.get(keyOf(entry.cid, entry.roomId, entry)) : latest.get(entry.cid)
+    if (!result || entry.roomId !== result.roomId || now() - result.at >= OUTBOX_DELIVERY_CONFIRM_MS) return null
+    return result
+  }
+  return {
+    clear() { known.clear(); latest.clear() },
+    has(entry: OutboxEntry) { return !!receiptFor(entry) },
+    note(action: OutboxAction, target: SessionTarget | null) {
+      if (isReceipt(action)) remember(action.cid, action.roomId, target, action.type === "delivery-failed")
+    },
+    noteFrames(roomId: string, target: SessionTarget | null, frames: readonly FinalFrame[]) {
+      for (const frame of frames) remember(frame.cid, roomId, target, frame.disposition === "failed")
+    },
+    reconcile(state: OutboxState, action?: OutboxAction | null): OutboxState {
+      if (!known.size) return state
+      let next = state
+      for (const [roomId, entries] of Object.entries(state.byRoom)) {
+        if (!entries.some(entry => receiptFor(entry))) continue
+        const keep: OutboxEntry[] = []
+        let changed = false
+        for (const entry of entries) {
+          const receipt = receiptFor(entry)
+          if (!receipt || (receipt.failed && entry.status === "failed" && !entry.unknown)) {
+            keep.push(entry)
+            continue
+          }
+          changed = true
+          if (receipt.failed) {
+            const error = action?.type === "delivery-failed" && action.cid === entry.cid ? action.error : ""
+            keep.push({ ...settled(entry, "failed"), error: error || t("Device reported that injection of this message failed") })
+          }
+        }
+        if (changed) next = withRoom(next, roomId, keep)
+      }
+      return next
+    },
+  }
+}
+
+export function reconcileOutbox(base: OutboxState, action: OutboxAction | null, receipts?: ReturnType<typeof createOutboxReceipts>) {
+  const current = receipts ? receipts.reconcile(base, action) : base
+  // A recorded receipt was already applied above with the original target.
+  // Applying it again by room and cid alone could settle a different device.
+  return action && !(receipts && isReceipt(action)) ? outboxReducer(current, action) : current
+}
+
+/** Only publish a durable change to a user command or replay claim. A failed
+ * cancel must leave a visible, retryable row, and a failed claim must not send. */
+export function commitStoredOutbox(
+  storage: StorageLike | null,
+  action: OutboxAction | null,
+  receipts?: ReturnType<typeof createOutboxReceipts>,
+): OutboxState | null {
+  const base = readStoredOutbox(storage)
+  if (!base) return null
+  const next = reconcileOutbox(base, action, receipts)
+  if (next === base) return base
+  return saveOutbox(storage, next) ? next : null
 }

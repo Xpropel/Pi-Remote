@@ -1616,7 +1616,17 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0 8px;
+  gap: 8px;
+}
+
+[data-pi-settings-mobile] [data-sm-page="about"] .sm-action-bar-btns > .sm-device-action {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  max-width: 100%;
+  justify-content: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* Phase 4 T-1: plaintext-room list (mirrors the desktop devices page). */

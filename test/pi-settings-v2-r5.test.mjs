@@ -169,3 +169,72 @@ test("VIS-01 add-device row stays contained within page box", () => {
   assert.match(devices, /\.settings-devices \.settings-device-add \{[^}]*margin: 0 -16px/s)
   assert.doesNotMatch(devices, /^\.settings-device-add \{\n  display: flex;[\s\S]*?width: calc\(100% \+ 32px\)/m)
 })
+
+test("local edits preserve newer fields and retry on a changed snapshot without falling back on a read failure", () => {
+  const storage = memoryStorage()
+  const key = model.SETTINGS_STORAGE_KEY
+  const existing = { v: 1, prefs: { privacyMode: true, language: "ja", extra: true, shortcuts: { future: ["a"] } }, futureVersionField: 3 }
+  storage.setItem(key, JSON.stringify(existing))
+  const edit = original => model.setSettingsPref(original, "reducedMotion", true)
+  const interrupted = { ...storage, getItem() { throw Error("unavailable") } }
+  const original = storage.getItem(key)
+  assert.equal(model.editSettingsLocal(interrupted, edit).ok, false)
+  assert.equal(storage.getItem(key), original)
+  let reads = 0
+  const concurrent = { ...storage, getItem(k) {
+    if (++reads === 2) storage.setItem(key, JSON.stringify({ ...existing, prefs: { ...existing.prefs, language: "es" } }))
+    return storage.getItem(k)
+  } }
+  const result = model.editSettingsLocal(concurrent, edit)
+  assert.equal(result.ok, true)
+  assert.equal(result.prefs.privacyMode, true)
+  assert.equal(result.prefs.language, "es")
+  const raw = JSON.parse(storage.getItem(key))
+  assert.equal(raw.prefs.extra, true)
+  assert.deepEqual(raw.prefs.shortcuts.future, ["a"])
+  assert.equal(raw.futureVersionField, 3)
+  assert.equal(raw.prefs.reducedMotion, true)
+})
+
+test("unreadable, future, and corrupt records remain distinct from deliberate local resets", () => {
+  const key = model.SETTINGS_STORAGE_KEY
+  const storage = memoryStorage()
+  const edit = original => model.setSettingsPref(original, "language", "ja")
+  const future = JSON.stringify({ v: 2, prefs: { privacyMode: true } })
+  storage.setItem(key, future)
+  assert.equal(model.editSettingsLocal(storage, edit).reason, "version")
+  assert.equal(storage.getItem(key), future)
+  for (const raw of [future, undefined, "", "null", "{}", "[]", "{malformed", '{"v":1,"prefs":false}']) {
+    assert.equal(model.liveSettingsPrefs(raw), null)
+  }
+  assert.deepEqual(model.liveSettingsPrefs(null), model.createDefaultSettingsPrefs())
+  storage.setItem(key, "{bad")
+  const restricted = { ...storage, setItem(k) { if (k !== key) throw Error("quota") } }
+  assert.equal(model.editSettingsLocal(restricted, edit).ok, false)
+  assert.equal(storage.getItem(key), "{bad")
+  assert.equal(model.editSettingsLocal(storage, edit).ok, true)
+  assert.equal(storage.getItem(key + "_recovery"), "{bad")
+  storage.setItem(key, "{other")
+  assert.equal(model.editSettingsLocal(storage, edit).reason, "recovery")
+  assert.equal(storage.getItem(key), "{other")
+  assert.equal(storage.getItem(key + "_recovery"), "{bad")
+})
+
+test("persisting a shell change only updates this tab's edits, including when a theme adoption was batched", async () => {
+  const { persistPiPrefs, DEFAULT_PI_PREFS: defaults, PI_PREFS_KEY: key } = await import("../ui/src/pi/model/prefs.ts")
+  const storage = memoryStorage()
+  const prior = { ...defaults, approvalGateEnabled: true, sidebarWidth: 349, theme: "dark", future: "keep" }
+  storage.setItem(key, JSON.stringify(prior))
+  assert.equal(persistPiPrefs(storage, null, defaults).ok, true)
+  assert.deepEqual(JSON.parse(storage.getItem(key)), prior)
+  const mine = { ...defaults, mobileNav: "drawer", theme: "light" }
+  assert.equal(persistPiPrefs(storage, defaults, mine, "light").ok, true)
+  assert.deepEqual(JSON.parse(storage.getItem(key)), { ...prior, mobileNav: "drawer" })
+  const future = JSON.stringify({ ...prior, v: 9 })
+  storage.setItem(key, future)
+  assert.equal(persistPiPrefs(storage, defaults, mine).ok, false)
+  assert.equal(storage.getItem(key), future)
+  storage.setItem(key, "{broken")
+  persistPiPrefs(storage, null, defaults)
+  assert.equal(storage.getItem(key), "{broken", "render never silently replaces a corrupt record")
+})

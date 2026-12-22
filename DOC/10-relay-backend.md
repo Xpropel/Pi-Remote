@@ -4,6 +4,14 @@
 > Shared conventions for frames and commands are in `DOC/50-protocol-delta.md` and `readyUI/data-interface.md`.
 > This document is a design description covering structure and interfaces; it does not contain implementation code.
 
+## Personal installations on a single computer
+
+The personal installer binds the device listener and primary viewer to IPv4 loopback. The optional local-network listener shares viewer state and limits, serves the same application, and closes its sockets when the selected address or file-based approval disappears. It never starts a device listener on the additional interface.
+
+`relay/readiness.js` verifies a co-located service. The read-only `--status` command, device supervisor and doctor query both listeners with independent nonces. Replies identify the channel and a fresh shared boot identifier. A keyed check covers the nonce, protocol, ports, active credentials and storage locations. No credentials, user paths or room names are included in the request or returned in plaintext. The route rejects browser origins and non-loopback requests. Static HTTP 200 responses, a split pair of services and old binaries without these checks are insufficient for automatic reuse. The viewer's HTML and JavaScript entry are checked separately so the app can be repaired without terminating a working service.
+
+The optional loopback WebSocket greeting applies to supervised local devices and to reconnects from a browser that has already authenticated with a personal loopback listener. Compatible clients request it using a fresh public challenge. They withhold the token until verification. Registered browser identities keep their independent challenge flow. Ordinary remote-server clients retain the existing handshake. These checks are intended for accidental port reuse. They provide no transport encryption, do not protect against an untrusted computer, and do not replace TLS outside loopback.
+
 ## 1. Module Breakdown and Responsibilities
 
 | Module | Current State | New Role |
@@ -263,6 +271,8 @@ Device command codes `no_device` / `device_offline` / `device_no_active_session`
 
 See `DOC/71-protocol-v4.md` §4 for the contract.
 
+Current clients register a public key and receive `keyRegistered: true`. A paired computer may have no device token. A viewer declaring `device.pair-status` receives a non-secret reference to correlate its own code with the resulting roster entry. See the current flow in section 4 of the protocol. The token exchange below describes compatibility with earlier clients.
+
 **Pairing codes**: viewer `pair_create{id, name?}` -> `ack{data:{code:"XXXX-XXXX", expiresAt}}`. Codes live in memory only (`ctx.pairCodes`), use the alphabet and length from `limits`, expire after `cfg.pairCodeTtlMs` (default `limits.pairCodeTtlMs`, shortenable in tests), and allow at most 20 unused codes at once; logs never print the code itself.
 
 **`pair` frame** (port 7001, first frame on an unauthenticated connection):
@@ -280,6 +290,7 @@ See `DOC/71-protocol-v4.md` §4 for the contract.
 
 | `auth` Frame | Result |
 |---|---|
+| Registered key | Challenge authentication binds the connection to the registered device. Revoked keys are refused. |
 | Includes `deviceToken` | Authenticates strictly by token with no fallback to shared token. Compare token SHA-256 via timing-safe compare against every row in the account: mismatch -> `auth_failed`; belongs to another device -> `device_mismatch`; belongs to this device but revoked -> `device_revoked`. Success -> `auth:"token"`, echoes `deviceId`, binds connection to that device |
 | Includes only `token` (shared `localToken`) | Succeeds with `auth:"legacy"` while `cfg.allowLegacyLocal` is truthy (disabled via `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`); otherwise `auth_failed` |
 
@@ -287,9 +298,9 @@ All failures send `auth_result{ok:false, code, error}` followed by close code 40
 
 **Binding**: when a token-authenticated connection sends `device_register` (`device.id`), `room_register` (`room.deviceId`; missing counts as mismatch), or `session_manifest` (`deviceId`) for a device other than its bound device -> `error{code:"device_mismatch"}`, drop the frame, keep the connection open. The account is taken from the token's account. Connections using the shared token are exempt from this rule (transition period).
 
-**Revocation**: viewer `device_revoke{id, deviceId}` -> missing `deviceId` returns `bad_args`; if absent from roster, memory, and token table -> `no_device`; otherwise revoke all of its tokens, disconnect its window and extension connections (regardless of auth mode), reply `ack{data:{revoked, closed}}`, and broadcast `room_list`.
+**Revocation**: viewer `device_revoke{id, deviceId}` -> missing `deviceId` returns `bad_args`; if absent from roster, memory, and token table -> `no_device`; otherwise revoke its registered key and all its tokens, disconnect its window and extension connections (regardless of auth mode), reply `ack{data:{revoked, closed}}`, and broadcast `room_list`.
 
-**Roster**: each entry in `room_list.devices[]` adds `auth` (auth method of the online window connection: `"token"` / `"legacy"`, or `null` when offline) and `paired` (whether a valid token exists). The `"Unregistered device"` entry stays `{id, online}`. The token table is cached in full in memory (`AccountIndex.tokenCache`, write-through to disk before updating cache), so broadcasting the roster never hits disk.
+**Roster**: each entry in `room_list.devices[]` adds `auth` (auth method of the online window connection: `"key"` / `"token"` / `"legacy"`, or `null` when offline) and `paired` (whether an active key or token exists). The `"Unregistered device"` entry stays `{id, online}`. The token table is cached in full in memory (`AccountIndex.tokenCache`, write-through to disk before updating cache), so broadcasting the roster never hits disk.
 
 ### 10.5 Health Check and Index Cache (`health`)
 

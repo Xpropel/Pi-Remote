@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils"
 import { PaneTabBar } from "@/components/kit"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { Check, KeyRound } from "@/components/kit/icons"
-import { PiButton, PiCopyField, PiPlatformIcon, piAgo, piClock, piDuration, type PiDevice } from "@/components/pi/shared"
+import { PiButton, PiCopyField, PiPlatformIcon, piAgo, piClock, type PiDevice } from "@/components/pi/shared"
 import { A_PAIR_HINT, aFormatPairCode, aPairCommands } from "./pairing"
 import { ASectionLabel, ATextButton, ATokenInput } from "./parts"
 import { t, tpl } from "../../../i18n/index.ts"
@@ -19,8 +19,8 @@ export function aDeviceRosterParts(device: PiDevice, now: number): string[] {
   if (device.online) {
     parts.push(t("Online"))
     if (device.auth === "token") parts.push(t("Device token"))
+    else if (device.auth === "key") parts.push(t("Paired"))
     else if (device.auth === "legacy") parts.push(t("Legacy token connection"))
-    if (device.windowExpiresAt) parts.push(tpl`${piDuration(device.windowExpiresAt - now)} remaining in window`)
   } else {
     const ago = piAgo(device.lastAttachAt, now)
     parts.push(ago ? tpl`Disconnected · ${ago} online` : t("Not connected"))
@@ -289,7 +289,7 @@ export function PiDevicePairing({
                   <PiPlatformIcon platform={device.platform} size={phone ? 20 : 16} className="text-(--cw-icon-fg)" />
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text)">{device.name}</span>
-                    {/* Allow status line to wrap to two lines on mobile (window remaining + allowed dirs); truncate to one line on desktop */}
+                    {/* Allow status line to wrap to two lines on mobile (connection state + allowed dirs); truncate to one line on desktop */}
                     <span
                       className={cn(
                         "text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)",

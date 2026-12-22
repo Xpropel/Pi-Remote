@@ -77,6 +77,7 @@ import {
   deviceAuthState,
   deviceErrorText,
   devicesFromRoomList,
+  reportedStartState,
   findStartedRoom,
   formatPairCode,
   mergeDeviceSessions,
@@ -89,13 +90,13 @@ import {
   parseSessionList,
   pickDefaultDevice,
   pickEntryRoom,
+  tmuxCommand,
   pickLoginRoom,
   platformLabel,
   preferredDeviceId,
   relativeTime,
   rosterActive,
   sessionEmptyHint,
-  windowRemainText,
 } from "../ui/src/relay/devices.ts"
 import { contextReadout } from "../ui/src/relay/contextUsage.ts"
 import {
@@ -394,6 +395,7 @@ test("CommandChannel: preserves structured data.reason on failed ack; omits data
 
 test("CommandChannel: retries once with same dedupeKey if unaccepted, then reports lost", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 20 })
+  ch.connected("boot1", true)
   const ws = fakeSocket()
   ch.attach(ws)
   const p = ch.command("r", "prompt", { message: "x" }, "LOST")
@@ -401,12 +403,14 @@ test("CommandChannel: retries once with same dedupeKey if unaccepted, then repor
   assert.equal(ws.sent.length, 2)
   assert.equal(ws.sent[1].id, ws.sent[0].id)
   assert.equal(ws.sent[1].dedupeKey, ws.sent[0].dedupeKey)
+  assert.equal(ws.sent[0].lookupOnly, undefined)
+  assert.equal(ws.sent[1].lookupOnly, true)
   await assert.rejects(p, /LOST/)
 })
 
 test("CommandChannel: parks on disconnect and replays on reconnect to same relay boot", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
-  ch.connected("boot1")
+  ch.connected("boot1", true)
   const a = fakeSocket()
   ch.attach(a)
   const p = ch.command("r", "steer", { message: "x" })
@@ -414,9 +418,10 @@ test("CommandChannel: parks on disconnect and replays on reconnect to same relay
   ch.disconnected()
   const b = fakeSocket()
   ch.attach(b)
-  ch.connected("boot1")
+  ch.connected("boot1", true)
   assert.equal(b.sent.length, 1)
   assert.equal(b.sent[0].dedupeKey, a.sent[0].dedupeKey)
+  assert.equal(b.sent[0].lookupOnly, true)
   ch.ack({ id: b.sent[0].id, ok: true, data: { disposition: "queued" }, dedup: true })
   assert.deepEqual(await p, { disposition: "queued" })
 })
@@ -563,7 +568,7 @@ test("offline device blocks sending; new cwd must belong to projects allowlist",
   assert.equal(cwdInProjects(["D:\\work"], "C:\\temp"), false)
 })
 
-test("attach command matches platform (.sh vs .cmd); window remaining and relative time read naturally", () => {
+test("attach command matches platform (.sh vs .cmd), with relative activity time", () => {
   assert.equal(attachCommand("macos"), "deploy/attach.sh")
   assert.equal(attachCommand("linux"), "deploy/attach.sh")
   assert.equal(attachCommand("windows"), "deploy\\attach.cmd")
@@ -571,9 +576,7 @@ test("attach command matches platform (.sh vs .cmd); window remaining and relati
   const mac = { ...dev(false), platform: "macos" }
   const gate = composerGate({ deviceMode: true, devices: [mac], selectedDeviceId: "d1", online: true, roomId: "s1" })
   assert.match(gate.placeholder, /deploy\/attach\.sh/)
-  assert.equal(windowRemainText(11 * 3600_000 + 32 * 60_000), "11:32")
-  assert.equal(windowRemainText(65_000), "1:05")
-  assert.equal(windowRemainText(-1), "Expired")
+  assert.equal(dev(true).windowExpiresAt ?? null, null)
   const now = Date.parse("2026-10-21T12:00:00Z")
   assert.equal(relativeTime(now - 30_000, now), "Just now")
   assert.equal(relativeTime(now - 5 * 60_000, now), "5 minutes ago")
@@ -641,7 +644,7 @@ test("device tooltip: displays real relay fields only without fabricating RTT or
     platform: "macOS",
     online: true,
     status: "Connected",
-    details: ["Connected at 2 minutes ago", "Connection window: 1:05 remaining"],
+    details: ["Connected at 2 minutes ago"],
   })
   const offline = deviceTooltipData(
     stripDev("Windows PC", {
@@ -660,7 +663,7 @@ test("device tooltip: displays real relay fields only without fabricating RTT or
     "omits details when timestamps/window are missing",
   )
   const expired = deviceTooltipData(stripDev("expired", { online: true, windowExpiresAt: now - 1 }), now)
-  assert.deepEqual(expired.details, ["Connection window expired"])
+  assert.deepEqual(expired.details, [], "legacy window durations do not change the displayed connection state")
   assert.doesNotMatch(JSON.stringify([online, offline, expired]), /RTT|Mbps|KB\/s/i)
 })
 
@@ -692,11 +695,26 @@ test("legacy relay without device fields creates no empty roster; unknown room d
   assert.equal(filled.length > 0, true)
 })
 
+test("already running replies wait for the right host instead of opening another session", () => {
+  const watch = { kind: "session", key: "s1" }
+  const dev = { id: "d1", platform: "linux" }
+  assert.equal(reportedStartState(watch, dev, "s2", [room({ id: "s2" })]), "mismatch")
+  assert.equal(reportedStartState(watch, dev, "s1", [room({ deviceId: "d2" })]), "mismatch")
+  assert.equal(reportedStartState(watch, dev, "s1", []), "wait")
+  assert.equal(reportedStartState(watch, dev, "s1", [room({ online: false })]), "wait")
+  assert.equal(reportedStartState(watch, dev, "s1", [room()]), "ready")
+  const cwd = { kind: "cwd", key: "/work/first" }
+  assert.equal(reportedStartState(cwd, dev, "s1", [room({ cwd: "/work/first" })]), "ready")
+  assert.equal(reportedStartState(cwd, dev, "s1", [room({ cwd: "/work/second" })]), "mismatch")
+})
+
 test("findStartedRoom: session kind matches id, online, and same device only", () => {
   const seen = new Set()
   assert.equal(findStartedRoom({ kind: "session", key: "s1", seen }, "d1", [room()])?.id, "s1")
   assert.equal(findStartedRoom({ kind: "session", key: "s1", seen }, "d1", [room({ online: false })]), null)
   assert.equal(findStartedRoom({ kind: "session", key: "s1", seen }, "d2", [room()]), null)
+  assert.equal(findStartedRoom({ kind: "session", key: "s1", seen }, "d1", [room({ deviceId: undefined })]), null)
+  assert.equal(findStartedRoom({ kind: "session", key: "s1", seen }, "Unregistered device", [room({ deviceId: undefined })])?.id, "s1")
   assert.equal(findStartedRoom({ kind: "session", key: "nope", seen }, "d1", [room()]), null)
 })
 
@@ -804,7 +822,8 @@ test("lazy send failure: keeps failure on bubble without restoring text or image
   assert.equal(relay.includes("restoreLazyImage"), false, "no longer imports lazy image rollback")
   assert.equal(relay.includes("restoreLazyComposer"), false, "no longer defines restoreLazyComposer")
   assert.match(relay, /send-failed[^\n]*drop: false/, "lazy send failure keeps failed bubble")
-  assert.match(relay, /queueLazySend[\s\S]{0,1400}type: "echo"/, "shows optimistic bubble on enqueue so failure can attach to it")
+  const enqueue = relay.slice(relay.indexOf("const queueLazySend = useCallback"), relay.indexOf("queueLazySendRef.current = queueLazySend"))
+  assert.match(enqueue, /channel\.acceptsMessage\([\s\S]*?return false[\s\S]*?setLazySend\(send\)[\s\S]*?type: "echo"/, "check bytes before enqueueing and adding the optimistic bubble")
 })
 
 test("parseRooms: defaults lastActivity to 0 and preserves offline rooms", () => {
@@ -910,9 +929,11 @@ test("fork backfill: fills empty draft directly; appends on new line with hint w
   assert.match(relay, /pendingBackfillRef/)
   assert.match(relay, /if \(roomRef\.current !== originRoom\)/)
   assert.match(relay, /const backfill = pendingBackfillRef\.current/)
-  // P3-3: subscribing saves old room draft and restores target draft; fork backfill still wins.
-  assert.match(relay, /setDraft\(backfill \? backfill\.text : readRoomDraft\(id\)\)/, "restores backfill or saved room draft")
-  assert.match(relay, /setTimeout\(\(\) => setNotice\(\{ text: notice, tone: "warn" \}\), 0\)/, "surfaces fork hint after switch notice")
+  assert.match(relay, /setDraft\(backfill \? mergeForkDraft\(existing, backfill\.text\)\.text : existing\)/)
+  assert.match(relay, /setDraft\(mergeForkDraft\(draftRef\.current, text\)\.text\)/)
+  assert.match(relay, /if \(draftOwnerRef\.current === key\) setNotice\(\{ text: notice, tone: "warn" \}\)/)
+  assert.deepEqual(mergeForkDraft("new work\nforked text", "forked text"), { text: "new work\nforked text", appended: false })
+  assert.deepEqual(mergeForkDraft("forked text", "forked text"), { text: "forked text", appended: false })
 })
 
 test("resource commands: get_commands accepts extension/prompt/skill only; ignores builtin and malformed items", () => {
@@ -1213,11 +1234,22 @@ test("admin token: empty disables admin actions; admin_required maps to readable
   assert.match(adminTokenErrorText({ code: "timeout" }), /No response from local device/)
 })
 
-test("device management wiring: admin token stored locally only; empty token blocks frames", () => {
+test("device management wiring: admin token stored locally only for the authenticated server; empty token blocks frames", async () => {
 
   const useRelay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(useRelay, /safeStore\.get\(ADMIN_TOKEN_STORAGE_KEY\)/)
-  assert.match(useRelay, /safeStore\.set\(ADMIN_TOKEN_STORAGE_KEY, next\)/)
+  const { LoginSession } = await import("../ui/src/relay/loginSession.ts")
+  const map = new Map()
+  const storage = { getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, v), removeItem: k => map.delete(k) }
+  const endpoint = "ws://127.0.0.1:7002/"
+  const login = new LoginSession(storage, endpoint)
+  login.begin("", endpoint)
+  login.accept(endpoint, "viewer")
+  login.setAdmin("local-only")
+  assert.equal(new LoginSession(storage, endpoint).admin, "local-only")
+  assert.equal(new LoginSession(storage, "ws://127.0.0.1:7003/").admin, "")
+  assert.equal(map.has(ADMIN_TOKEN_STORAGE_KEY), false, "no standalone admin credential is written")
+  login.setAdmin("")
+  assert.equal(new LoginSession(storage, endpoint).admin, "")
   assert.match(useRelay, /pairCreateFrame\(secret\)/)
   assert.match(useRelay, /deviceRevokeFrame\(deviceId, secret\)/)
   assert.equal((useRelay.match(/if \(!adminTokenReady\(secret\)\) throw new RelayError\("admin_required"/g) || []).length, 3, "all three admin APIs reject empty token without sending")
@@ -1504,10 +1536,12 @@ test("multi-image input: 5-image cap / 128K per image / 192K total budget, paste
 
 
 
-  assert.match(relay, /const \[pendingImages, setPendingImagesState\] = useState<SendImage\[\]>\(\[\]\)/)
-  assert.match(relay, /const addPendingImages = useCallback/)
-  assert.match(relay, /const removePendingImage = useCallback/)
-  assert.match(relay, /const clearPendingImages = useCallback/)
+  const attachments = source("../ui/src/relay/useRelayAttachments.ts")
+  assert.match(relay, /useRelayPendingImages\(\)/)
+  assert.match(attachments, /const \[pendingImages, setPendingImagesState\] = useState<SendImage\[\]>\(\[\]\)/)
+  assert.match(attachments, /const addPendingImages = useCallback/)
+  assert.match(attachments, /const removePendingImage = useCallback/)
+  assert.match(attachments, /const clearPendingImages = useCallback/)
   assert.match(relay, /planSendImages\(attached\)/)
   assert.match(relay, /attachedPlan\.notice/, "image errors only notify without returning the whole message")
   assert.match(relay, /if \(attached\.length\)[\s\S]{0,180}clearPendingImages\(\)/, "clear attachments only after send succeeds")
@@ -1603,6 +1637,8 @@ test("model display: prefer modelId, full provider/modelId in tooltip, don't car
   assert.equal(modelLabel(null, ""), "Model")
   const merged = mergeModelMeta({ provider: "a", modelId: "m1", name: "Old" }, { provider: "b", modelId: "m2" })
   assert.deepEqual(merged, { provider: "b", modelId: "m2" }, "old display name must not override after switching model")
+  const another = mergeModelMeta({ provider: "a", modelId: "m1", name: "Nice" }, { provider: "b", modelId: "m1" })
+  assert.deepEqual(another, { provider: "b", modelId: "m1" })
   const same = mergeModelMeta({ provider: "a", modelId: "m1", name: "Nice" }, { provider: "a", modelId: "m1" })
   assert.equal(same.name, "Nice")
 })
@@ -1661,6 +1697,9 @@ const {
   parseTaskListEvent,
   summarizeTasks,
   taskListAfterEvent,
+  pauseTaskSnapshot,
+  taskSnapshotAfterEvent,
+  EMPTY_TASK_SNAPSHOT,
 } = await taskListJiti.import("../ui/src/chat/composer/taskList.ts")
 
 /** Backend contract §task_list_state fixture: three states + activeForm + optional source/at. */
@@ -1755,20 +1794,32 @@ test("task list wiring: useRelay consumes event and exposes taskList, clears on 
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
 
-  assert.match(relay, /const \[taskList, setTaskList\] = useState<TaskListItem\[\]>\(\[\]\)/, "state lives in useRelay")
-  assert.match(
-    relay,
-    /case "task_list_state":[\s\S]{0,260}setTaskList\(\(current\) => taskListAfterEvent\(current, event\)\)/,
-    "uses the single event reducer without separate task list",
-  )
-  assert.match(relay, /\n\s+taskList,\n/, "Relay exposes taskList")
-  assert.ok((relay.match(/setTaskList\(\[\]\)/g) || []).length >= 5, "clears on room switch, clearRoom, lazy session, connect, disconnect")
+  assert.match(relay, /const \[taskSnapshot, setTaskSnapshot\] = useState\(EMPTY_TASK_SNAPSHOT\)/, "one state for list, progress and warning")
+  assert.match(relay, /case "task_list_state":[\s\S]{0,260}setTaskSnapshot\(\(current\) => taskSnapshotAfterEvent\(current, event\)\)/)
+  assert.match(relay, /taskList: taskSnapshot.tasks,/)
+  assert.ok((relay.match(/setTaskSnapshot\(EMPTY_TASK_SNAPSHOT\)/g) || []).length >= 5, "clears on room switch, clearRoom, lazy session, connect, disconnect")
+})
 
-
-
+test("task snapshot: progress, unavailable state and rows change as one unit", () => {
+  const progress = { total: 160, completed: 100 }
+  const full = taskSnapshotAfterEvent(EMPTY_TASK_SNAPSHOT, { ...TASK_LIST_FRAME, progress })
+  assert.deepEqual(full.progress, progress)
+  assert.equal(taskSnapshotAfterEvent(full, { tasks: [{}] }), full)
+  const stopped = pauseTaskSnapshot(full)
+  assert.equal(stopped.tasks.find(item => item.status === "in_progress"), undefined)
+  assert.ok(full.tasks.some(item => item.status === "in_progress"))
+  assert.deepEqual(stopped.progress, progress)
+  const large = taskSnapshotAfterEvent(full, { tasks: [], unavailable: true })
+  assert.deepEqual(large, { tasks: [], unavailable: true })
+  assert.deepEqual(taskSnapshotAfterEvent(large, { tasks: [] }), EMPTY_TASK_SNAPSHOT)
+  const regular = taskSnapshotAfterEvent(large, TASK_LIST_FRAME)
+  assert.ok(regular.tasks.length && !regular.unavailable && !regular.progress)
+  const inconsistent = taskSnapshotAfterEvent(full, { ...TASK_LIST_FRAME, progress: { total: 160, completed: 160 } })
+  assert.equal(inconsistent.progress, undefined, "cannot claim all tasks complete when an active row is present")
 })
 
 // ---------------------------------------------------------------------------
+// Host prompt wait// ---------------------------------------------------------------------------
 // Host prompt wait (ui_prompt_start/end -> relay.uiPrompt -> status bar in ComposerCard)
 // ---------------------------------------------------------------------------
 
@@ -1899,7 +1950,7 @@ test("attention pipeline wiring (F3 / B-1, B-2, B-3, B-8): edges logged before f
 
   // B-1: roster edges fed in two places (auth_result + room_list); off-room event edge logging must run before room filter return
   assert.equal(
-    (relay.match(/trackRoomListEdges\(roomTurnTrackerRef\.current, list, roomRef\.current\)/g) || []).length,
+    (relay.match(/trackRoomListEdges\(roomTurnTrackerRef\.current, list, roomRef\.current, Date\.now\(\), Array\.isArray\(msg\.inbox\)\)/g) || []).length,
     2,
     "both auth and room_list feed roster edges",
   )
@@ -2939,12 +2990,14 @@ test("tree jump mode: defaults to direct; summarize:true only when explicitly ch
 test("session menu: unloaded sessions allow rename/export/cold fork; tree/compact/clone still require active session", () => {
 
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(relay, /runDeviceCommand\(deviceId, "rename_session_file", \{ sessionPath: target, name: next \}\)/)
-  assert.match(relay, /runDeviceCommand\(deviceId, "export_session_file", \{ sessionPath: target, format \}\)/)
-  assert.match(relay, /runDeviceCommand\(deviceId, "fork_session_file", \{ sessionPath: target \}\)/)
+  const files = readFileSync(new URL("../ui/src/relay/useRelayFileCommands.ts", import.meta.url), "utf8")
+  assert.match(files, /sessionId: row\.id/, "file operations include the indexed session identity")
+  assert.match(files, /runDeviceCommand\(deviceId, "rename_session_file", \{ \.\.\.targetFile\(deviceId, target\), name: next \}\)/)
+  assert.match(files, /runDeviceCommand\(deviceId, "export_session_file", \{ \.\.\.targetFile\(deviceId, target\), format \}\)/)
+  assert.match(files, /runDeviceCommand\(deviceId, "fork_session_file", \{ \.\.\.targetFile\(deviceId, target\) \}\)/)
   assert.match(relay, /if \(!deviceModeRef\.current\) throw new RelayError\("unsupported"/, "legacy relay explicitly rejects instead of faking success")
-  assert.match(relay, /upsertSessionRow\(deviceId, \{ \.\.\.row, name: actual \}\)/, "session list updates immediately after rename")
-  assert.match(relay, /upsertSessionRow\(deviceId, sessionFileRow\(rec\.session\)\)/, "new session appears in list immediately after cold fork")
+  assert.match(files, /upsertSessionRow\(deviceId, \{ \.\.\.row, name: actual \}\)/, "session list updates immediately after rename")
+  assert.match(files, /upsertSessionRow\(deviceId, sessionFileRow\(rec\.session\)\)/, "new session appears in list immediately after cold fork")
   assert.match(relay, /\n\s+renameSessionFile,\n\s+exportSessionFile,\n\s+forkSessionFile,\n/, "all three entrypoints exported")
 })
 
@@ -2961,4 +3014,182 @@ test("unloaded session dialogs: rename/export/cold fork read target file directl
   assert.match(viewer, /const active = dev\.activeRoomId \? rooms\.peek\(dev\.activeRoomId\) : null/, "fall back to active room")
   assert.match(viewer, /if \(!local\) \{[\s\S]{0,300}?device_no_active_session/, "explicitly errors when no extension connection instead of falling through to attach window")
   assert.match(viewer, /runCommand\(ws, msg, targetRoom, local, extra\)/, "inactive commands route to target cwd room connection (P2-1; empty targetRoom matches legacy behavior)")
+})
+
+test("CommandChannel: a resend transport failure is unknown after a successful send, never offline", async () => {
+  const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
+  ch.connected("boot1", true)
+  const a = fakeSocket()
+  ch.attach(a)
+  const p = ch.command("r", "prompt", { message: "one" })
+  ch.disconnected()
+  ch.attach({ readyState: 1, send() { throw new Error("connection lost") } })
+  ch.connected("boot1", true)
+  await assert.rejects(p, (e) => e.code === "result_unknown")
+})
+
+test("CommandChannel: a relay without safe lookup still refreshes reads but never repeats a write", async () => {
+  const ch = new CommandChannel({ acceptTimeoutMs: 500, graceMs: 500 })
+  ch.connected("old", false)
+  const a = fakeSocket()
+  ch.attach(a)
+  const write = ch.command("r", "prompt", { message: "one" }).catch((e) => e.code)
+  const read = ch.command("r", "get_state", {})
+  ch.disconnected()
+  const b = fakeSocket()
+  ch.attach(b)
+  ch.connected("old", false)
+  assert.deepEqual(b.sent.map(f => f.command), ["get_state"])
+  ch.ack({ id: b.sent[0].id, ok: true, data: {} })
+  await read
+  assert.equal(await write, "result_unknown")
+})
+
+test("CommandChannel: repeated disconnect notifications cannot extend the same reconnect grace", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const ch = new CommandChannel({ acceptTimeoutMs: 100, graceMs: 50 })
+  ch.attach(fakeSocket())
+  const p = ch.command("r", "prompt", {}).catch(e => e.code)
+  ch.disconnected()
+  t.mock.timers.tick(40)
+  ch.disconnected()
+  t.mock.timers.tick(12)
+  assert.equal(ch.size, 0)
+  assert.equal(await p, "result_unknown")
+})
+
+test("CommandChannel uses the negotiated limit on complete UTF-8 frames including escapes and attachments", async () => {
+  const ch = new CommandChannel()
+  const ws = fakeSocket()
+  ch.attach(ws)
+  const images = [{ type: "image", mimeType: "image/png", data: "a".repeat(180) }]
+  const args = {message: '🌍中\n"\\'.repeat(20), cid: "abc", images}
+  const encoded = JSON.stringify({type:"command",id:"c1_000000",room:"r",command:"prompt",args,dedupeKey:"c1_000000"})
+  const limit = Buffer.byteLength(encoded)
+  assert.ok(limit>encoded.length)
+  ch.connected("boot",true,limit-1)
+  assert.equal(ch.acceptsMessage("r","prompt",args.message,"abc",images),false)
+  assert.equal(ch.acceptsMessage("r","prompt",args.message,"abc"),true)
+  assert.equal(ch.acceptsFrame(encoded),false)
+  ch.connected("boot",true,limit)
+  assert.equal(ch.acceptsFrame(encoded),true)
+  assert.equal(ch.acceptsMessage("r","prompt",args.message,"abc",images),true)
+  const p=ch.command("r","prompt",args)
+  assert.equal(ws.sent.length,1)
+  ch.ack({id:ws.sent[0].id,ok:true})
+  await p
+  for (const bad of [
+    ch.raw({type:"other",text:"a".repeat(limit)}),
+    ch.command("r","prompt",{message:"中".repeat(limit)}),
+    ch.deviceCommand("dev","get_file",{path:"b".repeat(limit)},1000,"timeout"),
+  ]) await assert.rejects(bad, e=>e.code==="payload_too_large" && e.retryable===false)
+  assert.equal(ch.size,0)
+  assert.equal(ws.sent.length,1)
+  ch.connected("other",true,NaN)
+  assert.equal(ch.acceptsFrame("a".repeat(262144)),true)
+  assert.equal(ch.acceptsFrame("中".repeat(88000)),false)
+})
+
+test("an exact-fit write becoming too large in lookup mode is unknown and the retry is not transmitted", async () => {
+  const ch=new CommandChannel()
+  const ws=fakeSocket()
+  ch.attach(ws)
+  ch.connected("boot",true)
+  const p=ch.command("r","prompt",{message:"hi"}).catch(e=>e.code)
+  const size=Buffer.byteLength(JSON.stringify(ws.sent[0]))
+  ch.disconnected()
+  ch.connected("boot",true,size)
+  assert.equal(await p,"result_unknown")
+  assert.equal(ws.sent.length,1)
+})
+
+test("standalone rooms allow live chats only, without making a registered offline device available", () => {
+  const list = [room({ online:false }),room({ id:"s2", online:true })]
+  const pending=devicesFromRoomList([],list)
+  assert.equal(pending.length,1)
+  assert.equal(pending[0].roomOnly,true)
+  assert.equal(pending[0].online,true)
+  assert.equal(pending[0].paired,false)
+  assert.equal(composerGate({authed:true,deviceMode:true,devices:pending,selectedDeviceId:"d1",roomId:"s2",online:true}).canSend,true)
+  assert.equal(devicesFromRoomList([], [list[0]])[0].online,false)
+  const disconnected=devicesFromRoomList([dev(false)],list)
+  assert.equal(disconnected[0].online,false)
+  assert.equal(disconnected[0].roomOnly,undefined)
+  assert.equal(devicesFromRoomList([dev(true)],list)[0].roomOnly,undefined)
+})
+
+test("a room reply belongs to the selection and cannot replace more recent field changes", async () => {
+  const { createRoomReplyOrder } = await import("../ui/src/relay/roomReplies.ts")
+  const order = createRoomReplyOrder()
+  const first = order.start("get_state","a")
+  const later = order.start("get_state","a")
+  assert(!first("model","a"))
+  assert(!later("name","b"))
+  const select = order.start("set_model","a")
+  assert(!later("model","a"))
+  assert(later("name","a"))
+  order.changed("thinking")
+  assert(!later("thinking","a"))
+  order.start("set_model","a")
+  assert(!select("model","a"))
+  order.reset()
+  assert(!later("name","a"), "A -> B -> A is a new selection")
+  assert(order.start("get_state","a")("model","a"))
+})
+
+test("queue-sync cannot replace the original optimistic text with a clipped preview", () => {
+  const text="x".repeat(4000)+" Read the full tail"
+  const original=reduceTranscript(emptyTranscript(),{type:"echo",cid:"cid-clip",text})
+  const next=reduceTranscript(original,{type:"queue-sync",items:[
+    {id:"rq",segment:"steer",text:text.slice(0,4000),cid:"cid-clip",status:"pending",truncated:true,textLen:text.length},
+  ]})
+  assert.equal(next.items[0].text,text)
+  assert.equal(next.items[0].status,"awaiting")
+})
+
+test("stream repair replaces only the live assistant body and cannot reopen settled turns", () => {
+  const start = { type: "message-start", message: asst("a", { timestamp: 1000, stopReason: "pending", model: "original" }) }
+  const replace = { type: "message-preview", message: asst("abcd", { timestamp: 1000, stopReason: "pending" }) }
+  let s = reduce(emptyTranscript(), { type: "snapshot", messages: [user("question")] }, start)
+  const key = s.liveKey
+  assert.equal(reduce(s, { ...replace, message: asst("old", { timestamp: 500 }) }), s)
+  s = reduce(s, replace, { type: "message-update", event: { type: "text_delta", contentIndex: 0, delta: "ef" } })
+  assert.equal(s.liveKey, key)
+  assert.equal(s.items.at(-1).model, "original")
+  assert.deepEqual(kinds(s), ["user:question", "assistant:abcdef"])
+  s = reduce(s, { type: "message-end", message: asst("done", { timestamp: 1000 }) })
+  assert.equal(reduce(s, replace), s)
+  assert.equal(s.liveKey, null)
+  assert.deepEqual(kinds(s), ["user:question", "assistant:done"])
+})
+
+test("replaying a pending start with the same live timestamp does not leave a ghost bubble", () => {
+  const first = asst("head", { timestamp: 500, stopReason: "pending" })
+  const more = asst("head tail", { timestamp: 500, stopReason: "pending" })
+  const s = reduce(emptyTranscript(), { type: "snapshot", messages: [first] }, { type: "message-start", message: more })
+  assert.deepEqual(kinds(s), ["assistant:head tail"])
+  assert.equal(s.items[0].key, s.liveKey)
+})
+
+test("only the requested launch in this directory and device can take the first message", () => {
+  const launchId = "e1".repeat(16)
+  const raw = { id: "mine", deviceId: "d1", online: true, cwd: "/work", launchId }
+  const list = parseRooms([raw, { ...raw, id: "alt", launchId: "01".repeat(16), lastActivity: 9999 }])
+  const watch = { kind: "cwd", key: "/work", seen: new Set(), launchId }
+  const device = { id: "d1", platform: "linux" }
+  assert.equal(findStartedRoom(watch, "d1", list, "linux")?.id, "mine")
+  assert.equal(findStartedRoom(watch, "other", list, "linux"), null)
+  assert.equal(findStartedRoom(watch, "d1", list.slice(1), "linux"), null)
+  assert.equal(findStartedRoom({ ...watch, reportedRoomId: "alt" }, "d1", list, "linux"), null)
+  assert.equal(reportedStartState(watch, device, "alt", list), "mismatch")
+  assert.equal(reportedStartState(watch, device, "mine", list), "ready")
+  assert.equal(parseRooms([{ ...raw, online: false }])[0].launchId, undefined)
+  assert.equal(parseRooms([{ ...raw, launchId: "invalid" }])[0].launchId, undefined)
+})
+
+test("a terminal hint accepts only an exact generated tmux session", () => {
+  assert.equal(tmuxCommand("pi-test-abcdefgh1234"), "tmux attach-session -t '=pi-test-abcdefgh1234'")
+  for (const name of [null, {}, 1, "pi-test", "pi-abc-01234567890;", "pi-test-abcdefgh1234\n", "pi-" + "x".repeat(33) + "-abcdefgh1234"]) {
+    assert.equal(tmuxCommand(name), undefined)
+  }
 })

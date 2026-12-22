@@ -29,14 +29,14 @@ import {
   type PiSidebarSession,
 } from "@/pi/sidebar"
 import { MoreVerticalIcon } from "@/pi/sidebar/components/icons"
-import { presetNewSession, resetNewSessionSelection, syncActiveRelayRoom } from "./NewSessionContainer"
+import { presetNewSession, resetNewSessionSelection } from "./NewSessionContainer"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import type { SidebarDrawerControl } from "@/pi/hooks/useSidebarDrawer"
 import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { effectiveSidebarArchivesOf, filterSessionsByRetention } from "@/pi/model/settingsHost"
-import { sessionStatusLineOf, sidebarDataOf, openSessionRow } from "@/pi/model/sidebarSource"
+import { sessionStatusLineOf, sidebarDataOf, sidebarRowForKey, openSessionRow } from "@/pi/model/sidebarSource"
 import { sidebarGroups } from "@/pi/model/sidebarGroups"
 import { PI_SHORTCUT_KEYS, piPlatformOf } from "@/pi/model/shortcuts"
 import { searchSessions } from "@/shell/searchModel"
@@ -116,7 +116,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   const resolvedTheme = theme ?? themeOf()
   const account = relay.serverName || "local"
   const deviceId = relay.selectedDeviceId ?? ""
-  const localStore = useSidebarLocalState(account, deviceId)
+  const localStore = useSidebarLocalState(account, deviceId, relay.sidebarOwner)
   const scopeState = localStore.scopeState
   const settingsPrefs = usePiSettingsPrefs()
   // Body search (A-3): search message bodies on the selected device while sidebar search is open; hits feed data.search.body
@@ -137,6 +137,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     })
     const sessions = filterSessionsByRetention(base.sessions, settingsPrefs.retention, now, relay.roomId)
     const effectiveArchives = effectiveSidebarArchivesOf({
+      restored: scopeState.restored,
       manualArchives: scopeState.archives,
       autoArchive: settingsPrefs.autoArchive,
       now,
@@ -247,9 +248,9 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       width: clampSidebarWidth(ui.prefs.sidebarWidth),
       collapsed,
       search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
-      // Inbox badge (design D section 1): counts only waiting+error+done in attention list -- identical to ledger pending
-      // count via the sole export attentionItemsOf; device-offline lines are excluded.
-      inboxCount: base.attention.filter((item) => item.kind === "waiting" || item.kind === "error" || item.kind === "done").length,
+      // Count exactly the rows the user can see on the Pending page,
+      // including offline alerts and the current session.
+      inboxCount: relay.inbox.length,
       now,
     }
   }, [relay, ui.prefs.grouping, ui.prefs.sidebarWidth, collapsed, ui.expanded, ui.search, scopeState, localStore.workspaceName, settingsPrefs.autoArchive, settingsPrefs.retention, now, deviceMenuOpen, account, deviceId, bodySearch, resolvedTheme, archiveView, menuTargetId])
@@ -258,19 +259,11 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   const currentGroupId = data.groups.find((g) => g.kind === "workspace" && g.sessions.some((s) => s.selected))?.id
   const revealFolder = localStore.revealFolder
   useEffect(() => {
-    syncActiveRelayRoom(relay.roomId)
-  }, [relay.roomId])
-  useEffect(() => {
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
 
   const openRowByKey = (key: string) => {
-    const id = key.includes("::") ? key.split("::").slice(1).join("::") : key
-    const base = sidebarDataOf({
-      devices: relay.devices, rooms: relay.rooms, sessionsByDevice: relay.sessionsByDevice, roomId: relay.roomId,
-      dialogs: relay.dialogs, uiPrompt: relay.uiPrompt, turnEnd: relay.turnEnd, roomTurnEnds: relay.roomTurnEnds, inbox: relay.inbox, selectedDevice: relay.selectedDevice,
-    })
-    const session = base.sessions.find((s) => s.id === id)
+    const session = sidebarRowForKey(relay.devices, relay.rooms, relay.sessionsByDevice, key)
     if (session) {
       act.setSearch(null)
       openSessionRow(relay, session, act.openSession)
@@ -318,7 +311,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     addDevice: () => act.openDialog({ id: PI_UI_IDS.pairing }),
     openDeviceHub: leave(() => act.openDeviceHub()),
     togglePin: localStore.togglePin,
-    toggleArchive: localStore.toggleArchive,
+    toggleArchive: key => localStore.toggleArchive(key, archiveView),
     // Flip based on visible collapse state: groups auto-expanded for pending items have no stored value
     toggleGroup: (groupId) => localStore.toggleFolder(groupId, archiveView ? undefined : data.groups.find((g) => g.id === groupId && g.kind === "workspace")?.collapsed),
     toggleExpanded: (groupId) => act.toggleExpanded(groupId),

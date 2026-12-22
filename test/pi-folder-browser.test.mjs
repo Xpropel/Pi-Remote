@@ -337,3 +337,17 @@ describe("folderErrorText / middleEllipsis / emptyFolderBrowserState", () => {
     assert.equal(emptyFolderBrowserState({ loading: true }).loading, true)
   })
 })
+
+test("root breadcrumbs remain absolute and POSIX names containing backslashes stay intact", () => {
+  assert.deepEqual(breadcrumbOf("/a/b", "/", "linux").map(c => c.path), ["/", "/a", "/a/b"])
+  assert.deepEqual(breadcrumbOf("D:\\a\\b", "D:\\", "windows").map(c => c.path), ["D:/", "D:/a", "D:/a/b"])
+  assert.deepEqual(breadcrumbOf("/a/b\\c", "/a", "linux").at(-1), { label: "b\\c", path: "/a/b\\c" })
+})
+
+test("a directory page continuation refers to the final returned name only", () => {
+  const page = { entries: [{ name: "archive", path: "/work/archive" }], truncated: true, nextAfter: "archive" }
+  assert.equal(parseDirList(page).nextAfter, "archive")
+  assert.ok(!("nextAfter" in parseDirList({ ...page, nextAfter: "/other" })))
+  assert.ok(!("nextAfter" in parseDirList({ ...page, truncated: false })))
+  assert.ok(!("nextAfter" in parseDirList({ truncated: true })), "older attach retains a truncation-only page")
+})

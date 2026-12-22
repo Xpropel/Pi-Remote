@@ -319,3 +319,68 @@ test("keepalive: throwing ping on one client does not disrupt other clients or m
   assert.equal(bad.terminated, 1);
   assert.equal(good.pings, 3);
 });
+
+test("clock change: request tokens are elapsed-time based, including backward and forward wall jumps", async t => {
+  const clock = fakeClock(1700000000000);
+  const ws = new FakeWS();
+  t.after(() => { clearAuthTimer(ws); clock.restore(); });
+  const accepted = [];
+  attachCommon(ws, { ...CFG, rateBurst: 2, ratePerSec: 10 }, { onMessage: f => accepted.push(f.id) });
+  const request = id => ws.emit("message", Buffer.from(JSON.stringify({ type: "ping", id })), false);
+  request("before");
+  clock.advance(-3600000);
+  request("after");
+  clock.advance(7200000);
+  request("tooSoon");
+  assert.deepEqual(accepted, ["before", "after"]);
+  assert.equal(ws.sent.map(JSON.parse).filter(f => f.code === "rate_limited").length, 1);
+  await new Promise(resolve => setTimeout(resolve, 145));
+  request("refilled");
+  assert.deepEqual(accepted, ["before", "after", "refilled"]);
+  assert.ok(ws._state.tokens >= 0 && ws._state.tokens <= 2);
+});
+
+test("clock change: a delayed sweep gives clients a new challenge but does not keep a silent peer forever", t => {
+  const clock = fakeClock(1700000000000);
+  const ws = makeAttached();
+  t.after(() => { clearAuthTimer(ws); clock.restore(); });
+  const tick = captureKeepalive([ws]).tick;
+  tick();
+  clock.advance(30000);
+  tick();
+  clock.advance(66000);
+  tick();
+  assert.equal(ws.terminated, 0);
+  clock.advance(30000);
+  tick();
+  assert.equal(ws.terminated, 0);
+  clock.advance(30000);
+  tick();
+  assert.equal(ws.terminated, 1);
+});
+
+test("clock change: late or older pong does not replace a more recent latency sample", t => {
+  const clock = fakeClock(1700000000000);
+  const ws = makeAttached();
+  t.after(() => { clearAuthTimer(ws); clock.restore(); });
+  const payloads = [];
+  ws.ping = data => payloads.push(data);
+  const tick = captureKeepalive([ws]).tick;
+  tick();
+  clock.advance(12);
+  ws.emit("pong", payloads[0]);
+  assert.equal(ws._state.latencyMs, 12);
+  tick();
+  clock.advance(7200000);
+  ws.emit("pong", payloads[1]);
+  assert.equal(ws._state.latencyMs, 12, "a clock jump is not link latency");
+  tick();
+  clock.advance(30000);
+  tick();
+  clock.advance(5);
+  ws.emit("pong", payloads[2]);
+  assert.equal(ws._state.latencyMs, 12);
+  clock.advance(17);
+  ws.emit("pong", payloads[3]);
+  assert.equal(ws._state.latencyMs, 15);
+});

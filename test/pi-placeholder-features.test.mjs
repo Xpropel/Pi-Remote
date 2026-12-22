@@ -126,7 +126,7 @@ test("voiceDictation: SpeechRecognition detection, transcript join, draft merge,
   assert.equal(voice.resolveRecognitionLang("auto", "en-GB"), "en-GB")
   assert.equal(voice.resolveRecognitionLang("auto", "en"), "en-US")
   assert.equal(voice.resolveRecognitionLang("auto", "zh-TW"), "zh-TW")
-  assert.equal(voice.resolveRecognitionLang("auto", ""), "zh-CN")
+  assert.equal(voice.resolveRecognitionLang("auto", ""), "en-US")
 
   assert.equal(voice.dictationShortcutMatchesEvent("Caps Lock", { key: "CapsLock" }), true)
   assert.equal(voice.dictationShortcutMatchesEvent("Caps Lock", { key: "CapsLock", shiftKey: true }), false)

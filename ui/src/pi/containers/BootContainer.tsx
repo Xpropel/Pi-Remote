@@ -1,9 +1,8 @@
 import { useMemo } from "react"
 import { PiNoDevices } from "@/components/pi/shell"
-import { PiCenteredState, PiMark } from "@/components/pi/shared"
+import { PiButton, PiCenteredState, PiMark } from "@/components/pi/shared"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf } from "@/pi/model/boot"
 import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
-import { readActiveRelayUrl } from "@/relay/relayEndpoint"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -31,7 +30,12 @@ export function BootContainer(props: PiContainerProps) {
         <div data-pi-boot="connecting" className="flex h-full items-center justify-center pb-16">
           <PiCenteredState
             spinner
-            title={<span className="font-normal text-(--cw-pi-text-secondary)">{connectingText(relayHostOf(relay.relayUrl || readActiveRelayUrl() || import.meta.env.VITE_RELAY_URL, location))}</span>}
+            actions={!relay.authed ? (
+              <PiButton kind="outline" data-cw-id="pi-connecting-switch-server" onClick={relay.logout}>
+                {t("Switch server")}
+              </PiButton>
+            ) : undefined}
+            title={<span className="font-normal text-(--cw-pi-text-secondary)">{connectingText(relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location))}</span>}
           />
         </div>
       )

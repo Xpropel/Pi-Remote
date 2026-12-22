@@ -206,7 +206,11 @@ export function indexedDbIdentityStore(factory: IDBFactory): IdentityKvStore {
         request.onupgradeneeded = () => {
           if (!request.result.objectStoreNames.contains(IDB_STORE)) request.result.createObjectStore(IDB_STORE)
         }
-        request.onsuccess = () => resolve(request.result)
+        request.onsuccess = () => {
+          const db = request.result
+          db.onversionchange = () => { db.close(); dbPromise = null }
+          resolve(db)
+        }
         request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"))
       })
     }
@@ -217,7 +221,9 @@ export function indexedDbIdentityStore(factory: IDBFactory): IdentityKvStore {
     return new Promise<T>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, mode)
       const request = op(tx.objectStore(IDB_STORE))
-      request.onsuccess = () => resolve(request.result)
+      // An individual request can succeed before its transaction is aborted.
+      tx.oncomplete = () => resolve(request.result)
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"))
       request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"))
       tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"))
     })
@@ -264,15 +270,68 @@ export interface IdentityPlatform {
   store: IdentityKvStore
 }
 
+/** The same browser origin can connect to several installations, all with
+ * account "admin". Keep identity keys and content keys together per relay.
+ * A legacy binding is moved in a single transaction on the old endpoint only. */
+function identityPrefix(endpoint: string): string {
+  return "relay.v2/" + encodeURIComponent(endpoint) + "/"
+}
+
+export function scopedIdentityStore(store: IdentityKvStore, url: string): IdentityKvStore {
+  const prefix = identityPrefix(url)
+  return {
+    get: key => store.get(prefix + key),
+    put: (key, value) => store.put(prefix + key, value),
+    remove: key => store.remove(prefix + key),
+  }
+}
+
+async function migrateIdentity(factory: IDBFactory, endpoint: string) {
+  const prefix = identityPrefix(endpoint)
+  await new Promise<void>((resolve, reject) => {
+    const request = factory.open(IDB_NAME, 1)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(IDB_STORE)) request.result.createObjectStore(IDB_STORE)
+    }
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const db = request.result
+      const tx = db.transaction(IDB_STORE, "readwrite")
+      tx.oncomplete = () => { db.close(); resolve() }
+      tx.onabort = () => { db.close(); reject(tx.error) }
+      const store = tx.objectStore(IDB_STORE)
+      const legacy = store.get(IDENTITY_RECORD_KEY)
+      const book = store.get(ACK_RECORD_KEY)
+      const current = store.get(prefix + IDENTITY_RECORD_KEY)
+      const currentBook = store.get(prefix + ACK_RECORD_KEY)
+      currentBook.onsuccess = () => {
+        // Never mix two existing identities or replace a newer registration.
+        if (!legacy.result || current.result || currentBook.result) return
+        store.put(legacy.result, prefix + IDENTITY_RECORD_KEY)
+        if (book.result) store.put(book.result, prefix + ACK_RECORD_KEY)
+        store.delete(IDENTITY_RECORD_KEY)
+        store.delete(ACK_RECORD_KEY)
+      }
+    }
+  })
+}
+
+const browserStores = new WeakMap<IDBFactory, IdentityKvStore>()
+
 /** Browser platform: WebCrypto + IndexedDB. Null when either is missing. */
 export function browserIdentityPlatform(): IdentityPlatform | null {
   const cryptoObject = (globalThis as { crypto?: Crypto }).crypto
   const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB
   if (!cryptoObject?.subtle || !idb) return null
+  let store = browserStores.get(idb)
+  if (!store) {
+    store = indexedDbIdentityStore(idb)
+    browserStores.set(idb, store)
+  }
   return {
     subtle: cryptoObject.subtle,
     randomBytes: (length) => cryptoObject.getRandomValues(new Uint8Array(length)),
-    store: indexedDbIdentityStore(idb),
+    store,
   }
 }
 
@@ -296,7 +355,7 @@ export function browserIdentityPlatform(): IdentityPlatform | null {
  * viewer_list reply frame (its `id` echo routes the reply).
  */
 export interface ViewerIdentityTransport {
-  sendAdminCommand(frame: Record<string, unknown>): Promise<unknown>
+  sendAdminCommand(frame: Record<string, unknown>, registrationToken?: string): Promise<unknown>
   requestViewerList(frame: Record<string, unknown>): Promise<unknown>
 }
 
@@ -573,7 +632,7 @@ export class ViewerIdentityCore {
    * with admin:true -- the admin gate, not this flag, is what authorizes
    * the registration itself.
    */
-  async enable(transport: ViewerIdentityTransport): Promise<ViewerIdentityState> {
+  async enable(transport: ViewerIdentityTransport, registrationToken?: string): Promise<ViewerIdentityState> {
     await this.ensureKeys()
     const info = this.registrationInfo()
     if (!info) throw new Error(t("Failed to generate identity key"))
@@ -590,7 +649,7 @@ export class ViewerIdentityCore {
     // show the reason instead of presenting the keys as registered.
     let data: Record<string, unknown> | null
     try {
-      data = (await transport.sendAdminCommand(frame)) as Record<string, unknown> | null
+      data = (await transport.sendAdminCommand(frame, registrationToken)) as Record<string, unknown> | null
     } catch (error) {
       this.lastError = errorCodeOf(error)
       throw error
@@ -1106,6 +1165,7 @@ export class ViewerIdentityCore {
 /* Default singleton + facade (the settings/backup surface)            */
 /* ------------------------------------------------------------------ */
 
+let currentEndpoint = ""
 let defaultCorePromise: Promise<ViewerIdentityCore | null> | null = null
 
 /**
@@ -1114,10 +1174,17 @@ let defaultCorePromise: Promise<ViewerIdentityCore | null> | null = null
  * store fails to load). useRelay and the facade share this one instance,
  * so auth state and settings state never diverge.
  */
-export function getDefaultViewerIdentityCore(): Promise<ViewerIdentityCore | null> {
-  if (!defaultCorePromise) {
-    const platform = browserIdentityPlatform()
-    defaultCorePromise = platform ? ViewerIdentityCore.load(platform).catch(() => null) : Promise.resolve(null)
+export function getDefaultViewerIdentityCore(endpoint = currentEndpoint, legacyEndpoint = ""): Promise<ViewerIdentityCore | null> {
+  if (!defaultCorePromise || currentEndpoint !== endpoint) {
+    currentEndpoint = endpoint
+    defaultCorePromise = (async () => {
+      const platform = browserIdentityPlatform()
+      if (!platform || !endpoint) return null
+      // A join link may open a different server before the old one is
+      // visited again. Bind the old records to their original endpoint now.
+      if (legacyEndpoint) await migrateIdentity(globalThis.indexedDB, legacyEndpoint)
+      return ViewerIdentityCore.load({ ...platform, store: scopedIdentityStore(platform.store, endpoint) })
+    })().catch(() => null)
   }
   return defaultCorePromise
 }
@@ -1144,9 +1211,10 @@ export const viewerIdentity = {
     return core ? core.snapshot() : EMPTY_VIEWER_IDENTITY_STATE
   },
   /** Generate this browser's identity keys and register them with the relay. */
-  async enable(): Promise<ViewerIdentityState> {
+  async enable(registrationToken?: string): Promise<ViewerIdentityState> {
+    const transport = requireTransport()
     const core = await requireCore()
-    return core.enable(requireTransport())
+    return core.enable(transport, registrationToken)
   },
   /**
    * Forget the local identity entirely (keys and ACK copies wiped), so a

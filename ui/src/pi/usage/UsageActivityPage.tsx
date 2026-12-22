@@ -495,7 +495,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 <span key={month.key} className="pi-usage-month">{month.label}</span>
               ))}
             </div>
-              {tip ? (
+              {tip && days.includes(tip.day) ? (
                 <div className="pi-usage-tip" data-flip={tip.flip ? "" : undefined} style={{ left: tip.x, top: tip.y }} role="tooltip" data-pi-usage-surface="P10-USAGE-08">
                   <p className="pi-usage-tip-date">{formatDayHuman(tip.day.date)}</p>
                   <p className="pi-usage-tip-values">

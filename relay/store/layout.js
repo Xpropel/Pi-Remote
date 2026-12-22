@@ -5,12 +5,17 @@
  *
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
+const { replacementTarget, verifyTarget } = require("./active-file");
+const { stamp, sameVersion } = require("./pressure");
+const { boundManifest, MAX_MANIFEST_READ } = require("./recovery");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { StringDecoder } = require("node:string_decoder");
 const {
   UNCLASSIFIED_SEG,
+  FIRST_BATCH_FILE,
+  MIGRATION_ARTIFACT,
   MANIFEST_VERSION,
   CKPT_TMP_RE,
   CKPT_TMP_MAX_AGE_MS,
@@ -22,13 +27,62 @@ const {
   encMetaOf,
 } = require("./codec");
 
+// A migration has one commit point: replacing <room>.jsonl with the staged
+// file. Before that rename, the old active file is untouched and its sidecars
+// can be restored. Afterwards, only the retired sidecars need cleanup.
+// "!" cannot occur in a room id. No temporary name ends in .jsonl.
+
+function roomFiles(dir, { strict = false, roomId } = {}) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch (error) {
+    if (strict) throw error; // Never publish over a directory we could not enumerate.
+    return [];
+  }
+  // A blocked rollback in one room must not block all other rooms in the same directory.
+  const prefix = roomId ? `.migrate!${roomId}!` : ".migrate!";
+  // A first batch is committed only by its rename. A surviving staging
+  // file was never visible to any reader. Do not replay those bytes.
+  const artifacts = [];
+  for (const name of names) {
+    if (name.startsWith(prefix)) artifacts.push(name);
+    if (!name.startsWith(".append!")) continue;
+    const id = FIRST_BATCH_FILE.exec(name)?.[1];
+    if (id && (!roomId || roomId === id)) {
+      try { fs.unlinkSync(path.join(dir, name)); } catch {}
+    }
+  }
+  if (!artifacts.length) return names;
+  const pending = new Set(names);
+  for (const name of artifacts) {
+    const match = MIGRATION_ARTIFACT.exec(name);
+    if (!match || match[3] === "new") continue;
+    const [, id, rev, suffix] = match;
+    const backup = path.join(dir, name);
+    if (pending.has(`.migrate!${id}!${rev}!new.tmp`)) {
+      const original = `${id}.${suffix}`;
+      if (pending.has(original)) throw new Error(`Conflicting migration backup for ${original}`);
+      fs.renameSync(backup, path.join(dir, original));
+      pending.add(original);
+    } else {
+      try { fs.unlinkSync(backup); } catch (error) {
+        console.warn("[store] retired migration file cleanup deferred:", id, error.message);
+      }
+    }
+  }
+  // Keep the staged file until every sidecar is back, even during recovery.
+  for (const name of artifacts) {
+    if (MIGRATION_ARTIFACT.exec(name)?.[3] === "new") fs.unlinkSync(path.join(dir, name));
+  }
+  return fs.readdirSync(dir);
+}
+
 const layoutMethods = {
   _file(roomId) {
     return path.join(this._roomDir(roomId), `${roomId}.jsonl`);
   },
 
-  _ckptFile(roomId) {
-    return path.join(this._roomDir(roomId), `${roomId}.ckpt.json`);
+  _ckptFile(roomId, dir) {
+    return path.join(dir || this._roomDir(roomId), `${roomId}.ckpt.json`);
   },
 
   _manifestFile(roomId, dir) {
@@ -72,17 +126,12 @@ const layoutMethods = {
       dir,
       sealed: [],        // [{segmentNumber, name, file, bytes}], ascending segment number
       sealedBytes: 0,
-      active: { file: path.join(dir, `${roomId}.jsonl`), size: 0, exists: false, ino: null, mtimeMs: null },
+      active: { file: path.join(dir, `${roomId}.jsonl`), size: 0, exists: false, ino: null, mtimeMs: null, stamp: null },
       total: 0,
       exists: false,     // has an active segment or at least one sealed segment
       hasMeta: false,    // has checkpoint pointer or manifest (still locates the room if data files were removed)
     };
-    let names;
-    try {
-      names = fs.readdirSync(dir);
-    } catch {
-      return layout;
-    }
+    const names = roomFiles(dir, { roomId });
     const segmentNameRe = new RegExp(`^${escapeRegExp(roomId)}\\.(\\d{4})\\.jsonl$`);
     const found = [];
     for (const name of names) {
@@ -93,19 +142,21 @@ const layoutMethods = {
     found.sort((left, right) => left.segmentNumber - right.segmentNumber);
     for (const sealedSegment of found) {
       const file = path.join(dir, sealedSegment.name);
-      let size;
+      let stat;
       try {
-        size = fs.statSync(file).size;
+        stat = fs.statSync(file);
       } catch {
         continue;
       }
-      layout.sealed.push({ segmentNumber: sealedSegment.segmentNumber, name: sealedSegment.name, file, bytes: size });
+      const size = stat.size;
+      layout.sealed.push({ segmentNumber: sealedSegment.segmentNumber, name: sealedSegment.name, file, bytes: size, stamp: stamp(stat) });
       layout.sealedBytes += size;
     }
     try {
       const activeStat = fs.statSync(layout.active.file);
       layout.active.size = activeStat.size;
       layout.active.exists = true;
+      layout.active.stamp = stamp(activeStat);
       layout.active.ino = activeStat.ino;
       layout.active.mtimeMs = activeStat.mtimeMs;
     } catch {}
@@ -168,6 +219,58 @@ const layoutMethods = {
     } catch {}
   },
 
+  _restoreMigration(room) {
+    roomFiles(room.dir, { strict: true, roomId: room.id });
+    this._fsyncDir(room.dir);
+    room._rollbackPending = false;
+  },
+
+  /** Publish a complete replacement in one atomic rename. A migration is
+   *  one batch, so even an oversized segment seals on the next append.
+   *  Reuse the same rollback procedure after I/O failure and on cold open. */
+  _publishMigration(room, data) {
+    const { id, rev, dir, file } = room;
+    const prefix = path.join(dir, `.migrate!${id}!${rev}!`);
+    const staged = prefix + "new.tmp";
+    const sidecar = new RegExp(`^${escapeRegExp(id)}\\.(\\d{4}\\.jsonl|index\\.json|ckpt\\.json)$`);
+    const names = roomFiles(dir, { strict: true, roomId: id });
+    const previous = this.rooms.get(id) || this._prewarmed.get(id)?.room || room;
+    previous._rollbackPending = false;
+    room._replaceTarget = replacementTarget(previous, this._indexJobs.get(id)?.layout);
+    verifyTarget(room._replaceTarget, true);
+    if (names.includes(path.basename(file))) fs.accessSync(file, fs.constants.W_OK);
+    const fd = fs.openSync(staged, "wx", 0o600);
+    try {
+      fs.closeSync(fd);
+      if (data.length) {
+        const result = this._appendBatch({ ...room, file: staged, _fileStamp: null }, data, room.buf.length);
+        if (!result.ok) throw result.error || new Error("Failed to stage transcript");
+      }
+      if (!this._fsyncFile(staged)) throw new Error("failed to sync staged transcript");
+      this._fsyncDir(dir, { strict: true });
+      verifyTarget(room._replaceTarget, true);
+      for (const name of names) {
+        const match = sidecar.exec(name);
+        if (match) fs.renameSync(path.join(dir, name), prefix + match[1] + ".tmp");
+      }
+      this._fsyncDir(dir, { strict: true });
+      verifyTarget(room._replaceTarget);
+      fs.renameSync(staged, file);
+      room._replaceTarget = null;
+    } catch (error) {
+      // Do not seal a new segment or publish a checkpoint over a partial
+      // rollback. If restoration also fails, the next flush retries it first.
+      previous._rollbackPending = true;
+      this._restoreMigration(previous);
+      throw error;
+    }
+    this._syncRoomDir(room, { force: true });
+    // After commit, failure to remove a retired file cannot undo the rename.
+    try { roomFiles(dir, { roomId: id }); } catch (error) {
+      console.warn("[store] migration cleanup deferred until next open:", id, error.message);
+    }
+  },
+
   /** One-time migration from flat to grouped layout (runs when locator is bound): groups flat artifacts by room
    *  (active/sealed segments, checkpoint pointer, manifest) and renames each into the target directory (or UNCLASSIFIED_SEG).
    *  Idempotent and crash-reentrant: if destination exists, keep it, warn, and skip; skip rooms already in memory/indexing. */
@@ -175,12 +278,7 @@ const layoutMethods = {
     if (this._migrationDone) return;
     this._migrationDone = true;
     if (!this.persist) return;
-    let names;
-    try {
-      names = fs.readdirSync(this.dir);
-    } catch {
-      return;
-    }
+    const names = roomFiles(this.dir);
     const byRoom = new Map();
     const sealedSegmentRe = /^(.+)\.(\d{4})\.jsonl$/;
     for (const name of names) {
@@ -226,69 +324,69 @@ const layoutMethods = {
     }
   },
 
-  /** Enumerate layouts for all rooms across flat and grouped directories (for prewarm/ops).
-   *  When an id appears in multiple locations, _roomDir's resolution wins (grouped before flat). */
-  _enumerateLayouts() {
-    const ids = new Set();
-    const collect = (dir) => {
-      let names;
-      try {
-        names = fs.readdirSync(dir);
-      } catch {
-        return;
+  /** Cheap candidate discovery. Looking up every individual room through
+   * _roomDir would repeatedly enumerate all project directories, and
+   * would pin paths for small sessions that are never actually opened. */
+  async _prewarmCandidates() {
+    const dirs = [{ dir: this.dir, level: 0 }];
+    const rows = new Map();
+    let work = 0;
+    for (const { dir, level } of dirs) {
+      if (this._closing) return [];
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+      catch { continue; }
+      for (const entry of entries) {
+        if (++work >= 128) {
+          work = 0;
+          await new Promise(resolve => setImmediate(resolve));
+          if (this._closing) return [];
+        }
+        if (level < 2 && entry.isDirectory()) {
+          dirs.push({ dir: path.join(dir, entry.name), level: level + 1 });
+          continue;
+        }
+        if (level === 1 || !entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        const id = entry.name.slice(0, -6).replace(/\.\d{4}$/, "");
+        if (!safeRoomId(id)) continue;
+        let stat;
+        try { stat = fs.statSync(path.join(dir, entry.name)); } catch { continue; }
+        let row = rows.get(id);
+        if (!row) {
+          row = { id, dir, size: 0, mtimeMs: 0 };
+          rows.set(id, row);
+        }
+        // Preserve the regular locator's precedence for ambiguous layouts.
+        if (row.dir !== dir) row.dir = null;
+        row.size += stat.size;
+        row.mtimeMs = Math.max(row.mtimeMs, stat.mtimeMs);
       }
-      for (const name of names) {
-        if (!name.endsWith(".jsonl")) continue;
-        const base = name.slice(0, -".jsonl".length);
-        const match = /^(.+)\.\d{4}$/.exec(base);
-        const roomId = match ? match[1] : base;
-        if (safeRoomId(roomId)) ids.add(roomId);
-      }
-    };
-    collect(this.dir);
-    let deviceSegmentEntries;
-    try {
-      deviceSegmentEntries = fs.readdirSync(this.dir, { withFileTypes: true });
-    } catch {
-      deviceSegmentEntries = [];
     }
-    for (const deviceSegmentEntry of deviceSegmentEntries) {
-      if (!deviceSegmentEntry.isDirectory()) continue;
-      const deviceSegmentDir = path.join(this.dir, deviceSegmentEntry.name);
-      let workspaceEntries;
-      try {
-        workspaceEntries = fs.readdirSync(deviceSegmentDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const workspaceEntry of workspaceEntries) if (workspaceEntry.isDirectory()) collect(path.join(deviceSegmentDir, workspaceEntry.name));
-    }
-    const out = [];
-    for (const roomId of ids) out.push({ id: roomId, layout: this._layoutIn(roomId, this._roomDir(roomId)) });
-    return out;
+    return [...rows.values()].filter(row => row.size >= this.prewarmMinBytes)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
   },
 
-  /** Prewarm fingerprint check: adopt a prewarmed index only if total/sealed/active stats all match. */
-  _layoutMatchesFp(layout, fingerprint) {
-    if (!fingerprint) return false;
-    return layout.total === fingerprint.total &&
-      layout.sealedBytes === fingerprint.sealedBytes &&
-      layout.sealed.length === fingerprint.segCount &&
-      layout.active.size === fingerprint.activeSize &&
-      (fingerprint.ino == null || layout.active.ino === fingerprint.ino) &&
-      (fingerprint.mtimeMs == null || layout.active.mtimeMs === fingerprint.mtimeMs);
+  /** A prewarmed or in-flight scan belongs to one version of every segment.
+   * Replacing a sealed file need not change the overall size or the active file. */
+  _sameTranscript(layout, other) {
+    return !!other && layout.dir === other.dir &&
+      layout.active.exists === other.active.exists &&
+      (!layout.active.exists || sameVersion(layout.active.stamp, other.active.stamp)) &&
+      layout.sealed.length === other.sealed.length &&
+      layout.sealed.every((part, i) => part.name === other.sealed[i].name &&
+        sameVersion(part.stamp, other.sealed[i].stamp));
   },
 
   /** Segment sequence for a room (virtual byte stream): sealed segments first, active segment last.
    *  Callers in the async index loop may pass a freshly statted activeSize. */
   _segRanges(room, activeSize = null) {
-    const out = room.segs.map((sealedSegment, segmentIndex) => ({ file: sealedSegment.file, bytes: sealedSegment.bytes, sealed: true, idx: segmentIndex }));
+    const out = room.segs.map((sealedSegment, segmentIndex) => ({ file: sealedSegment.file, bytes: sealedSegment.bytes, stamp: sealedSegment.stamp, sealed: true, idx: segmentIndex }));
     let size = activeSize;
     if (size == null) {
       size = 0;
       try { size = fs.statSync(room.file).size; } catch {}
     }
-    out.push({ file: room.file, bytes: size, sealed: false, idx: -1 });
+    out.push({ file: room.file, bytes: size, stamp: room._fileStamp, sealed: false, idx: -1 });
     return out;
   },
 
@@ -299,7 +397,11 @@ const layoutMethods = {
     const empty = { entries: layout.sealed.map(() => null), base: null, encMeta: null };
     let raw;
     try {
-      raw = fs.readFileSync(this._manifestFile(roomId, layout.dir), "utf8");
+      const file = this._manifestFile(roomId, layout.dir);
+      // Some older manifests repeated whole tool outputs in every
+      // segment. Prefer a bounded rescan over parsing them synchronously.
+      if (fs.statSync(file).size > MAX_MANIFEST_READ) return { ...empty, rebuild: true };
+      raw = fs.readFileSync(file, "utf8");
     } catch {
       return empty;
     }
@@ -320,7 +422,9 @@ const layoutMethods = {
       const segment = layout.sealed[segmentIndex];
       covered += segment.bytes;
       const manifestSegment = data.segments[segmentIndex];
-      if (!manifestSegment || manifestSegment.file !== segment.name || manifestSegment.bytes !== segment.bytes) continue;
+      // A later aggregate also covers this segment. Once the physical
+      // prefix diverges we must scan from the last matching boundary.
+      if (!manifestSegment || manifestSegment.file !== segment.name || manifestSegment.bytes !== segment.bytes) break;
       const entry = {
         file: segment.name,
         bytes: segment.bytes,
@@ -329,7 +433,7 @@ const layoutMethods = {
         lastSeq: Number.isInteger(manifestSegment.lastSeq) && manifestSegment.lastSeq >= 0 ? manifestSegment.lastSeq : 0,
         state: null,
       };
-      if (!this._stateRecValid(manifestSegment.state)) {
+      if (manifestSegment.state?.rev === data.rev && !this._stateRecValid(manifestSegment.state)) {
         entry.state = manifestSegment.state;
         base = { state: manifestSegment.state, end: covered, upto: segmentIndex };
       }
@@ -338,10 +442,9 @@ const layoutMethods = {
     return { entries, base, encMeta };
   },
 
-  /** Atomically write the manifest (temp file + fsync + rename + dir fsync, matching checkpoint pointers).
-   *  Writes only complete entries aligned with room.segs; failures only warn since it is purely a cold-open accelerator. */
-  _writeManifest(room) {
+  _manifestDocument(room) {
     if (!this.persist || !room.dir) return false;
+    boundManifest(room._manifestEntries);
     const segments = [];
     for (let segmentIndex = 0; segmentIndex < room.segs.length; segmentIndex++) {
       const manifestEntry = room._manifestEntries[segmentIndex];
@@ -355,21 +458,29 @@ const layoutMethods = {
         state: manifestEntry.state || null,
       });
     }
+    const doc = { v: MANIFEST_VERSION, room: room.id, rev: room.rev, updatedAt: Date.now(), segments };
+    // Room-dimension enc fields (design section 4.1): the manifest is the cold
+    // open's first read, so the enc flag must be visible here even before any
+    // segment state is consulted. rckWrap stays an opaque blob.
+    const manifestEncMeta = encMetaOf(room.metaExtra);
+    if (manifestEncMeta) {
+      doc.enc = 1;
+      if (manifestEncMeta.ackFp) doc.ackFp = manifestEncMeta.ackFp;
+      if (manifestEncMeta.rckWrap) doc.rckWrap = manifestEncMeta.rckWrap;
+    }
+    return doc;
+  },
+
+  /** Atomically write the manifest (temp file + fsync + rename + dir fsync, matching checkpoint pointers).
+   *  Writes only complete entries aligned with room.segs; failures only warn since it is purely a cold-open accelerator. */
+  _writeManifest(room) {
+    const doc = this._manifestDocument(room);
+    if (!doc) return false;
     const file = this._manifestFile(room.id, room.dir);
     const temporaryFile = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     let fd;
     try {
       fd = fs.openSync(temporaryFile, "w");
-      const doc = { v: MANIFEST_VERSION, room: room.id, rev: room.rev, updatedAt: Date.now(), segments };
-      // Room-dimension enc fields (design section 4.1): the manifest is the cold
-      // open's first read, so the enc flag must be visible here even before any
-      // segment state is consulted. rckWrap stays an opaque blob.
-      const manifestEncMeta = encMetaOf(room.metaExtra);
-      if (manifestEncMeta) {
-        doc.enc = 1;
-        if (manifestEncMeta.ackFp) doc.ackFp = manifestEncMeta.ackFp;
-        if (manifestEncMeta.rckWrap) doc.rckWrap = manifestEncMeta.rckWrap;
-      }
       fs.writeFileSync(fd, JSON.stringify(doc) + "\n", "utf8");
       fs.fsyncSync(fd);
       fs.closeSync(fd);
@@ -389,8 +500,15 @@ const layoutMethods = {
   /** Choose the cold-open base offset: pick whichever valid checkpoint or manifest base covers more virtual bytes.
    *  Returns {kind:"ckpt"|"manifest"|"none", end, checkpoint?, state?, entries, encMeta}. */
   _probeBase(roomId, layout, { quiet = false } = {}) {
-    const checkpoint = this._readCheckpoint(roomId, layout, { quiet });
+    if (layout.sealed.some((segment, i) => segment.segmentNumber !== i + 1)) {
+      return { kind: "none", end: 0, checkpoint: null, entries: layout.sealed.map(() => null), encMeta: null };
+    }
     const manifest = this._readManifest(roomId, layout);
+    // Recover oversized legacy manifests with a single sequential scan.
+    // Reusing a late checkpoint here would leave earlier segment states
+    // unavailable and prevent all subsequent manifest replacements.
+    if (manifest.rebuild) return { kind: "none", end: 0, checkpoint: null, entries: manifest.entries, encMeta: null };
+    const checkpoint = this._readCheckpoint(roomId, layout, { quiet });
     const checkpointEnd = checkpoint ? checkpoint.end : -1;
     const manifestEnd = manifest.base ? manifest.base.end : -1;
     if (manifest.base && manifestEnd >= checkpointEnd) {
@@ -516,6 +634,14 @@ const layoutMethods = {
     return lastEnc;
   },
 
+  // Disk probes are hints for unopened rooms. Keep a bounded number
+  // even when traversing a very large historical directory.
+  _rememberProbe(cache, id, result) {
+    cache.delete(id);
+    cache.set(id, result);
+    if (cache.size > 512) cache.delete(cache.keys().next().value);
+  },
+
   /** A room's enc meta ({enc:1, ackFp?, rckWrap?}) or null when the room is
    *  plaintext / does not exist. Loaded rooms answer from memory; cold rooms
    *  check line 0, manifest, checkpoint, and any meta line appended later to
@@ -539,7 +665,7 @@ const layoutMethods = {
     const firstSig = statSig(firstFile);
     if (!firstSig) return null;
     const activeSig = layout.active.exists ? `${layout.active.mtimeMs}:${layout.active.size}` : "";
-    const sig = `${firstSig}|${activeSig}|${layout.total}|${statSig(this._manifestFile(roomId, layout.dir))}|${statSig(this._ckptFile(roomId))}`;
+    const sig = `${firstSig}|${activeSig}|${layout.total}|${statSig(this._manifestFile(roomId, layout.dir))}|${statSig(this._ckptFile(roomId, layout.dir))}`;
     const hit = this._encProbeCache.get(roomId);
     if (hit && hit.sig === sig) return hit.meta;
     let meta = null;
@@ -579,7 +705,7 @@ const layoutMethods = {
         if (segEnc) { meta = segEnc; break; }
       }
     }
-    this._encProbeCache.set(roomId, { sig, meta });
+    this._rememberProbe(this._encProbeCache, roomId, { sig, meta });
     return meta;
   },
 
@@ -592,12 +718,18 @@ const layoutMethods = {
    *  is the same ROOM_FILE_WARN_RATIO fraction. dropped is only known for
    *  loaded rooms (it is a runtime counter, never persisted). */
   capInfo(roomId) {
-    if (!this.persist || this.maxRoomFileBytes <= 0) return null;
+    if (!this.persist) return null;
     const loaded = this.rooms.get(roomId);
     if (loaded) {
-      if (!loaded.fileCapped && !loaded.capWarned && !(loaded.dropped > 0)) return null;
-      return { capped: !!loaded.fileCapped, warned: !!loaded.capWarned, dropped: loaded.dropped || 0 };
+      if (!loaded._indexFailed && !loaded._writeFailures && !loaded.fileCapped && !loaded.capWarned && !(loaded.dropped > 0)) return null;
+      return {
+        capped: !!loaded.fileCapped, warned: !!loaded.capWarned, dropped: loaded.dropped || 0,
+        ...(loaded._indexFailed ? { historyIncomplete: true } : {}),
+        ...(loaded._writeFailures && loaded._writeConflict ? { writeConflict: true } : {}),
+        ...(loaded._writeFailures ? { writePending: true } : {}),
+      };
     }
+    if (this.maxRoomFileBytes <= 0) return null;
     if (!safeRoomId(roomId)) return null;
     const layout = this._layoutIn(roomId, this._roomDir(roomId));
     if (!layout.exists) return null;
@@ -614,7 +746,7 @@ const layoutMethods = {
     const capped = total >= this.maxRoomFileBytes;
     const warned = total >= Math.floor(this.maxRoomFileBytes * ROOM_FILE_WARN_RATIO);
     const cap = capped || warned ? { capped, warned, dropped: 0 } : null;
-    this._capProbeCache.set(roomId, { sig, cap });
+    this._rememberProbe(this._capProbeCache, roomId, { sig, cap });
     return cap;
   },
 
@@ -624,10 +756,10 @@ const layoutMethods = {
    *  file was written). Returns null when the store holds nothing for the id.
    *  Callers must not use info() for this: info() goes through _room(), which
    *  counts as activity and would pin every room it is asked about. */
-  lastActivityOf(roomId) {
+  lastActivityOf(roomId, { memoryOnly = false } = {}) {
     const room = this.rooms.get(roomId);
     if (room) return room.lastActivity || null;
-    if (!this.persist || !safeRoomId(roomId)) return null;
+    if (memoryOnly || !this.persist || !safeRoomId(roomId)) return null;
     const layout = this._layoutIn(roomId, this._roomDir(roomId));
     return layout.active.mtimeMs || null;
   },

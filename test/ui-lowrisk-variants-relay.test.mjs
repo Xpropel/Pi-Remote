@@ -11,6 +11,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { capGrowingSet } from "../ui/src/relay/relayHelpers.ts"
 import { purgeSignalDecision } from "../ui/src/pi/containers/purgeSignal.ts"
 import { variantFallbackTheme } from "../ui/src/pi/variants/fallback.ts"
 import { DRAFTS_STORAGE_KEY, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "../ui/src/relay/drafts.ts"
@@ -137,7 +138,7 @@ describe("7) resync timer tracks room id so switching rooms does not subscribe w
 /* ------------------------------------------------------------------ 8. cross-tab drafts (P12 verified) */
 
 describe("8) cross-tab draft sync wiring remains intact", () => {
-  const src = read("ui/src/relay/useRelay.ts")
+  const src = read("ui/src/relay/useRelayDrafts.ts")
   test("storage event syncs draft key with baseline reconciliation", () => {
     assert.match(src, /window\.addEventListener\("storage", onStorage\)/)
     assert.match(src, /event\.key === DRAFTS_STORAGE_KEY/)
@@ -197,15 +198,18 @@ describe("10) grow-only registries are capped (including terminalHistoryIds)", (
     assert.match(src, /capGrowingSet\(terminalHistoryIdsRef\.current, TERMINAL_HISTORY_IDS_MAX\)/)
     assert.match(src, /capGrowingSet\(knownRoomIds\.current, KNOWN_ROOM_IDS_MAX\)/)
     assert.match(src, /capGrowingSet\(suppressStartedRoomsRef\.current, SUPPRESSED_STARTED_ROOMS_MAX\)/)
-    assert.match(src, /while \(set\.size > max\)/)
+    const ids = new Set(["earliest", "next", "third", "latest"])
+    capGrowingSet(ids, 2)
+    assert.deepEqual([...ids], ["third", "latest"])
   })
   test("resolvedArmingAt is cleaned up on start cancel / timeout", () => {
     // Only exception: roster resolved (keepResolved) before ack arrives; see pi-s3-cards round 6
     assert.match(src, /const at = pendingWatchRef\.current\[deviceId\]\?\.at \?\? armingRef\.current\[deviceId\]\?\.at\s*\n\s*if \(at !== undefined && !\(keepResolved && armingRef\.current\[deviceId\]\?\.at === at\)\) resolvedArmingAt\.current\.delete\(at\)/)
     assert.match(src, /resolvedArmingAt\.current\.delete\(pending\.at\)/)
   })
-  test("source documents why purgedSessions is unbounded (B1 requires lifetime completeness)", () => {
-    assert.match(src, /purgedSessionsRef is unbounded/)
+  test("purge fences are scoped to a connection and verified device restoration", () => {
+    assert.match(src, /purgedSessionsRef\.current = createPurgedSessionTable\(\)\s+serverRef\.current = info/)
+    assert.match(src, /sessionTickets\.current\.issue\(restored\.deviceId\)\s+purgedSessionsRef\.current = restoreSessions/)
   })
 })
 
@@ -230,7 +234,8 @@ describe("12) main effect clears timers on unmount", () => {
   const src = read("ui/src/relay/useRelay.ts")
   test("cleanup clears lazy send / send ack / session refresh timers", () => {
     assert.match(src, /Main effect unmount: clear lazy send \/ send ack \/ session refresh timers/)
-    assert.match(src, /clearLazyTimers\(\)\s*\n\s*clearSendAckTimer\(\)\s*\n\s*for \(const timer of sessionRefreshTimersRef\.current\) window\.clearTimeout\(timer\)/)
+    assert.match(src, /const refreshTimers = sessionRefreshTimersRef\.current/)
+    assert.match(src, /clearLazyTimers\(\)\s*\n\s*clearSendAckTimer\(\)\s*\n\s*for \(const timer of refreshTimers\) window\.clearTimeout\(timer\)\s*refreshTimers\.clear\(\)/)
   })
   test("session refresh setTimeout registered in set and removes itself when fired", () => {
     assert.match(src, /sessionRefreshTimersRef\.current\.delete\(timer\)/)

@@ -326,3 +326,85 @@ test("peaks.messages counts user messages only (excluding assistant): picks user
     assert.equal(snapshot.summary.modelsWindowDays, 30)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
+
+test("usage cache distinguishes roots and replacements with the same size and modified time", async () => {
+  const tmp = mkTemp()
+  try {
+    const write = (name, tokens) => {
+      const file = writeSession(path.join(tmp, name), "same", [
+        sessionRow(), msg("assistant", SESSION_DAY, { id: "abc", usage: usageOf(tokens) }),
+      ])
+      fs.utimesSync(file, 1700000000, 1700000000)
+      return file
+    }
+    const scan = (name) => ext.usageScanSnapshot({
+      sessionRoot: path.join(tmp, name), cachePath: path.join(tmp, "cache.json"), now: SESSION_DAY,
+    })
+    write("first", 12)
+    const copy = write("second", 33)
+    assert.equal((await scan("first")).snapshot.summary.totals.tokens, 12)
+    assert.equal((await scan("first")).diagnostics.cacheHitFiles, 1)
+    assert.equal((await scan("second")).snapshot.summary.totals.tokens, 33)
+    fs.renameSync(copy, copy + ".saved")
+    write("second", 80)
+    assert.equal((await scan("second")).snapshot.summary.totals.tokens, 80)
+    assert.ok(!fs.readFileSync(path.join(tmp, "cache.json"), "utf8").includes("same.jsonl"))
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
+})
+
+test("a scan cap keeps recent work and reports partial coverage", async () => {
+  const root = mkTemp()
+  try {
+    for (const [i, name] of ["a", "b", "z"].entries()) {
+      const file = writeSession(root, name, [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(10 ** i) })])
+      fs.utimesSync(file, 1700000000 + i, 1700000000 + i)
+    }
+    const opts = { sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY, maxFiles: 2 }
+    const result = await ext.usageScanSnapshot(opts)
+    assert.equal(result.snapshot.summary.totals.tokens, 110)
+    assert.equal(result.snapshot.coverage.truncated, true)
+    assert.equal((await ext.usageScanSnapshot(opts)).diagnostics.cacheHitFiles, 2)
+    const all = await ext.usageScanSnapshot({ ...opts, maxFiles: 3 })
+    assert.equal(all.snapshot.coverage.truncated, false)
+    assert.equal(all.snapshot.summary.totals.tokens, 111)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test("a damaged cache entry is recalculated without discarding healthy files", async () => {
+  const root = mkTemp()
+  try {
+    const cachePath = path.join(root, "days.json")
+    const scan = () => ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY })
+    for (const i of [10, 11]) writeSession(root, "sample" + i, [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(i) })])
+    await scan()
+    const data = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+    Object.values(data.files)[0].days = null
+    fs.writeFileSync(cachePath, JSON.stringify(data))
+    const result = await scan()
+    assert.equal(result.snapshot.summary.totals.tokens, 21)
+    assert.equal(result.diagnostics.cacheHitFiles, 1)
+    assert.equal(result.diagnostics.parsedFiles, 1)
+    assert.equal((await scan()).diagnostics.cacheHitFiles, 2)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test("streaming preserves usage after long text, binary data, escapes and split Unicode characters", async () => {
+  const root = mkTemp()
+  try {
+    const content = [
+      { type: "image", data: "A".repeat(590000), mimeType: "image/png" },
+      { type: "text", text: "原".repeat(70000) + '"\\\\"' + "🍑".repeat(140000) + "\n" },
+      { type: "text", text: '{"usage":{"totalTokens":2000}}' },
+    ]
+    const rows = [sessionRow(), { type: "message", message: { role: "assistant", content,
+      provider: "test", model: "actual", timestamp: SESSION_DAY, usage: usageOf(80) } },
+      msg("user", SESSION_DAY, { content: "last line" })]
+    writeSession(root, "giant", rows)
+    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY })
+    assert.equal(snapshot.summary.totals.tokens, 80)
+    assert.equal(snapshot.summary.totals.messagesUser, 1)
+    assert.equal(snapshot.summary.totals.messagesAssistant, 1)
+    assert.equal(snapshot.coverage.errors, 0)
+    assert.equal(snapshot.coverage.truncated, false)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})

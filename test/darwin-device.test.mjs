@@ -18,8 +18,8 @@ function tmp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
-const KIT_FILES = ["deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
+const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
 
 /** Sandbox: kit (only required files) + home dir + two project dirs. Writes .env inside sandbox, never touching the repo. */
 function sandbox(t) {
@@ -218,9 +218,9 @@ test("up: blocks when unpaired; launches tmux via darwin/supervise-attach.sh wit
   const attachExit = attach.exitCodePath(device.ATTACH_SESSION, box.home);
   assert.deepEqual(created, [
     "new-session", "-d", "-s", device.ATTACH_SESSION, "-c", box.kit,
-    "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${attachExit}`, "PI_REMOTE_SUPERVISED=1",
+    "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${attachExit}`, "PI_REMOTE_SUPERVISED=1", "PI_REMOTE_WINDOW_VALUES=-",
     "/bin/sh", path.join(box.kit, "deploy", "darwin", "supervise-attach.sh"),
-    process.execPath, path.join(box.kit, "deploy", "attach.cjs"), "--max-hours", "36",
+    process.execPath, path.join(box.kit, "deploy", "attach.cjs"),
     path.join(box.work, "app"), path.join(box.work, "a b\\;"),
     ";", "set-option", "-w", "-t", `=${device.ATTACH_SESSION}:`, "remain-on-exit", "failed",
   ]);
@@ -245,6 +245,17 @@ test("up: does not reopen an already-open window; suggests brew install when tmu
   const missing = ctxFor(box, { tmux: fakeTmux({ version: "" }) });
   assert.equal(await device.main(["up"], missing.ctx), 1);
   assert.match(missing.errText(), /brew install tmux/, "macOS should suggest brew install");
+});
+
+test("up: legacy zero starts with no hour argument in the tmux command", async (t) => {
+  const box = sandbox(t);
+  pairedEnv(box);
+  const tmux = fakeTmux({ onNew: writesState(box) });
+  const cli = ctxFor(box, { tmux });
+  assert.equal(await device.main(["up", "--max-hours", "0"], cli.ctx), 0);
+  assert.match(cli.text(), /is ignored/);
+  const cmd = tmux.calls.find(c => c[0] === "new-session");
+  assert.ok(cmd && !cmd.includes("--max-hours"));
 });
 
 test("up: captures pane output when window exits immediately", async (t) => {

@@ -12,11 +12,13 @@ import { t, tpl } from "../../../i18n/index.ts"
 export const PI_REMOTE_LAUNCHERS = ["hidden", "tmux", "terminal", "console"] as const
 export type PiRemoteLauncher = (typeof PI_REMOTE_LAUNCHERS)[number]
 
-export const PI_REMOTE_IDLE_DEFAULT_MINUTES = 30
+export const PI_REMOTE_IDLE_DEFAULT_MINUTES = 0
 export const PI_REMOTE_IDLE_MAX_MINUTES = 1440
 export const PI_REMOTE_IDLE_PRESETS = [0, 15, 30, 60, 120, 240] as const
 
 export interface PiRemoteSettings {
+  idleTimeoutLocked?: boolean
+  launcherLocked?: boolean
   idleTimeoutMinutes: number
   launcher: PiRemoteLauncher
   /** Predicted Unix ms timestamp for idle auto-kill; null when unscheduled or device-level fallback. */
@@ -54,7 +56,11 @@ export function parsePiRemoteSettings(raw: unknown): PiRemoteSettings | null {
       ? src.idleKillAt
       : null
   const managed = typeof src.managed === "boolean" ? src.managed : null
-  return { idleTimeoutMinutes, launcher, idleKillAt, managed }
+  return {
+    idleTimeoutMinutes, launcher, idleKillAt, managed,
+    ...(src.idleTimeoutLocked === true ? { idleTimeoutLocked: true } : {}),
+    ...(src.launcherLocked === true ? { launcherLocked: true } : {}),
+  }
 }
 
 export function piRemoteIdleTimeoutPatch(minutes: number): { piRemote: { idleTimeoutMinutes: number } } | null {

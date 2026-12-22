@@ -50,23 +50,27 @@ describe("new-session model selection: stage locally, apply after room creation,
     assert.match(menuBody, /useDeviceModelData\(/)
     assert.match(menuBody, /setStore\(\{/)
     const flowBody = fnBody(src, "function useStartFlow(")
-    const setModelAt = flowBody.indexOf('"set_model"')
-    const sendTextAt = flowBody.indexOf("relay.sendText(promptText)")
-    assert.ok(setModelAt > 0 && sendTextAt > setModelAt, "after new room is ready, set_model must run before sendText")
-    assert.match(src, /const defaultModelName = useDeviceDefaultModelName\(relay, device\?\.id \?\? null\) \?\? EMPTY_MODEL_FALLBACK/)
+    const prepareAt = flowBody.indexOf("await prepareInitialPrompt(")
+    const sendTextAt = flowBody.indexOf("await relay.sendText(")
+    assert.ok(prepareAt > 0 && sendTextAt > prepareAt, "new room must confirm the model before sendText")
+    assert.match(flowBody, /if \(!expected \|\| !draft\.unchanged\(\)\) return/)
+    assert.match(src, /const defaultModel = useDeviceDefaultModel\(relay, device\?\.id \?\? null\)/)
+    assert.match(src, /defaultModelName = modelPillName\(\{ model: defaultModel\?\.name \}\) \?\? EMPTY_MODEL_FALLBACK/)
     assert.match(src, /modelMenu=\{/)
     assert.match(src, /id === C_IDS\.newModel/)
   })
 
-  test("useDeviceDefaultModelName and useDeviceModelData: both send only read-only get_available_models", () => {
+  test("useDeviceDefaultModel and useDeviceModelData: both send only read-only get_available_models", () => {
     const shared = read("pi/containers/cShared.ts")
-    const defBody = code(fnBody(shared, "export function useDeviceDefaultModelName("))
+    const defBody = code(fnBody(shared, "export function useDeviceDefaultModel("))
     assert.match(defBody, /currentRoomDeviceId\((?:relay|cur)\) === deviceId && commandsReady\((?:relay|cur)\)/)
     assert.match(defBody, /runDeviceCommand/)
     assert.match(defBody, /mode !== "off" \? "get_available_models" : null/)
     assert.deepEqual(defBody.match(/"[a-z]+_[a-z_]+"/g), ['"get_available_models"'], "only this command should be sent")
     assert.doesNotMatch(defBody, /set_model|set_thinking_level/)
-    assert.match(defBody, /return name \? modelPillName\(\{ model: name \}\) : null/)
+    assert.match(defBody, /effectiveDeviceDefaultOf\(models\.data, applied\)/)
+    assert.match(defBody, /availableOnly: true/)
+    assert.doesNotMatch(shared, /deviceDefaultModels\.get\(deviceId\)/)
 
     const dataBody = code(fnBody(shared, "export function useDeviceModelData("))
     assert.match(dataBody, /open && mode !== "off" \? "get_available_models" : null/)
@@ -84,4 +88,90 @@ describe("new-session model selection: stage locally, apply after room creation,
     assert.match(src, /export const EMPTY_MODEL_NOTE = ""/)
     assert.doesNotMatch(src, /You can switch in the composer after starting/)
   })
+})
+
+const { prepareInitialPrompt } = await import("../ui/src/relay/initialPrompt.ts")
+const { createDraftActions, bindNewSessionDraft, newSessionDraftOf, keepStartingDraft, setNewSessionDraft } = await import("../ui/src/relay/drafts.ts")
+
+test("first prompt requires confirmed provider, model, reasoning and restricted tool list in the original room", async () => {
+  const model = { provider: "local", modelId: "one", name: "Friendly" }
+  const input = { model, roomId: "start", thinkingLevel: "high", askOnly: true, active: () => true }
+  const ack = { set_model: { model }, set_thinking_level: { level: "high" }, set_active_tools: { tools: ["read"] } }
+  const correct = { model: { provider: "local", modelId: "one" }, thinkingLevel: "high", askOnly: true }
+  const calls = []
+  const prepared = await prepareInitialPrompt({ ...input, run: async (command, args, room) => {
+    calls.push(command)
+    assert.equal(room, input.roomId)
+    if (command === "set_model") assert.deepEqual(args, correct.model)
+    return ack[command]
+  } })
+  assert.deepEqual(prepared, correct)
+  assert.deepEqual(calls, ["set_model", "set_thinking_level", "set_active_tools"])
+  for (const [fail, reply] of [
+    ["set_model", { model: { ...model, provider: "unintended" } }],
+    ["set_model", { model: { ...model, modelId: "different" } }],
+    ["set_model", { ok: false, model }],
+    ["set_thinking_level", { level: "off" }],
+    ["set_active_tools", { tools: ["read", "write"] }],
+  ]) {
+    const seen = []
+    await assert.rejects(prepareInitialPrompt({ ...input, run: async name => {
+      seen.push(name)
+      return name === fail ? reply : ack[name]
+    } }))
+    assert.equal(seen.at(-1), fail)
+  }
+  const legacy = []
+  const verified = await prepareInitialPrompt({ ...input, run: async (cmd, _args, room) => {
+    assert.equal(room, input.roomId)
+    legacy.push(cmd)
+    if (cmd === "get_state") return { model: { id: "one", provider: "local" }, thinkingLevel: "high" }
+    if (cmd === "get_active_tools") return { tools: [] }
+    return { ok: true }
+  } })
+  assert.deepEqual(verified, correct)
+  assert.deepEqual(legacy, ["set_model", "get_state", "set_thinking_level", "get_state", "set_active_tools", "get_active_tools"])
+})
+
+test("selection, return to the same session, or newer text during any startup await invalidates the handoff", async () => {
+  const model = { provider: "local", modelId: "one" }
+  const commands = ["set_model", "get_state", "set_thinking_level", "get_state", "set_active_tools", "get_active_tools"]
+  for (const change of ["switch", "edit"]) for (let at = 0; at < commands.length; at++) {
+    const actions = createDraftActions()
+    const ticket = actions.capture()
+    const seen = []
+    const result = await prepareInitialPrompt({
+      roomId: "one", active: ticket.unchanged, model, thinkingLevel: "high", askOnly: true,
+      run: async (command, _, room) => {
+        assert.equal(room, "one")
+        if (seen.length === at) {
+          if (change === "switch") { actions.switched(); actions.switched() }
+          else actions.edited()
+        }
+        seen.push(command)
+        return command.startsWith("get_") ? { model, thinkingLevel: "high", tools: [] } : {}
+      },
+    })
+    assert.equal(result, null)
+    assert.deepEqual(seen, commands.slice(0, at + 1))
+  }
+})
+
+test("new session recovery is scoped to tab, relay and account, restores text only and clears on sign out", () => {
+  const map = new Map()
+  const storage = { get: k => map.get(k) ?? null, remove: k => map.delete(k), set: (k,v) => { map.set(k,v); return true } }
+  bindNewSessionDraft("relay-1", "member-a", storage)
+  setNewSessionDraft("notes to keep")
+  assert.equal(map.size, 0)
+  keepStartingDraft(storage)
+  assert.equal(map.size, 1)
+  for (const [relay, account] of [["relay-2", "member-a"], ["relay-1", "member-b"]]) {
+    bindNewSessionDraft(relay, account, storage)
+    assert.equal(newSessionDraftOf(), "")
+  }
+  bindNewSessionDraft("relay-1", "member-a", storage)
+  assert.equal(newSessionDraftOf(), "notes to keep")
+  bindNewSessionDraft("", "", storage)
+  assert.equal(map.size, 0)
+  assert.equal(newSessionDraftOf(), "")
 })

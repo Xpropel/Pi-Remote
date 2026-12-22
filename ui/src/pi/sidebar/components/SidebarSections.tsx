@@ -66,7 +66,7 @@ export function SidebarSections({
             className="sb-plainrow"
             data-active={inboxActive ? "" : undefined}
             aria-current={inboxActive ? "page" : undefined}
-            aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : undefined}
+            aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : undefined}
             onClick={() => actions.openInbox?.()}
           >
             <InboxIcon />

@@ -125,7 +125,7 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
               className="sb-iconbtn sb-rail-inbox"
               data-active={view?.inboxActive ? "" : undefined}
               aria-current={view?.inboxActive ? "page" : undefined}
-              aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : t("Pending")}
+              aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : t("Pending")}
               title={t("Pending")}
               onClick={() => actions.openInbox?.()}
             >

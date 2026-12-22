@@ -1,19 +1,25 @@
 import { useState } from "react"
 import { ChevronDown, Globe } from "lucide-react"
-import { loadSettingsLocal, saveSettingsLocal, setSettingsPref } from "../settings/model.ts"
+import { editSettingsLocal, setSettingsPref } from "../settings/model.ts"
 import { translate } from "../../i18n/index.ts"
 import { getLanguage, LANGUAGE_LABELS, LANGUAGE_SETTINGS_EVENT, SUPPORTED_LANGUAGES, type Language } from "../../i18n/locale.ts"
 
 /** Available before authentication on both phone and desktop. */
 export function LanguagePicker() {
-  const [error, setError] = useState(false)
+  const [error, setError] = useState("")
   const change = (language: Language) => {
     if (language === getLanguage()) return
     try {
-      const prefs = setSettingsPref(loadSettingsLocal(window.localStorage).prefs, "language", language)
-      if (!saveSettingsLocal(window.localStorage, prefs)) { setError(true); return }
+      const result = editSettingsLocal(window.localStorage, latest => setSettingsPref(latest, "language", language))
+      if (!result.ok) {
+        setError(result.reason === "unavailable"
+          ? translate("Unable to save language setting. Please allow browser storage.")
+          : translate("Could not safely update existing settings. Check the app version and try again."))
+        return
+      }
+      setError("")
       window.dispatchEvent(new Event(LANGUAGE_SETTINGS_EVENT))
-    } catch { setError(true) }
+    } catch { setError(translate("Unable to save language setting. Please allow browser storage.")) }
   }
   return (
     <div
@@ -43,7 +49,7 @@ export function LanguagePicker() {
       </div>
       {error && (
         <span role="alert" className="text-(length:--cw-text-xs) text-(--cw-pi-error)">
-          {translate("Unable to save language setting. Please allow browser storage.")}
+          {error}
         </span>
       )}
     </div>

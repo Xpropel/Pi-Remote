@@ -4,6 +4,10 @@
  * package.json scripts.test (and that scripts.test contains no dead or
  * duplicate entries).
  *
+ * The store heartbeat tests run before the parallel suite so unrelated
+ * compilers and browser builds cannot compete with their timer probe.
+ * Count test paths across both commands.
+ *
  * We intentionally keep package.json scripts.test as an explicit list (rather
  * than a wildcard runner) because several regression tests verify specific
  * test filenames appear in pkg.scripts.test.

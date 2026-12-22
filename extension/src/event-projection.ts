@@ -2,6 +2,13 @@ import * as crypto from "node:crypto";
 import { FORWARD_RAW, FRAME_MAX_BYTES, HEAVY_FIELD_CHARS, IMAGE_MAX_CHARS, PARTIAL_TAIL_CHARS, PROTOCOL } from "./constants";
 import { dialogText } from "./dialog-approval";
 
+/** Never forward credentials attached to model endpoints. The runtime
+ * keeps the original value. Model metadata is display-only. */
+export function displayModelEndpoint(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value || /[?#@]/.test(value)) return undefined;
+  return value;
+}
+
 /** Official wire shape of a pi Model object (rpc-commands.md §Model object) plus modelId alias
  *  (existing contract is {provider, modelId, name}; the alias supports both conventions). */
 export function toModel(m: any): any {
@@ -11,7 +18,7 @@ export function toModel(m: any): any {
     name: m.name,
     api: m.api,
     provider: m.provider,
-    baseUrl: m.baseUrl,
+    baseUrl: displayModelEndpoint(m.baseUrl),
     reasoning: m.reasoning,
     input: m.input,
     contextWindow: m.contextWindow,
@@ -522,6 +529,9 @@ export function projectEvent(event: any): any {
   if (!event || typeof event !== "object") return event;
   const t = event.type;
   switch (t) {
+    case "model_select":
+      // Registry objects can carry live headers and provider credentials.
+      return { type: t, model: toModel(event.model), previousModel: toModel(event.previousModel), source: event.source };
     case "message_update":
       return stripPartial(event);
     case "message_start":
@@ -749,6 +759,9 @@ export type RemoteQueueItem = {
   injectedAt?: number;
   error?: string;
   code?: string;
+  /** The user's choice must still hold when a queued turn reaches Pi.
+   * Never copied into remote_queue_state. */
+  expectedSelection?: unknown;
   /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
    *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;
@@ -762,7 +775,7 @@ export const REMOTE_QUEUE_TERMINAL_MAX = 10;
 
 export const REMOTE_QUEUE_SOURCE = "web";
 
-/** Per-item wire text cap: 20 pending + 10 terminal x 4000 fits inside relay's 256 KB replay budget.
+/** Character preview cap. The relay may shorten replay previews further to fit its byte budget.
  *  Injection and memory retain full text; truncation carries truncated/textLen so UI fetches full text before editing. */
 const REMOTE_QUEUE_WIRE_TEXT_MAX = 4000;
 
@@ -804,7 +817,7 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
     id: item.id,
     segment: item.segment,
     source: item.source,
-    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX) : item.text,
+    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX).replace(/[\uD800-\uDBFF]$/, "") : item.text,
     textHash: remoteQueueTextHash(item.text),
     images: remoteQueueImageMeta(item.images),
     status: item.status,
@@ -822,7 +835,7 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
   return out;
 }
 
-/** Normalized text fingerprint for remote delivery confirmation (whitespace collapsed, first 500 chars). */
+/** Compatibility helper for short previews only. Never settle a delivery using this truncated key. */
 export function deliveryKey(s: string): string {
   return String(s || "").trim().replace(/\s+/g, " ").slice(0, 500);
 }

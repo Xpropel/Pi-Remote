@@ -21,7 +21,6 @@ const displayPathOf = attach.displayPathOf;
 const KIT = path.resolve(__dirname, "..", "..");
 const ATTACH_SESSION = "pi-remote-attach";
 const LOOPBACK_RELAY = "ws://127.0.0.1:7001";
-const DEFAULT_HOURS = null;
 const UP_WAIT_MS = 8000;
 const DOWN_WAIT_MS = 3000;
 const MIN_NODE = [22, 18];
@@ -32,7 +31,7 @@ function makeContext(options = {}) {
   const env = options.env || process.env;
   const home = options.home || env.HOME || os.homedir();
   const kit = options.kit || KIT;
-  const agentHome = path.join(home, ".pi", "agent");
+  const agentHome = attach.agentDirectory(env, home);
   return {
     env,
     home,
@@ -47,7 +46,7 @@ function makeContext(options = {}) {
     startPi: path.join(kit, "deploy", "start-pi.sh"),
     deviceSh: path.join(kit, "deploy", "linux", "device.sh"),
     extSrc: path.join(kit, "extension", "pi-remote-sync.ts"),
-    extDst: path.join(env.PI_CODING_AGENT_DIR ? path.resolve(env.PI_CODING_AGENT_DIR) : agentHome, "extensions", "pi-remote-sync.ts"),
+    extDst: path.join(agentHome, "extensions", "pi-remote-sync.ts"),
     // Same window-state file attach itself resolves: the kit .env may carry
     // the PI_REMOTE_ATTACH_FILE override, not just this process's env —
     // reading only the env here made status/up look at the wrong device file.
@@ -124,27 +123,6 @@ function tilde(context, targetPath) {
 
 function hint(context, sub) {
   return `${tilde(context, context.deviceSh)} ${sub}`;
-}
-
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !!(error && error.code === "EPERM");
-  }
-}
-
-function fmtTime(ms) {
-  const dateValue = new Date(ms);
-  const targetPath = (countValue) => String(countValue).padStart(2, "0");
-  return `${dateValue.getFullYear()}-${targetPath(dateValue.getMonth() + 1)}-${targetPath(dateValue.getDate())} ${targetPath(dateValue.getHours())}:${targetPath(dateValue.getMinutes())}`;
-}
-
-function fmtLeft(ms) {
-  const min = Math.max(0, Math.floor(ms / 60000));
-  return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`;
 }
 
 function md5File(targetPath) {
@@ -312,7 +290,7 @@ function piSessions(context) {
   }
   const list = [...byName.values()];
   // Fall back to persisted exit code when the pane field is missing (~40% on tmux 3.4 / always on signal exit); prefer pane value when present.
-  for (const item of list) if (item.dead && item.status == null) item.status = attach.readExitCode(item.name, context.home);
+  for (const item of list) if (item.dead && item.status == null) item.status = attach.readExitCode(item.name, context.home, context.env);
   return list.sort((tokenText, rightRow) => tokenText.created - rightRow.created);
 }
 
@@ -339,7 +317,7 @@ function readWindow(context) {
     broken: false,
     pid,
     // Treat expired state as stale: the PID may have been reused by another process (matches attach's clearStaleState).
-    alive: (expiresAt == null || expiresAt > context.now()) && pidAlive(pid),
+    alive: (expiresAt == null || expiresAt > context.now()) && attach.pidAlive(pid, stateDoc.birth),
     deviceId: String(stateDoc.deviceId || ""),
     startedAt: Number(stateDoc.startedAt) || 0,
     expiresAt,
@@ -607,29 +585,22 @@ function describeWindow(context, windowState, inTmux) {
     return windowState ? "Attach window is not running (stale state file from a previous run; next up will remove it)" : "Attach window is not running";
   }
   const where = inTmux ? `tmux session ${ATTACH_SESSION}` : `outside tmux, pid ${windowState.pid}: press Ctrl+C in its terminal to stop`;
-  if (windowState.expiresAt != null) {
-    return `Attach window is running (${where}), auto-closing at ${fmtTime(windowState.expiresAt)} (${fmtLeft(windowState.expiresAt - context.now())} left)`;
-  }
   return `Attach window is running (${where})`;
 }
 
 /** Exit code file path for the attach window itself; injected into attach.cjs by device.sh up. */
 function attachExitFile(context) {
-  return attach.exitCodePath(ATTACH_SESSION, context.home);
+  return attach.exitCodePath(ATTACH_SESSION, context.home, context.env);
 }
 
-async function waitWindowUp(context, config, before, hours, dirs) {
+async function waitWindowUp(context, config, before, dirs) {
   const deadline = context.now() + context.upWaitMs;
   for (;;) {
     const windowState = readWindow(context);
     // attach writes the state file only after auth succeeds: require a fresh file from this launch, live pid, and matching deviceId.
     const fresh = windowState && (!before || windowState.pid !== before.pid || windowState.startedAt !== before.startedAt);
     if (windowOpen(windowState) && fresh && windowState.deviceId === config.deviceId) {
-      if (hours != null && windowState.expiresAt != null) {
-        context.out(`Attach window opened (tmux session ${ATTACH_SESSION}), auto-closing at ${fmtTime(windowState.expiresAt)} (--max-hours ${hours})`);
-      } else {
-        context.out(`Attach window opened (tmux session ${ATTACH_SESSION})`);
-      }
+      context.out(`Attach window opened (tmux session ${ATTACH_SESSION})`);
       if (dirs.length) context.out(`  Will launch in tmux after receiving the session list: ${dirs.map((dateValue) => tilde(context, dateValue)).join("  ")} (check with ${hint(context, "sessions")})`);
       context.out(`  Inspect: tmux attach -t ${ATTACH_SESSION} (press Ctrl+B then D to detach without closing)`);
       context.out(`  Stop: ${hint(context, "down")}`);
@@ -638,7 +609,7 @@ async function waitWindowUp(context, config, before, hours, dirs) {
     const panes = sessionPanes(context, ATTACH_SESSION);
     if (!panes) {
       // Once the whole session is gone, pane fields vanish too: read attach's persisted exit code before reporting.
-      const code = attach.readExitCode(ATTACH_SESSION, context.home);
+      const code = attach.readExitCode(ATTACH_SESSION, context.home, context.env);
       context.err(`Attach window exited right after starting${code == null ? "" : ` (exit code ${code})`}. Run it in the foreground to see why: ${tilde(context, path.join(context.kit, "deploy", "attach.sh"))}`);
       removeQuiet(attachExitFile(context));
       return 1;
@@ -648,7 +619,7 @@ async function waitWindowUp(context, config, before, hours, dirs) {
       const lines = capturePane(context, ATTACH_SESSION);
       runTmux(context, ["kill-session", "-t", "=" + ATTACH_SESSION]);
       // Prefer pane exit status; fall back to attach's persisted exit code when tmux 3.4 drops it.
-      const code = dead.status == null ? attach.readExitCode(ATTACH_SESSION, context.home) : dead.status;
+      const code = dead.status == null ? attach.readExitCode(ATTACH_SESSION, context.home, context.env) : dead.status;
       context.err(`Attach window exited (exit code ${code == null ? "?" : code}):`);
       for (const line of lines) context.err("  " + line);
       removeQuiet(attachExitFile(context));
@@ -670,13 +641,12 @@ async function cmdUp(context, options = {}) {
     context.err(`Not paired yet: web UI Devices -> Add device to get a pairing code, then run ${hint(context, "pair XXXX-XXXX")}`);
     return 1;
   }
-  let hours = DEFAULT_HOURS;
   if (options.maxHours != null) {
-    hours = Number(options.maxHours);
-    if (!Number.isFinite(hours) || hours <= 0) {
-      context.err("--max-hours requires a positive number (hours)");
+    if (!require("../lib/attach-env.cjs").validLegacyHours(options.maxHours)) {
+      context.err("--max-hours expects a non-negative number in older scripts");
       return 2;
     }
+    context.out("--max-hours is ignored. Attach stays online until stopped.");
   }
   const dirs = [];
   for (const dateValue of options.dirs || []) {
@@ -721,21 +691,25 @@ async function cmdUp(context, options = {}) {
   // PI_REMOTE_SUPERVISED=1 tells attach that this loop will relaunch it.
   // Non-local relays require --allow-remote on attach.cjs (local loopback stays unchanged).
   const remoteFlag = config.relay && !attach.isLocalRelayHost(attach.relayHostOf(config.relay) || "") ? ["--allow-remote"] : [];
-  const maxHoursArgs = hours != null ? ["--max-hours", String(hours)] : [];
+  const launcher = require("../lib/attach-launch.cjs");
+  const transfer = launcher.windowLaunchValues(context);
   const tmuxArgs = [
     "new-session", "-d", "-s", ATTACH_SESSION, "-c", context.kit,
     "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${exitFile}`, "PI_REMOTE_SUPERVISED=1",
+    "PI_REMOTE_WINDOW_VALUES=" + (transfer.envFile?.path || "-"),
     "/bin/sh", context.superviseSh,
-    context.nodeBin, context.attachCjs, ...remoteFlag, ...maxHoursArgs, ...dirs,
+    context.nodeBin, context.attachCjs, ...remoteFlag, ...dirs,
   ].map(tmuxArg);
   // Keep the pane alive on immediate failure (e.g., revoked token or missing config) so we can capture the output before closing.
   if (tmuxInfo.keepFailed) tmuxArgs.push(";", "set-option", "-w", "-t", `=${ATTACH_SESSION}:`, "remain-on-exit", "failed");
+  launcher.stageLaunchValues(transfer);
   const result = runTmux(context, tmuxArgs);
   if (result.status !== 0) {
+    if (transfer.envFile) fs.rmSync(transfer.envFile.path, { force: true });
     context.err("tmux failed to start session: " + (result.stderr || "exit code " + result.status));
     return 1;
   }
-  return waitWindowUp(context, config, before, hours, dirs);
+  return waitWindowUp(context, config, before, dirs);
 }
 
 async function cmdDown(context) {
@@ -820,8 +794,10 @@ function cmdStart(context, options = {}) {
     childEnv: attach.piChildEnv(context.envPath, context.env),
   });
   const name = spec.tmuxSession;
+  require("../lib/attach-launch.cjs").stageLaunchValues(spec);
   const result = runTmux(context, spec.args);
   if (result.status !== 0) {
+    if (spec.envFile) fs.rmSync(spec.envFile.path, { force: true });
     context.err("tmux failed to start session: " + (result.stderr || "exit code " + result.status));
     return 1;
   }
@@ -853,7 +829,7 @@ function cmdClean(context) {
   const dead = piSessions(context).filter((sessionRow) => sessionRow.dead);
   for (const sessionRow of dead) {
     runTmux(context, ["kill-session", "-t", "=" + sessionRow.name]);
-    attach.removeExitCode(sessionRow.name, context.home);
+    attach.removeExitCode(sessionRow.name, context.home, context.env);
   }
   context.out(dead.length ? `Removed ${dead.length} exited pi session(s): ${dead.map((sessionRow) => sessionRow.name).join(" ")}` : "No exited pi sessions");
   return 0;
@@ -904,7 +880,7 @@ async function cmdDoctor(context) {
   else if (!tmuxInfo.keepFailed) warn(`${tmuxInfo.text}: older than 3.2, so tmux cannot keep panes open when pi fails to start`);
   else ok(tmuxInfo.text);
 
-  const pinned = pick("PI_REMOTE_PI_BIN");
+  const pinned = config.piBin === "pi" ? "" : config.piBin;
   const pi = findPi(context, pinned);
   if (!pi) fail("pi not found: npm i -g --prefix ~/.local @earendil-works/pi-coding-agent, then run " + hint(context, "init"));
   else if (!pi.ok) {
@@ -1026,7 +1002,7 @@ const HELP = `pi-remote Linux device (server-style, tmux-launched)
       Create or update .env (relay defaults to ${LOOPBACK_RELAY}; records detected pi in PI_REMOTE_PI_BIN)
   device.sh pair XXXX-XXXX [--relay ws://...]
       Exchange a pairing code from web UI Add device for this device's credentials (saved to .env, not printed)
-  device.sh up [--max-hours <hours>] [project-dir...]
+  device.sh up [project-dir...]
       Open the attach window in tmux session ${ATTACH_SESSION}; optionally start a pi session per directory
   device.sh down
       Close the attach window: extensions disconnect from relay, running pi sessions stay up

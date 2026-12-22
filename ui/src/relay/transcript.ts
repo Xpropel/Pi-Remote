@@ -1,3 +1,4 @@
+import type { PromptSelection } from "./initialPrompt.ts"
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -204,9 +205,12 @@ export type UserItem = {
   timestamp?: number
   echo?: string
   remote?: boolean
+  deliveryUnknown?: boolean
+  outboxOrigin?: boolean
   failed?: string
   from?: "local" | "remote"
   cid?: string
+  expectedSelection?: PromptSelection
   status?: SendStatus
   /** View-layer mark (F4): this bubble is a remote-queue entry still waiting
    *  to be injected; queueId is that entry's id. The reducer never sets
@@ -437,6 +441,7 @@ export type TranscriptAction =
   | { type: "append"; messages: AgentMessage[] }
   /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/history.ts */
   | { type: "prepend"; messages: AgentMessage[] }
+  | { type: "message-preview"; message: AgentMessage }
   | { type: "message-start"; message: AgentMessage }
   | { type: "message-update"; event: AssistantEvent }
   /** useRelay batches streaming events within 50ms so items is copied once instead of per delta */
@@ -450,7 +455,7 @@ export type TranscriptAction =
    */
   | { type: "bash-delta-batch"; deltas: string[] }
   /** Match by cid when relay supports msg.cid; else fall back to text matching. images only appear on local optimistic bubbles */
-  | { type: "echo"; text: string; cid?: string; images?: ImagePart[] }
+  | { type: "echo"; outboxOrigin?: boolean; text: string; cid?: string; images?: ImagePart[]; expectedSelection?: PromptSelection }
   | { type: "remote"; text: string; cid?: string }
   | { type: "remote-failed"; text: string; error: string; cid?: string }
   /** Extension confirmed this message actually entered pi */
@@ -459,7 +464,8 @@ export type TranscriptAction =
    *  advance from "sending" to awaiting (accepted by device, waiting for pi). Applies only to sending bubbles so late replies never regress echo/delivered. */
   | { type: "send-queued"; cid: string }
   /** Local send command failed: remove sending bubble if drop=true (draft restored), else mark failed; echoed bubbles already reached the device and stay untouched */
-  | { type: "send-failed"; cid: string; error: string; drop: boolean }
+  | { type: "outbox-settled"; ids: ReadonlySet<string> }
+  | { type: "send-failed"; unknown?: boolean; cid: string; error: string; drop: boolean }
   /** Drop previous failed bubble before resending */
   | { type: "drop"; key: string }
   /** Full remote pending-queue frame: sync edited text / failure state onto matching local optimistic bubbles by cid */
@@ -1038,7 +1044,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
       const at = indexOfCid(items, cid)
       const item = at >= 0 ? items[at] : undefined
       if (item && item.kind === "user") {
-        setItem(d, at, { ...item, remote: true, failed: undefined, status: echoedStatus(item), timestamp: item.timestamp ?? timestamp })
+        setItem(d, at, { ...item, remote: true, failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item), timestamp: item.timestamp ?? timestamp })
         return
       }
       addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp })
@@ -1461,9 +1467,25 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       trimTranscript(d)
       return d
     }
+    case "message-preview": {
+      if (!state.liveKey || action.message.role !== "assistant") return state
+      const at = indexOfKey(state.items, state.liveKey)
+      const item = state.items[at]
+      if (item?.kind !== "assistant" || !item.live) return state
+      const timestamp = stampOf(action.message.timestamp)
+      if (timestamp !== undefined && item.timestamp !== undefined && item.timestamp !== timestamp) return state
+      const d = draftOf(state)
+      setItem(d, at, { ...item, blocks: blocksFromContent(action.message.content, d.pendingTools) })
+      return d
+    }
     case "message-start": {
       if (action.message.role !== "assistant") return state
       const d = draftOf(state)
+      const last = d.items.at(-1)
+      if (last?.kind === "assistant" && last.live && last.timestamp !== undefined && last.timestamp === action.message.timestamp && action.message.stopReason === "pending") {
+        setItem(d, d.items.length - 1, assistantItem(d.pendingTools, action.message, last.key, true))
+        return d
+      }
       const key = issueKey(d, "a")
       addItem(d, assistantItem(d.pendingTools, action.message, key, true))
       d.liveKey = key
@@ -1503,7 +1525,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         // Match by cid: two consecutive sends with identical text produce two bubbles
         if (indexOfCid(state.items, action.cid) >= 0) return state
         const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending" })
+        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending", ...(action.outboxOrigin ? { outboxOrigin: true } : {}), ...(action.expectedSelection ? { expectedSelection: action.expectedSelection } : {}) })
         trimTranscript(d)
         return d
       }
@@ -1525,7 +1547,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
           // When matched by cid, an empty-text frame is still valid: image-only bubbles carry images on the bubble,
           // so simply mark it echoed here
           const d = draftOf(state)
-          setItem(d, at, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, status: echoedStatus(item) })
+          setItem(d, at, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item) })
           trimTranscript(d)
           return d
         }
@@ -1543,7 +1565,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const item = state.items[k]
         if (item.kind === "user" && item.echo && item.text.trim() === text) {
           const d = draftOf(state)
-          setItem(d, k, { ...item, remote: true, from: item.from ?? "remote", failed: undefined })
+          setItem(d, k, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined })
           trimTranscript(d)
           return d
         }
@@ -1562,8 +1584,9 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const at = indexOfCid(state.items, action.cid)
         const item = at >= 0 ? state.items[at] : undefined
         if (item && item.kind === "user") {
+          if (item.status === "delivered") return state
           const d = draftOf(state)
-          setItem(d, at, { ...item, failed: error, from: item.from ?? (item.remote ? "remote" : "local") })
+          setItem(d, at, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
           trimTranscript(d)
           return d
         }
@@ -1578,7 +1601,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const item = state.items[k]
         if (item.kind === "user" && (item.echo || item.remote) && item.text.trim() === text) {
           const d = draftOf(state)
-          setItem(d, k, { ...item, failed: error, from: item.from ?? (item.remote ? "remote" : "local") })
+          setItem(d, k, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
           trimTranscript(d)
           return d
         }
@@ -1594,7 +1617,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const item = at >= 0 ? state.items[at] : undefined
       if (!item || item.kind !== "user" || item.status === "delivered") return state
       const d = draftOf(state)
-      setItem(d, at, { ...item, status: "delivered", failed: undefined })
+      setItem(d, at, { ...item, status: "delivered", failed: undefined, deliveryUnknown: undefined })
       trimTranscript(d)
       return d
     }
@@ -1623,7 +1646,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const queued = byCid.get(item.cid)
         if (!queued) continue
         const failed = queued.status === "failed" ? queued.error || t("Injection failed") : undefined
-        const text = queued.text || item.text
+        const text = queued.truncated ? item.text : queued.text || item.text
         // A pending entry holding this cid is the same fact the send
         // command reports as disposition=queued: advance the bubble to
         // awaiting here too, so send paths whose command result carries
@@ -1632,7 +1655,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const awaiting = queued.status === "pending" && item.status === "sending"
         if (text === item.text && failed === item.failed && !awaiting) continue
         if (!d) d = draftOf(state)
-        setItem(d, k, { ...item, text, echo: text, ...(awaiting ? { status: "awaiting" as SendStatus } : {}), ...(failed ? { failed } : { failed: undefined }) })
+        setItem(d, k, { ...item, text, echo: text, ...(awaiting ? { status: "awaiting" as SendStatus } : {}), failed, deliveryUnknown: undefined })
       }
       if (!d) return state
       trimTranscript(d)
@@ -1656,7 +1679,18 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       if (!item || item.kind !== "user" || (item.status !== "sending" && item.status !== "awaiting")) return state
       const d = draftOf(state)
       if (action.drop) removeItemAt(d, at)
-      else setItem(d, at, { ...item, failed: action.error || t("Send failed") })
+      else if (item.failed && !item.deliveryUnknown && action.unknown) return state
+      else setItem(d, at, { ...item, failed: action.error || t("Send failed"), deliveryUnknown: action.unknown || undefined })
+      trimTranscript(d)
+      return d
+    }
+    case "outbox-settled": {
+      const d = draftOf(state)
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!
+        if (item.kind === "user" && item.outboxOrigin && item.failed && item.cid && action.ids.has(item.cid)) removeItemAt(d, i)
+      }
+      if (d.items.length === state.items.length) return state
       trimTranscript(d)
       return d
     }

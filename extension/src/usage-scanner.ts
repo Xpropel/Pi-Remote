@@ -1,23 +1,25 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { settingsAgentDir } from "./config-bridge";
 import { StringDecoder } from "node:string_decoder";
-import { log } from "./diag";
+import { caseInsensitivePaths, log } from "./diag";
+import type { piSessionSources } from "./session-files";
 
 /* ================================================================================================
  * P10 Usage Activity Aggregation (usage.activity.v1)
  *
  * Data source: local pi session logs at `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`
- * (one file per session).
+ * or a configured, flat Pi session directory (one file per session).
  * Read-only, aggregate counts only: never reads/sends cost, body text, titles, or cwd.
  * The relay caches the aggregated snapshot (see p10-usage-data-plan.md).
- * Incremental cache: `<agentDir>/usage-days.json` (keyed by file mtime+size; timezone/version change triggers full rescan).
+ * Incremental cache: `<agentDir>/usage-days.json` (file identity, revision and timezone).
  * Single-file extension install -> types mirrored in ui/src/pi/usage/types.ts, guarded by test/usage-contract.test.mjs.
  * ============================================================================================== */
 
 export const USAGE_ACTIVITY_VERSION = "usage.activity.v1";
 
-export const USAGE_CACHE_VERSION = 1;
+export const USAGE_CACHE_VERSION = 2;
 
 export const USAGE_DAYS_MAX = 400;
 
@@ -193,14 +195,43 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
 
 /** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
  *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
-async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
+async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null): Promise<UsageContributionResult | null> {
   const agg = usageAggregator(timezone);
   let errors = 0;
   let lines = 0;
   let pending = "";
-  const feed = (line: string): void => {
-    if (!line) return;
-    try { agg.push(JSON.parse(line)); } catch { errors += 1; }
+  // Do not assemble a multi-megabyte base64 image just to read the usage
+  // fields after it. Drop only whole interior chunks of an unused JSON
+  // string. Keep all quotes, escapes, control characters and line ends so
+  // JSON.parse still checks the structure and numeric fields unchanged.
+  let insidePayload = false;
+  let tail = "";
+  const continueLine = (part: string) => {
+    if (insidePayload && !/["\\\u0000-\u001f]/.test(part)) return;
+    const end = tail + part;
+    insidePayload = /"(?:data|text|thinking|content)"\s*:\s*"[^"\\\u0000-\u001f]*$/.test(end);
+    tail = end.slice(-128);
+    pending += part;
+  };
+  // Preserve legacy headerless logs in Pi's private default directory.
+  // In shared directories require the Pi header before reading any messages.
+  let header = owners === undefined;
+  const feed = (line: string): boolean => {
+    if (!line.trim()) return true;
+    try {
+      const row = JSON.parse(line);
+      if (!header) {
+        if (row?.type !== "session" || typeof row.id !== "string" || !row.id ||
+            typeof row.cwd !== "string" || !path.isAbsolute(row.cwd)) return false;
+        if (owners && !owners.has(usageCanonical(row.cwd))) return false;
+        header = true;
+      }
+      agg.push(row);
+    } catch {
+      if (!header) return false;
+      errors += 1;
+    }
+    return true;
   };
   const stream = fs.createReadStream(file);
   const decoder = new StringDecoder("utf8");
@@ -209,9 +240,11 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
       let rest: string = decoder.write(chunk as Buffer);
       for (;;) {
         const nl = rest.indexOf("\n");
-        if (nl < 0) { pending += rest; break; }
-        feed(pending + rest.slice(0, nl));
+        if (nl < 0) { continueLine(rest); break; }
+        if (!feed(pending + rest.slice(0, nl))) return null;
         pending = "";
+        insidePayload = false;
+        tail = "";
         rest = rest.slice(nl + 1);
         lines += 1;
         if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
@@ -219,7 +252,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
     }
     // End of file: flush decoder remainder + final line with no trailing newline.
     pending += decoder.end();
-    feed(pending);
+    if (!feed(pending) || !header) return null;
   } finally {
     try { stream.destroy(); } catch {}
   }
@@ -243,73 +276,120 @@ const usageMergeContribution = (into: UsageContribution, from: UsageContribution
 
 /** Sessions root directory (matches pi: overridable via PI_CODING_AGENT_DIR) */
 export function usageSessionsRoot(env: any = process.env): string {
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "sessions");
+  const custom = String(env?.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  if (custom) return settingsAgentDir({ PI_CODING_AGENT_DIR: custom });
+  return path.join(settingsAgentDir(env), "sessions");
 }
 
 export function usageCachePath(env: any = process.env): string {
-  const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "usage-days.json");
+  return path.join(settingsAgentDir(env), "usage-days.json");
 }
 
-function usageWalkJsonl(root: string, maxFiles: number): { files: string[]; truncated: boolean } {
-  const files: string[] = [];
-  let truncated = false;
-  // Mark truncated only if another .jsonl actually remains after hitting maxFiles;
-  // the old code falsely marked truncated whenever any non-jsonl entry remained in the directory.
-  const walk = (dir: string): boolean => {
-    let entries: any[] = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
-    for (const entry of entries) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (walk(p)) return true;
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        if (files.length >= maxFiles) { truncated = true; return true; }
-        files.push(p);
-      }
-    }
-    return false;
+type UsageSources = Pick<ReturnType<typeof piSessionSources>, "tree" | "flat" | "excluded" | "incomplete">;
+type UsageFile = { path: string; stat: fs.Stats; owners?: Set<string> | null };
+const usageCanonical = (file: string) => caseInsensitivePaths(process.platform) ? path.resolve(file).toLowerCase() : path.resolve(file);
+const usageRevision = (st: fs.Stats) => [st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size].join("/");
+
+// Directory order tends to put the oldest sessions first. Keep the latest
+// files even after hitting the cap, with a bounded working set.
+async function usageWalkJsonl(sources: UsageSources, limit: number) {
+  const files: UsageFile[] = [];
+  const flat = new Set([...sources.flat.keys()].map(usageCanonical));
+  let truncated = sources.incomplete;
+  let skipped = 0;
+  const trim = () => {
+    if (files.length <= limit) return;
+    truncated = true;
+    files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || a.path.localeCompare(b.path));
+    files.length = limit;
   };
-  walk(root);
-  return { files, truncated };
+  let slice = performance.now();
+  const walk = async (dir: string, owners?: Set<string> | null): Promise<void> => {
+    try {
+      for await (const entry of await fs.promises.opendir(dir)) {
+        if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory() && owners === undefined) {
+          const key = usageCanonical(file);
+          if (!sources.excluded.has(key) && !flat.has(key)) await walk(file);
+        } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+          try {
+            const stat = fs.lstatSync(file);
+            if (stat.isFile()) files.push({ path: file, stat, owners });
+            else { truncated = true; skipped++; }
+          } catch { truncated = true; skipped++; }
+          if (files.length >= limit * 2) trim();
+        }
+      }
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") { truncated = true; skipped++; }
+    }
+  };
+  if (sources.tree && !flat.has(usageCanonical(sources.tree))) await walk(sources.tree);
+  for (const [dir, owners] of sources.flat) await walk(dir, owners);
+  trim();
+  return { files, truncated, skipped };
 }
 
+type UsageCacheEntry = UsageContribution & { revision: string; size: number; errors: number };
 type UsageCacheFileShape = {
   v: number;
   generatedAt: number;
   timezone: UsageTimezoneShape;
-  files: Record<string, { mtimeMs: number; size: number; days: UsageContribution["days"]; models: UsageContribution["models"] }>;
+  files: Record<string, UsageCacheEntry>;
 };
+
+function validUsageEntry(record: UsageCacheEntry): boolean {
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  if (!record || !count(record.errors) || !record.days || !record.models ||
+      typeof record.days !== "object" || typeof record.models !== "object") return false;
+  for (const [day, row] of Object.entries(record.days)) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(day) || !row?.messages || !row.tokens ||
+        ![row.sessions, row.messages.user, row.messages.assistant, row.tokens.total,
+          row.tokens.input, row.tokens.output, row.tokens.cacheRead, row.tokens.cacheWrite].every(count)) return false;
+  }
+  for (const [day, totals] of Object.entries(record.models)) {
+    if (!Object.hasOwn(record.days, day) || !totals || typeof totals !== "object" ||
+        Object.entries(totals).some(([key, value]) => !key.includes("/") || !count(value))) return false;
+  }
+  return true;
+}
 
 function usageReadCache(cachePath: string, timezone: UsageTimezoneShape): UsageCacheFileShape | null {
   try {
+    const stat = fs.lstatSync(cachePath);
+    if (!stat.isFile() || stat.size > USAGE_CACHE_MAX_BYTES) return null;
     const raw = JSON.parse(fs.readFileSync(cachePath, "utf8"));
     if (!raw || raw.v !== USAGE_CACHE_VERSION) return null;
     if (!raw.timezone || raw.timezone.id !== timezone.id || Number(raw.timezone.offsetMinutes) !== timezone.offsetMinutes) return null;
-    if (!raw.files || typeof raw.files !== "object") return null;
+    if (!raw.files || typeof raw.files !== "object" || Array.isArray(raw.files)) return null;
     if (Object.keys(raw.files).length > USAGE_CACHE_MAX_FILES) return null;
     return raw as UsageCacheFileShape;
   } catch { return null; }
 }
 
+// Keep expensive files first within both limits. An oversized entry
+// should not evict the entire cache or make the next refresh reject it.
 function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
+  const tmp = cachePath + "." + crypto.randomUUID() + ".tmp";
   try {
-    const json = JSON.stringify(cache);
-    if (Buffer.byteLength(json, "utf8") > USAGE_CACHE_MAX_BYTES) {
-      // If too large, write only an empty shell (forces full rescan next time) to prevent unbounded cache growth.
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      const slim = { v: USAGE_CACHE_VERSION, generatedAt: cache.generatedAt, timezone: cache.timezone, files: {} as any };
-      const tmp = `${cachePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(slim), { encoding: "utf8", mode: 0o600 });
-      fs.renameSync(tmp, cachePath);
-      return;
+    const files: UsageCacheFileShape["files"] = {};
+    const output = { ...cache, files };
+    let bytes = Buffer.byteLength(JSON.stringify(output));
+    let count = 0;
+    const entries = Object.entries(cache.files).sort((a, b) => b[1].size - a[1].size);
+    for (const [key, record] of entries) {
+      const length = Buffer.byteLength(JSON.stringify(record)) + key.length + 4;
+      if (bytes + length > USAGE_CACHE_MAX_BYTES) continue;
+      files[key] = record;
+      bytes += length;
+      if (++count === USAGE_CACHE_MAX_FILES) break;
     }
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    const tmp = `${cachePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, json, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(output), { encoding: "utf8", mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, cachePath);
-  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.message); } catch {} }
+  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.code); } catch {} }
+  finally { try { fs.unlinkSync(tmp); } catch {} }
 }
 
 /**
@@ -402,43 +482,47 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const timezone = options.timezone || usageTimezone();
   const root = String(options.sessionRoot || usageSessionsRoot());
   const cachePath = String(options.cachePath || usageCachePath());
-  const maxFiles = Number(options.maxFiles) || USAGE_MAX_FILES;
+  const maxFiles = Math.min(USAGE_MAX_FILES, Math.max(1, Math.floor(Number(options.maxFiles) || USAGE_MAX_FILES)));
   const maxFileBytes = Number(options.maxFileBytes) || USAGE_MAX_FILE_BYTES;
   const useCache = options.useCache !== false;
   const started = Date.now();
   const merged: UsageContribution = { days: {}, models: {} };
-  const filesMeta: Record<string, any> = {};
+  const filesMeta: UsageCacheFileShape["files"] = {};
   let files = 0, parsedFiles = 0, cacheHitFiles = 0, skippedFiles = 0, errors = 0, truncated = false;
   try {
-    const walk = usageWalkJsonl(root, maxFiles);
+    const sources: UsageSources = options.sources || { tree: root, flat: new Map(), excluded: new Set(), incomplete: false };
+    const walk = await usageWalkJsonl(sources, maxFiles);
     truncated = walk.truncated;
+    skippedFiles = walk.skipped;
     files = walk.files.length;
     const cache = useCache ? usageReadCache(cachePath, timezone) : null;
     const cacheHit = !!cache;
-    for (const file of walk.files) {
-      const rel = path.relative(root, file);
-      let st: any;
-      try { st = fs.statSync(file); } catch { skippedFiles += 1; continue; }
-      if (!st.isFile()) continue;
-      // Still skip files above maxFileBytes (so one refresh cannot stall on huge files),
-      // but honestly set coverage.truncated instead of silently dropping the session.
-      if (st.size > maxFileBytes) { skippedFiles += 1; truncated = true; continue; }
-      const cached = cache && cache.files[rel];
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        cacheHitFiles += 1;
-        usageMergeContribution(merged, { days: cached.days, models: cached.models });
-        filesMeta[rel] = { mtimeMs: st.mtimeMs, size: st.size, days: cached.days, models: cached.models };
+    let slice = performance.now();
+    for (const { path: file, stat, owners } of walk.files) {
+      if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+      if (stat.size > maxFileBytes) { skippedFiles++; truncated = true; continue; }
+      // The path and folder policy remain local. Changing a root or the
+      // authorized projects must not reuse another directory's statistics.
+      const key = crypto.createHash("sha256").update(JSON.stringify([file, owners ? [...owners].sort() : owners === null])).digest("hex");
+      const revision = usageRevision(stat);
+      const cached = cache?.files[key];
+      if (cached && cached.revision === revision && validUsageEntry(cached)) {
+        cacheHitFiles++;
+        errors += cached.errors;
+        usageMergeContribution(merged, cached);
+        filesMeta[key] = cached;
         continue;
       }
-      parsedFiles += 1;
-      let parsed: any;
+      let parsed;
       try {
-        // Streaming parse avoids readFileSync of large files into a single string + rows array.
-        parsed = await usageContributionOfFile(file, timezone);
-      } catch { skippedFiles += 1; continue; }
+        parsed = await usageContributionOfFile(file, timezone, owners);
+        if (!parsed) { files--; continue; }
+        if (usageRevision(fs.lstatSync(file)) !== revision) { skippedFiles++; truncated = true; continue; }
+      } catch { skippedFiles++; truncated = true; continue; }
+      parsedFiles++;
       errors += parsed.errors;
       usageMergeContribution(merged, parsed.contribution);
-      filesMeta[rel] = { mtimeMs: st.mtimeMs, size: st.size, days: parsed.contribution.days, models: parsed.contribution.models };
+      filesMeta[key] = { revision, size: stat.size, errors: parsed.errors, ...parsed.contribution };
     }
     if (useCache) {
       usageWriteCache(cachePath, { v: USAGE_CACHE_VERSION, generatedAt: now, timezone, files: filesMeta });

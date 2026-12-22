@@ -84,8 +84,8 @@ function loadDeviceKeys(file) {
   let data;
   try {
     data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
-  } catch (e) {
-    throw new Error(`Device key file is corrupted (${file}): ${e && e.message ? e.message : e}. ${DEVICE_KEY_CORRUPT_HINT}`);
+  } catch {
+    throw new Error(`Device key file is corrupted (${file}). Check JSON syntax and read permissions. ${DEVICE_KEY_CORRUPT_HINT}`);
   }
   const bad = (why) => new Error(`Invalid device key file format (${file}): ${why}. ${DEVICE_KEY_CORRUPT_HINT}`);
   if (!data || typeof data !== "object" || Array.isArray(data) || data.v !== 1) throw bad("missing v:1");
@@ -94,8 +94,8 @@ function loadDeviceKeys(file) {
   if (data.contentKeys != null && (typeof data.contentKeys !== "object" || Array.isArray(data.contentKeys))) throw bad("contentKeys is not an object");
   try {
     deviceKeyObjects(data);
-  } catch (e) {
-    throw bad("private key is unusable or does not match public key: " + (e && e.message ? e.message : e));
+  } catch {
+    throw bad("private key is unusable or does not match public key");
   }
   return data;
 }

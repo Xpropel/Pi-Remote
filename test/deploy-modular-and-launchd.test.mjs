@@ -32,7 +32,7 @@ function mkTmp(t, prefix) {
 
 const EXPECTED_ATTACH_EXPORTS = [
   "AttachController", "OPS_RESTART_EXIT_CODE", "PI_PACKAGE_NAME", "PI_UPDATE_SPEC", "START_PI", "UNSAFE_PATH",
-  "accountAckOf", "archiveBody", "archiveWireBody", "attachAuthFrame", "attachGetAvailableModelsFallback",
+  "accountAckOf", "agentDirectory", "archiveBody", "archiveWireBody", "attachAuthFrame", "attachGetAvailableModelsFallback",
   "attachGetProviderAuthFallback", "attachKeyAuthFrame", "attachMcpReadConfigList", "attachModelsReadConfig",
   "attachProjectRegistryModel", "attachRelaySafetyError", "attachWriteSettingsPatch", "authPostureOf",
   "availableUtf8Locale", "buildSpawnSpec", "canonicalLocaleName", "classifyPiInstallMethod", "createLocalKeeper",
@@ -85,17 +85,24 @@ test("deploy/attach.cjs size reduction, deploy/lib modules, and 100% export pari
 
   // Re-exported references point directly to modularized implementations
   assert.equal(attach.attachWriteSettingsPatch, configBridge.attachWriteSettingsPatch);
+  assert.equal(attach.agentDirectory, attachEnv.agentDirectory);
   assert.equal(attach.loadConfig, attachEnv.loadConfig);
   assert.equal(attach.generateDeviceKeys, attachKeys.generateDeviceKeys);
   assert.equal(attach.buildSpawnSpec, attachLaunch.buildSpawnSpec);
   assert.equal(attach.piInstallPlan, attachSysops.piInstallPlan);
   assert.equal(attach.createLocalKeeper, attachLocalMode.createLocalKeeper);
 
-  // deploy/linux/push.sh includes every deploy/lib/*.cjs file
+  // Ship every runtime helper. The full-checkout installer, unlike the
+  // standalone device, also needs the relay, npm and UI build machinery.
   const pushSh = fs.readFileSync(path.join(REPO, "deploy", "linux", "push.sh"), "utf8");
   const libFiles = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).sort();
   assert.ok(libFiles.length >= 6);
+  for (const runtimeFile of ["relay/access.js", "relay/readiness.js", "relay/protocol.json", "deploy/run-pi-hidden.cjs", "deploy/lib/config-io.cjs", "deploy/lib/sync-profile.cjs", "deploy/lib/diagnostic-text.cjs"]) assert.ok(pushSh.includes(runtimeFile));
+  const installerOnly = new Set([
+    "personal-config.cjs", "personal-diagnostics.cjs", "personal-folders.cjs", "personal-move.cjs", "personal-network.cjs", "personal-runtime.cjs", "personal-web.cjs", "web-releases.cjs",
+  ]);
   for (const file of libFiles) {
+    if (installerOnly.has(file)) continue;
     assert.ok(pushSh.includes(`deploy/lib/${file}`), `push.sh kit_files must include deploy/lib/${file}`);
   }
 });
@@ -399,7 +406,10 @@ test("darwin launchd helpers: launchAgentPath and buildLaunchAgentPlist with XML
   assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
   assert.doesNotMatch(xml, /<key>KeepAlive<\/key>/, "device.sh up spawns detached tmux and exits 0; KeepAlive must not be set");
   assert.match(xml, /<string>\/bin\/sh<\/string>/);
-  assert.match(xml, /<string>up<\/string>\s*<string>--max-hours<\/string>\s*<string>48<\/string>/);
+  assert.match(xml, /<string>up<\/string>/);
+  assert.ok(xml.includes("PI_REMOTE_LOGIN_START"));
+  assert.doesNotMatch(xml, /--max-hours|--hours/);
+  assert.doesNotMatch(darwinDevice.buildLaunchAgentPlist({ hours: 0 }), /--max-hours|--hours/);
 
   // PATH contains Homebrew, nvm, current node dir, and /usr/bin
   assert.match(xml, /\/opt\/homebrew\/bin/);
@@ -456,7 +466,7 @@ test("darwin install-agent: guards (root, missing .env, unpaired, missing tmux, 
 
   // 5. Invalid --hours / --label rejected with exit code 2
   const badHours = makeDarwinCtx(box);
-  assert.equal(await darwinDevice.main(["install-agent", "--hours", "0"], badHours.ctx), 2);
+  assert.equal(await darwinDevice.main(["install-agent", "--hours", "bad"], badHours.ctx), 2);
   const badLabel = makeDarwinCtx(box);
   assert.equal(await darwinDevice.main(["install-agent", "--label", "../bad"], badLabel.ctx), 2);
 
@@ -483,7 +493,7 @@ test("darwin install-agent & uninstall-agent: launchctl bootout -> bootstrap ord
 
   const plistContent = fs.readFileSync(expectedPlist, "utf8");
   assert.match(plistContent, /<string>com\.pi-remote\.test<\/string>/);
-  assert.match(plistContent, /<string>--max-hours<\/string>\s*<string>72<\/string>/);
+  assert.doesNotMatch(plistContent, /--max-hours|--hours/);
 
   // Verify exact launchctl invocation order: bootout first, then bootstrap!
   assert.deepEqual(install.launchctlCalls, [

@@ -1,10 +1,13 @@
 "use strict";
 /** Rooms: in-memory room registry, list broadcasts, resend fallback, image downsizing, and local socket ownership */
 const crypto = require("node:crypto");
+const { turnTransition } = require("./turn");
+const { prefix } = require("./liveDraft");
 const { DEFAULT_ACCOUNT } = require("./index");
-const { log } = require("./util");
+const { log, safeId } = require("./util");
 const { send, broadcast, hasCap, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { UNREGISTERED_DEVICE, roomListForDevice } = require("./devices");
+const { recordFinalFrame, finalFramesOf, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM } = require("./receipts");
 const { armWaiter, settleEntry, finishWaiter, commandTimeoutMs } = require("./commands");
 const { scheduleCid, wireOf: scheduleWireOf } = require("./schedule");
 
@@ -22,18 +25,29 @@ function cancelResend(room) {
 function disposeRoom(room) {
   if (!room) return;
   cancelResend(room);
-  if (room.snap) {
-    if (room.snap.timer) clearTimeout(room.snap.timer);
-    room.snap = null;
-  }
+  releaseSnapshot(room);
+}
+
+function releaseSnapshot(room) {
+  const snap = room?.snap;
+  if (!snap) return;
+  if (snap.timer) clearTimeout(snap.timer);
+  room.snap = null;
+  if (snap.cache && snap.cache.entries.delete(room)) snap.cache.bytes -= snap.bytes;
 }
 
 /** RoomMap: route every delete (including retention sweeps in server.js) through disposeRoom. */
 class RoomMap extends Map {
   delete(id) {
     const room = super.get(id);
-    if (room) disposeRoom(room);
+    if (room) {
+      disposeRoom(room);
+      room.store?.releaseHints?.(id);
+    }
     return super.delete(id);
+  }
+  clear() {
+    for (const id of this.keys()) this.delete(id);
   }
 }
 
@@ -49,34 +63,47 @@ function sendCachedCompaction(socket, room, config) {
 
 /** Replay an in-progress assistant message_start (no seq/rev, stopReason "pending") while the room is online.
  *  Without tool blocks, content includes only thinking/text; with tool blocks, fills indices 0..last with {type:"text",text:""}.
- *  Skips if the snapshot already contains an assistant message with the same timestamp; sends empty content on overflow. */
-function sendCachedAssistant(socket, room, config, transcriptStore) {
+ *  Skips if the snapshot already contains an assistant message with the same timestamp; keeps a valid text prefix on overflow. */
+function sendCachedAssistant(socket, room, config, transcriptStore, repair = false, presence) {
   if (!room || !room.online || !room.assistantDraft) return;
   // Enc rooms never get the plaintext catch-up draft (design section 4.1): the
   // draft body exists only as ciphertext envelopes on the encrypted path, so
   // fabricating a plaintext-shaped message here would leak/corrupt content.
   if (transcriptStore && typeof transcriptStore.encInfo === "function" && transcriptStore.encInfo(room.id)) return;
   const draft = room.assistantDraft;
-  if (snapshotHasAssistant(transcriptStore, room, config, draft)) return;
+  if (!repair && draft.timestamp !== undefined && replayPresence(room, config, transcriptStore, presence)?.hasAssistant) return;
   const content = assistantDraftContent(draft);
-  let message = assistantCatchupMessage(draft, content);
+  const limit = Math.min(config?.maxPayloadBytes || 256 * 1024, config?.viewerMaxBufferBytes || Infinity);
+  const encode = (body, partial) => JSON.stringify({
+    type: "room_event", room: room.id,
+    event: { type: repair ? "live_preview" : "message_start", message: assistantCatchupMessage(draft, body), ...(partial ? { partial: true } : {}) },
+  });
   let frame;
   try {
-    frame = JSON.stringify({ type: "room_event", room: room.id, event: { type: "message_start", message } });
+    frame = encode(content, draft.partial);
+    if (Buffer.byteLength(frame) > limit) {
+      // A large early block can be followed by additional indexes.
+      // Account for their actual framing once, when the viewer joins.
+      let left = limit - Buffer.byteLength(encode([], true));
+      const bounded = [];
+      for (const block of content) {
+        const field = block.type === "thinking" ? "thinking" : "text";
+        const empty = { type: block.type, [field]: "" };
+        left -= Buffer.byteLength(JSON.stringify(empty)) + (bounded.length ? 1 : 0);
+        if (left < 0) break;
+        const cost = Buffer.byteLength(JSON.stringify(block[field])) - 2;
+        if (cost > left) {
+          bounded.push({ ...empty, [field]: prefix(block[field], left) });
+          break;
+        }
+        bounded.push(block);
+        left -= cost;
+      }
+      frame = encode(bounded, true);
+    }
   } catch (serializeError) {
     log("assistant catch-up serialization failed; skipping:", room.id, serializeError.message);
     return;
-  }
-  const limit = (config && config.maxPayloadBytes) || 256 * 1024;
-  if (Buffer.byteLength(frame) > limit) {
-    log("assistant catch-up exceeded maxPayloadBytes; sending empty content:", room.id, Buffer.byteLength(frame));
-    message = assistantCatchupMessage(draft, []);
-    try {
-      frame = JSON.stringify({ type: "room_event", room: room.id, event: { type: "message_start", message } });
-    } catch (serializeError) {
-      log("assistant catch-up serialization failed; skipping:", room.id, serializeError.message);
-      return;
-    }
   }
   send(socket, frame, config);
   sendCachedToolArgs(socket, room, config, draft);
@@ -157,31 +184,44 @@ function sendCachedToolArgs(socket, room, config, draft) {
   }
 }
 
-/** Skip assistant catch-up if the full snapshot already contains an assistant message with the same timestamp. */
-function snapshotHasAssistant(transcriptStore, room, config, draft) {
-  if (!transcriptStore || !draft || !Object.prototype.hasOwnProperty.call(draft, "timestamp")) return false;
-  let snapshot = null;
-  try {
-    snapshot = transcriptStore.snapshot(room.id, {
-      limit: (config && config.maxSnapshotRecords) || 10000,
-      maxBytes: (config && config.maxSnapshotBytes) || 24 * 1024 * 1024,
-    });
-  } catch {
-    return false;
-  }
-  const items = snapshot && snapshot.items;
-  if (!Array.isArray(items)) return false;
-  for (const storedItem of items) {
-    let message = storedItem;
-    if (typeof storedItem === "string") {
-      try { message = JSON.parse(storedItem); } catch { continue; }
+/** Inspect a full snapshot once while it is available. Cache only the
+ * active timestamp and at most 128 tool identities with the existing
+ * snapshot. Never hold a second copy of the message bodies. */
+function inspectLiveHistory(room, snapshot, store) {
+  const timestamp = room.assistantDraft?.timestamp;
+  const ids = new Set(room.runningTools?.map(tool => tool.toolCallId));
+  if (!Array.isArray(snapshot?.items) || (timestamp === undefined && !ids.size)) return null;
+  const settled = new Set();
+  let hasAssistant = false;
+  for (let i = snapshot.items.length - 1; i >= 0; i--) {
+    let message = snapshot.items[i];
+    if (typeof message === "string") {
+      try { message = JSON.parse(message); } catch { continue; }
     }
-    if (message && message.role === "assistant" && message.timestamp === draft.timestamp) return true;
+    if (message?.role === "assistant" && timestamp !== undefined && message.timestamp === timestamp) hasAssistant = true;
+    if (message?.role === "toolResult" && ids.has(message.toolCallId)) settled.add(message.toolCallId);
+    if ((hasAssistant || timestamp === undefined) && settled.size === ids.size) break;
   }
-  return false;
+  return { store, timestamp, ids, settled, hasAssistant };
 }
 
-/** Send one in-progress tool catch-up frame (skips on maxPayloadBytes overflow; no seq/rev). */
+function replayPresence(room, config, store, supplied) {
+  const known = supplied || room.snap?.presence;
+  if (known && known.store === store && known.timestamp === room.assistantDraft?.timestamp &&
+      (!room.runningTools || room.runningTools.every(tool => known.ids.has(tool.toolCallId)))) return known;
+  if (!store?.snapshot) return null;
+  try {
+    const snapshot = store.snapshot(room.id, {
+      limit: config?.maxSnapshotRecords || 10000,
+      maxBytes: config?.maxSnapshotBytes || 24 * 1024 * 1024,
+    });
+    const presence = inspectLiveHistory(room, snapshot, store);
+    if (room.snap && presence) room.snap.presence = presence;
+    return presence;
+  } catch { return null; }
+}
+
+/** Preserve running state even if an individual tool payload exceeds the viewer limit. */
 function sendRunningToolFrame(socket, room, config, toolEvent) {
   let frame;
   try {
@@ -190,41 +230,24 @@ function sendRunningToolFrame(socket, room, config, toolEvent) {
     log("running tool catch-up serialization failed; skipping:", room.id, serializeError.message);
     return;
   }
-  const limit = (config && config.maxPayloadBytes) || 256 * 1024;
+  const limit = Math.min(config?.maxPayloadBytes || 256 * 1024, config?.viewerMaxBufferBytes || Infinity);
   if (Buffer.byteLength(frame) > limit) {
-    log("running tool catch-up exceeded maxPayloadBytes; skipping:", room.id, toolEvent.type, toolEvent.toolCallId, Buffer.byteLength(frame));
-    return;
+    delete toolEvent.args;
+    delete toolEvent.partialResult;
+    toolEvent.partial = true;
+    frame = JSON.stringify({ type: "room_event", room: room.id, event: toolEvent });
+    if (Buffer.byteLength(frame) > limit) return;
   }
   send(socket, frame, config);
 }
 
 /** Collect toolCallIds settled in the full snapshot (toolResult) or store toolEnds metadata.
  *  Returns null only when neither snapshot nor metadata is readable (caller replays normally). */
-function settledToolIds(room, config) {
-  const transcriptStore = room && room.store;
-  if (!transcriptStore || typeof transcriptStore.snapshot !== "function") return null;
-  let snapshot = null;
-  let snapshotReadable = false;
-  try {
-    snapshot = transcriptStore.snapshot(room.id, {
-      limit: (config && config.maxSnapshotRecords) || 10000,
-      maxBytes: (config && config.maxSnapshotBytes) || 24 * 1024 * 1024,
-    });
-    snapshotReadable = !!(snapshot && Array.isArray(snapshot.items));
-  } catch {
-    snapshotReadable = false;
-  }
-  const settledIds = new Set();
-  if (snapshotReadable) {
-    for (const storedItem of snapshot.items) {
-      let message = storedItem;
-      if (typeof storedItem === "string") {
-        try { message = JSON.parse(storedItem); } catch { continue; }
-      }
-      if (!message || message.role !== "toolResult") continue;
-      if (typeof message.toolCallId === "string" && message.toolCallId) settledIds.add(message.toolCallId);
-    }
-  }
+function settledToolIds(room, config, presence) {
+  const transcriptStore = room?.store;
+  if (!transcriptStore) return null;
+  const observed = replayPresence(room, config, transcriptStore, presence);
+  const settledIds = new Set(observed?.settled);
   // On out-of-order arrival, do not replay start as still running if authoritative end metadata already exists.
   if (typeof transcriptStore.toolEnds === "function") {
     try {
@@ -234,28 +257,30 @@ function settledToolIds(room, config) {
       }
     } catch {}
   }
-  if (!snapshotReadable && settledIds.size === 0) return null;
+  if (!observed && settledIds.size === 0) return null;
   return settledIds;
 }
 
 /** Replay tool_execution_start / tool_execution_update for active tools not yet settled in the snapshot.
  *  Ordered after assistant draft catch-up and before auto_retry / compaction_start catch-up. */
-function sendCachedTools(socket, room, config) {
+function sendCachedTools(socket, room, config, updatesOnly = false, presence) {
   if (!room || !room.online || !room.runningTools || !room.runningTools.length) return;
-  const settled = settledToolIds(room, config);
+  const settled = settledToolIds(room, config, presence);
   for (const cached of room.runningTools) {
     if (settled && settled.has(cached.toolCallId)) continue;
-    if (cached.fromStart) {
+    if (cached.fromStart && !updatesOnly) {
       const start = { type: "tool_execution_start", toolCallId: cached.toolCallId };
       if (Object.prototype.hasOwnProperty.call(cached, "toolName")) start.toolName = cached.toolName;
+      if (cached.partial) start.partial = true;
       if (Object.prototype.hasOwnProperty.call(cached, "args")) start.args = cached.args;
       // Patch 1: late subscribers compute elapsed time from startedAt instead of restarting from 0
       if (typeof cached.startedAt === "number" && Number.isFinite(cached.startedAt)) start.startedAt = cached.startedAt;
       sendRunningToolFrame(socket, room, config, start);
     }
-    if (Object.prototype.hasOwnProperty.call(cached, "partialResult")) {
+    if (Object.prototype.hasOwnProperty.call(cached, "partialResult") || ((!cached.fromStart || updatesOnly) && cached.partial)) {
       const update = { type: "tool_execution_update", toolCallId: cached.toolCallId };
       if (Object.prototype.hasOwnProperty.call(cached, "toolName")) update.toolName = cached.toolName;
+      if (cached.partial && (!cached.fromStart || updatesOnly)) update.partial = true;
       update.partialResult = cached.partialResult;
       sendRunningToolFrame(socket, room, config, update);
     }
@@ -505,9 +530,20 @@ function sendCachedExtStatus(socket, room, config) {
 /** Replay the latest task_list_state while online (empty array is valid; no seq/rev). */
 function sendCachedTaskList(socket, room, config) {
   // Do not replay stale task lists on offline rooms
-  if (!room || !room.online || !room.taskList) return;
-  const cached = room.taskList;
+  if (!room || !room.online || (!room.taskList && !room.taskListUnavailable)) return;
+  const cached = room.taskListUnavailable ? { tasks: [], unavailable: true } : room.taskList;
   const event = { type: "task_list_state", tasks: cached.tasks };
+  if (cached.unavailable) event.unavailable = true;
+  if (cached.redacted) event.redacted = true;
+  else if (room.store?.encInfo?.(room.id)) {
+    // A room can become protected between a plaintext report and a new
+    // viewer joining. Never replay its earlier labels into this session.
+    event.tasks = cached.tasks.map((task, index) => ({
+      id: String(index + 1), content: `Task ${index + 1}`, status: task.status,
+    }));
+    event.redacted = true;
+  }
+  if (cached.progress) event.progress = cached.progress;
   if (Object.prototype.hasOwnProperty.call(cached, "source")) event.source = cached.source;
   if (Object.prototype.hasOwnProperty.call(cached, "at")) event.at = cached.at;
   let frame;
@@ -546,6 +582,11 @@ function sendCachedAgentState(socket, room, config) {
   send(socket, frame, config);
 }
 
+/** UTF-16 slice like the bridge but never cut an emoji in half. */
+function queuePreview(text, limit) {
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 /** Replay the latest remote_queue_state while online (empty items array is valid; no seq/rev). */
 function sendCachedRemoteQueue(socket, room, config) {
   // Do not replay stale remote queues on offline rooms
@@ -561,8 +602,17 @@ function sendCachedRemoteQueue(socket, room, config) {
     return;
   }
   const limit = (config && config.maxPayloadBytes) || 256 * 1024;
+  // A queue of 30 full previews can exceed the replay budget in UTF-8.
+  // Reduce only the preview, leaving version, status and all IDs intact.
+  for (let n = 2048; Buffer.byteLength(frame) > limit; n = Math.floor(n / 2)) {
+    event.items = cached.items.map(item => !item.text || item.text.length <= n ? item : {
+      ...item, text: queuePreview(item.text, n), truncated: true, textLen: item.textLen ?? item.text.length,
+    });
+    frame = JSON.stringify({ type: "room_event", room: room.id, event });
+    if (!n) break;
+  }
   if (Buffer.byteLength(frame) > limit) {
-    log("remote_queue catch-up exceeded maxPayloadBytes; skipping:", room.id, Buffer.byteLength(frame));
+    log("remote_queue metadata exceeds replay budget:", room.id, Buffer.byteLength(frame));
     return;
   }
   send(socket, frame, config);
@@ -581,47 +631,8 @@ function sendCachedRemoteQueue(socket, room, config) {
  * Bounds: at most FINAL_FRAMES_MAX_PER_ROOM entries per room and a
  * FINAL_FRAMES_TTL_MS time-to-live (the same order as the outbox
  * patrol), so the table cannot grow with the room's lifetime.
- * In-memory only: a relay restart forgets the finals, which matches
- * the outbox's own in-memory lifetime. */
-const FINAL_FRAMES_TTL_MS = 10 * 60 * 1000;
-const FINAL_FRAMES_MAX_PER_ROOM = 200;
-
-function pruneFinalFrames(room, now) {
-  const table = room.finalFrames;
-  if (!table) return;
-  for (const [cid, entry] of table) {
-    if (!entry || !(now - entry.at < FINAL_FRAMES_TTL_MS)) table.delete(cid);
-  }
-  // Map iteration order is insertion order: drop the oldest first.
-  while (table.size > FINAL_FRAMES_MAX_PER_ROOM) {
-    const oldest = table.keys().next().value;
-    if (oldest === undefined) break;
-    table.delete(oldest);
-  }
-}
-
-/** Record one delivery final for a room. disposition is "delivered" or
- * "failed"; anything else is ignored. Re-recording a cid replaces its
- * entry and makes it the newest one. */
-function recordFinalFrame(room, cid, disposition, at) {
-  if (!room || typeof cid !== "string" || !cid) return;
-  if (disposition !== "delivered" && disposition !== "failed") return;
-  if (!room.finalFrames) room.finalFrames = new Map();
-  const stamp = typeof at === "number" && Number.isFinite(at) ? at : Date.now();
-  room.finalFrames.delete(cid);
-  room.finalFrames.set(cid, { disposition, at: stamp });
-  pruneFinalFrames(room, Date.now());
-}
-
-/** The room's in-TTL finals as a wire array: [{cid, disposition, at}],
- * oldest first. Prunes expired and overflow entries as a side effect. */
-function finalFramesOf(room, now) {
-  if (!room || !room.finalFrames) return [];
-  pruneFinalFrames(room, typeof now === "number" && Number.isFinite(now) ? now : Date.now());
-  const out = [];
-  for (const [cid, entry] of room.finalFrames) out.push({ cid, disposition: entry.disposition, at: entry.at });
-  return out;
-}
+ * The relay also restores these short-lived receipts on registration
+ * after a restart, scoped by account, device and room (see receipts.js). */
 
 /** Append the room's in-TTL finals to a snapshot body fragment (the
  * `"rev":...,"messages":[...]` string that snapshotFrame wraps).
@@ -633,7 +644,7 @@ function snapshotBodyWithFinalFrames(body, room) {
   return `${body},"finalFrames":${JSON.stringify(finals)}`;
 }
 
-/** Fallback body for resend: return real snapshot if available, else an empty snapshotPending frame carrying real rev/seq. */
+/** Only an online host can still supply a missing snapshot. Offline replies settle the wait. */
 function resendFallbackBody(config, transcriptStore, room) {
   let snapshot = null;
   try {
@@ -641,7 +652,9 @@ function resendFallbackBody(config, transcriptStore, room) {
   } catch (snapshotError) {
     log("resend fallback snapshot read failed; using anchor frame:", room.id, snapshotError.message);
   }
-  if (snapshot && Array.isArray(snapshot.items) && snapshot.items.length) return snapshotBodyWithFinalFrames(snapshotBodyFrom(snapshot), room);
+  if (snapshot && Array.isArray(snapshot.items) && (snapshot.items.length || room.online === false)) {
+    return snapshotBodyWithFinalFrames(snapshotBodyFrom(snapshot), room);
+  }
   // Carry real rev/seq so clients do not mistake rev:null for a generation change and resubscribe unnecessarily
   let revision = null;
   let sequence = 0;
@@ -654,64 +667,41 @@ function resendFallbackBody(config, transcriptStore, room) {
   } catch (anchorError) {
     log("resend fallback anchor read failed; sending rev:null empty frame:", room.id, anchorError.message);
   }
-  return snapshotBodyWithFinalFrames(`"rev":${JSON.stringify(revision)},"seq":${sequence},"truncated":false,"snapshotPending":true,"messages":[]`, room);
+  return snapshotBodyWithFinalFrames(`"rev":${JSON.stringify(revision)},"seq":${sequence},"truncated":false,"snapshotPending":${room.online !== false},"messages":[]`, room);
 }
 
-/**
- * Called when replacing a device socket: re-request resend from room.local (extension socket) without leaving
- * viewers waiting forever; sends the fallback snapshot immediately if offline.
- */
+/** One timer per room. Complete the original subscription even when the host
+ * goes away before its first reply. Recheck membership after the async wait. */
 function restartResend(config, transcriptStore, room) {
   if (!room) return;
-  if (room.resendTimer) {
-    clearTimeout(room.resendTimer);
-    room.resendTimer = null;
-  }
-  const waiters = room.resendWaiters || [];
-  if (!waiters.length) {
-    room.resendWaiters = [];
-    return;
-  }
-  if (!room.online || !room.local) {
-    room.resendWaiters = [];
+  if (room.resendTimer) clearTimeout(room.resendTimer);
+  room.resendTimer = null;
+  if (!room.resendWaiters?.length) return;
+  const finish = () => {
+    const waiters = room.resendWaiters;
+    cancelResend(room);
+    if (!waiters?.length) return;
     const body = resendFallbackBody(config, transcriptStore, room);
-    for (const viewerConnection of waiters) {
-      send(viewerConnection, snapshotFrame(room, body), config);
-      sendCachedTaskList(viewerConnection, room, config);
-      sendCachedAgentState(viewerConnection, room, config);
-      sendCachedRemoteQueue(viewerConnection, room, config);
-      sendCachedAssistant(viewerConnection, room, config, transcriptStore);
-      sendCachedTools(viewerConnection, room, config);
-      sendCachedToolEnds(viewerConnection, room, config);
-      sendCachedAutoRetry(viewerConnection, room, config);
-      sendCachedUiPrompt(viewerConnection, room, config);
-      sendCachedDialogs(viewerConnection, room, config);
-      sendCachedExtStatus(viewerConnection, room, config);
-      sendCachedCompaction(viewerConnection, room, config);
+    for (const viewer of waiters) {
+      if (viewer._room !== room || !room.viewers.has(viewer)) continue;
+      send(viewer, snapshotFrame(room, body), config);
+      if (!room.online) continue;
+      sendCachedTaskList(viewer, room, config);
+      sendCachedAgentState(viewer, room, config);
+      sendCachedRemoteQueue(viewer, room, config);
+      sendCachedAssistant(viewer, room, config, transcriptStore);
+      sendCachedTools(viewer, room, config);
+      sendCachedToolEnds(viewer, room, config);
+      sendCachedAutoRetry(viewer, room, config);
+      sendCachedUiPrompt(viewer, room, config);
+      sendCachedDialogs(viewer, room, config);
+      sendCachedExtStatus(viewer, room, config);
+      sendCachedCompaction(viewer, room, config);
     }
-    return;
-  }
+  };
+  if (!room.online || !room.local) return finish();
   send(room.local, { type: "resend_snapshot", room: room.id }, config);
-  room.resendTimer = setTimeout(() => {
-    room.resendTimer = null;
-    const left = room.resendWaiters || [];
-    room.resendWaiters = [];
-    const body = resendFallbackBody(config, transcriptStore, room);
-    for (const viewerConnection of left) {
-      send(viewerConnection, snapshotFrame(room, body), config);
-      sendCachedTaskList(viewerConnection, room, config);
-      sendCachedAgentState(viewerConnection, room, config);
-      sendCachedRemoteQueue(viewerConnection, room, config);
-      sendCachedAssistant(viewerConnection, room, config, transcriptStore);
-      sendCachedTools(viewerConnection, room, config);
-      sendCachedToolEnds(viewerConnection, room, config);
-      sendCachedAutoRetry(viewerConnection, room, config);
-      sendCachedUiPrompt(viewerConnection, room, config);
-      sendCachedDialogs(viewerConnection, room, config);
-      sendCachedExtStatus(viewerConnection, room, config);
-      sendCachedCompaction(viewerConnection, room, config);
-    }
-  }, config.resendSnapshotWaitMs || 3000);
+  room.resendTimer = setTimeout(finish, config.resendSnapshotWaitMs || 3000);
   room.resendTimer.unref();
 }
 
@@ -727,14 +717,8 @@ function pushDialogGate(room, config, force) {
 /* ---------------- Turn summary (R3-1 attention recovery channel) ----------------
  * Maintains room.lastTurnEnd in memory as a reload/reconnect seed for RoomTurnTracker, matching notify.js rules
  * (agent_settled finalizes; aborted is ignored; new turn activity clears; no content or titles persisted). */
-// Events marking a new turn (kept in sync with TURN_ACTIVITY_TYPES in notify.js; checked by test/notify.test.js)
-const TURN_ACTIVITY_TYPES = new Set(["agent_start", "turn_start", "message_start", "before_agent_start"]);
-// Non-terminal assistant stopReason values (matches notify.js)
-const NON_TERMINAL_STOP_REASONS = new Set(["toolUse", "pending", "deferred"]);
 // Allowlisted recent event types for room.activity (tool_execution_start retains toolName only; no bodies/args)
 const LAST_EVENT_TYPES = new Set(["turn_start", "agent_start", "message_update", "tool_execution_start", "compaction_start"]);
-// Stop signals: turn_stopped, stopped:true, or stopReason:"aborted" indicate user interruption (cleared on new run)
-const RUN_START_TYPES = new Set(["agent_start", "before_agent_start"]);
 // Meaningful pi-side event timestamps (room.eventAt); ignores viewer subscriptions, commands, registration, and disconnects
 const EVENT_AT_TYPES = new Set([
   "agent_start", "turn_start", "message_start", "message_end", "tool_execution_start", "tool_execution_end",
@@ -755,10 +739,12 @@ function observeRoomTurnEvent(room, event, now = Date.now()) {
     const reason = closeReason === "answered" || closeReason === "denied" ? "answered" : (closeReason === "timeout" || event.outcome === "timeout" ? "timeout" : null);
     if (reason) room._inboxRef.store.amendTombReason(room._inboxRef.accountId, `dialog:${room.id}:${event.dialogId}`, reason);
   }
-  // Schedules (design D section 3.4): correlate remote_message_failed cid to stop the corresponding schedule.
-  if (type === "remote_message_failed" && typeof event.cid === "string" && room._scheduleRef) {
+  // A prompt can be acknowledged while it is still in the extension's queue.
+  if ((type === "remote_message_failed" || type === "remote_message_delivered" || type === "remote_message_canceled") && typeof event.cid === "string" && room._scheduleRef) {
     try {
-      room._scheduleRef.engine.noteRemoteFailed(event.cid, typeof event.error === "string" ? event.error : "");
+      if (type === "remote_message_delivered") room._scheduleRef.engine.noteRemoteDelivered(event.cid, now, room);
+      else if (type === "remote_message_canceled") room._scheduleRef.engine.noteRemoteCanceled(event.cid, now, room);
+      else room._scheduleRef.engine.noteRemoteFailed(event.cid, typeof event.error === "string" ? event.error : "", now, room);
     } catch {}
   }
   if (LAST_EVENT_TYPES.has(type)) {
@@ -769,39 +755,21 @@ function observeRoomTurnEvent(room, event, now = Date.now()) {
     room.lastEvent = lastEvent;
   }
   if (EVENT_AT_TYPES.has(type)) room.eventAt = now;
-  if (type === "turn_stopped" || event.stopped === true) room.turnStopped = true;
-  else if (RUN_START_TYPES.has(type)) room.turnStopped = false;
-  if (TURN_ACTIVITY_TYPES.has(type)) {
-    room.turnOutcome = null;
-    room.turnSettled = false;
-    if (room.lastTurnEnd) {
-      room.lastTurnEnd = null;
-      return true;
-    }
-    return false;
+  const transition = turnTransition(room, event);
+  if (room.turnStopped && room.taskList?.tasks.some(item => item.status === "in_progress")) {
+    // A checklist is still useful after stopping, but never replay it
+    // as running. The original plan stays intact inside Pi.
+    room.taskList.tasks = room.taskList.tasks.map(item =>
+      item.status === "in_progress" ? { ...item, status: "pending" } : item);
   }
-  if (type === "message_end") {
-    const assistantMessage = event.message;
-    if (assistantMessage && typeof assistantMessage === "object" && assistantMessage.role === "assistant") {
-      const stopReason = typeof assistantMessage.stopReason === "string" ? assistantMessage.stopReason : "";
-      if (stopReason && !NON_TERMINAL_STOP_REASONS.has(stopReason)) {
-        room.turnOutcome = stopReason === "aborted" ? "aborted" : (stopReason === "error" || !!assistantMessage.errorMessage ? "error" : "ok");
-        if (stopReason === "aborted") room.turnStopped = true;
-      }
-    }
-    return false;
-  }
-  if (type === "agent_settled") {
-    if (room.turnSettled) return false;
-    room.turnSettled = true;
-    room.lastEvent = null; // Turn settled: clear lastEvent so status line switches to lastTurnEnd
-    const outcome = room.turnOutcome;
-    room.turnOutcome = null;
-    if (outcome === "aborted" || room.turnStopped) return false; // User aborted/stopped: do not record
-    room.lastTurnEnd = { kind: outcome === "error" ? "error" : "done", at: now };
+  if (transition === "started" && room.lastTurnEnd) {
+    room.lastTurnEnd = null;
     return true;
   }
-  return false;
+  if (transition === "silent" || transition === "done" || transition === "error") room.lastEvent = null;
+  if (transition !== "done" && transition !== "error") return false;
+  room.lastTurnEnd = { kind: transition, at: now };
+  return true;
 }
 
 /** Clear lastTurnEnd and matching inbox turn entries when entering a room; returns true if anything was cleared. */
@@ -888,7 +856,15 @@ function broadcastRoomWaiting(rooms, room, config) {
 
 /* ---------------- Per-connection capability pruning for room_list entries (P9 A) ----------------
  * Groups connections by capability bitmask so broadcastRoomList computes one pruned copy per distinct mask. */
-const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule", "dialog.multiselect"];
+const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule", "dialog.multiselect", "room.storage"];
+// Reserve separate bits after the roster mask. Adding a roster feature
+// must never make two viewers share an inbox or capability-specific view.
+const INBOX_MASK = 1 << ROOM_LIST_CAPS.length;
+const AUTH_MASK = INBOX_MASK << 1;
+const CONTENT_MASK = INBOX_MASK << 2;
+const CLEANUP_MASK = INBOX_MASK << 5;
+const PAIR_MASK = INBOX_MASK << 4;
+const DIALOG_MASK = INBOX_MASK << 3;
 
 function roomListCapKey(socket) {
   let capMask = 0;
@@ -896,15 +872,20 @@ function roomListCapKey(socket) {
   return capMask;
 }
 
-/** Strip keyFp/keyAddedAt from device entries for connections lacking crypto.auth. */
+/** Each optional roster field has an independent capability. */
 function devicesViewFor(socket, devices) {
-  if (hasCap(socket, "crypto.auth")) return devices;
+  const keys = hasCap(socket, "crypto.auth");
+  const pairing = hasCap(socket, "device.pair-status");
+  if (keys && pairing) return devices;
   return (devices || []).map((device) => {
-    if (!device || (!Object.prototype.hasOwnProperty.call(device, "keyFp") && !Object.prototype.hasOwnProperty.call(device, "keyAddedAt"))) return device;
-    const prunedDevice = { ...device };
-    delete prunedDevice.keyFp;
-    delete prunedDevice.keyAddedAt;
-    return prunedDevice;
+    if (!device || ((keys || !("keyFp" in device || "keyAddedAt" in device)) && (pairing || !("pairRef" in device)))) return device;
+    const out = { ...device };
+    if (!keys) {
+      delete out.keyFp;
+      delete out.keyAddedAt;
+    }
+    if (!pairing) delete out.pairRef;
+    return out;
   });
 }
 
@@ -965,6 +946,7 @@ function roomsViewFor(socket, roomList) {
   const keepActivity = !!(key & 8);
   const keepSchedule = !!(key & 16);
   const keepMulti = !!(key & 32);
+  const keepStorage = !!(key & 64);
   return (roomList || []).map((roomEntry) => {
     if (!roomEntry) return roomEntry;
     let out = roomEntry;
@@ -978,6 +960,13 @@ function roomsViewFor(socket, roomList) {
     if (!keepEnc && Object.prototype.hasOwnProperty.call(out, "encReason")) {
       if (out === roomEntry) out = { ...roomEntry };
       delete out.encReason;
+    }
+    if (!keepStorage && (out.writePending || out.writeConflict || out.historyIncomplete || out.receiptState)) {
+      if (out === roomEntry) out = { ...roomEntry };
+      delete out.historyIncomplete;
+      delete out.writeConflict;
+      delete out.writePending;
+      delete out.receiptState;
     }
     if (!keepAttention && Object.prototype.hasOwnProperty.call(out, "lastTurnEnd")) {
       out = { ...out };
@@ -1068,6 +1057,10 @@ class Rooms {
   constructor(config) {
     this.config = config;
     this.map = new RoomMap();
+    const cap = config.snapshotCacheMaxBytes ?? 32 * 1024 * 1024;
+    this.snapshotCache = { entries: new Set(), bytes: 0, max: Math.min(cap, config.cacheTotalMaxBytes || Infinity) };
+    this.shuttingDown = false;
+    this.disposed = false;
     this.viewers = new Set();
     this.commandWaiters = new Map(); // wireId -> CommandEntry
     this.dialogAnswerWaiters = new Map(); // aid -> { ws, origId, room, dialogId, timer } (O2 receipt correlation)
@@ -1097,6 +1090,25 @@ class Rooms {
     this._inboxGrace = new Map(); // roomId -> timer for reconciling restored waiting entries
     this.inboxGraceMs = Number.isFinite(config.inboxResyncGraceMs) && config.inboxResyncGraceMs >= 0 ? config.inboxResyncGraceMs : 15000;
   }
+  /** Call after client close handlers, which may arm fresh orphan timers.
+   * Shutdown is not a session deletion. Leave durable room state intact. */
+  dispose() {
+    this.disposed = true;
+    this.map.clear();
+    for (const timer of this._inboxGrace.values()) clearTimeout(timer);
+    this._inboxGrace.clear();
+    for (const pending of [this.viewerQueries, this.dialogAnswerWaiters]) {
+      for (const request of pending.values()) clearTimeout(request.timer);
+      pending.clear();
+    }
+    for (const entry of this.commandWaiters.values()) {
+      for (const waiter of entry.waiters) finishWaiter(waiter);
+      settleEntry(entry);
+    }
+    this.commandWaiters.clear();
+    this.dedupe.clear();
+    this.viewers.clear();
+  }
   /** Bind transcript store (used by running-tool catch-up to skip settled toolResults). */
   bindStore(transcriptStore) {
     this._transcriptStore = transcriptStore || null;
@@ -1108,7 +1120,7 @@ class Rooms {
     // Cap-state transitions (80% warning / hard cap) change the room_list
     // flags: rebroadcast so connected viewers see fileWarned/fileCapped
     // without waiting for the next roster change.
-    transcriptStore.onCapState = () => { this.broadcastRoomList(); };
+    transcriptStore.onCapState = roomId => { this.invalidate(roomId); this.broadcastRoomList(); };
     for (const room of this.map.values()) this._stampStore(room);
   }
 
@@ -1140,9 +1152,29 @@ class Rooms {
   /** Dismiss a done/error inbox item (store rejects waiting entries) and broadcast the delta. */
   dismissInbox(key) {
     if (!this.inbox || typeof key !== "string" || !key) return false;
-    const gone = this.inbox.dismiss(key);
-    if (gone) this._flushInbox();
-    return !!gone;
+    return this._afterDismiss(this.inbox.dismiss(key));
+  }
+  dismissInboxChecked(accountId, key, expectedAt, seen = false) {
+    if (!this.inbox || typeof key !== "string" || !key || !Number.isFinite(expectedAt)) {
+      return { code: "bad_args", error: "Invalid request" };
+    }
+    const result = this.inbox.dismissChecked(accountId, key, expectedAt, seen);
+    if (result.entry) this._afterDismiss(result.entry);
+    return result;
+  }
+  _afterDismiss(gone) {
+    if (!gone) return false;
+    // A roster snapshot seeds attention after reconnect. Clear only the exact
+    // settled turn the user dismissed, keeping newer turns and dialog slots intact.
+    if (gone.subkind === "turn") {
+      const room = this.peek(gone.roomId);
+      if (room?.lastTurnEnd?.at === gone.at && this._inboxAccount(room) === gone.accountId) {
+        room.lastTurnEnd = null;
+        broadcastRoomAttention(this, room, this.config);
+      }
+    }
+    this._flushInbox();
+    return true;
   }
   /** Coalesce inbox changes within a tick and broadcast inbox_update only to connections declaring room.inbox. */
   _flushInbox() {
@@ -1150,6 +1182,7 @@ class Rooms {
     this._inboxFlushScheduled = true;
     setImmediate(() => {
       this._inboxFlushScheduled = false;
+      if (this.disposed) return;
       if (!this.inbox) return;
       const changes = this.inbox.drainChanges();
       if (!changes) return;
@@ -1161,7 +1194,9 @@ class Rooms {
   }
   /** Reconcile live dialog/prompt slots into the inbox ledger, preserving restored entries during grace. */
   syncInboxDialogs(room) {
-    if (!this.inbox || !room) return;
+    // Closing the relay also closes every host socket. The resulting
+    // synthetic dialog closes are not answers from the user.
+    if (!this.inbox || !room || this.shuttingDown) return;
     const inboxStore = this.inbox;
     const accountId = this._inboxAccount(room);
     this._stampInboxRef(room);
@@ -1239,7 +1274,7 @@ class Rooms {
     this._flushInbox();
   }
   _armInboxGrace(room) {
-    if (this._inboxGrace.has(room.id)) return;
+    if (this.disposed || this._inboxGrace.has(room.id)) return;
     const timer = setTimeout(() => {
       this._inboxGrace.delete(room.id);
       this._sweepInboxRoom(room.id);
@@ -1269,12 +1304,39 @@ class Rooms {
     this.schedule = engine || null;
     if (!this.schedule) return;
     this.schedule.bindHost({
+      paused: () => this.cleanup?.unavailable === true,
+      lookupReceipt: (entry, cid) => {
+        if (this.peek(entry.roomId)?.replays?.events.has(cid)) return undefined;
+        return this.receipts ? this.receipts.lookup(entry, cid) : null;
+      },
+      restoreRoom: entry => this.restoreScheduledRoom(entry),
       peekRoom: (roomId) => this.peek(roomId),
       deliver: (room, entry, fireNo, done) => this.dispatchSchedulePrompt(room, entry, fireNo, done),
       flushInbox: () => this._flushInbox(),
       onDirty: () => this._flushSchedule(),
     });
     for (const room of this.map.values()) this._stampScheduleRef(room);
+  }
+  // Rebuild only the offline metadata needed to find/cancel an active
+  // schedule after restart. Never infer that its device has reconnected.
+  restoreScheduledRoom(entry) {
+    if (this.cleanup?.has(entry.accountId, entry.deviceId, entry.roomId)) return null;
+    if (!entry.deviceId || !safeId(entry.roomId) || this.disposed) return null;
+    const accountId = String(this.config.accountId || "").trim() || DEFAULT_ACCOUNT;
+    if (entry.accountId !== accountId) return null;
+    const existing = this.peek(entry.roomId);
+    if (existing) return existing;
+    const session = this.sessionLookup?.(accountId, entry.deviceId, entry.roomId);
+    if (session?.deleted) return null;
+    const room = this.get(entry.roomId, { activity: false });
+    room.accountId = accountId;
+    room.deviceId = entry.deviceId === UNREGISTERED_DEVICE ? null : entry.deviceId;
+    room.cwd = session?.cwd || null;
+    room.lastActivity = entry.stateAt || entry.createdAt;
+    room.createdAt = entry.createdAt;
+    this._stampInboxRef(room);
+    this.broadcastRoomList();
+    return room;
   }
   _stampScheduleRef(room) {
     if (this.schedule && room) room._scheduleRef = { engine: this.schedule };
@@ -1284,18 +1346,44 @@ class Rooms {
     if (!this.schedule || !room) return [];
     return this.schedule.store.listRoom(room.accountId || DEFAULT_ACCOUNT, room.id);
   }
+  // Schedules contain plaintext. A previously allowed room can be migrated
+  // or become read-only between creation and dispatch, including on restart.
+  scheduleBlockReason(roomId) {
+    if (this.cleanup?.holdsRoom(roomId)) return { code: "cleanup_pending", error: "The session was removed on the host. Relay cleanup is pending and will retry automatically." };
+    if (this._transcriptStore?.encInfo?.(roomId)) {
+      return { code: "crypto_required", error: "Plaintext scheduled messages are not supported in encrypted sessions" };
+    }
+    if ((this.config?.cryptoPlaintextRooms || "allow") !== "allow") {
+      return { code: "unsupported", error: "The server policy does not allow scheduling plaintext messages." };
+    }
+    return null;
+  }
   /** schedule_create command surface. */
   createSchedule(accountId, rawRequest) {
     if (!this.schedule) return { code: "unsupported", error: "Scheduled messages are not enabled on this relay" };
+    const blocked = this.scheduleBlockReason(rawRequest.roomId);
+    if (blocked) return blocked;
     const outcome = this.schedule.create(accountId, rawRequest);
     if (outcome.entry) return { entry: scheduleWireOf(outcome.entry) };
     return outcome;
   }
+  previousSchedule(accountId, request) {
+    const result = this.schedule?.priorCreation(accountId, request);
+    if (!result?.entry) return result;
+    const { deviceId, roomId } = result.entry;
+    if (this.sessionLookup?.(accountId, deviceId, roomId)?.deleted) return null;
+    return { entry: scheduleWireOf(result.entry) };
+  }
   /** schedule_cancel command surface. */
-  cancelSchedule(accountId, id) {
+  cancelSchedule(accountId, id, stopTimer = false) {
     if (!this.schedule) return null;
-    const entry = this.schedule.cancel(accountId, id);
-    return entry ? scheduleWireOf(entry) : null;
+    const entry = this.schedule.cancel(accountId, id, undefined, stopTimer);
+    const previous = !entry && this.schedule.store.get(accountId, id);
+    if (previous?.retireReason === "canceled") {
+      if (stopTimer) return scheduleWireOf(previous);
+      return { code: "not_found", error: "This pending message has been canceled" };
+    }
+    return entry && !entry.error ? scheduleWireOf(entry) : entry;
   }
   /** schedule_list command surface. */
   scheduleList(accountId, roomId) {
@@ -1314,6 +1402,7 @@ class Rooms {
     this._scheduleFlushScheduled = true;
     setImmediate(() => {
       this._scheduleFlushScheduled = false;
+      if (this.disposed) return;
       if (!this.schedule) return;
       const dirty = this.schedule.store.drainDirtyRooms();
       for (const key of dirty) {
@@ -1338,6 +1427,11 @@ class Rooms {
       done({ ok: false, error: "Host is not connected; message could not be delivered" });
       return;
     }
+    const blocked = this.scheduleBlockReason(room.id);
+    if (blocked) {
+      done({ ok: false, error: blocked.error });
+      return;
+    }
     const commandArgs = {
       text: entry.text,
       streamingBehavior: entry.segment === "follow_up" ? "followUp" : "steer",
@@ -1355,9 +1449,9 @@ class Rooms {
       wireId, room, command: "prompt", local, timeoutMs,
       waiters: [], done: false, result: null, at: Date.now(), key: null,
       onResult: (commandResult) => finish(commandResult && commandResult.ok
-        ? { ok: true }
+        ? { ok: true, pending: ["queued", "started"].includes(commandResult.data?.disposition), confirmed: commandResult.data?.disposition === "delivered" }
         : { ok: false, error: (commandResult && typeof commandResult.error === "string" && commandResult.error) || "Local execution failed" }),
-      onSettle: () => finish({ ok: false, error: "Delivery not confirmed (host did not acknowledge or connection closed)" }),
+      onSettle: () => finish({ ok: false, unknown: true, error: "Delivery not confirmed (host did not acknowledge or connection closed)" }),
     };
     const placeholderWaiter = { ws: null, origId: null, timer: null };
     commandEntry.waiters.push(placeholderWaiter);
@@ -1368,7 +1462,8 @@ class Rooms {
       finishWaiter(placeholderWaiter);
       commandEntry.waiters = [];
       this.commandWaiters.delete(wireId);
-      settleEntry(commandEntry); // Triggers onSettle -> unconfirmed delivery failure
+      finish({ ok: false, error: "Host is not connected; message could not be delivered" });
+      settleEntry(commandEntry);
     }
   }
 
@@ -1468,7 +1563,12 @@ class Rooms {
   snapshotBody(roomId, build) {
     const room = this.get(roomId);
     const now = Date.now();
-    if (room.snap && room.snap.at + this.config.snapshotCacheTtlMs > now) return room.snap.body;
+    const cache = this.snapshotCache;
+    if (room.snap && room.snap.at + this.config.snapshotCacheTtlMs > now) {
+      if (cache.entries.delete(room)) cache.entries.add(room);
+      return room.snap.body;
+    }
+    releaseSnapshot(room);
     let body;
     try {
       // E1: full snapshots assembled here carry the room's in-TTL
@@ -1478,10 +1578,18 @@ class Rooms {
       log("snapshot assembly failed; returning truncated empty snapshot:", roomId, buildError.message);
       return this._fallbackSnapshotBody(roomId);
     }
-    if (room.snap && room.snap.timer) clearTimeout(room.snap.timer);
-    const timer = setTimeout(() => { if (room.snap && room.snap.body === body) room.snap = null; }, this.config.snapshotCacheTtlMs);
+    const bytes = Buffer.byteLength(body);
+    if (!cache.max || bytes > cache.max || this.disposed) return body;
+    while (cache.bytes + bytes > cache.max && cache.entries.size) {
+      releaseSnapshot(cache.entries.values().next().value);
+    }
+    const timer = setTimeout(() => {
+      if (room.snap?.timer === timer) releaseSnapshot(room);
+    }, this.config.snapshotCacheTtlMs);
     timer.unref();
-    room.snap = { at: now, body, timer };
+    cache.bytes += bytes;
+    cache.entries.add(room);
+    room.snap = { at: now, body, timer, bytes, cache };
     return body;
   }
   /** Fallback body preserving real anchors when available so clients do not trigger unnecessary resubscribes. */
@@ -1504,10 +1612,7 @@ class Rooms {
   }
   invalidate(roomId) {
     const room = this.map.get(roomId);
-    if (room && room.snap) {
-      clearTimeout(room.snap.timer);
-      room.snap = null;
-    }
+    releaseSnapshot(room);
   }
   /** List online rooms plus retained offline rooms (with lastActivity so UI can pick the latest per cwd). */
   list({ includeOffline = true } = {}) {
@@ -1525,10 +1630,11 @@ class Rooms {
     const metaAckAccounts = new Set();
     const facts = [];
     for (const room of this.map.values()) {
+      if (this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) continue;
       if (!room.online) {
         if (!includeOffline) continue;
         // Hide stale unviewed offline rooms due for idle eviction
-        if (!room.viewers.size && (room.lastActivity || 0) < cutoff) continue;
+        if (!room.viewers.size && (room.lastActivity || 0) < cutoff && !this.shellHasArmedSchedule(room)) continue;
       }
       const session = this.sessionLookup
         ? this.sessionLookup(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)
@@ -1564,6 +1670,8 @@ class Rooms {
         accountId,
         deviceId,
         label: room.label,
+        ...((session?.deleted ? session.updatedAt : session?.clearedAt) > 0
+          ? { clearedAt: Math.trunc(session.deleted ? session.updatedAt : session.clearedAt) } : {}),
         // Prefer live extension-declared session name when online; fall back to index (label is not a session name)
         name: (room.online && room.sessionName) || (session && session.name ? session.name : null),
         // Crypto Phase 3: a sealed preview envelope stored on the index row
@@ -1572,6 +1680,7 @@ class Rooms {
         firstMessage: session && session.firstMessage ? session.firstMessage : (session && session.firstMessageEnc ? session.firstMessageEnc : null),
         cwd: room.cwd,
         online: room.online,
+        ...(room.online && room.launchId ? { launchId: room.launchId } : {}),
         // Match snapshot/room_state: offline rooms never report busy.
         busy: !!(room.online && room.busy),
         viewers: room.viewers.size,
@@ -1608,12 +1717,18 @@ class Rooms {
       // Transcript cap flags (sparse: only the facts that hold are sent, so
       // rooms nowhere near the cap keep their exact previous entry shape).
       if (capInfo) {
+        if (capInfo.historyIncomplete) entry.historyIncomplete = true;
+        if (capInfo.writeConflict) entry.writeConflict = true;
+        if (capInfo.writePending) entry.writePending = true;
         if (capInfo.capped) entry.fileCapped = true;
         if (capInfo.warned) entry.fileWarned = true;
         if (capInfo.dropped > 0) entry.dropped = capInfo.dropped;
       }
+      const receiptState = this.receipts?.stateFor(room);
+      if (receiptState) entry.receiptState = receiptState;
       // Also sparse: turnStopped flag and extension-reported piVersion
       if (room.online && room.turnStopped) entry.turnStopped = true;
+      if (room.online && room.hostRevision) entry.hostRevision = room.hostRevision;
       if (room.online && room.piVersion) entry.piVersion = room.piVersion;
       return entry;
     });
@@ -1629,15 +1744,16 @@ class Rooms {
     this._roomListScheduled = true;
     setImmediate(() => {
       this._roomListScheduled = false;
+      if (this.disposed) return;
       let devices = [];
       try { devices = this.deviceSnapshot(); } catch (rosterError) { log("device snapshot error:", rosterError.message); }
       const rooms = this.list();
       // P9 A: group connections by capability mask and compute each pruned view once.
       const views = new Map(); // capKey (+crypto bits) -> pruned room list
       const viewFor = (viewerConnection) => {
-        // roomListCapKey occupies bits 0..5 (up to 63); crypto.content / crypto.dialog
-        // ride bits 8 and 9 so view cache keys never collide with ROOM_LIST_CAPS.
-        const key = roomListCapKey(viewerConnection) | (hasCap(viewerConnection, "crypto.content") ? 256 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 512 : 0);
+        const key = roomListCapKey(viewerConnection)
+          | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
+          | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
         let view = views.get(key);
         if (!view) {
           view = roomsViewFor(viewerConnection, rooms);
@@ -1649,8 +1765,12 @@ class Rooms {
       let cachedInboxSnapshot = null; // Lazy-computed once for groups declaring room.inbox
       for (const viewerConnection of this.viewers) {
         const withInbox = hasCap(viewerConnection, "room.inbox");
-        // roomListCapKey uses bits 0..5; inbox=64 / crypto.auth=128 / crypto.content=256 / crypto.dialog=512.
-        const key = roomListCapKey(viewerConnection) | (withInbox ? 64 : 0) | (hasCap(viewerConnection, "crypto.auth") ? 128 : 0) | (hasCap(viewerConnection, "crypto.content") ? 256 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 512 : 0);
+        const key = roomListCapKey(viewerConnection) | (withInbox ? INBOX_MASK : 0)
+          | (hasCap(viewerConnection, "session.cleanup") ? CLEANUP_MASK : 0)
+          | (hasCap(viewerConnection, "device.pair-status") ? PAIR_MASK : 0)
+          | (hasCap(viewerConnection, "crypto.auth") ? AUTH_MASK : 0)
+          | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
+          | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
         let group = groups.get(key);
         if (!group) {
           group = { view: viewFor(viewerConnection), devices: devicesViewFor(viewerConnection, devices), inbox: withInbox, sample: viewerConnection, conns: [] };
@@ -1661,6 +1781,7 @@ class Rooms {
       for (const group of groups.values()) {
         if (!group.conns.length) continue;
         const frame = { type: "room_list", devices: group.devices, rooms: group.view };
+        if (hasCap(group.sample, "session.cleanup")) frame.cleanupPending = !!this.cleanup?.pending.size;
         if (group.inbox) {
           if (!cachedInboxSnapshot) cachedInboxSnapshot = this.inboxSnapshot();
           // (b+): the shared snapshot is raw; each group gets its own
@@ -1674,7 +1795,14 @@ class Rooms {
         const bareDevices = devicesViewFor(null, devices);
         for (const deviceConnection of this.deviceConns()) {
           if (!deviceConnection || deviceConnection.readyState !== 1) continue;
-          send(deviceConnection, JSON.stringify(roomListForDevice(deviceConnection._deviceId, bareDevices, viewFor(null))), this.config);
+          const frame = roomListForDevice(deviceConnection._deviceId, bareDevices, viewFor(null));
+          // Process correlation belongs to the owning device only. Always
+          // copy before adding it, since roster rows are shared with viewers.
+          frame.rooms = frame.rooms.map(row => {
+            const hostInstance = row.online && this.map.get(row.id)?.hostInstance;
+            return hostInstance ? { ...row, hostInstance } : row;
+          });
+          send(deviceConnection, JSON.stringify(frame), this.config);
         }
       }
     });
@@ -1723,10 +1851,12 @@ class Rooms {
     return false;
   }
 
-  /** True when the room still has armed (not yet fired) schedules. */
+  /** Retain rooms with active timers or a delivery the user still needs to verify. */
   shellHasArmedSchedule(room) {
     if (!room || !this.schedule || !this.schedule.store) return false;
     try {
+      if (this.inbox?.hasScheduleAlert?.(room.accountId || DEFAULT_ACCOUNT, room.id)) return true;
+      if (this.schedule.store.keepsRoom) return this.schedule.store.keepsRoom(room);
       const armed = this.schedule.store.armedOfRoom(room.id);
       return !!(armed && armed.length);
     } catch {
@@ -1742,6 +1872,59 @@ class Rooms {
     if (this.shellHasPendingDialog(room)) return false;
     if (this.shellHasArmedSchedule(room)) return false;
     return true;
+  }
+
+  hasFinal(room, cid, now = Date.now()) {
+    const result = room?.finalFrames?.get(cid);
+    return !!result && now - result.at < FINAL_FRAMES_TTL_MS;
+  }
+
+  /** A viewer may have subscribed while disk reads were unavailable. Reconcile
+   * that tab without replacing a live transcript or repeating a failure alert. */
+  acknowledgeReceipts(roomId, table, acks) {
+    const room = this.peek(roomId);
+    if (!room || room.finalFrames !== table || !hasCap(room.local, "msg.receipts")) return;
+    for (const [cid, eventType] of acks) {
+      const final = table.get(cid);
+      if (final && eventType === "remote_message_" + final.disposition) {
+        send(room.local, { type: "message_receipt", room: roomId, cid, eventType }, this.config);
+      }
+    }
+  }
+
+  recoveredReceipts(roomId, table, finalFrames) {
+    const room = this.peek(roomId);
+    if (!room || room.finalFrames !== table) return;
+    this.invalidate(roomId);
+    if (!finalFrames.length) return;
+    const viewers = [...room.viewers].filter(socket => hasCap(socket, "msg.cid"));
+    if (viewers.length) broadcast(viewers, { type: "delivery_receipts", room: roomId, finalFrames }, this.config);
+  }
+
+  /** Persist before fan-out so a viewer can miss the live event and
+   * still reconcile its local outbox even across a relay restart. */
+  rememberFinal(room, cid, disposition, at) {
+    recordFinalFrame(room, cid, disposition, at);
+    this.invalidate(room.id);
+    this.receipts?.save(room, cid);
+  }
+
+  rememberReplays(room, events) {
+    for (const event of events) {
+      recordFinalFrame(room, event.cid, event.type.slice("remote_message_".length), event.at);
+    }
+    this.invalidate(room.id);
+    this.receipts?.save(room);
+  }
+
+  /** Called after device deletion and index tombstoning, not when a host merely disconnects. */
+  purgeSessionState(accountId, deviceId, ids) {
+    const receiptsSaved = this.receipts?.remove(accountId, deviceId, ids) !== false;
+    for (const id of ids) this._disarmInboxGrace(id);
+    const matches = (entry) => ids.has(entry.roomId) && (!entry.deviceId || entry.deviceId === deviceId);
+    if (this.inbox?.purgeSessions(accountId, matches)) this._flushInbox();
+    if (this.schedule?.store.purgeSessions(accountId, matches)) this._flushSchedule();
+    return receiptsSaved && this.inbox?.saved?.(accountId) !== false && this.schedule?.store.saved?.(accountId) !== false;
   }
 
   /** Remove one shell from the registry with the full teardown every
@@ -1800,6 +1983,7 @@ class Rooms {
     let reaped = 0;
     for (const [roomId, room] of this.map) {
       if (room.online || room.local || room.viewers.size || room.lastActivity > cutoff) continue;
+      if (this.shellHasArmedSchedule(room)) continue;
       if (this.reapShell(roomId)) reaped++;
     }
     return reaped;
@@ -1876,10 +2060,10 @@ function ownRoom(socket, frame) {
 
 /** Clear transient per-session caches on room_closed, extension replacement, or branch epoch reset.
  *  Preserves identity fields (label/cwd/epoch/instance) and transcript storage. Returns true if lastTurnEnd existed. */
-function clearSessionState(room) {
+function clearSessionState(room, { keepSchedules = false } = {}) {
   if (!room) return false;
   // Schedules (design D section 3): retire armed schedules on session end/reset (writes inbox error).
-  if (room._scheduleRef && typeof room._scheduleRef.engine.retireRoom === "function") {
+  if (!keepSchedules && room._scheduleRef && typeof room._scheduleRef.engine.retireRoom === "function") {
     try { room._scheduleRef.engine.retireRoom(room.id); } catch {}
   }
   const hadTurnEnd = !!room.lastTurnEnd;
@@ -1892,6 +2076,7 @@ function clearSessionState(room) {
   room.extStatus = null;
   room.extStatusAskedAt = 0;
   room.taskList = null;
+  room.taskListUnavailable = false;
   room.agentState = null;
   room.remoteQueue = null;
   room.assistantDraft = null;
@@ -1904,4 +2089,4 @@ function clearSessionState(room) {
   return hadTurnEnd;
 }
 
-module.exports = { cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, queryKey, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, clearRoomTurnEnd, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
+module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, queryKey, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, clearRoomTurnEnd, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };

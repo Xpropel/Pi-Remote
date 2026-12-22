@@ -56,7 +56,7 @@ export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: Se
           value={themePref}
           options={THEME_OPTIONS}
           onChange={(value) => {
-            act.setPref("appearanceTheme", value)
+            if (!act.setPref("appearanceTheme", value)) return
             p.act.setPref("theme", value)
             onPreviewTheme?.(value)
           }}

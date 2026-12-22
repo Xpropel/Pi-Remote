@@ -168,6 +168,7 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
     }
     const targetUrl = extractParamFromQueryOrHash(deep, ["url", "relay", "server"])
     if (!targetUrl) return { error: t("Link is missing a server address") }
+    if (/^pi-remote:\/\//i.test(targetUrl)) return { error: t("Invalid link format") }
     const inner = parseRelayInput(targetUrl)
     if ("error" in inner) return inner
     const token = extractParamFromQueryOrHash(deep, ["token", "t"]) || inner.token
@@ -211,6 +212,7 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   } catch {
     return { error: t("Invalid server address (e.g. 192.168.1.10:7002 or https://relay.example.com)") }
   }
+  if (parsed.username || parsed.password || trimmed.includes("\\")) return { error: t("Invalid link format") }
   if (!parsed.hostname) {
     return { error: t("Server address is missing a hostname") }
   }
@@ -355,6 +357,26 @@ export function saveServerProfile(
   return merged
 }
 
+/** Clear a rejected or signed-out credential without deleting the address,
+ * renaming the server, or erasing a different, previously verified token. */
+export function forgetServerToken(url: string, token: string, storage: StorageLike | null = defaultStorage()): RelayServerProfile[] {
+  const list = loadSavedServers(storage)
+  const profile = token && list.find(item => item.url === url && item.token === token)
+  if (!profile) return list
+  delete profile.token
+  try {
+    storage?.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(list))
+  } catch {
+    // When storage is full, release the old value before retrying. Never
+    // leave a signed-out credential if the browser still permits removal.
+    try {
+      storage?.removeItem(RELAY_SERVERS_STORAGE_KEY)
+      storage?.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(list))
+    } catch { /* private mode */ }
+  }
+  return list
+}
+
 export function removeServerProfile(
   idOrUrl: string,
   storage: StorageLike | null = defaultStorage(),
@@ -459,7 +481,7 @@ export function takeViewerTokenFromLocation(loc?: HashLocationLike, hist?: HashH
   const h = hist ?? (typeof window !== "undefined" ? window.history : null)
   if (!l) return ""
   const { token, restHash } = extractViewerTokenFromHash(l.hash || "")
-  if (token && h) {
+  if (h && restHash !== (l.hash || "").replace(/^#/, "")) {
     try {
       const nextUrl = `${l.pathname || "/"}${l.search || ""}${restHash ? `#${restHash}` : ""}`
       h.replaceState(null, "", nextUrl)
@@ -469,4 +491,9 @@ export function takeViewerTokenFromLocation(loc?: HashLocationLike, hist?: HashH
   }
   if (!loc) takenViewerHashToken = token
   return token
+}
+
+/** Release the StrictMode boot cache once the first render has consumed it. */
+export function releaseViewerLink(): void {
+  takenViewerHashToken = undefined
 }

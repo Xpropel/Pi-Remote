@@ -1,8 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { attachStatePath, attachWindowOpen, log, pidAlive } from "./diag";
+import { profileDirectories } from "./config-io";
+import { settingsAgentDir } from "./config-bridge";
+import { attachStatePath, attachWindowOpen, log, pidAlive, readWindowControl } from "./diag";
 
 export const AUTO_PROFILE_FILE_NAME = "pi-remote.json";
 export const STANDALONE_ENV_FILE_NAME = "pi-remote.env";
@@ -22,9 +25,7 @@ export interface AutoOnlineProfile {
 }
 
 export function agentDirOf(env: any = process.env, home: string = os.homedir()): string {
-  const custom = env && typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (custom) return path.resolve(custom);
-  return path.join(home, ".pi", "agent");
+  return settingsAgentDir(env, home);
 }
 
 export function autoProfilePath(env: any = process.env, home: string = os.homedir()): string {
@@ -78,7 +79,7 @@ export function readAutoProfileFile(
   const file = autoProfilePath(env, home);
   try {
     const raw = fsImpl.readFileSync(file, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return { path: file, data: parsed };
     }
@@ -167,8 +168,14 @@ export function hydrateAutoEnv(
       const vars = parseSimpleEnv(fsImpl.readFileSync(envFile, "utf8"));
       const envDir = path.dirname(envFile);
       for (const [key, val] of Object.entries(vars)) {
+        if (["PI_REMOTE_LAUNCH_ID", "PI_REMOTE_LAUNCH_VALUES", "PI_REMOTE_PROFILE_BOUND", "PI_REMOTE_PID_FILE", "PI_REMOTE_EXIT_FILE", "PI_REMOTE_HIDDEN_SESSION"].includes(key)) continue;
         if (!key.startsWith("PI_REMOTE_")) continue;
         if (!val) continue;
+        if (key === "PI_REMOTE_PROJECTS" && (!env[key]?.trim() || env[key] === val)) {
+          env[key] = profileDirectories(val, process.platform, home, envDir).join(";");
+          hydrated = true;
+          continue;
+        }
         if (typeof env[key] === "string" && env[key].trim() !== "") continue;
         if (key === "PI_REMOTE_DEVICE_KEY_FILE" || key === "PI_REMOTE_ATTACH_FILE") {
           env[key] = path.resolve(envDir, val);
@@ -242,18 +249,17 @@ export function refreshDeviceIdFromEnvFile(
   return "";
 }
 
-function tryAcquireAutoAttachLock(lockFile: string, now: number, fsImpl: any = fs, alive: (pid: number) => boolean = pidAlive): boolean {
+function tryAcquireAutoAttachLock(lockFile: string, now: number, id: string, fsImpl: any = fs, alive: (pid: number) => boolean = pidAlive): boolean {
   try {
     fsImpl.mkdirSync(path.dirname(lockFile), { recursive: true });
   } catch {}
   const tryCreate = () => {
-    const payload = JSON.stringify({ pid: process.pid, at: now });
-    const fd = fsImpl.openSync(lockFile, "wx", 0o600);
+    const payload = JSON.stringify({ pid: process.pid, at: now, id });
+    const tmp = lockFile + "." + id + ".tmp";
     try {
-      fsImpl.writeSync(fd, payload, null, "utf8");
-    } finally {
-      try { fsImpl.closeSync(fd); } catch {}
-    }
+      fsImpl.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
+      fsImpl.linkSync(tmp, lockFile);
+    } finally { try { fsImpl.unlinkSync(tmp); } catch {} }
     return true;
   };
   try {
@@ -264,12 +270,13 @@ function tryAcquireAutoAttachLock(lockFile: string, now: number, fsImpl: any = f
   // Check whether the existing lock is stale (expired or owner dead).
   try {
     const raw = fsImpl.readFileSync(lockFile, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     const at = Number(parsed && parsed.at);
     const ownerPid = Number(parsed && parsed.pid);
     const staleByTime = !Number.isFinite(at) || now - at > AUTO_ATTACH_LOCK_STALE_MS;
     const staleByPid = Number.isInteger(ownerPid) && ownerPid > 0 && !alive(ownerPid);
-    if (!staleByTime && !staleByPid) return false;
+    if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return false;
+    if (fsImpl.readFileSync(lockFile, "utf8") !== raw) return false;
     try { fsImpl.unlinkSync(lockFile); } catch {}
     return tryCreate();
   } catch {
@@ -322,14 +329,30 @@ export function maybeSpawnAutoAttach(opts: {
     return { spawned: false, reason: "already_open" };
   }
 
+  const begun = Math.round(Date.now() - process.uptime() * 1000);
+  const intent = readWindowControl(attachFile, env, fsImpl);
+  if (intent && intent.mode !== "open" && !(intent.mode === "closed" && begun > intent.at)) {
+    return { spawned: false, reason: "paused" };
+  }
+  try {
+    const owner = JSON.parse(fsImpl.readFileSync(attachFile + ".owner", "utf8"));
+    if (owner && pidAlive(Number(owner.pid), owner.birth)) return { spawned: false, reason: "locked" };
+  } catch {}
+  const id = crypto.randomUUID();
   const lockFile = attachFile + AUTO_ATTACH_LOCK_SUFFIX;
-  if (!tryAcquireAutoAttachLock(lockFile, now, fsImpl, alive)) {
+  if (!tryAcquireAutoAttachLock(lockFile, now, id, fsImpl, alive)) {
     return { spawned: false, reason: "locked" };
   }
 
+  const release = () => {
+    try {
+      if (JSON.parse(fsImpl.readFileSync(lockFile, "utf8")).id === id) fsImpl.unlinkSync(lockFile);
+    } catch {}
+  };
   try {
     // Re-check after acquiring lock in case another process just wrote remote-attach.json.
     if (attachWindowOpen(attachFile, env, now)) {
+      release();
       return { spawned: false, reason: "already_open" };
     }
     const args = [profile.attachScript, "--env", profile.envFile, "--allow-remote", "--auto-background"];
@@ -339,9 +362,16 @@ export function maybeSpawnAutoAttach(opts: {
     const childEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(env)) {
       if (v === undefined || v === null) continue;
-      if (k === "PI_REMOTE_PID_FILE" || k === "PI_REMOTE_CLOSE_ON_EXIT") continue;
+      if (["PI_REMOTE_PID_FILE", "PI_REMOTE_EXIT_FILE", "PI_REMOTE_SUPERVISED", "PI_REMOTE_WINDOW_VALUES", "PI_REMOTE_LAUNCH_VALUES",
+        "PI_REMOTE_HIDDEN_SESSION", "PI_REMOTE_HIDDEN_LOG_FILE", "PI_REMOTE_CLOSE_ON_EXIT", "PI_REMOTE_LAUNCH_ID"].includes(k)) continue;
       childEnv[k] = String(v);
     }
+    if (childEnv.PI_CODING_AGENT_DIR) childEnv.PI_CODING_AGENT_DIR = agentDirOf(env);
+    if (childEnv.PI_CODING_AGENT_SESSION_DIR) {
+      childEnv.PI_CODING_AGENT_SESSION_DIR = settingsAgentDir({ PI_CODING_AGENT_DIR: childEnv.PI_CODING_AGENT_SESSION_DIR });
+    }
+    childEnv.PI_REMOTE_AUTOSTART_ID = id;
+    childEnv.PI_REMOTE_AUTOSTART_AT = String(begun);
     const nodeBin = resolveNodeExecutable(opts.execPath);
     const child = spawnImpl(nodeBin, args, {
       detached: true,
@@ -349,41 +379,46 @@ export function maybeSpawnAutoAttach(opts: {
       windowsHide: true,
       env: childEnv,
     });
+    if (child && typeof child.once === "function") {
+      child.once("error", () => { release(); log("Background attach could not be started. Check the Node executable."); });
+      child.once("exit", release);
+    }
     if (child && typeof child.unref === "function") child.unref();
     const pid = child && typeof child.pid === "number" ? child.pid : undefined;
     log("No active attach window detected; silently started background attach" + (pid ? ` (pid=${pid})` : ""));
     return { spawned: true, reason: "spawned", pid };
   } catch (e: any) {
-    try { fsImpl.unlinkSync(lockFile); } catch {}
+    release();
     log("Failed to auto-start background attach:", e?.message || String(e));
     return { spawned: false, reason: "spawn_error" };
   }
 }
 
-/** Cleanly stop the currently active attach window (used by `/pi-remote offline`). */
-export function stopAttachWindow(
-  env: any = process.env,
-  opts: { fsImpl?: any; killImpl?: (pid: number, sig?: string | number) => void; alive?: (pid: number) => boolean } = {},
-): { stopped: boolean; reason: string; pid?: number } {
-  const fsImpl = opts.fsImpl || fs;
-  const alive = opts.alive || pidAlive;
-  const killImpl = opts.killImpl || ((pid: number, sig?: any) => process.kill(pid, sig));
-  const attachFile = attachStatePath(env);
-  let state: any = null;
+/** Local-only user intent. The owning launcher acknowledges through its
+ * watcher and performs graceful shutdown. Never signal an unverified PID. */
+export function setWindowControl(env: any, mode: "paused" | "open", fsImpl: any = fs) {
+  const file = attachStatePath(env);
+  const deviceId = String(env.PI_REMOTE_DEVICE_ID || "").trim();
+  if (!deviceId) return false;
+  const control = readWindowControl(file, env, fsImpl);
+  if (control?.mode === "invalid") return false;
   try {
-    state = JSON.parse(fsImpl.readFileSync(attachFile, "utf8"));
-  } catch {
-    return { stopped: false, reason: "missing" };
-  }
-  const pid = Number(state && state.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) {
-    try { fsImpl.unlinkSync(attachFile); } catch {}
-    return { stopped: false, reason: "not_running" };
-  }
+    const state = JSON.parse(fsImpl.readFileSync(file, "utf8"));
+    if (state.deviceId !== deviceId || (env.PI_REMOTE_RELAY && env.PI_REMOTE_RELAY !== state.relay)) return false;
+    if (mode === "paused" && !state.windowId && pidAlive(Number(state.pid))) return false;
+  } catch (error: any) { if (error?.code !== "ENOENT") return false; }
+  const id = crypto.randomUUID();
+  const tmp = file + "." + id + ".tmp";
   try {
-    killImpl(pid, "SIGTERM");
-    return { stopped: true, reason: "signaled", pid };
-  } catch (e: any) {
-    return { stopped: false, reason: e?.message || "kill_failed", pid };
-  }
+    fsImpl.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fsImpl.writeFileSync(tmp, JSON.stringify({ v: 1, id, mode, deviceId, at: Date.now() }), { flag: "wx", mode: 0o600, flush: true });
+    fsImpl.renameSync(tmp, file + ".control.json");
+    return true;
+  } catch { return false; }
+  finally { try { fsImpl.unlinkSync(tmp); } catch {} }
+}
+
+export function stopAttachWindow(env: any = process.env, opts: { fsImpl?: any } = {}): { stopped: boolean; reason: string; pid?: number } {
+  const paused = setWindowControl(env, "paused", opts.fsImpl || fs);
+  return { stopped: paused, reason: paused ? "paused" : "not_verified" };
 }

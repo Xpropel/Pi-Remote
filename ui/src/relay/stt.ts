@@ -133,8 +133,10 @@ export function notifySttConfigChanged(config: SttConfigSnapshot, cacheParams?: 
  * Prefers the supplied relayUrl or saved custom server address, falling back to same-origin Web location.origin.
  */
 export function resolveSttHttpBase(relayUrl?: string | null): string {
-  const fromRelay = relayHttpBaseFromUrl(String(relayUrl || readActiveRelayUrl() || ""))
-  if (fromRelay) return fromRelay
+  // An explicit empty value means this tab's origin. Never send a bearer
+  // credential or an audio upload to a server recently selected in another tab.
+  const target = relayUrl ?? readActiveRelayUrl()
+  if (target) return relayHttpBaseFromUrl(target)
   if (typeof window !== "undefined" && window.location?.origin && /^https?:/i.test(window.location.origin)) {
     return window.location.origin.replace(/\/+$/, "")
   }

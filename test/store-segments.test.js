@@ -333,3 +333,36 @@ test("async cross-segment scan completes for large rooms and rebuilds manifest",
   const rebuilt = JSON.parse(fs.readFileSync(path.join(dir, "r1.index.json"), "utf8"));
   assert.ok(rebuilt.segments.length >= 3 && rebuilt.segments.every((e) => e.state), "manifest rebuilt cleanly after async scan");
 });
+
+test("an active writer can seal packed history, withhold an incomplete segment set, then reload after repair", async t => {
+  const dir = tmpDir();
+  let online = true;
+  const store = openStore(dir, { cacheInUse: () => online, cacheTotalMaxBytes: 64, segmentMaxBytes: 9000 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const expected = [];
+  for (let i = 0; i < 10; i++) {
+    const message = msg(i, 4300);
+    expected.push(message.message.content[0].text);
+    store.record("r1", message);
+    store.flushAll();
+    await store.settleCache();
+    assert.equal(store.cacheStats().evicted, 0);
+  }
+  assert.ok(store.cacheStats().compressed >= 8);
+  const file = store.rooms.get("r1").segs[0].file;
+  fs.renameSync(file, file + ".away");
+  online = false;
+  store.releaseCache("r1");
+  await store.settleCache();
+  assert.equal(store.cacheStats().evicted, 0);
+  assert.equal(store.evictIdle(-1), 0);
+  fs.renameSync(file + ".away", file);
+  store.releaseCache("r1");
+  await store.settleCache();
+  assert.equal(store.cacheStats().evicted, 1);
+  assert.deepEqual(store.snapshot("r1", LIMITS).items.map(item => JSON.parse(item).content[0].text), expected);
+  await store.close();
+  const again = openStore(dir);
+  assert.deepEqual(again.snapshot("r1", LIMITS).items.map(item => JSON.parse(item).content[0].text), expected);
+  await again.close();
+});

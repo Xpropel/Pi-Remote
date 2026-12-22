@@ -15,8 +15,8 @@ const attach = require("../deploy/attach.cjs");
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-linux-6c2e";
 const LINUX_DIR = path.join(REPO, "deploy", "linux");
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
-const KIT_FILES = ["deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
+const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
 
 function tmp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -235,9 +235,9 @@ test("up: blocks when unpaired; splits tmux args, exact-matches -t, adds remain-
   const attachExit = attach.exitCodePath(device.ATTACH_SESSION, box.home);
   assert.deepEqual(created, [
     "new-session", "-d", "-s", device.ATTACH_SESSION, "-c", box.kit,
-    "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${attachExit}`, "PI_REMOTE_SUPERVISED=1",
+    "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${attachExit}`, "PI_REMOTE_SUPERVISED=1", "PI_REMOTE_WINDOW_VALUES=-",
     "/bin/sh", path.join(box.kit, "deploy", "linux", "supervise-attach.sh"),
-    process.execPath, path.join(box.kit, "deploy", "attach.cjs"), "--max-hours", "36",
+    process.execPath, path.join(box.kit, "deploy", "attach.cjs"),
     path.join(box.work, "app"), path.join(box.work, "a b\\;"),
     ";", "set-option", "-w", "-t", `=${device.ATTACH_SESSION}:`, "remain-on-exit", "failed",
   ]);
@@ -263,7 +263,18 @@ test("up: blocks when unpaired; splits tmux args, exact-matches -t, adds remain-
 
   const badDir = ctxFor(box, { tmux: fakeTmux() });
   assert.equal(await device.main(["up", "no-such-dir"], badDir.ctx), 2);
-  assert.equal(await device.main(["up", "--max-hours", "0"], ctxFor(box).ctx), 2);
+  assert.equal(await device.main(["up", "--max-hours", "bad"], ctxFor(box).ctx), 2);
+});
+
+test("up: legacy zero starts with no hour argument in the tmux command", async (t) => {
+  const box = sandbox(t);
+  pairedEnv(box);
+  const tmux = fakeTmux({ onNew: writesState(box) });
+  const cli = ctxFor(box, { tmux });
+  assert.equal(await device.main(["up", "--max-hours", "0"], cli.ctx), 0);
+  assert.match(cli.text(), /is ignored/);
+  const cmd = tmux.calls.find(c => c[0] === "new-session");
+  assert.ok(cmd && !cmd.includes("--max-hours"));
 });
 
 test("up: captures pane reason, closes session, and exits 1 on immediate exit (e.g. revoked token); cleans leftover dead session before relaunch", async (t) => {
@@ -496,7 +507,8 @@ test("start: matches attach launch shape (/bin/bash start-pi.sh, verbatim --sess
   // The pane also carries the kit .env's resolved config (attach.piChildEnv):
   // a pi started here must see the same PI_REMOTE_* values attach resolves.
   const kitEnv = attach.parseEnv(fs.readFileSync(box.envPath, "utf8"));
-  assert.deepEqual(c.slice(4), ["-c", path.join(box.work, "a b\\;"), "/usr/bin/env", `PI_REMOTE_RELAY=${kitEnv.PI_REMOTE_RELAY}`, `PI_REMOTE_DEVICE_TOKEN=${kitEnv.PI_REMOTE_DEVICE_TOKEN}`, `PI_REMOTE_DEVICE_ID=${kitEnv.PI_REMOTE_DEVICE_ID}`, `PI_REMOTE_PROJECTS=${kitEnv.PI_REMOTE_PROJECTS}`, `PI_REMOTE_PI_ENV_FILE=${box.envPath}`, `PI_REMOTE_EXIT_FILE=${piExit}`, "/bin/bash", path.join(box.kit, "deploy", "start-pi.sh"), "--session", "0199abcd", ";", "set-option", "-w", "-t", `=${name}:`, "remain-on-exit", "failed"]);
+  assert.equal(c.some(arg => arg.includes(kitEnv.PI_REMOTE_DEVICE_TOKEN)), false, "tmux keeps its command visible after startup");
+  assert.deepEqual(c.slice(4), ["-c", path.join(box.work, "a b\\;"), "/usr/bin/env", `PI_REMOTE_RELAY=${kitEnv.PI_REMOTE_RELAY}`, `PI_REMOTE_DEVICE_ID=${kitEnv.PI_REMOTE_DEVICE_ID}`, `PI_REMOTE_PROJECTS=${kitEnv.PI_REMOTE_PROJECTS}`, `PI_REMOTE_PI_ENV_FILE=${box.envPath}`, "PI_REMOTE_PROFILE_BOUND=1", `PI_REMOTE_EXIT_FILE=${piExit}`, `PI_REMOTE_PID_FILE=${attach.pidFilePath(name, box.home)}`, "/bin/bash", path.join(box.kit, "deploy", "start-pi.sh"), "--session", "0199abcd", ";", "set-option", "-w", "-t", `=${name}:`, "remain-on-exit", "failed"]);
   assert.match(s.text(), /not in PI_REMOTE_PROJECTS/);
   assert.match(s.text(), /Attach window is not running/);
 
@@ -699,7 +711,7 @@ function pushSandbox(t, { live = false } = {}) {
   const root = tmp("pi-linux-push-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, "repo");
-  const files = ["package.json", "package-lock.json", ".env.example", "protocol/v4.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
+  const files = ["package.json", "package-lock.json", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", ".env.example", "protocol/v4.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
   for (const rel of files) {
     fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
     fs.copyFileSync(path.join(REPO, rel), path.join(repo, rel));
@@ -766,7 +778,7 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
   fs.chmodSync(path.join(dir, ".env"), 0o644);
   const r = box.run(["--server", `${me}@devbox`, "--dir", dir]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  for (const rel of ["deploy/attach.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", "package.json"]) {
+  for (const rel of ["deploy/attach.cjs", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", "deploy/lib/local-config.cjs", "deploy/lib/sync-profile.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", "package.json"]) {
     assert.ok(fs.existsSync(path.join(dir, rel)), rel);
   }
   assert.ok(fs.statSync(path.join(dir, "deploy/linux/device.sh")).mode & 0o111, "preserves executable bit");

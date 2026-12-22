@@ -2,7 +2,8 @@
  * Copy, option tables, and small helpers for zone c (split from c/mock.ts in P3.3: UI conventions, not mock data).
  */
 import type { CHostMessage } from "./types"
-import { t, tpl } from "../../../i18n/index.ts"
+import { t } from "../../../i18n/index.ts"
+import { elapsedText } from "../../../i18n/relative.ts"
 
 /** Delivery mode labels (E04; protocol terms steer / follow_up do not appear in UI) */
 export const DELIVERY_LABEL: Record<"steer" | "follow_up", string> = {
@@ -60,9 +61,7 @@ export function hostMessageText(m: CHostMessage): string {
 
 /** "40s ago" / "3m ago" (inline timestamp in queue panel) */
 export function agoText(ts: number, now: number): string {
-  const s = Math.max(0, Math.round((now - ts) / 1000))
-  if (s < 60) return tpl`${s} seconds ago`
-  return tpl`${Math.floor(s / 60)} minutes ago`
+  return elapsedText(now - ts, true)
 }
 
 const OVERFLOW_EXPAND_SLACK = 2

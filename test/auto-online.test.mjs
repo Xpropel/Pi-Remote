@@ -392,3 +392,131 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
     "device offline after --stop",
   );
 });
+
+test("Pi, hidden launch, state, history and both device kits resolve the same profile", t => {
+  const home = tmpDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const agent = path.join(home, "个人 profile");
+  const file = path.join(agent, "pi-remote.json");
+  const state = path.join(agent, "remote-attach.json");
+  const custom = path.join(home, "Session files");
+  const launch = require("../deploy/lib/attach-launch.cjs");
+  const { pathToFileURL } = require("node:url");
+  const { resolveConfigAgentDir } = require("../deploy/lib/config-bridge.cjs");
+  fs.mkdirSync(agent);
+  fs.mkdirSync(path.join(home, "deploy"));
+  fs.writeFileSync(path.join(home, ".env"), "PI_REMOTE_DEVICE_ID=custom");
+  fs.writeFileSync(path.join(home, "deploy/attach.cjs"), "// sample");
+  fs.writeFileSync(file, "\uFEFF" + JSON.stringify({ version: 1, rootDir: home }));
+  const globals = { PI_CODING_AGENT_DIR: "~/个人 profile" };
+  assert.equal(attachEnvMod.autoProfilePath(globals, home), file);
+  assert.equal(ext.hydrateAutoEnv(globals, { home }).profilePath, file);
+  assert.equal(globals.PI_REMOTE_DEVICE_ID, "custom");
+  const env = { PI_CODING_AGENT_DIR: pathToFileURL(agent).href };
+  assert.equal(attachEnvMod.defaultAttachFile(env), state);
+  assert.equal(resolveConfigAgentDir(env), agent);
+  assert.equal(launch.sessionRootFromEnv(env), path.join(agent, "sessions"));
+  env.PI_CODING_AGENT_SESSION_DIR = pathToFileURL(custom).href;
+  assert.equal(launch.sessionRootFromEnv(env), custom);
+  const childEnv = attachEnvMod.piChildEnv(path.join(home, ".env"), env);
+  assert.equal(childEnv.PI_CODING_AGENT_DIR, agent);
+  assert.equal(childEnv.PI_CODING_AGENT_SESSION_DIR, custom);
+  const spec = launch.buildSpawnSpec({ cwd: home, exitHome: home, launcher: "hidden", childEnv });
+  for (const key of ["PI_REMOTE_PID_FILE", "PI_REMOTE_EXIT_FILE", "PI_REMOTE_HIDDEN_LOG_FILE"]) {
+    assert.ok(spec.options.env[key].startsWith(agent + path.sep));
+  }
+  for (const kit of ["linux", "darwin"]) {
+    const context = require("../deploy/" + kit + "/device.cjs").makeContext({ home, kit: home, env });
+    assert.equal(context.stateFile, state);
+    assert.equal(context.extDst, path.join(agent, "extensions/pi-remote-sync.ts"));
+    assert.equal(context.logFile, path.join(agent, "pi-remote-sync.log"));
+  }
+  const invalid = { PI_CODING_AGENT_DIR: "file:///invalid%GG" };
+  for (const call of [attachEnvMod.defaultAttachFile, resolveConfigAgentDir, launch.sessionRootFromEnv]) {
+    assert.throws(() => call(invalid), /PI_CODING_AGENT_DIR/);
+  }
+});
+
+test("pause is profile-scoped and a running Pi cannot undo a deliberate stop", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "window.json");
+  const envFile = path.join(dir, ".env");
+  const env = { PI_CODING_AGENT_DIR: dir, PI_REMOTE_DEVICE_ID: "owner", PI_REMOTE_RELAY: "ws://127.0.0.1:9123",
+    PI_REMOTE_ATTACH_FILE: file };
+  fs.writeFileSync(envFile, "PI_REMOTE_DEVICE_ID=owner\nPI_REMOTE_RELAY=ws://127.0.0.1:9123\n");
+  const control = require("../deploy/lib/window-control.cjs");
+  const config = attachEnvMod.loadConfig(envFile, env);
+  const args = attachMod.parseArgs(["--auto-background"]);
+  const profile = { autoAttach: true, envFile, attachScript: "unused" };
+  const attempt = () => ext.maybeSpawnAutoAttach({ env, profile, spawnImpl() { throw new Error("unexpected launch"); } });
+  await control.controlWindow("pause", envFile, env, () => {});
+  assert.equal(attempt().reason, "paused");
+  assert.equal(control.claimWindow(file, config, args), null);
+  assert.equal(control.paused(file, "other"), false);
+  assert.equal(control.paused(file, config.deviceId), true);
+  assert.equal(ext.setWindowControl(env, "open"), true);
+  const lease = control.claimWindow(file, config, args);
+  assert(lease);
+  assert.equal(control.claimWindow(file, config, args), null);
+  assert.throws(() => control.claimWindow(file, config, {}), /already starting/);
+  assert.equal(attempt().reason, "locked");
+  const state = { windowId: lease.id, pid: process.pid, birth: lease.birth, startedAt: lease.at, deviceId: "owner", relay: config.relay, accountId: "admin" };
+  fs.writeFileSync(file, JSON.stringify(state));
+  try {
+    assert(ext.attachWindowOpen ? ext.attachWindowOpen(file, env, Date.now()) : ext.readAttachWindow(file, env, Date.now()).ok);
+    assert.equal(ext.stopAttachWindow({ ...env, PI_REMOTE_DEVICE_ID: "unrelated" }).stopped, false);
+    assert(!lease.stopped());
+    let signaled = false;
+    const stopped = ext.stopAttachWindow(env, { killImpl() { signaled = true; } });
+    assert.equal(stopped.reason, "paused");
+    assert.equal(signaled, false);
+    assert(lease.stopped());
+    assert.equal(ext.readAttachWindow(file, env, Date.now()).ok, false);
+  } finally { lease.release(); fs.rmSync(file, { force: true }); }
+  assert.equal(attempt().reason, "paused");
+  await control.controlWindow("resume", envFile, env, () => {});
+  await control.controlWindow("stop", envFile, env, () => {});
+  assert.equal(attempt().reason, "paused");
+  assert.equal(control.claimWindow(file, config, args), null);
+  assert(!fs.existsSync(file + ".owner"));
+  assert.equal(fs.statSync(file + ".control.json").isFile(), true);
+  if (process.platform !== "win32") assert.equal(fs.statSync(file + ".control.json").mode & 0o777, 0o600);
+});
+
+test("stop never acts on another device or a legacy PID without verifiable ownership", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "test.json");
+  const env = { PI_REMOTE_DEVICE_ID: "d", PI_REMOTE_ATTACH_FILE: file, PI_REMOTE_RELAY: "ws://127.0.0.1:7111" };
+  const { controlWindow } = require("../deploy/lib/window-control.cjs");
+  const state = { pid: process.pid, deviceId: "other", relay: env.PI_REMOTE_RELAY };
+  const target = path.join(dir, ".env");
+  fs.writeFileSync(file, JSON.stringify(state));
+  await assert.rejects(controlWindow("stop", target, env, () => {}), /another installation/);
+  fs.writeFileSync(file, JSON.stringify({ ...state, deviceId: "d" }));
+  await assert.rejects(controlWindow("pause", target, env, () => {}), /Cannot verify/);
+  assert.equal(fs.existsSync(file + ".control.json"), false);
+  assert.equal(ext.stopAttachWindow(env).stopped, false);
+  assert.equal(JSON.parse(fs.readFileSync(file)).pid, process.pid);
+  for (const flags of [["--stop", "--resume"], ["--pause", "--status"], ["--resume", "--pair", "QQQQ-QQQQ"]]) {
+    assert.throws(() => attachMod.parseArgs(flags), /only one/);
+  }
+});
+
+test("a resumed bridge repeats registration and its full sync once per new socket", () => {
+  const bridge = new ext.Bridge();
+  bridge.roomId = "room-resume";
+  const calls = [];
+  bridge.requestSync = (reason, register) => calls.push([reason, register]);
+  bridge.enqueueManifest = opts => calls.push(opts);
+  bridge.pushUsage = () => {};
+  bridge.send = () => true;
+  bridge.onAuthSuccess();
+  bridge.onAuthSuccess();
+  bridge.suspendConnection();
+  bridge.onAuthSuccess();
+  bridge.onAuthSuccess();
+  assert.deepEqual(calls, [["reconnect", true], { full: true }, ["reconnect", true], { full: true }]);
+  bridge.clearTimers();
+});

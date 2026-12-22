@@ -1,12 +1,14 @@
 "use strict";
 /** Shared connection helpers: auth timeout, binary/bad JSON rejection, rate limiting, keepalive */
 const crypto = require("node:crypto");
+const { performance } = require("node:perf_hooks");
 const { log } = require("./util");
 const { errorFrame, send } = require("./wire");
 
 /** EMA smoothing factor for heartbeat RTT: 0.3 for the new sample, 0.7 for the prior value.
  *  Latency moves slowly; a small factor prevents single-round spikes from swinging the reading
  *  while still converging over a few 30s rounds. */
+const HEARTBEAT_MS = 30000;
 const LATENCY_EMA_ALPHA = 0.3;
 
 /* ---------------- Shared connection helpers ---------------- */
@@ -15,7 +17,7 @@ function attachCommon(ws, config, handlers) {
     connId: crypto.randomBytes(6).toString("hex"),
     authed: false,
     tokens: config.rateBurst,
-    lastRefill: Date.now(),
+    lastRefill: performance.now(),
     alive: true,
     // Device<->relay heartbeat RTT (measured by keepalive ping/pong): latencyMs is the smoothed
     // float (null before the first sample), _lastPongAt is the last pong timestamp, _pingSentAt
@@ -34,7 +36,7 @@ function attachCommon(ws, config, handlers) {
       return authTimeoutTimer;
     })(),
   };
-  ws.on("pong", () => {
+  ws.on("pong", data => {
     const state = ws._state;
     if (!state) return;
     state.alive = true;
@@ -44,11 +46,13 @@ function attachCommon(ws, config, handlers) {
     const now = Date.now();
     state._lastPongAt = now;
     const sentAt = Number(state._pingSentAt) || 0;
-    if (!sentAt) return;
+    // A previous heartbeat can arrive while a new ping is outstanding.
+    // It proves the peer is alive but cannot measure this ping's RTT.
+    if (!sentAt || (data != null && String(data) !== state._pingTag)) return;
     state._pingSentAt = 0;
     const rtt = now - sentAt;
-    // Clock rollback produces negative RTT: drop the sample rather than writing a negative value.
-    if (!(rtt >= 0)) return;
+    // A clock correction or system sleep is not a network latency sample.
+    if (!(rtt >= 0 && rtt < HEARTBEAT_MS)) return;
     state.latencyMs = state.latencyMs == null ? rtt : state.latencyMs + LATENCY_EMA_ALPHA * (rtt - state.latencyMs);
   });
   ws.on("message", (data, isBinary) => {
@@ -69,14 +73,17 @@ function attachCommon(ws, config, handlers) {
     // easily exceed 20 msg/s, and throttling drops deltas and command_result frames. Viewers and
     // unauthenticated connections remain rate-limited.
     if (!state.stream) {
-      const now = Date.now();
-      state.tokens = Math.min(config.rateBurst, state.tokens + ((now - state.lastRefill) / 1000) * config.ratePerSec);
+      // Refill by elapsed time. Clock adjustments cannot create either
+      // token debt or free bursts of requests.
+      const now = performance.now();
+      const elapsed = Math.max(0, now - state.lastRefill);
+      state.tokens = Math.min(config.rateBurst, state.tokens + elapsed / 1000 * config.ratePerSec);
       state.lastRefill = now;
       const cost = 1 + Math.floor(data.length / 65536);
       if (state.tokens < cost) {
         send(ws, errorFrame("rate_limited", "Too many requests", { id: parsedMessage && typeof parsedMessage.id === "string" ? parsedMessage.id : undefined }), config);
-        if (!state.rateLogged || Date.now() - state.rateLogged > 5000) {
-          state.rateLogged = Date.now();
+        if (!state.rateLogged || now - state.rateLogged > 5000) {
+          state.rateLogged = now;
           log("rate limit dropped:", ws._room ? ws._room.id : "(unauthenticated)", "type=" + (parsedMessage ? parsedMessage.type : "bad_json"), "cmd=" + (parsedMessage && parsedMessage.command ? String(parsedMessage.command) : "-"), "left=" + state.tokens.toFixed(1), "cost=" + cost, "len=" + data.length);
         }
         return;
@@ -88,7 +95,7 @@ function attachCommon(ws, config, handlers) {
       return;
     }
     try {
-      handlers.onMessage(parsedMessage);
+      handlers.onMessage(parsedMessage, data.length);
     } catch (handlerError) {
       // Log internal error details (with stack) server-side; return only a stable code and generic message to clients.
       log("message handler error:", parsedMessage && parsedMessage.type, "conn=" + (ws._state && ws._state.connId), handlerError && handlerError.stack ? String(handlerError.stack) : handlerError);
@@ -105,13 +112,18 @@ function attachCommon(ws, config, handlers) {
  */
 function keepaliveSweep(wss) {
   if (!wss || !wss.clients) return 0;
+  // A suspended process may run the timer before reading queued pongs.
+  // Give every peer one fresh challenge on resume, then count misses as usual.
+  const now = Date.now();
+  const resumed = wss._lastSweep != null && now - wss._lastSweep >= HEARTBEAT_MS * 2;
+  wss._lastSweep = now;
   let checked = 0;
   for (const ws of wss.clients) {
     try {
       const state = ws && ws._state;
       if (!state) continue;
       // Two strikes: transient >1s event-loop jitter shouldn't kill a healthy connection in one sweep.
-      if (!state.alive) {
+      if (!state.alive && !resumed) {
         state.misses = (state.misses || 0) + 1;
         if (state.misses >= 2) {
           ws.terminate();
@@ -121,8 +133,11 @@ function keepaliveSweep(wss) {
         state.misses = 0;
       }
       state.alive = false;
+      state._pingSentAt = 0;
+      state._pingRound = (state._pingRound || 0) + 1;
+      state._pingTag = String(state._pingRound);
       const sentAt = Date.now();
-      ws.ping();
+      ws.ping(state._pingTag);
       // Record _pingSentAt only after ws.ping() succeeds; otherwise a thrown ping leaves a
       // dangling timestamp that turns a later pong into a bogus RTT sample.
       state._pingSentAt = sentAt;
@@ -135,7 +150,7 @@ function keepaliveSweep(wss) {
 }
 
 function keepalive(wss) {
-  const sweepTimer = setInterval(() => keepaliveSweep(wss), 30000);
+  const sweepTimer = setInterval(() => keepaliveSweep(wss), HEARTBEAT_MS);
   sweepTimer.unref();
   return sweepTimer;
 }

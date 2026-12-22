@@ -11,6 +11,7 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const net = require("node:net");
 const https = require("node:https");
+const { pipeline } = require("node:stream/promises");
 const { spawnSync } = require("node:child_process");
 
 const {
@@ -79,7 +80,12 @@ function findPiPackageDir(startPath, platform = HOST_PLATFORM) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
       if (pkg && pkg.name === PI_PACKAGE_NAME) {
-        return { packageDir: dir, version: typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : null };
+        // Pi currently declares a single inclusive lower bound. Ignore
+        // unrecognized ranges instead of guessing or printing manifest text.
+        const minimumNode = typeof pkg.engines?.node === "string"
+          ? /^>=\s*(\d{1,5}\.\d{1,5}\.\d{1,5})$/.exec(pkg.engines.node.trim())?.[1] : null;
+        return { packageDir: dir, version: typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : null,
+          ...(minimumNode ? { minimumNode } : {}) };
       }
     } catch {}
     const parent = pa.dirname(dir);
@@ -207,41 +213,69 @@ function pickReleaseAsset(assets, namePattern) {
   return null;
 }
 
-/** Default JSON GET (npm registry / GitHub release API): follows redirects, requires a User-Agent for GitHub. */
-function httpsGetJson(url) {
-  return new Promise((resolve, reject) => {
-    const attempt = (current, redirectsLeft) => {
-      const request = https.get(current, { headers: { "User-Agent": "pi-remote-attach", Accept: "application/json" } }, (response) => {
-        const status = response.statusCode || 0;
-        if (status >= 300 && status < 400 && response.headers.location) {
-          response.resume();
-          if (redirectsLeft <= 0) {
-            reject(new Error("too many redirects fetching " + url));
-            return;
-          }
-          attempt(new URL(response.headers.location, current).toString(), redirectsLeft - 1);
-          return;
-        }
-        if (status !== 200) {
-          response.resume();
-          reject(new Error(`GET ${url} failed with HTTP ${status}`));
-          return;
-        }
-        const chunks = [];
-        response.on("data", (chunk) => chunks.push(chunk));
-        response.on("end", () => {
-          try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          } catch (e) {
-            reject(e);
-          }
-        });
+// Device kits are also installed without the optional tunnel module.
+// Do not include release URLs or response bodies in operator messages.
+async function releaseResponse(url, accept, deadlineMs) {
+  let current = String(url);
+  const signal = AbortSignal.timeout(deadlineMs);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    let response;
+    try {
+      const dest = new URL(current);
+      if (dest.protocol !== "https:" || dest.username || dest.password) throw new Error();
+      response = await new Promise((resolve, reject) => {
+        const request = https.get(dest, { signal, headers: { "User-Agent": "pi-remote-attach", Accept: accept } }, resolve);
+        request.once("error", reject);
       });
-      request.on("error", reject);
-      request.setTimeout(30000, () => request.destroy(new Error("timed out fetching " + url)));
-    };
-    attempt(String(url), 5);
-  });
+    } catch {
+      throw new Error(signal.aborted ? "The update request timed out." : "Could not open the HTTPS update source.");
+    }
+    const code = response.statusCode || 0;
+    if (code === 200) return response;
+    response.destroy();
+    if (code >= 300 && code < 400 && response.headers.location) {
+      try { current = new URL(response.headers.location, current).href; }
+      catch { throw new Error("Invalid update redirect."); }
+      continue;
+    }
+    throw new Error("The update source returned HTTP " + code + ".");
+  }
+  throw new Error("Too many update redirects.");
+}
+
+async function* limitedBody(response, limit) {
+  let bytes = 0;
+  try {
+    if (Number(response.headers["content-length"]) > limit) throw new Error();
+    for await (const chunk of response) {
+      bytes += chunk.length;
+      if (bytes > limit) throw new Error();
+      yield chunk;
+    }
+    if (!response.complete || !bytes) throw new Error();
+  } catch {
+    throw new Error("The update response was interrupted or exceeded its size limit.");
+  } finally { response.destroy(); }
+}
+
+async function httpsGetJson(url) {
+  const response = await releaseResponse(url, "application/json", 12000);
+  const chunks = [];
+  for await (const chunk of limitedBody(response, 2 * 1024 * 1024)) chunks.push(chunk);
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new Error("The update source returned invalid JSON."); }
+}
+
+async function downloadDeviceAsset(url, file) {
+  const response = await releaseResponse(url, "application/octet-stream", 120000);
+  const limit = (path.extname(file) === ".zip" ? 32 : 1) * 1024 * 1024;
+  await pipeline(limitedBody(response, limit), fs.createWriteStream(file, { flags: "wx", mode: 0o600 }));
+}
+
+async function deviceAssetChecksum(file) {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
 }
 
 /**
@@ -408,7 +442,50 @@ function md5File(file) {
   }
 }
 
+/** Fixed npm package, numeric release from the registry only. The viewer
+ * can reject an unexpected change, but cannot select a package or version. */
+function piRelease(version) {
+  if (typeof version !== "string" || version.length > 128) return null;
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+  if (!match) return null;
+  const core = match.slice(1, 4).map(Number);
+  const pre = match[4] ? match[4].split(".") : [];
+  if (!core.every(Number.isSafeInteger) || pre.some(item => /^0\d+$/.test(item))) return null;
+  return { core, pre };
+}
+
+function piUpgradeAvailable(current, latest) {
+  const a = piRelease(current);
+  const b = piRelease(latest);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i];
+  }
+  if (!a.pre.length || !b.pre.length) return a.pre.length > 0;
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i], y = b.pre[i];
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+    if (xn !== yn) return xn;
+    if (xn && x.length !== y.length) return x.length < y.length;
+    return x < y;
+  }
+  return a.pre.length < b.pre.length;
+}
+
+/** npm output may contain environment values and private registry URLs. */
+function piInstallFailure(result) {
+  const code = String(result.stderrTail || result.stdoutTail || "").match(/\b(?:EACCES|EPERM|ENOSPC|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|E404|E401|E403|EBADENGINE|EINTEGRITY|ENOENT)\b/)?.[0];
+  const status = code || (Number.isInteger(result.code) ? "exit " + result.code : "unknown status");
+  return "Pi installation failed (" + status + "). Check npm on this computer. Running Pi sessions were left open.";
+}
+
 module.exports = {
+  downloadDeviceAsset,
+  deviceAssetChecksum,
+  piRelease,
+  piUpgradeAvailable,
+  piInstallFailure,
   PI_PACKAGE_NAME,
   PI_UPDATE_SPEC,
   OPS_RESTART_EXIT_CODE,

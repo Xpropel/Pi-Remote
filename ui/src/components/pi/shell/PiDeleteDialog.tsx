@@ -1,6 +1,7 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 import { PiButton } from "@/components/pi/shared/PiButton"
+import { guardDialogClick } from "@/components/pi/shared/dialogClick"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
 import type { PiOverlayControl, PiReturnFocus } from "@/components/pi/shared/layers"
 import type { PiLayout } from "@/components/pi/shared/viewport"
@@ -30,25 +31,34 @@ export interface PiDeleteDialogProps extends PiOverlayControl {
   /** Device has trash on PATH (moves to Trash instead of deleting directly); defaults to false */
   trash?: boolean
   /** Remove from current browser's list only, without deleting device files on disk */
+  targetKey?: string
+  disabledReason?: string
+  scheduleCount?: number
   localOnly?: boolean
   /** Confirm handler: shows "Deleting..." while Promise is pending; displays error.message in red and stays open on reject */
   onConfirm?: () => void | Promise<void>
   returnFocus?: PiReturnFocus
 }
 
-export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = false, trash = false, localOnly = false, onConfirm, returnFocus, open, onOpenChange, static: staticProp }: PiDeleteDialogProps) {
+export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = false, trash = false, localOnly = false, targetKey, disabledReason, scheduleCount, onConfirm, returnFocus, open, onOpenChange, static: staticProp }: PiDeleteDialogProps) {
+  const binding = JSON.stringify([targetKey, localOnly, serverPurge, trash, localOnly ? null : scheduleCount])
+  const [original] = useState(binding)
+  const held = useRef(false)
+  const blocked = disabledReason || (binding !== original ? t("The session or deletion options changed. Reopen this dialog to review them.") : "")
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
   const confirm = async () => {
-    if (pending || !onConfirm) return
+    if (held.current || pending || blocked || !onConfirm) return
+    held.current = true
     setPending(true)
     setError("")
     try {
       await onConfirm()
     } catch (e) {
       setError(e instanceof Error && e.message ? e.message : t("Failed to delete. Please try again."))
+      held.current = false
       setPending(false)
     }
   }
@@ -63,7 +73,7 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
     : body
   return (
     <PiDialog
-      title={t("Delete session")}
+      title={localOnly ? t("Remove from this browser") : t("Delete session")}
       danger
       viewport={viewport}
       width={360}
@@ -73,8 +83,8 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
       returnFocus={returnFocus}
       footer={
         <>
-          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={() => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
-          <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={pending} data-cw-id="pi-delete-confirm" onClick={() => void confirm()}>
+          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={(event) => { guardDialogClick(event); onOpenChange?.(false) }}>{t("Cancel")}</PiButton>
+          <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={pending || !!blocked} data-cw-id="pi-delete-confirm" onClick={(event) => { guardDialogClick(event); void confirm() }}>
             {localOnly ? (pending ? t("Removing…") : t("Remove")) : pending ? t("Deleting…") : t("Delete")}
           </PiButton>
         </>
@@ -83,9 +93,20 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
       <p className={cn("m-0 text-(--cw-text-2)", phone ? "text-[15px] leading-[22px]" : "text-(length:--cw-text-md) leading-[19px]")}>
         {copy}
       </p>
-      {error ? (
+      {localOnly && (
+        <p className="mt-2 mb-0 text-(--cw-text-2)">{t("To show these sessions again, go to Settings → Data & privacy → Show hidden sessions.")}</p>
+      )}
+      {!localOnly && serverPurge && !!scheduleCount && (
+        <p className="mt-2 mb-0 text-(--cw-text-2)">
+          {scheduleCount === 1 ? t("This also cancels 1 scheduled message.") : tpl`This also cancels ${scheduleCount} scheduled messages.`}
+        </p>
+      )}
+      {!localOnly && serverPurge && (
+        <p className="mt-2 mb-0 text-(--cw-text-2)">{t("Browsers will also clear drafts and queued messages for this session when they reconnect.")}</p>
+      )}
+      {blocked || error ? (
         <p role="alert" className="mt-2 mb-0 text-(length:--cw-text-md) leading-[18px] text-(--cw-pi-error)">
-          {error}
+          {blocked || error}
         </p>
       ) : null}
     </PiDialog>

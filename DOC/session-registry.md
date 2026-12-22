@@ -180,7 +180,7 @@ Switch race: viewer clicks `"Open"` -> command in flight -> device switches -> r
 | Step | Contents | Dependencies | Acceptance |
 |---|---|---|---|
 | 0 | **Index layer**: `index.js` + `session_manifest` writes + `get_sessions` reads + `accountId/deviceId` on `room_register` | None (missing device fields map to `"Unregistered"`) | E2E: manifest upsert/tombstone/stale drop/`full` reconcile; `get_sessions` readable offline |
-| 1 | **Connect command**: `deploy/attach.cjs` — `device_register` + local attach state file + extension window gate + `harness_start` launch (`cwd`/`sessionId`) | Step 0 | E2E (fake window): register / replace / expiry disconnect / gate; `started` / `already_running` / 3 error kinds |
+| 1 | **Connect command**: `deploy/attach.cjs` — `device_register` + local attach state file + extension window gate + `harness_start` launch (`cwd`/`sessionId`) | Step 0 | E2E (fake window): register / replace / manual disconnection / gate; `started` / `already_running` / 3 error kinds |
 | 2 | **UI device/session selection**: `room_list.devices` + `session_list`; offline devices show indexed manifest, connected devices can resume/create | Step 0/1 | E2E + browser: offline shows manifest, connected resumes old session and auto-subscribes |
 | 3 | **Device-level command addressing + error codes in contract**: `command{deviceId}` allowlist + 6-code enum | Step 1 | E2E: UI branches for `device_offline` / `cwd_not_allowed` / `session_not_found` |
 
@@ -192,7 +192,7 @@ Switch race: viewer clicks `"Open"` -> command in flight -> device switches -> r
 | D2 | Stop persisting transcripts by default (`PI_REMOTE_PERSIST_TRANSCRIPTS`) | Yes, off by default; primary driver of the cost reduction |
 | D3 | Device-level command allowlist boundary | Start with the allowlist (§5); messaging always targets a room |
 | D4 | Show last manifest for offline devices | **Yes** (tagged `"Offline"`) — that is the value of the index; configurable to hide |
-| D5 | Auto-expire connection window (`--max-hours` default) | Auto-disconnect after 12h by default; Ctrl+C disconnects anytime |
+| D5 | Manual connection control | No duration limit. Use `--stop`, `--pause` or `--resume`. |
 | D6 | Allow web UI to disconnect a device | Yes (helpful when a window is left open); closes only the window, never local pi |
 
 > Once D1/D2 are settled, start §9 step 0 (`index.js` + manifest protocol + E2E) alongside step 1 (connect command); steps 2/3 depend on step 1.

@@ -440,14 +440,20 @@ test("device_revoke: invalidates both token and key; challenge auth returns devi
   t.after(() => relay.close());
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
+  assert.equal(relay.rooms.deviceSnapshot().some(d => d.id === "dev-rvk-1"), false);
   const code = await adminPairCode(v, "pc-rvk-1");
   const keys = genKeys();
   await pairWithCode(relay, { code, device: { id: "dev-rvk-1", name: "Revoke Target", platform: "linux" }, keys, pop: popFor(keys, code) });
 
+  assert.equal(relay.index.hasDeviceToken("admin", "dev-rvk-1"), false);
+  assert.equal(relay.rooms.deviceSnapshot().find(d => d.id === "dev-rvk-1").paired, true);
   v.send({ type: "device_revoke", id: "rv-1", deviceId: "dev-rvk-1", adminToken: ADMIN_TOKEN });
   const ack = await v.type("ack", (f) => f.id === "rv-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
 
+  const off = relay.rooms.deviceSnapshot().find(d => d.id === "dev-rvk-1");
+  assert.equal(off.paired, false);
+  assert.equal(off.keyFp, undefined);
   const { conn, result } = await keyAuth(relay, "dev-rvk-1", keys);
   t.after(() => conn.close());
   assert.equal(result.ok, false);
