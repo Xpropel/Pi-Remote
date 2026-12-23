@@ -57,8 +57,6 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
     }
 
     deinit {
-        wavMeterTimer?.invalidate()
-        wavMeterTimer = nil
         NotificationCenter.default.removeObserver(self)
     }
 
