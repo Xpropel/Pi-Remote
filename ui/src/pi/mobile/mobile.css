@@ -186,7 +186,9 @@
 .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"])::after {
   content: "";
   position: absolute;
-  inset: 100% 0 auto 0;
+  top: 100%;
+  right: 0;
+  left: 0;
   height: 18px;
   background: linear-gradient(to bottom, var(--pm-ambient-bg) 0%, transparent 100%);
   pointer-events: none;
@@ -1858,10 +1860,15 @@
 :root[data-pi-platform="android"] .pm-mobile-shell > .pm-topbar[data-pi-topbar="phone-chat"]::after {
   content: none;
 }
+:root[data-pi-platform="android"] .pm-mobile-shell:has(.pm-session-host > [data-pi-page="chat"] > [data-pi-phone-body]:not(:first-child)) > .pm-topbar[data-pi-topbar="phone-chat"] {
+  background: var(--pm-ambient-bg);
+}
 :root[data-pi-platform="android"] .pm-topbar[data-variant="chat"] .pm-topbar-heading {
   flex: 0 1 auto;
   justify-content: center;
-  height: 48px;
+  min-height: 48px;
+  height: auto;
+  padding: 0 12px;
   padding-inline: clamp(10px, 10vw - 22px, 16px);
   margin-left: 0;
   border: 1px solid var(--pm-topbar-pill-border);
@@ -1892,7 +1899,9 @@
 :root[data-pi-platform="android"] .pm-session-host [data-pi-phone-body]:first-child::after {
   content: "";
   position: absolute;
-  inset: 0 0 auto;
+  top: 0;
+  right: 0;
+  left: 0;
   /* Without scroll timelines or with reduced motion, end the fixed fade at
      the header edge. It never dims the first line in its resting position. */
   height: min(100%, var(--pm-bar-height));
@@ -1900,8 +1909,8 @@
   pointer-events: none;
   background: var(--pm-ambient-bg);
   --pm-chat-fade: linear-gradient(to top,
-    transparent 0%, rgb(0 0 0 / 0.03) 10%, rgb(0 0 0 / 0.16) 25%,
-    rgb(0 0 0 / 0.48) 48%, rgb(0 0 0 / 0.79) 72%, rgb(0 0 0 / 0.94) 89%, #000 100%);
+    rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.03) 10%, rgba(0, 0, 0, 0.16) 25%,
+    rgba(0, 0, 0, 0.48) 48%, rgba(0, 0, 0, 0.79) 72%, rgba(0, 0, 0, 0.94) 89%, #000 100%);
   -webkit-mask-image: var(--pm-chat-fade);
   mask-image: var(--pm-chat-fade);
 }

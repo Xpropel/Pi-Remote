@@ -333,13 +333,18 @@
   .pt-chat-title::after {
     content: "";
     position: absolute;
-    inset: 100% 0 auto;
+    top: 100%;
+    right: 0;
+    left: 0;
+    height: 44px;
     height: min(44px, 5.5dvh);
     pointer-events: none;
     opacity: 0;
     background: var(--cw-bg);
-    mask-image: linear-gradient(to top, transparent 0%, rgb(0 0 0 / .03) 10%, rgb(0 0 0 / .16) 25%,
-      rgb(0 0 0 / .48) 48%, rgb(0 0 0 / .79) 72%, rgb(0 0 0 / .94) 89%, #000 100%);
+    --pt-chat-fade: linear-gradient(to top, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.03) 10%, rgba(0, 0, 0, 0.16) 25%,
+      rgba(0, 0, 0, 0.48) 48%, rgba(0, 0, 0, 0.79) 72%, rgba(0, 0, 0, 0.94) 89%, #000 100%);
+    -webkit-mask-image: var(--pt-chat-fade);
+    mask-image: var(--pt-chat-fade);
   }
 }
 @media (max-width: 767px) and (prefers-reduced-motion: no-preference) {

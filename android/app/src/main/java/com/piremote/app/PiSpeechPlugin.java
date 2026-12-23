@@ -32,6 +32,8 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Native Android speech & audio capture plugin (`PiSpeech`):
@@ -70,14 +72,18 @@ public class PiSpeechPlugin extends Plugin {
     @Nullable private Thread recordThread = null;
     @Nullable private ByteArrayOutputStream pcmBuffer = null;
     private long recordStartedAtMs = 0L;
-    private long recordMaxDurationMs = DEFAULT_MAX_RECORDING_MS;
 
     @PluginMethod
     public void isAvailable(PluginCall call) {
         JSObject ret = new JSObject();
         Context ctx = getContext();
+        boolean hasMicHardware = ctx != null
+            && (ctx.getPackageManager() == null || ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_MICROPHONE));
+        int minBuf = hasMicHardware
+            ? AudioRecord.getMinBufferSize(WAV_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            : AudioRecord.ERROR_BAD_VALUE;
         ret.put("available", isAnyRecognizerAvailable(ctx));
-        ret.put("wavRecorder", true);
+        ret.put("wavRecorder", hasMicHardware && minBuf > 0);
         call.resolve(ret);
     }
 
@@ -252,8 +258,24 @@ public class PiSpeechPlugin extends Plugin {
 
     @SuppressLint("MissingPermission")
     private void beginWavRecording(PluginCall call) {
-        // Ensure no system SpeechRecognizer or previous recording holds the microphone.
-        mainHandler.post(() -> teardownOnMain(false));
+        // Synchronously release any active SpeechRecognizer before acquiring AudioRecord.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            teardownOnMain(false);
+        } else {
+            CountDownLatch latch = new CountDownLatch(1);
+            mainHandler.post(() -> {
+                try {
+                    teardownOnMain(false);
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(400L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
         stopWavRecordingInternal(true);
 
         Context ctx = getContext();
@@ -332,7 +354,6 @@ public class PiSpeechPlugin extends Plugin {
             echoCanceler = aec;
             pcmBuffer = out;
             recordStartedAtMs = startedAt;
-            recordMaxDurationMs = clampedMaxMs;
             recording = true;
         }
 

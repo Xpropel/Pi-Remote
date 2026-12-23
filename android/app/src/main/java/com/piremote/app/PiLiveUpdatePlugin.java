@@ -315,6 +315,10 @@ public class PiLiveUpdatePlugin extends Plugin {
     }
 
     private static void stopLiveService(Context ctx) {
+        if (!LiveUpdateService.serviceRunning) {
+            LiveUpdateService.cancelDirect(ctx);
+            return;
+        }
         try {
             Intent intent = new Intent(ctx, LiveUpdateService.class);
             intent.setAction(LiveUpdateService.ACTION_CLEAR);
