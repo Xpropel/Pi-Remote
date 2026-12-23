@@ -879,8 +879,51 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(speechJava, /@CapacitorPlugin\([\s\S]*?name = "PiSpeech"/);
   assert.match(speechJava, /Manifest\.permission\.RECORD_AUDIO/);
   assert.match(speechJava, /SpeechRecognizer\.isRecognitionAvailable/);
-  assert.match(speechJava, /\? "en-US" : rawLang\.trim\(\)/);
+  assert.doesNotMatch(speechJava, /\? "en-US" : rawLang\.trim\(\)/);
   assert.doesNotMatch(speechJava, /getString\("lang", "zh-CN"\)/);
+  const resolveLangMatch = speechJava.match(
+    /static String resolveLanguageTag\(@Nullable String rawLang\)\s*\{([\s\S]*?)\n    \}/,
+  );
+  assert.ok(resolveLangMatch, "PiSpeechPlugin.java must define resolveLanguageTag");
+  const resolveLangBody = resolveLangMatch[1];
+  assert.match(resolveLangBody, /String trimmed = rawLang\.trim\(\);/);
+  assert.match(resolveLangBody, /if \(!trimmed\.isEmpty\(\)\)\s*\{\s*return trimmed;\s*\}/);
+  assert.match(resolveLangBody, /return defaultLocaleTag\(\);/);
+
+  const defaultLocaleMatch = speechJava.match(
+    /static String defaultLocaleTag\(\)\s*\{([\s\S]*?)\n    \}/,
+  );
+  assert.ok(defaultLocaleMatch, "PiSpeechPlugin.java must define defaultLocaleTag");
+  const defaultLocaleBody = defaultLocaleMatch[1];
+  assert.match(defaultLocaleBody, /Locale\.getDefault\(\)/);
+  assert.match(defaultLocaleBody, /lang\.toLowerCase\(Locale\.ROOT\)/);
+  for (const [prefix, tag] of [
+    ["zh", "zh-CN"],
+    ["ja", "ja-JP"],
+    ["ko", "ko-KR"],
+    ["es", "es-ES"],
+    ["fr", "fr-FR"],
+    ["en", "en-US"],
+  ]) {
+    assert.match(
+      defaultLocaleBody,
+      new RegExp(`lower\\.startsWith\\("${prefix}"\\)\\)\\s*return\\s*"${tag}"`),
+      `defaultLocaleTag must map ${prefix}* -> ${tag}`,
+    );
+  }
+  assert.match(defaultLocaleBody, /return "en-US";\s*$/);
+
+  for (const [label, pattern] of [
+    ["start", /public void start\(PluginCall call\)[\s\S]*?String lang = resolveLanguageTag\(call\.getString\("lang"\)\);/],
+    ["onMicPermissionResult", /private void onMicPermissionResult\(PluginCall call\)[\s\S]*?String lang = resolveLanguageTag\(call\.getString\("lang"\)\);/],
+    ["beginRecognition", /private void beginRecognition\(@Nullable String rawLang, PluginCall call\)[\s\S]*?String locale = resolveLanguageTag\(rawLang\);/],
+  ]) {
+    assert.match(speechJava, pattern, `${label} must route lang through resolveLanguageTag(...)`);
+  }
+  assert.match(speechJava, /private void releaseAudioHardwareForToken\(int expectedToken\)/);
+  assert.match(speechJava, /if \(recordToken != expectedToken\) return;/);
+  assert.match(speechJava, /releaseAudioHardwareForToken\(stopToken\)/);
+  assert.match(speechJava, /releaseAudioHardwareForToken\(autoStopToken\)/);
   assert.match(speechJava, /isOnDeviceRecognitionAvailable/);
   assert.match(speechJava, /notifyListeners\("result"/);
   assert.match(speechJava, /notifyListeners\("level"/);
@@ -898,6 +941,8 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(hapticsJava, /VibrationEffect\.EFFECT_HEAVY_CLICK/);
   assert.match(hapticsJava, /VibrationEffect\.EFFECT_DOUBLE_CLICK/);
   assert.match(hapticsJava, /HAPTIC_FEEDBACK_ENABLED/);
+  assert.match(hapticsJava, /rawStyle\.trim\(\)\.toUpperCase\(Locale\.ROOT\)/);
+  assert.match(hapticsJava, /rawType\.trim\(\)\.toUpperCase\(Locale\.ROOT\)/);
 
   const liveServiceJava = fs.readFileSync(
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "LiveUpdateService.java"),
@@ -905,6 +950,7 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   );
   assert.match(liveServiceJava, /ellipsizeMiddlePath/);
   assert.match(liveServiceJava, /head \+ "…" \+ tail/);
+  assert.match(liveServiceJava, /raw\.trim\(\)\.toLowerCase\(Locale\.ROOT\)/);
 
   const brandJava = fs.readFileSync(
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "ProviderBrandBitmap.java"),

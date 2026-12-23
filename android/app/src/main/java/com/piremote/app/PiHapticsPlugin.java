@@ -7,6 +7,7 @@ import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.Settings;
 import androidx.annotation.Nullable;
+import java.util.Locale;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -62,7 +63,7 @@ public class PiHapticsPlugin extends Plugin {
     private void triggerImpact(@Nullable String rawStyle) {
         Vibrator vibrator = readyVibrator();
         if (vibrator == null) return;
-        String style = rawStyle == null ? "LIGHT" : rawStyle.trim().toUpperCase();
+        String style = rawStyle == null ? "LIGHT" : rawStyle.trim().toUpperCase(Locale.ROOT);
         boolean heavy = "HEAVY".equals(style) || "MEDIUM".equals(style);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -81,7 +82,7 @@ public class PiHapticsPlugin extends Plugin {
     private void triggerNotification(@Nullable String rawType) {
         Vibrator vibrator = readyVibrator();
         if (vibrator == null) return;
-        String type = rawType == null ? "SUCCESS" : rawType.trim().toUpperCase();
+        String type = rawType == null ? "SUCCESS" : rawType.trim().toUpperCase(Locale.ROOT);
         try {
             if ("SUCCESS".equals(type)) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

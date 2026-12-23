@@ -20,6 +20,7 @@ import android.os.PowerManager;
 import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import java.util.Locale;
 
 /**
  * Android 16+ Live Updates (Promoted Ongoing Notification) & OPPO/OnePlus ColorOS 16/17
@@ -934,7 +935,7 @@ public class LiveUpdateService extends Service {
 
     private static String sanitizePhase(@Nullable String raw) {
         if (raw == null) return "idle";
-        switch (raw.trim().toLowerCase()) {
+        switch (raw.trim().toLowerCase(Locale.ROOT)) {
             case "working": return "working";
             case "thinking": return "thinking";
             case "running": return "running";

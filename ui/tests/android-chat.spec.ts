@@ -4,7 +4,7 @@ const header = '[data-pi-topbar="phone-chat"]'
 const body = '.pm-session-host [data-pi-phone-body]'
 const scroller = body + ' > [data-pi-scroller]'
 
-async function openConversation(page: Page, theme: "light" | "dark", native: boolean) {
+async function connectToList(page: Page, theme: "light" | "dark", native: boolean) {
   await page.addInitScript(({ native, theme }) => {
     if (native) {
       Object.defineProperty(window, "androidBridge", { value: { postMessage() {} } })
@@ -41,6 +41,11 @@ async function openConversation(page: Page, theme: "light" | "dark", native: boo
   await page.goto("/")
   await page.getByLabel("Viewer token", { exact: true }).fill("test-viewer")
   await page.getByRole("button", { name: "Connect", exact: true }).click()
+  await expect(page.locator('[data-pi-row-key="weekly"]').first()).toBeVisible()
+}
+
+async function openConversation(page: Page, theme: "light" | "dark", native: boolean) {
+  await connectToList(page, theme, native)
   await page.locator('[data-pi-row-key="weekly"]').first().click()
   await expect(page.locator(header)).toBeVisible()
   await expect(page.getByText("Message 0", { exact: true })).toBeAttached()
@@ -57,29 +62,61 @@ for (const theme of ["dark", "light"] as const) {
   test("Android chat fades under fixed controls and clears at the first message in " + theme, async ({ page }) => {
     await openConversation(page, theme, true)
     const list = page.locator(scroller)
-    const opacity = () => page.locator(body).evaluate(el => Number(getComputedStyle(el, "::after").opacity))
+    const fadeStyle = () => page.locator(body).evaluate(el => {
+      const s = getComputedStyle(el, "::after")
+      return { opacity: Number(s.opacity), bg: s.backgroundColor, pointerEvents: s.pointerEvents }
+    })
+    const opacity = async () => (await fadeStyle()).opacity
     const scrollTo = (top: number) => list.evaluate((el, y) => { el.scrollTop = y }, top)
     await list.dispatchEvent("touchstart")
     await scrollTo(0)
     await expect.poll(opacity).toBe(0)
+    expect((await fadeStyle()).bg).toBe(theme === "dark" ? "rgb(17, 17, 17)" : "rgb(245, 246, 248)")
+    const pill = await page.locator(header + " .pm-topbar-heading").evaluate(el => {
+      const s = getComputedStyle(el)
+      return { borderRadius: s.borderRadius, bg: s.backgroundColor }
+    })
+    expect(pill.borderRadius).toBe("999px")
+    expect(pill.bg).not.toBe("rgba(0, 0, 0, 0)")
     const top = await page.locator(header).boundingBox()
     const first = page.getByText("Message 0", { exact: true })
     expect((await first.boundingBox())!.y).toBeGreaterThanOrEqual(top!.y + top!.height)
-    const dock = await page.locator("[data-pi-dock]").boundingBox()
+    const dockEl = page.locator("[data-pi-dock]")
+    const dock = await dockEl.boundingBox()
+    expect(dock!.y).toBeGreaterThanOrEqual(top!.y + top!.height)
+    expect(dock!.y + dock!.height).toBeLessThanOrEqual(844)
+    await expect(dockEl.locator('[data-slot="pi-follow-up-composer"]')).toBeVisible()
     await scrollTo(18)
     await expect.poll(opacity).toBeCloseTo(0.5, 1)
+    await scrollTo(36)
+    await expect.poll(opacity).toBe(1)
     await scrollTo(46)
     await expect.poll(opacity).toBe(1)
     expect((await first.boundingBox())!.y).toBeLessThan(top!.y + top!.height)
     expect(await page.locator(header).boundingBox()).toEqual(top)
-    expect(await page.locator("[data-pi-dock]").boundingBox()).toEqual(dock)
-    expect(await page.locator(body).evaluate(el => getComputedStyle(el, "::after").pointerEvents)).toBe("none")
+    expect(await dockEl.boundingBox()).toEqual(dock)
+    expect((await fadeStyle()).pointerEvents).toBe("none")
     await scrollTo(0)
     await expect.poll(opacity).toBe(0)
     await page.locator("[data-pi-session-more]").click()
-    await expect(page.getByRole("dialog").first()).toBeVisible()
+    const sessionDialog = page.getByRole("dialog").first()
+    await expect(sessionDialog).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(sessionDialog).toBeHidden()
   })
 }
+
+test("Android long-press menu opens on the session list and closes with Escape", async ({ page }) => {
+  await connectToList(page, "dark", true)
+  const row = page.locator('[data-pi-row-key="weekly"]').first()
+  await row.dispatchEvent("contextmenu")
+  const card = page.locator('.pm-longpress-card[role="dialog"]')
+  await expect(card).toBeVisible()
+  await expect(card.getByRole("button", { name: "Pin", exact: true })).toBeVisible()
+  await expect(card.getByRole("button", { name: "Archive", exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(card).toBeHidden()
+})
 
 test("the Android overlay does not change the mobile web conversation", async ({ page }) => {
   await openConversation(page, "light", false)
@@ -101,5 +138,68 @@ test("reduced motion keeps the Android fade inside the header without animating"
     expect(mask.opacity).toBe("1")
     expect(mask.animation).toBe("none")
     expect(mask.image).toContain("linear-gradient")
+  }
+})
+
+test("in-app reduced motion attribute disables the scroll-linked Android fade", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await openConversation(page, "light", true)
+  await page.locator("html").evaluate(el => el.setAttribute("data-pi-reduced-motion", "on"))
+  const top = await page.locator(header).boundingBox()
+  await page.locator(scroller).evaluate(el => { el.scrollTop = 0 })
+  const mask = await page.locator(body).evaluate(el => {
+    const style = getComputedStyle(el, "::after")
+    return { height: parseFloat(style.height), opacity: style.opacity, animation: style.animationName, image: style.maskImage }
+  })
+  expect(mask.height).toBe(top!.height)
+  expect(mask.opacity).toBe("1")
+  expect(mask.animation).toBe("none")
+  expect(mask.image).toContain("linear-gradient")
+})
+
+test("older WebView fallback keeps a static header fade and pill rounding without scroll-timeline or corner-shape", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await openConversation(page, "dark", true)
+  const removed = await page.evaluate(() => {
+    let supportsRulesRemoved = 0
+    let cornerShapesRemoved = 0
+    const walk = (container: CSSStyleSheet | CSSGroupingRule) => {
+      const rules = container.cssRules
+      for (let i = rules.length - 1; i >= 0; i--) {
+        const rule = rules[i]
+        if (rule instanceof CSSSupportsRule && rule.conditionText.includes("timeline-scope") && rule.conditionText.includes("animation-range")) {
+          if (rule.cssText.includes("--pm-chat-scroll") && rule.cssText.includes("0px 36px")) {
+            container.deleteRule(i)
+            supportsRulesRemoved += 1
+            continue
+          }
+        }
+        if (rule instanceof CSSStyleRule && rule.selectorText.includes(".pm-topbar-heading") && rule.style.getPropertyValue("corner-shape")) {
+          rule.style.removeProperty("corner-shape")
+          cornerShapesRemoved += 1
+        }
+        if ("cssRules" in rule && rule instanceof CSSGroupingRule) walk(rule)
+      }
+    }
+    for (const sheet of Array.from(document.styleSheets)) {
+      walk(sheet)
+    }
+    return { supportsRulesRemoved, cornerShapesRemoved }
+  })
+  expect(removed.supportsRulesRemoved).toBeGreaterThanOrEqual(1)
+  const pillRadius = await page.locator(header + " .pm-topbar-heading").evaluate(el => getComputedStyle(el).borderRadius)
+  expect(pillRadius).toBe("999px")
+  const top = await page.locator(header).boundingBox()
+  for (const offset of [0, 18, 100]) {
+    await page.locator(scroller).evaluate((el, y) => { el.scrollTop = y }, offset)
+    const mask = await page.locator(body).evaluate(el => {
+      const style = getComputedStyle(el, "::after")
+      return { height: parseFloat(style.height), opacity: style.opacity, animation: style.animationName, image: style.maskImage, pointerEvents: style.pointerEvents }
+    })
+    expect(mask.height).toBe(top!.height)
+    expect(mask.opacity).toBe("1")
+    expect(mask.animation).toBe("none")
+    expect(mask.image).toContain("linear-gradient")
+    expect(mask.pointerEvents).toBe("none")
   }
 })
