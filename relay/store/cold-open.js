@@ -63,8 +63,8 @@ async function syncDirectory(store, room, currentRoom = () => true) {
   } catch (error) {
     store._warnDirSync(room.dir, error);
     if (currentRoom()) {
-      store._noteDirSync(room, false);
       if (isUnsupportedDirSyncError(error)) room._dirSyncUnsupported = true;
+      store._noteDirSync(room, false);
     }
   }
 }

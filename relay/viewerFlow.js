@@ -67,11 +67,10 @@ function installViewerFlow(socket, config, budget, replay) {
 
   function writable(buffered, bytes) {
     // Reserve enough for a normal new subscription while stalled sockets
-    // consume the rest. Healthy sockets with zero kernel backlog should not
-    // stall behind other viewers' in-flight bursts. Count uncompressed bytes
-    // until ws completes send.
+    // consume the rest. Always enforce the global wire budget so sockets
+    // with zero kernel backlog cannot bypass WIRE_BYTES via uncompleted sends.
     const available = wireLimit - (buffered > lag ? RESERVED : 0);
-    return buffered + bytes <= limit && ((buffered === 0 && writing + bytes <= limit) || budget.inFlight + bytes <= available);
+    return buffered + bytes <= limit && budget.inFlight + bytes <= available;
   }
 
   function write(data, bytes) {
@@ -111,8 +110,7 @@ function installViewerFlow(socket, config, budget, replay) {
       buffered = socket.bufferedAmount;
     }
     lastBuffered = buffered;
-    const localBacklog = queue.length && (buffered > 0 || buffered + queue[0].bytes > limit);
-    if (localBacklog && now - progressedAt >= STALL_MS) return abort("no drain progress");
+    if (queue.length && now - progressedAt >= STALL_MS) return abort("no drain progress");
     if (gaps.size && !queue.length) {
       const room = socket._room;
       if (!room?.online || (!room.busy && !room.assistantDraft && !room.runningTools?.length)) {
@@ -166,9 +164,16 @@ function installViewerFlow(socket, config, budget, replay) {
       bytes = Buffer.byteLength(data);
     }
     if (!queue.length && writable(buffered, bytes)) return write(data, bytes);
-    const singleOversize = bytes > capacity && bytes <= limit && !queue.some(item => item.bytes > capacity);
-    const overHeld = singleOversize ? held + bytes > limit : held + bytes > capacity;
-    const overRelay = singleOversize && held === 0 ? budget.bytes + bytes > Math.max(PER_RELAY, limit) : budget.bytes + bytes > PER_RELAY;
+    const oversize = queue.find(item => item.bytes > capacity);
+    const incomingOversize = bytes > capacity && bytes <= limit;
+    if (oversize && incomingOversize) return abort("deferred frame limit");
+    const hasOversize = !!oversize || incomingOversize;
+    const nonOversizeHeld = held - (oversize ? oversize.bytes : 0) + (incomingOversize ? 0 : bytes);
+    const overHeld = hasOversize
+      ? (held + bytes > limit || nonOversizeHeld > capacity)
+      : (held + bytes > capacity);
+    const relayCap = hasOversize ? Math.max(PER_RELAY, limit) : PER_RELAY;
+    const overRelay = budget.bytes + bytes > relayCap;
     if (overHeld || queue.length >= FRAME_LIMIT || overRelay) {
       return abort("deferred frame limit");
     }

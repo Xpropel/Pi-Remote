@@ -890,14 +890,15 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(resolveLangBody, /if \(!trimmed\.isEmpty\(\)\)\s*\{\s*return trimmed;\s*\}/);
   assert.match(resolveLangBody, /return defaultLocaleTag\(\);/);
 
-  const defaultLocaleMatch = speechJava.match(
-    /static String defaultLocaleTag\(\)\s*\{([\s\S]*?)\n    \}/,
+  const matchLocaleMatch = speechJava.match(
+    /static String matchLocaleTag\(@Nullable Locale locale\)\s*\{([\s\S]*?)\n    \}/,
   );
-  assert.ok(defaultLocaleMatch, "PiSpeechPlugin.java must define defaultLocaleTag");
-  const defaultLocaleBody = defaultLocaleMatch[1];
-  assert.match(defaultLocaleBody, /Locale\.getDefault\(\)/);
-  assert.match(defaultLocaleBody, /lang\.toLowerCase\(Locale\.ROOT\)/);
-  for (const [prefix, tag] of [
+  assert.ok(matchLocaleMatch, "PiSpeechPlugin.java must define matchLocaleTag");
+  const matchLocaleBody = matchLocaleMatch[1];
+  assert.match(matchLocaleBody, /lang\.toLowerCase\(Locale\.ROOT\)/);
+  assert.match(matchLocaleBody, /c == '-' \|\| c == '_'/);
+  assert.doesNotMatch(matchLocaleBody, /startsWith\(/, "matchLocaleTag must use exact primary subtag equality, not startsWith");
+  for (const [code, tag] of [
     ["zh", "zh-CN"],
     ["ja", "ja-JP"],
     ["ko", "ko-KR"],
@@ -906,12 +907,23 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
     ["en", "en-US"],
   ]) {
     assert.match(
-      defaultLocaleBody,
-      new RegExp(`lower\\.startsWith\\("${prefix}"\\)\\)\\s*return\\s*"${tag}"`),
-      `defaultLocaleTag must map ${prefix}* -> ${tag}`,
+      matchLocaleBody,
+      new RegExp(`primary\\.equals\\("${code}"\\)\\)\\s*return\\s*"${tag}"`),
+      `matchLocaleTag must map exact ${code} -> ${tag}`,
     );
   }
-  assert.match(defaultLocaleBody, /return "en-US";\s*$/);
+  assert.match(matchLocaleBody, /return null;\s*$/);
+
+  const defaultLocaleMatch = speechJava.match(
+    /static String defaultLocaleTag\(\)\s*\{([\s\S]*?)\n    \}/,
+  );
+  assert.ok(defaultLocaleMatch, "PiSpeechPlugin.java must define defaultLocaleTag");
+  const defaultLocaleBody = defaultLocaleMatch[1];
+  assert.match(defaultLocaleBody, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.N/);
+  assert.match(defaultLocaleBody, /LocaleList\.getDefault\(\)/);
+  assert.match(defaultLocaleBody, /matchLocaleTag\(list\.get\(i\)\)/);
+  assert.match(defaultLocaleBody, /matchLocaleTag\(Locale\.getDefault\(\)\)/);
+  assert.match(defaultLocaleBody, /return matched != null \? matched : "en-US";\s*$/);
 
   for (const [label, pattern] of [
     ["start", /public void start\(PluginCall call\)[\s\S]*?String lang = resolveLanguageTag\(call\.getString\("lang"\)\);/],

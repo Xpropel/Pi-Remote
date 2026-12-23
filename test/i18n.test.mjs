@@ -35,7 +35,16 @@ const { JA } = await jiti.import(path.join(root, 'src/i18n/ja.ts'))
 const { KO } = await jiti.import(path.join(root, 'src/i18n/ko.ts'))
 const { ES } = await jiti.import(path.join(root, 'src/i18n/es.ts'))
 const { FR } = await jiti.import(path.join(root, 'src/i18n/fr.ts'))
-const { matchLanguageTag, detectSystemLanguage, resolveLanguage, readLanguage, installLanguageSync, SUPPORTED_LANGUAGES } = await jiti.import(path.join(root, 'src/i18n/locale.ts'))
+const { matchLanguageTag, detectSystemLanguage, resolveLanguage, readLanguage, installLanguageSync, SUPPORTED_LANGUAGES } = await (async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { value: { languages: ['en-US'], language: 'en-US' }, configurable: true })
+  try {
+    return await jiti.import(path.join(root, 'src/i18n/locale.ts'))
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'navigator', original)
+    else delete globalThis.navigator
+  }
+})()
 const { resolveSpeechLocale } = await jiti.import(path.join(root, 'src/platform/voice.ts'))
 const { resetSettingsPrefs } = await jiti.import(path.join(root, 'src/pi/settings/model.ts'))
 const { CATALOGS, translate, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
@@ -114,8 +123,8 @@ test('matchLanguageTag and detectSystemLanguage normalize supported locales, map
     [{ languages: 'fr-FR', language: 'de-DE' }, 'en'],
   ]
   for (const [nav, expected] of navCases) {
-    assert.equal(detectSystemLanguage(nav), expected, JSON.stringify(nav))
     withNavigator(nav, () => {
+      assert.equal(detectSystemLanguage(nav), expected, JSON.stringify(nav))
       assert.equal(detectSystemLanguage(), expected, `global ${JSON.stringify(nav)}`)
     })
   }

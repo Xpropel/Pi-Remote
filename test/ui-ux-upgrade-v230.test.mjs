@@ -77,8 +77,23 @@ test("platform/haptics.ts and platform/voice.ts degrade gracefully outside mobil
     hapticError();
   });
 
-  assert.equal(resolveSpeechLocale(), "en-US");
-  assert.equal(resolveSpeechLocale("unknown"), "en-US");
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  try {
+    Object.defineProperty(globalThis, "navigator", {
+      value: { languages: ["en-US"], language: "en-US" },
+      configurable: true,
+    });
+    assert.equal(resolveSpeechLocale(), "en-US");
+    assert.equal(resolveSpeechLocale("unknown"), "en-US");
+    Object.defineProperty(globalThis, "navigator", {
+      value: { languages: ["zh-CN"], language: "zh-CN" },
+      configurable: true,
+    });
+    assert.equal(resolveSpeechLocale(), "zh-CN");
+  } finally {
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+    else delete globalThis.navigator;
+  }
   assert.equal(resolveSpeechLocale("zh"), "zh-CN");
   assert.equal(resolveSpeechLocale("zh-CN"), "zh-CN");
   assert.equal(resolveSpeechLocale("en"), "en-US");

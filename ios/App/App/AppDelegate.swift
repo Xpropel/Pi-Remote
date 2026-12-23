@@ -60,6 +60,16 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         UIApplication.shared.delegate as? AppDelegate
     }
 
+    private func openURLOptions(from contextOptions: UIScene.OpenURLOptions) -> [UIApplication.OpenURLOptionsKey: Any] {
+        var options: [UIApplication.OpenURLOptionsKey: Any] = [
+            .openInPlace: contextOptions.openInPlace,
+        ]
+        if let sourceApplication = contextOptions.sourceApplication {
+            options[.sourceApplication] = sourceApplication
+        }
+        return options
+    }
+
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,
@@ -74,14 +84,19 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = win
         appDelegate?.attach(window: win, controller: vc)
 
-        if let url = connectionOptions.urlContexts.first?.url {
-            DispatchQueue.main.async {
-                _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: url, options: [:])
-            }
-        } else if let activity = connectionOptions.userActivities.first {
-            DispatchQueue.main.async {
-                _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: activity, restorationHandler: { _ in })
-            }
+        for context in connectionOptions.urlContexts {
+            _ = ApplicationDelegateProxy.shared.application(
+                UIApplication.shared,
+                open: context.url,
+                options: openURLOptions(from: context.options)
+            )
+        }
+        for activity in connectionOptions.userActivities {
+            _ = ApplicationDelegateProxy.shared.application(
+                UIApplication.shared,
+                continue: activity,
+                restorationHandler: { _ in }
+            )
         }
         #if DEBUG
         if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--pi-open-url=") }) {
@@ -113,7 +128,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         for context in URLContexts {
-            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
+            _ = ApplicationDelegateProxy.shared.application(
+                UIApplication.shared,
+                open: context.url,
+                options: openURLOptions(from: context.options)
+            )
         }
     }
 

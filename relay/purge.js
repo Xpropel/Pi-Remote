@@ -38,10 +38,10 @@ function dropStoredRoom(roomStore, roomId, deviceId, recovering) {
 }
 
 function canRemove(rooms, accountId, deviceId, id) {
-  if (!safeId(id)) return false;
+  if (!safeId(id) || typeof accountId !== "string" || !accountId) return false;
   const room = rooms.peek(id);
   return !room || (!room.online && (!room.deviceId || room.deviceId === deviceId) &&
-    (!room.accountId || room.accountId === accountId));
+    room.accountId === accountId);
 }
 
 /**

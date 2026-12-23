@@ -9,12 +9,23 @@ import os from "node:os"
 import path from "node:path"
 import WebSocket from "ws"
 import { startRelay } from "../relay/server.js"
-import { emptyRoomTurnTracker, roomTurnEndsOf, trackRoomEventEdge, trackRoomListEdges } from "../ui/src/relay/attention.ts"
-import { mergeDeviceSessions, parseRooms, roomActivityAt, viewerListRefusal } from "../ui/src/relay/devices.ts"
 import { authFrame } from "../ui/src/relay/protocol.ts"
-import { emptyTranscript, reduceTranscript } from "../ui/src/relay/transcript.ts"
-import { sessionStatusLineOf } from "../ui/src/pi/model/sidebarSource.ts"
-import { viewerRosterAdminOnlyOf } from "../ui/src/pi/settings/pages/identityLogic.ts"
+
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let emptyRoomTurnTracker, roomTurnEndsOf, trackRoomEventEdge, trackRoomListEdges
+let mergeDeviceSessions, parseRooms, roomActivityAt, viewerListRefusal
+let emptyTranscript, reduceTranscript, sessionStatusLineOf, viewerRosterAdminOnlyOf
+try {
+  ;({ emptyRoomTurnTracker, roomTurnEndsOf, trackRoomEventEdge, trackRoomListEdges } = await import("../ui/src/relay/attention.ts"))
+  ;({ mergeDeviceSessions, parseRooms, roomActivityAt, viewerListRefusal } = await import("../ui/src/relay/devices.ts"))
+  ;({ emptyTranscript, reduceTranscript } = await import("../ui/src/relay/transcript.ts"))
+  ;({ sessionStatusLineOf } = await import("../ui/src/pi/model/sidebarSource.ts"))
+  ;({ viewerRosterAdminOnlyOf } = await import("../ui/src/pi/settings/pages/identityLogic.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const LOG_PATH = path.join(os.tmpdir(), `pi-remote-backlog-r2-${process.pid}.log`)
 process.env.PI_REMOTE_LOG = LOG_PATH

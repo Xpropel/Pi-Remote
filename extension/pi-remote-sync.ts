@@ -1746,7 +1746,7 @@ function tryAcquireAutoAttachLock(
   try {
     fsImpl.mkdirSync(path.dirname(lockFile), { recursive: true });
   } catch {}
-  const tryCreateAt = (target: string, token: string): boolean => {
+  const tryCreateAt = (target: string, token: string): string => {
     const birth = piProcessIdentity(process.pid)?.birth;
     const payload = JSON.stringify({ pid: process.pid, at: now, id: token, ...(birth ? { birth } : {}) });
     const tmp = target + "." + token + ".tmp";
@@ -1754,16 +1754,23 @@ function tryAcquireAutoAttachLock(
       fsImpl.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
       fsImpl.linkSync(tmp, target);
     } finally { try { fsImpl.unlinkSync(tmp); } catch {} }
-    return true;
+    return payload;
   };
-  const releaseIfOwned = (target: string, token: string) => {
+  const releaseIfOwned = (target: string, expectedRaw: string) => {
     try {
-      const parsed = JSON.parse(fsImpl.readFileSync(target, "utf8").replace(/^\uFEFF/, ""));
-      if (parsed && parsed.id === token) fsImpl.unlinkSync(target);
+      if (fsImpl.readFileSync(target, "utf8") === expectedRaw) fsImpl.unlinkSync(target);
     } catch {}
   };
   const statOf = (target: string) => (fsImpl.lstatSync ? fsImpl.lstatSync(target) : fsImpl.statSync(target));
-  const isStale = (target: string): { stale: boolean; raw: string | null; missing?: boolean; dev?: any; ino?: any; mtimeMs?: number } => {
+  type EntryState = { stale: boolean; raw: string | null; missing?: boolean; dev?: any; ino?: any; ctimeMs?: number; mtimeMs?: number };
+  const isStale = (target: string): EntryState => {
+    let st: any = null;
+    try {
+      st = statOf(target);
+    } catch (statErr: any) {
+      if (statErr?.code === "ENOENT") return { stale: true, raw: null, missing: true };
+    }
+    const idFields = st ? { dev: st.dev, ino: st.ino, ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs } : {};
     try {
       const raw = fsImpl.readFileSync(target, "utf8");
       const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
@@ -1772,70 +1779,57 @@ function tryAcquireAutoAttachLock(
       const birth = typeof parsed?.birth === "string" && /^\d{1,24}$/.test(parsed.birth) ? parsed.birth : undefined;
       const staleByTime = !Number.isFinite(at) || now - at > AUTO_ATTACH_LOCK_STALE_MS;
       const staleByPid = Number.isInteger(ownerPid) && ownerPid > 0 && !alive(ownerPid, birth);
-      if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return { stale: false, raw };
-      return { stale: true, raw };
+      if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return { stale: false, raw, ...idFields };
+      return { stale: true, raw, ...idFields };
     } catch (e: any) {
       if (e?.code === "ENOENT") return { stale: true, raw: null, missing: true };
-      try {
-        const st = statOf(target);
-        if (now - st.mtimeMs > AUTO_ATTACH_LOCK_STALE_MS) {
-          return { stale: true, raw: null, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
-        }
-      } catch (statErr: any) {
-        if (statErr?.code === "ENOENT") return { stale: true, raw: null, missing: true };
+      if (st && now - st.mtimeMs > AUTO_ATTACH_LOCK_STALE_MS) {
+        return { stale: true, raw: null, ...idFields };
       }
-      return { stale: false, raw: null };
+      return { stale: false, raw: null, ...idFields };
     }
   };
-  try {
-    return tryCreateAt(lockFile, id);
-  } catch (e: any) {
-    if (!e || e.code !== "EEXIST") return false;
-  }
-  const initial = isStale(lockFile);
-  if (!initial.stale) return false;
-  // Serialize stale-lock recovery with a guard hard-link so two processes can
-  // never observe the same stale lock and have one unlink the other's fresh lock.
-  const guard = lockFile + ".recover";
-  const guardId = id + "-recover";
-  let gotGuard = false;
-  try {
-    gotGuard = tryCreateAt(guard, guardId);
-  } catch (e: any) {
-    if (e?.code !== "EEXIST") return false;
-    const guardState = isStale(guard);
-    if (!guardState.stale) return false;
-    if (guardState.raw !== null) {
-      try { if (fsImpl.readFileSync(guard, "utf8") === guardState.raw) fsImpl.unlinkSync(guard); } catch {}
-    } else if (!guardState.missing) {
-      try {
-        const st2 = statOf(guard);
-        if (st2.dev === guardState.dev && st2.ino === guardState.ino && st2.mtimeMs === guardState.mtimeMs) {
-          fsImpl.unlinkSync(guard);
-        }
-      } catch {}
+  const sameIdentity = (a: EntryState, b: EntryState): boolean => {
+    if (a.missing || b.missing) return false;
+    if (a.raw !== null ? b.raw !== a.raw : b.raw !== null) return false;
+    return a.dev === b.dev && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs;
+  };
+  const MAX_RECOVER_DEPTH = 6;
+  const claimAt = (target: string, token: string, depth: number): string | null => {
+    try {
+      return tryCreateAt(target, token);
+    } catch (e: any) {
+      if (!e || e.code !== "EEXIST") return null;
     }
-    try { gotGuard = tryCreateAt(guard, guardId); } catch { return false; }
-  }
-  if (!gotGuard) return false;
-  try {
-    const current = isStale(lockFile);
-    if (!current.stale) return false;
-    if (current.missing) return tryCreateAt(lockFile, id);
-    if (initial.raw !== null) {
-      if (current.raw !== initial.raw) return false;
-    } else if (!initial.missing) {
-      if (current.raw !== null || current.dev !== initial.dev || current.ino !== initial.ino || current.mtimeMs !== initial.mtimeMs) {
-        return false;
+    const initial = isStale(target);
+    if (!initial.stale) return null;
+    if (initial.missing) {
+      try { return tryCreateAt(target, token); } catch { return null; }
+    }
+    if (depth >= MAX_RECOVER_DEPTH) return null;
+    // Serialize stale recovery recursively (matching relay/dirLock.js) so two
+    // processes cannot race to unlink the same stale lock or .recover guard
+    // and remove another live process's fresh entry.
+    const guard = target + ".recover";
+    const guardToken = token + "-r" + (depth + 1);
+    const guardRaw = claimAt(guard, guardToken, depth + 1);
+    if (guardRaw === null) return null;
+    try {
+      const current = isStale(target);
+      if (!current.stale) return null;
+      if (current.missing) return tryCreateAt(target, token);
+      if (!sameIdentity(initial, current)) return null;
+      try { fsImpl.unlinkSync(target); } catch (unlinkErr: any) {
+        if (unlinkErr?.code !== "ENOENT") return null;
       }
+      return tryCreateAt(target, token);
+    } catch {
+      return null;
+    } finally {
+      releaseIfOwned(guard, guardRaw);
     }
-    try { fsImpl.unlinkSync(lockFile); } catch {}
-    return tryCreateAt(lockFile, id);
-  } catch {
-    return false;
-  } finally {
-    releaseIfOwned(guard, guardId);
-  }
+  };
+  return claimAt(lockFile, id, 0) !== null;
 }
 
 export interface AutoAttachSpawnResult {

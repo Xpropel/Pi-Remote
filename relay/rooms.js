@@ -789,7 +789,10 @@ function clearRoomTurnEnd(room) {
 function broadcastRoomAttention(rooms, room, config) {
   if (!rooms || !room) return;
   if (typeof rooms.syncInboxTurn === "function") rooms.syncInboxTurn(room); // Sync inbox turn entry before broadcasting
-  broadcast([...rooms.viewers].filter((viewerConnection) => hasCap(viewerConnection, "room.attention")), {
+  const roomAccount = room.accountId || DEFAULT_ACCOUNT;
+  broadcast([...rooms.viewers].filter((viewerConnection) =>
+    hasCap(viewerConnection, "room.attention") && viewerConnection._state?.accountId === roomAccount
+  ), {
     type: "room_attention",
     room: room.id,
     lastTurnEnd: room.lastTurnEnd ? { kind: room.lastTurnEnd.kind, at: room.lastTurnEnd.at } : null,
@@ -847,8 +850,10 @@ function broadcastRoomWaiting(rooms, room, config) {
   room._waitingScheduled = true;
   setImmediate(() => {
     room._waitingScheduled = false;
+    const roomAccount = room.accountId || DEFAULT_ACCOUNT;
     for (const viewerConnection of rooms.viewers) {
       if (!hasCap(viewerConnection, "room.dialogs")) continue;
+      if (viewerConnection._state?.accountId !== roomAccount) continue;
       send(viewerConnection, { type: "room_waiting", room: room.id, ...waitingOf(room, hasCap(viewerConnection, "dialog.respond"), hasCap(viewerConnection, "dialog.multiselect"), hasCap(viewerConnection, "crypto.dialog")) }, config);
     }
   });
@@ -1074,6 +1079,7 @@ class Rooms {
     // Memory only, like the per-room copies: a relay restart resets
     // every switch to the bridge defaults.
     this.accountSwitches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined, approvalGateSwitch: undefined };
+    this.accountSwitchesByAccount = new Map();
     this.deviceSnapshot = () => [];
     // Phase 4 T-1: account ackFp consensus lookup (acktrack.knownAckFp),
     // injected by server.js like deviceSnapshot; null = no live consensus
@@ -1089,6 +1095,15 @@ class Rooms {
     this._scheduleFlushScheduled = false;
     this._inboxGrace = new Map(); // roomId -> timer for reconciling restored waiting entries
     this.inboxGraceMs = Number.isFinite(config.inboxResyncGraceMs) && config.inboxResyncGraceMs >= 0 ? config.inboxResyncGraceMs : 15000;
+  }
+  accountSwitchesFor(accountId) {
+    const key = typeof accountId === "string" && accountId ? accountId : DEFAULT_ACCOUNT;
+    let switches = this.accountSwitchesByAccount.get(key);
+    if (!switches) {
+      switches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined, approvalGateSwitch: undefined };
+      this.accountSwitchesByAccount.set(key, switches);
+    }
+    return switches;
   }
   /** Call after client close handlers, which may arm fresh orphan timers.
    * Shutdown is not a session deletion. Leave durable room state intact. */
@@ -1148,8 +1163,8 @@ class Rooms {
    *  entries are stripped for connections without the cap (see inboxViewFor). */
   inboxSnapshotFor(socket) {
     const accountId = socket?._state?.accountId;
-    const items = this.inboxSnapshot();
-    const scoped = accountId ? items.filter(entry => entry.accountId === accountId) : items;
+    if (!accountId) return [];
+    const scoped = this.inboxSnapshot().filter(entry => entry.accountId === accountId);
     return inboxViewFor(socket, scoped);
   }
   /** Dismiss a done/error inbox item (store rejects waiting entries) and broadcast the delta. */
@@ -1187,14 +1202,15 @@ class Rooms {
       this._inboxFlushScheduled = false;
       if (this.disposed) return;
       if (!this.inbox) return;
-      const changes = this.inbox.drainChanges();
-      if (!changes) return;
+      const byAccount = this.inbox.drainChangesByAccount();
+      if (!byAccount) return;
       for (const viewerConnection of this.viewers) {
         if (!hasCap(viewerConnection, "room.inbox")) continue;
         const accountId = viewerConnection._state?.accountId;
-        const upserts = accountId ? changes.upserts.filter(entry => entry.accountId === accountId) : changes.upserts;
-        if (!upserts.length && !changes.removed.length) continue;
-        send(viewerConnection, { type: "inbox_update", upserts: inboxViewFor(viewerConnection, upserts), removed: changes.removed }, this.config);
+        if (!accountId) continue;
+        const changes = byAccount.get(accountId);
+        if (!changes || (!changes.upserts.length && !changes.removed.length)) continue;
+        send(viewerConnection, { type: "inbox_update", upserts: inboxViewFor(viewerConnection, changes.upserts), removed: changes.removed }, this.config);
       }
     });
   }
@@ -1212,6 +1228,7 @@ class Rooms {
       let canAnswer = false;
       let canMulti = false;
       for (const viewerConnection of this.viewers) {
+        if (viewerConnection._state?.accountId !== accountId) continue;
         if (hasCap(viewerConnection, "dialog.respond")) {
           canAnswer = true;
           if (hasCap(viewerConnection, "dialog.multiselect")) canMulti = true;
@@ -1328,9 +1345,10 @@ class Rooms {
   restoreScheduledRoom(entry) {
     if (this.cleanup?.has(entry.accountId, entry.deviceId, entry.roomId)) return null;
     if (!entry.deviceId || !safeId(entry.roomId) || this.disposed) return null;
-    const accountId = typeof entry.accountId === "string" && entry.accountId.trim() ? entry.accountId.trim() : DEFAULT_ACCOUNT;
+    const accountId = typeof entry.accountId === "string" ? entry.accountId.trim() : "";
+    if (!accountId) return null;
     const existing = this.peek(entry.roomId);
-    if (existing) return existing.accountId && existing.accountId !== accountId ? null : existing;
+    if (existing) return existing.accountId === accountId ? existing : null;
     const session = this.sessionLookup?.(accountId, entry.deviceId, entry.roomId);
     if (session?.deleted) return null;
     const room = this.get(entry.roomId, { activity: false });
@@ -1417,7 +1435,7 @@ class Rooms {
         const schedules = this.schedule.store.listRoom(accountId, roomId);
         for (const viewerConnection of this.viewers) {
           if (!hasCap(viewerConnection, "room.schedule")) continue;
-          if (viewerConnection._state?.accountId && viewerConnection._state.accountId !== accountId) continue;
+          if (viewerConnection._state?.accountId !== accountId) continue;
           send(viewerConnection, { type: "schedule_update", room: roomId, schedules }, this.config);
         }
       }
@@ -1628,10 +1646,20 @@ class Rooms {
     // per-account ACK evidence for the whole list, so entries are assembled
     // in two passes (facts first, entries second). The roster snapshot is
     // the same buildDeviceList output the broadcast attaches as `devices`.
-    const hosts = new Map();
-    try {
-      for (const deviceRecord of this.deviceSnapshot()) if (deviceRecord && deviceRecord.id) hosts.set(String(deviceRecord.id), deviceRecord);
-    } catch {}
+    const hostsByAccount = new Map();
+    const hostFor = (accountId, deviceId) => {
+      let hosts = hostsByAccount.get(accountId);
+      if (!hosts) {
+        hosts = new Map();
+        try {
+          for (const deviceRecord of this.deviceSnapshot(accountId)) {
+            if (deviceRecord && deviceRecord.id) hosts.set(String(deviceRecord.id), deviceRecord);
+          }
+        } catch {}
+        hostsByAccount.set(accountId, hosts);
+      }
+      return hosts.get(String(deviceId));
+    };
     const orphanThresholdMs = orphanThresholdMsOf(this.config);
     const metaAckAccounts = new Set();
     const facts = [];
@@ -1714,7 +1742,7 @@ class Rooms {
       // entirely when no class can be determined from relay-side facts.
       const encReason = encReasonOf({
         encMeta,
-        host: hosts.get(String(deviceId)),
+        host: hostFor(accountId, deviceId),
         accountAckKnown: accountAckKnown(accountId),
         now,
         orphanThresholdMs,
@@ -1743,8 +1771,8 @@ class Rooms {
   /** Capability-pruned room list for one socket (shared by auth_result, list_rooms, and broadcasts). */
   listFor(socket) {
     const accountId = socket?._state?.accountId;
-    const raw = this.list();
-    const scoped = accountId ? raw.filter(entry => entry.accountId === accountId) : raw;
+    if (!accountId) return [];
+    const scoped = this.list().filter(entry => entry.accountId === accountId);
     return roomsViewFor(socket, scoped);
   }
   broadcastRoomList() {
@@ -1754,19 +1782,28 @@ class Rooms {
     setImmediate(() => {
       this._roomListScheduled = false;
       if (this.disposed) return;
-      let devices = [];
-      try { devices = this.deviceSnapshot(); } catch (rosterError) { log("device snapshot error:", rosterError.message); }
+      const devicesByAccount = new Map();
+      const devicesFor = (accountId) => {
+        if (!accountId) return [];
+        if (!devicesByAccount.has(accountId)) {
+          let list = [];
+          try { list = this.deviceSnapshot(accountId); } catch (rosterError) { log("device snapshot error:", rosterError.message); }
+          devicesByAccount.set(accountId, list);
+        }
+        return devicesByAccount.get(accountId);
+      };
       const rooms = this.list();
       // P9 A: group connections by capability mask (+ account scope) and compute each pruned view once.
       const views = new Map(); // accountScope + capKey (+crypto bits) -> pruned room list
-      const viewFor = (viewerConnection, accountId = "") => {
+      const viewFor = (viewerConnection, accountId) => {
+        if (!accountId) return [];
         const capBits = roomListCapKey(viewerConnection)
           | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
           | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
         const key = `${accountId}\0${capBits}`;
         let view = views.get(key);
         if (!view) {
-          const scoped = accountId ? rooms.filter(entry => entry.accountId === accountId) : rooms;
+          const scoped = rooms.filter(entry => entry.accountId === accountId);
           view = roomsViewFor(viewerConnection, scoped);
           views.set(key, view);
         }
@@ -1775,8 +1812,9 @@ class Rooms {
       const groups = new Map(); // accountScope + capKey (+inbox/crypto bits) -> { accountId, view, devices, inbox, conns }
       let cachedInboxSnapshot = null; // Lazy-computed once for groups declaring room.inbox
       for (const viewerConnection of this.viewers) {
+        const accountId = viewerConnection._state?.accountId;
+        if (!accountId) continue;
         const withInbox = hasCap(viewerConnection, "room.inbox");
-        const accountId = viewerConnection._state?.accountId || "";
         const capBits = roomListCapKey(viewerConnection) | (withInbox ? INBOX_MASK : 0)
           | (hasCap(viewerConnection, "session.cleanup") ? CLEANUP_MASK : 0)
           | (hasCap(viewerConnection, "device.pair-status") ? PAIR_MASK : 0)
@@ -1786,7 +1824,7 @@ class Rooms {
         const key = `${accountId}\0${capBits}`;
         let group = groups.get(key);
         if (!group) {
-          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devices), inbox: withInbox, sample: viewerConnection, conns: [] };
+          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devicesFor(accountId)), inbox: withInbox, sample: viewerConnection, conns: [] };
           groups.set(key, group);
         }
         group.conns.push(viewerConnection);
@@ -1797,7 +1835,7 @@ class Rooms {
         if (hasCap(group.sample, "session.cleanup")) frame.cleanupPending = !!this.cleanup?.pending.size;
         if (group.inbox) {
           if (!cachedInboxSnapshot) cachedInboxSnapshot = this.inboxSnapshot();
-          const scopedInbox = group.accountId ? cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId) : cachedInboxSnapshot;
+          const scopedInbox = cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId);
           // (b+): the shared snapshot is raw; each group gets its own
           // crypto.dialog view of it (group members share the cap bit).
           frame.inbox = inboxViewFor(group.sample, scopedInbox);
@@ -1806,10 +1844,12 @@ class Rooms {
       }
       if (typeof this.deviceConns === "function") {
         // Device windows only need their own device/rooms with zero extra capabilities.
-        const bareDevices = devicesViewFor(null, devices);
         for (const deviceConnection of this.deviceConns()) {
           if (!deviceConnection || deviceConnection.readyState !== 1) continue;
-          const frame = roomListForDevice(deviceConnection._deviceId, bareDevices, viewFor(null));
+          const deviceAccount = deviceConnection._state?.accountId || this.deviceAccountOf?.(deviceConnection._deviceId) || "";
+          if (!deviceAccount) continue;
+          const bareDevices = devicesViewFor(null, devicesFor(deviceAccount));
+          const frame = roomListForDevice(deviceConnection._deviceId, bareDevices, viewFor(null, deviceAccount));
           // Process correlation belongs to the owning device only. Always
           // copy before adding it, since roster rows are shared with viewers.
           frame.rooms = frame.rooms.map(row => {

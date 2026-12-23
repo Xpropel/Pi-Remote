@@ -63,9 +63,12 @@ function recordFailure(file, code) {
 }
 
 function quoteCmdArg(value) {
-  const s = String(value).replace(/%/g, "%%");
+  const s = String(value);
+  if (/[\r\n]/.test(s)) throw new Error("Command argument contains disallowed newline characters");
+  if (s.includes('"')) throw new Error("Command argument contains disallowed quote characters");
+  if (s.includes("%")) throw new Error("Command argument containing '%' must be passed via environment variable");
   if (!s) return '""';
-  if (/[\s"&|<>^()%]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  if (/[\s&|<>^()]/.test(s)) return `"${s}"`;
   return s;
 }
 
@@ -83,10 +86,12 @@ function mergeEnvFile(baseEnv, envFile) {
 function buildPiCommand(piBin, piArgs, platform = process.platform, env = process.env) {
   if (platform === "win32" && /\.(?:cmd|bat)$/i.test(piBin)) {
     const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
+    if (/["\r\n]/.test(comspec)) throw new Error("ComSpec contains disallowed characters");
     const extraEnv = {};
     const tokens = [piBin, ...piArgs].map((raw, idx) => {
       const s = String(raw);
       if (/[\r\n]/.test(s)) throw new Error("Command argument contains disallowed newline characters");
+      if (s.includes('"')) throw new Error("Command argument contains disallowed quote characters");
       // cmd.exe /c expands %VAR% even inside double quotes and does not treat %% as a literal %.
       // Pass tokens containing % through environment variables with /v:off so they remain literal.
       if (s.includes("%")) {

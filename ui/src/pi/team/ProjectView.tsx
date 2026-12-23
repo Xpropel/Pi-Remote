@@ -23,15 +23,18 @@ type SnapshotMatch =
   | { kind: "missing" }
 
 function normalizeSnapshotPath(raw: string) {
-  return raw.replace(/^\.[/\\]/, "").normalize("NFC")
+  return raw.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").normalize("NFC")
+}
+function isSafeSnapshotPath(normalized: string): boolean {
+  if (!normalized || normalized.startsWith("/") || /^[a-z]:/i.test(normalized) || normalized.includes("\0")) return false
+  const parts = normalized.split("/")
+  return !parts.some(part => !part || part === "..") && parts.at(-1) !== "."
 }
 function snapshotBasename(raw: string): string | null {
-  const normalized = raw.replace(/\\/g, "/").normalize("NFC")
-  if (!normalized || normalized.startsWith("/") || /^[a-z]:/i.test(normalized) || normalized.includes("\0")) return null
-  const parts = normalized.split("/")
-  if (parts.some(part => !part || part === "..")) return null
-  const base = parts.at(-1)!
-  return base === "." || base.startsWith(".") ? null : base
+  const normalized = normalizeSnapshotPath(raw)
+  if (!isSafeSnapshotPath(normalized)) return null
+  const base = normalized.split("/").at(-1)!
+  return base.startsWith(".") ? null : base
 }
 function pushFile(map: Map<string, FileItem[]>, key: string, file: FileItem) {
   const list = map.get(key)
@@ -74,11 +77,13 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       }
     }
     const resolve = (raw: string): SnapshotMatch => {
-      const base = snapshotBasename(raw)
-      if (!base) return { kind: "missing" }
-      const exact = byExact.get(normalizeSnapshotPath(raw))
+      const exactKey = normalizeSnapshotPath(raw)
+      if (!isSafeSnapshotPath(exactKey)) return { kind: "missing" }
+      const exact = byExact.get(exactKey)
       if (exact?.length === 1) return { kind: "match", file: exact[0] }
       if (exact && exact.length > 1) return { kind: "ambiguous", files: exact }
+      const base = snapshotBasename(exactKey)
+      if (!base) return { kind: "missing" }
       const sameCase = byBase.get(base)
       if (sameCase?.length === 1) return { kind: "match", file: sameCase[0] }
       if (sameCase && sameCase.length > 1) return { kind: "ambiguous", files: sameCase }
@@ -193,7 +198,7 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
             <div className="pt-stack">
               {current.length > 0 ? (
                 <>
-                  <p role="alert">{t("Multiple shared files match this name. Choose one below.")}</p>
+                  {current.length > 1 && <p role="alert">{t("Multiple shared files match this name. Choose one below.")}</p>}
                   <small><bdi>{panel.name}</bdi></small>
                   <div className="pt-stack compact">
                     {current.map(file => (

@@ -300,6 +300,7 @@ export const FR: Record<string, string> = {
   "Unknown command": "Commande inconnue",
   "Reference file": "Référencer un fichier",
   "No matching files": "Aucun fichier correspondant",
+  "Multiple shared files match this name. Choose one below.": "Plusieurs fichiers partagés correspondent à ce nom. Choisissez-en un ci-dessous.",
   "Images…": "Images…",
   "Text files…": "Fichiers texte…",
   "Commands…": "Commandes…",

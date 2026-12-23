@@ -604,8 +604,17 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     deinit {
-        wavMeterTimer?.invalidate()
+        let timer = wavMeterTimer
         wavMeterTimer = nil
+        if let timer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    timer.invalidate()
+                }
+            }
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -648,13 +657,19 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
         if !explicit.isEmpty {
             return explicit
         }
-        let system = preferredLanguages.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if system.hasPrefix("zh") { return "zh-CN" }
-        if system.hasPrefix("ja") { return "ja-JP" }
-        if system.hasPrefix("ko") { return "ko-KR" }
-        if system.hasPrefix("es") { return "es-ES" }
-        if system.hasPrefix("fr") { return "fr-FR" }
-        if system.hasPrefix("en") { return "en-US" }
+        for candidate in preferredLanguages {
+            let normalized = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let primary = normalized.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+            switch primary {
+            case "zh": return "zh-CN"
+            case "ja": return "ja-JP"
+            case "ko": return "ko-KR"
+            case "es": return "es-ES"
+            case "fr": return "fr-FR"
+            case "en": return "en-US"
+            default: continue
+            }
+        }
         return "en-US"
     }
 

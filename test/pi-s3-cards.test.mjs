@@ -8,16 +8,29 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { stripTypeScriptTypes } from "node:module"
-import { liveExpandedOf, turnStartOf } from "../ui/src/pi/model/transcriptView.ts"
-import { httpStatusOf, turnErrorOf } from "../ui/src/pi/model/turnError.ts"
-import { retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf } from "../ui/src/components/pi/conversation/turns.ts"
 import { closeOpenInline, closeOpenMarkdown, closeOpenTable } from "../ui/src/components/pi/conversation/streamChunks.ts"
 import { abortedToolResult, terminalSessionItems, terminalToolBlocks, visibleTerminalItems } from "../ui/src/chat/capsules/terminalModel.ts"
-import { APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep } from "../ui/src/pi/model/approvalAnnounce.ts"
-import { APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView } from "../ui/src/pi/model/approvalReceipt.ts"
-import { dialogCardState } from "../ui/src/pi/model/dialogCard.ts"
-import { settlePendingStarts } from "../ui/src/relay/devices.ts"
-import { piAgo, piAgoEn, piThinkSeconds } from "../ui/src/components/pi/shared/format.ts"
+
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let liveExpandedOf, turnStartOf, httpStatusOf, turnErrorOf
+let retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf
+let APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep
+let APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView
+let dialogCardState, settlePendingStarts, piAgo, piAgoEn, piThinkSeconds
+try {
+  ;({ liveExpandedOf, turnStartOf } = await import("../ui/src/pi/model/transcriptView.ts"))
+  ;({ httpStatusOf, turnErrorOf } = await import("../ui/src/pi/model/turnError.ts"))
+  ;({ retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf } = await import("../ui/src/components/pi/conversation/turns.ts"))
+  ;({ APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep } = await import("../ui/src/pi/model/approvalAnnounce.ts"))
+  ;({ APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView } = await import("../ui/src/pi/model/approvalReceipt.ts"))
+  ;({ dialogCardState } = await import("../ui/src/pi/model/dialogCard.ts"))
+  ;({ settlePendingStarts } = await import("../ui/src/relay/devices.ts"))
+  ;({ piAgo, piAgoEn, piThinkSeconds } = await import("../ui/src/components/pi/shared/format.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")

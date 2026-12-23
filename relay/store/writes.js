@@ -7,7 +7,7 @@ const { entryJson, fileStamp, sameVersion, recoverable, isUnsupportedDirSyncErro
  *
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
-const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRetry } = require("./active-file");
+const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRetry, replacementTarget, verifyTarget } = require("./active-file");
 const removal = require("./removal");
 const { visitReverse, snapshotReadLimit } = require("./reverse");
 const { noteHash } = require("./recovery");
@@ -29,6 +29,7 @@ const {
   cleanToolMeta,
   toolMetaSame,
   safeRoomId,
+  escapeRegExp,
   contentText,
   hashOf,
   hashPinsTimestamp,
@@ -743,6 +744,60 @@ const writeMethods = {
     return true;
   },
 
+  // On Windows, libuv's MoveFileExW rejects replacing an open destination even
+  // when opened with FILE_SHARE_DELETE (e.g. an in-flight cold read or replay
+  // sync). Renaming the open file away as the source and unlinking retired
+  // files both succeed while keeping the replacement inode distinct.
+  _resetActiveWin32(roomId, next, previous, layout, error) {
+    if (process.platform !== "win32" || !layout.active.exists || !["EPERM", "EBUSY"].includes(error?.code)) return false;
+    if (previous?._rollbackPending) return false;
+    if (!this._indexJobs.get(roomId) && !previous?._replaySync) return false;
+    const { dir, file } = next;
+    const prefix = path.join(dir, `.migrate!${roomId}!${next.rev}!`);
+    const staged = prefix + "new.tmp";
+    const displaced = path.join(dir, `.append!${roomId}!${newRev()}.tmp`);
+    const sidecar = new RegExp(`^${escapeRegExp(roomId)}\\.(\\d{4}\\.jsonl|index\\.json|ckpt\\.json)$`);
+    const target = replacementTarget(previous || next, this._indexJobs.get(roomId)?.layout);
+    let movedActive = false;
+    try {
+      const names = fs.readdirSync(dir);
+      verifyTarget(target, true);
+      fs.accessSync(file, fs.constants.W_OK);
+      const fd = fs.openSync(staged, "wx", 0o600);
+      fs.closeSync(fd);
+      if (!this._fsyncFile(staged)) throw new Error("failed to sync staged transcript");
+      this._fsyncDir(dir, { strict: true });
+      verifyTarget(target, true);
+      for (const name of names) {
+        const match = sidecar.exec(name);
+        if (match) fs.renameSync(path.join(dir, name), prefix + match[1] + ".tmp");
+      }
+      this._fsyncDir(dir, { strict: true });
+      verifyTarget(target);
+      fs.renameSync(file, displaced);
+      movedActive = true;
+      fs.renameSync(staged, file);
+    } catch {
+      let restoredActive = !movedActive;
+      if (movedActive) {
+        try { fs.renameSync(displaced, file); restoredActive = true; } catch {}
+      }
+      if (previous) previous._rollbackPending = true;
+      if (restoredActive) {
+        try { this._restoreMigration(previous || next); } catch {}
+      }
+      return false;
+    }
+    try { fs.unlinkSync(displaced); } catch (unlinkError) {
+      console.warn("[store] displaced reset file cleanup deferred:", roomId, unlinkError.message);
+    }
+    this._syncRoomDir(next, { force: true });
+    try { this._restoreMigration(next); } catch (cleanupError) {
+      console.warn("[store] migration cleanup deferred until next open:", roomId, cleanupError.message);
+    }
+    return true;
+  },
+
   /** Reset room storage (called on session switch / branch jump): clear memory and disk, mint new rev, await seed.
    *  Returns false without mutating memory if truncating the old file fails so callers refuse to mix two generations. */
   reset(roomId) {
@@ -759,7 +814,12 @@ const writeMethods = {
         const next = this._newRoom(roomId, file);
         next.dir = dir;
         next.rev = newRev();
-        this._publishMigration(next, Buffer.alloc(0));
+        try {
+          this._publishMigration(next, Buffer.alloc(0));
+        } catch (migrationError) {
+          const previous = room || this._prewarmed.get(roomId)?.room;
+          if (!this._resetActiveWin32(roomId, next, previous, layout, migrationError)) throw migrationError;
+        }
       }
     } catch (resetError) {
       console.error("[store] room reset failed (old file may remain; refusing seed):", roomId, resetError.message);

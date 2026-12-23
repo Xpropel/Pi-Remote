@@ -123,8 +123,11 @@ class ScheduleEngine {
     // A retry can arrive after the original target fired, expired or was canceled.
     const validated = validateScheduleInput(raw, previous?.createdAt ?? now);
     if (!validated.fields) return validated;
+    if (typeof accountId !== "string" || !accountId) {
+      return { code: "no_room", error: "Session not found" };
+    }
     const room = this.host && typeof this.host.peekRoom === "function" ? this.host.peekRoom(validated.fields.roomId) : null;
-    if (room && room.accountId && room.accountId !== accountId) {
+    if (room && room.accountId !== accountId) {
       return { code: "no_room", error: "Session not found" };
     }
     const fields = { ...validated.fields, deviceId: room ? (room.deviceId || UNREGISTERED_DEVICE) : null };

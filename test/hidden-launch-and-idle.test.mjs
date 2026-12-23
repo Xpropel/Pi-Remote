@@ -158,9 +158,12 @@ test("run-pi-hidden helpers: parseArgs, quoteCmdArg, buildPiCommand, mergeEnvFil
 
   assert.equal(runHidden.quoteCmdArg("plain"), "plain");
   assert.equal(runHidden.quoteCmdArg(""), '""');
-  assert.equal(runHidden.quoteCmdArg('a b "c"'), '"a b ""c"""');
-  assert.equal(runHidden.quoteCmdArg("50%"), '"50%%"');
-  assert.equal(runHidden.quoteCmdArg("a %PATH% b"), '"a %%PATH%% b"');
+  assert.equal(runHidden.quoteCmdArg("a b c"), '"a b c"');
+  assert.equal(runHidden.quoteCmdArg("a&b"), '"a&b"');
+  assert.throws(() => runHidden.quoteCmdArg('a b "c"'), /quote/);
+  assert.throws(() => runHidden.quoteCmdArg("50%"), /environment variable/);
+  assert.throws(() => runHidden.quoteCmdArg("a %PATH% b"), /environment variable/);
+  assert.throws(() => runHidden.quoteCmdArg("a\nb"), /newline/);
 
   const winCmd = runHidden.buildPiCommand(
     "C:\\Users\\me\\AppData\\Roaming\\npm\\pi.cmd",
@@ -184,6 +187,10 @@ test("run-pi-hidden helpers: parseArgs, quoteCmdArg, buildPiCommand, mergeEnvFil
   assert.ok(winPct.args[4].includes('"%PI_REMOTE_HIDDEN_ARG_4%"'));
   assert.equal(winPct.env.PI_REMOTE_HIDDEN_ARG_4, "C:\\50%\\s1.jsonl");
   assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--session", "bad\nline"], "win32", {}), /newline/);
+  assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--session", 'bad"quote'], "win32", {}), /quote/);
+  assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--session", 'C:\\50%" & calc & "\\s1.jsonl'], "win32", {}), /quote/);
+  assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--session", "C:\\50%\r\ncalc\\s1.jsonl"], "win32", {}), /newline/);
+  assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--mode", "rpc"], "win32", { ComSpec: "cmd.exe\r\ncalc" }), /ComSpec/);
 
   const winExe = runHidden.buildPiCommand("C:\\bin\\pi.exe", ["--mode", "rpc"], "win32", {});
   assert.equal(winExe.file, "C:\\bin\\pi.exe");

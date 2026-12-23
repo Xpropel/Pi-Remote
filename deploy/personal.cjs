@@ -42,29 +42,54 @@ function readyNode(value) {
   return major > 22 || (major === 22 && minor >= 18);
 }
 
+function findWindowsNpmCli(env, execPath = process.execPath) {
+  const besideNode = path.join(path.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (fs.existsSync(besideNode)) return besideNode;
+  const rawPath = String(env.PATH || env.Path || "");
+  for (const entry of rawPath.split(path.win32.delimiter)) {
+    const dir = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir || !path.win32.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, "node_modules", "npm", "bin", "npm-cli.js");
+    if (fs.existsSync(path.join(dir, "npm.cmd")) && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function runNpm(cwd, args, { platform = process.platform, env = process.env, spawn = spawnSync } = {}) {
   const script = env.npm_execpath;
   let cmd = script ? process.execPath : "npm";
   let cmdArgs = script ? [script, ...args] : args;
   let extra = {};
+  const extraEnv = {};
   if (!script && platform === "win32") {
-    const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-    if (fs.existsSync(cli)) {
+    const cli = findWindowsNpmCli(env);
+    if (cli) {
       cmd = process.execPath;
       cmdArgs = [cli, ...args];
     } else {
-      const q = value => {
-        const s = String(value).replace(/%/g, "%%");
-        if (!s) return '""';
-        return /[\s"&|<>^()%]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-      };
       cmd = env.ComSpec || env.COMSPEC || "cmd.exe";
-      cmdArgs = ["/d", "/v:off", "/s", "/c", `"${["npm.cmd", ...args].map(q).join(" ")}"`];
+      if (/["\r\n]/.test(cmd)) throw new Error("Command contains disallowed characters.");
+      const q = (value, idx) => {
+        const s = String(value);
+        if (/[\r\n]/.test(s)) throw new Error("Command argument contains disallowed newline characters.");
+        if (s.includes('"')) throw new Error("Command argument contains disallowed quote characters.");
+        // cmd.exe /c expands %VAR% even inside double quotes and does not treat %% as a literal %.
+        // Pass %-containing args through env vars with /v:off; quotes and newlines are rejected above.
+        if (s.includes("%")) {
+          const key = `PI_NPM_ARG_${idx}`;
+          extraEnv[key] = s;
+          return `"%${key}%"`;
+        }
+        if (!s) return '""';
+        return /[\s&|<>^()]/.test(s) ? `"${s}"` : s;
+      };
+      const tokens = ["npm.cmd", ...args].map((value, idx) => q(value, idx));
+      cmdArgs = ["/d", "/v:off", "/s", "/c", `"${tokens.join(" ")}"`];
       extra = { windowsVerbatimArguments: true };
     }
   }
   const result = spawn(cmd, cmdArgs, {
-    cwd, stdio: "inherit", windowsHide: true, ...extra, env: { ...env, PI_GALLERY: "0" },
+    cwd, stdio: "inherit", windowsHide: true, ...extra, env: { ...env, ...extraEnv, PI_GALLERY: "0" },
   });
   if (result.error || result.status !== 0) {
     const error = new Error("npm " + args[0] + " failed. Check the npm output above, then run npm run personal again.");
@@ -240,4 +265,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { configure, readyNode, webReady, prepareWeb };
+module.exports = { configure, readyNode, webReady, prepareWeb, runNpm };

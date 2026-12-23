@@ -138,7 +138,7 @@ function purgeHarness({ roomFileExists, drop } = {}) {
     _state: { accountId: "admin", caps: new Set(["session.purge"]) },
     send(data) { frames.push(JSON.parse(data)); },
   };
-  const room = { id, online: false, viewers: new Set([viewer]) };
+  const room = { id, accountId: "admin", online: false, viewers: new Set([viewer]) };
   const rooms = {
     viewers: new Set([viewer]),
     map: new Map([[id, room]]),
@@ -1562,3 +1562,60 @@ for (const saved of [false, true]) {
     assert.deepEqual([starts, released, route.mock.callCount(), replies.length], [0, saved ? 1 : 0, 1, 3]);
   });
 }
+
+test("SendLedger retains deferred releases across failed async flush and syncs parent dir on every rename", async t => {
+  const { SendLedger } = require("../relay/sendLedger");
+  const dir = tmpDir("pi-ledger-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const roomFile = path.join(dir, "room.jsonl");
+  const ledger = new SendLedger(roomFile, 60 * 60 * 1000);
+  const now = Date.now();
+
+  // Track parent directory opens performed by syncParent().
+  const origOpenSync = fs.openSync;
+  const origFsync = fs.fsync;
+  const origFsyncSync = fs.fsyncSync;
+  let parentSyncs = 0;
+  t.mock.method(fs, "openSync", (target, flags, mode) => {
+    if (target === dir && flags === "r") parentSyncs++;
+    return origOpenSync(target, flags, mode);
+  });
+
+  // 1. First sync claim creates the ledger and calls syncParent.
+  const first = ledger.claim("cid-1", now, false);
+  assert.equal(first.state, "reserved");
+  assert.equal(parentSyncs, 1, "first rename must sync parent directory");
+
+  // 2. Second sync claim replaces an existing ledger and must ALSO call syncParent.
+  const second = ledger.claim("cid-2", now + 1, false);
+  assert.equal(second.state, "reserved");
+  assert.equal(parentSyncs, 2, "subsequent rename must also sync parent directory");
+
+  // 3. Failed sync release retains claim in memory until recovery.
+  const failSync = t.mock.method(fs, "fsyncSync", () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); });
+  second.onResult({ ok: false, code: "bad_args" });
+  assert.equal(ledger.current.has(ledger._digest("cid-2")), true, "sync release failure must not delete uncommitted claim from memory");
+  failSync.mock.restore();
+  // Recovery reloads ledger and compacts out the retained release for cid-2.
+  const retrySecond = ledger.claim("cid-2", now + 2, false);
+  assert.equal(retrySecond.state, "reserved", "retained release should apply on recovery so cid-2 can be reclaimed");
+
+  // 4. Async flush failure must not drop a deferred release for an already-committed claim (cid-1).
+  let releaseFsync;
+  const asyncMock = t.mock.method(fs, "fsync", (fd, cb) => {
+    releaseFsync = () => cb(Object.assign(new Error("EIO"), { code: "EIO" }));
+  });
+  const third = ledger.claim("cid-3", now + 3, true);
+  assert.equal(third.state, "reserved");
+  // While cid-3's async flush is in flight, cid-1 is explicitly rejected.
+  first.onResult({ ok: false, code: "bad_args" });
+  assert.equal(ledger.current.has(ledger._digest("cid-1")), true, "deferred release must keep claim in current until committed");
+  assert.equal(typeof releaseFsync, "function");
+  releaseFsync();
+  assert.equal(await third.ready, false);
+  asyncMock.mock.restore();
+  // Restore real fsync for recovery compaction; cid-1's deferred release must still take effect.
+  assert.equal(ledger.claim("cid-1", now + 4, false).state, "reserved", "deferred release must survive failed async flush");
+  assert.equal(fs.existsSync(ledger.file), true);
+  assert.equal(origFsyncSync !== undefined && origFsync !== undefined, true);
+});

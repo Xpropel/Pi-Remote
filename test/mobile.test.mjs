@@ -6,30 +6,39 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { sortDevicesForStrip } from "../ui/src/chat/deviceStripModel.ts"
-import {
-  MOBILE_SHELL_MAX,
-  PHONE_MAX,
-  contentMaxWidth,
-  deviceBarHeight,
-  deviceContextText,
-  deviceSessionCount,
-  isCompactHeight,
-  isMobileShellWidth,
-  isPhoneWidth,
-  isShortHeight,
-  mobileMetaText,
-  mobileRouteUrl,
-  mobileSessionTime,
-  mobileStatusText,
-  mobileStatusTone,
-  pagePadding,
-  parseMobileRoute,
-  routeIsConversation,
-  sessionRowHeight,
-  sheetMiddleHeight,
-  topBarHeight,
-} from "../ui/src/mobile/model.ts"
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let sortDevicesForStrip
+let MOBILE_SHELL_MAX, PHONE_MAX, contentMaxWidth, deviceBarHeight, deviceContextText, deviceSessionCount, isCompactHeight, isMobileShellWidth, isPhoneWidth, isShortHeight, mobileMetaText, mobileRouteUrl, mobileSessionTime, mobileStatusText, mobileStatusTone, pagePadding, parseMobileRoute, routeIsConversation, sessionRowHeight, sheetMiddleHeight, topBarHeight
+try {
+  ;({ sortDevicesForStrip } = await import("../ui/src/chat/deviceStripModel.ts"))
+  ;({
+    MOBILE_SHELL_MAX,
+    PHONE_MAX,
+    contentMaxWidth,
+    deviceBarHeight,
+    deviceContextText,
+    deviceSessionCount,
+    isCompactHeight,
+    isMobileShellWidth,
+    isPhoneWidth,
+    isShortHeight,
+    mobileMetaText,
+    mobileRouteUrl,
+    mobileSessionTime,
+    mobileStatusText,
+    mobileStatusTone,
+    pagePadding,
+    parseMobileRoute,
+    routeIsConversation,
+    sessionRowHeight,
+    sheetMiddleHeight,
+    topBarHeight,
+  } = await import("../ui/src/mobile/model.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
 const viewport = source("../ui/src/mobile/useMobileViewport.ts")

@@ -3,20 +3,37 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
-import { rowMarkerOf, rowMarkerA11y, sessionRowName } from "../ui/src/pi/model/rowMarker.ts"
-import { sidebarGroups, groupHeaderOf, sidebarGroupKey, PI_FLAT_GROUP_KEY } from "../ui/src/pi/model/sidebarGroups.ts"
-import { trayItemsOf, queueSectionsOf, queueCountOf } from "../ui/src/pi/model/tray.ts"
-import { composerButtonOf, composerBlockOf, composerButtonLabel } from "../ui/src/pi/model/composerButton.ts"
-import { composerReasonOf } from "../ui/src/pi/model/composerReason.ts"
-import { dialogCardState, PI_DIALOG_RECEIPT_MS } from "../ui/src/pi/model/dialogCard.ts"
 import { phoneDockLayout, sheetLayout } from "../ui/src/pi/model/phoneDock.ts"
-import { toolWeightOf, mergeExploreRuns, exploreSummaryOf } from "../ui/src/pi/model/toolWeight.ts"
-import { turnReceipts } from "../ui/src/pi/model/receipts.ts"
 import { diffRowsFromEdit, rowsFromPatch } from "../ui/src/pi/model/diffRows.ts"
-import { changesOfSession } from "../ui/src/pi/model/changes.ts"
-import { migratePiPrefs, setPiPref, DEFAULT_PI_PREFS } from "../ui/src/pi/model/prefs.ts"
-import { modelRowsOf, modelDefaultOf, modelMenuEntriesOf, modelThinkingOptionsOf, modelFactsLineOf } from "../ui/src/pi/model/models.ts"
-import { nextComposerTextOverflow } from "../ui/src/components/pi/composer/options.ts"
+
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let rowMarkerOf, rowMarkerA11y, sessionRowName
+let sidebarGroups, groupHeaderOf, sidebarGroupKey, PI_FLAT_GROUP_KEY
+let trayItemsOf, queueSectionsOf, queueCountOf
+let composerButtonOf, composerBlockOf, composerButtonLabel, composerReasonOf
+let dialogCardState, PI_DIALOG_RECEIPT_MS
+let toolWeightOf, mergeExploreRuns, exploreSummaryOf, turnReceipts, changesOfSession
+let migratePiPrefs, setPiPref, DEFAULT_PI_PREFS
+let modelRowsOf, modelDefaultOf, modelMenuEntriesOf, modelThinkingOptionsOf, modelFactsLineOf
+let nextComposerTextOverflow
+try {
+  ;({ rowMarkerOf, rowMarkerA11y, sessionRowName } = await import("../ui/src/pi/model/rowMarker.ts"))
+  ;({ sidebarGroups, groupHeaderOf, sidebarGroupKey, PI_FLAT_GROUP_KEY } = await import("../ui/src/pi/model/sidebarGroups.ts"))
+  ;({ trayItemsOf, queueSectionsOf, queueCountOf } = await import("../ui/src/pi/model/tray.ts"))
+  ;({ composerButtonOf, composerBlockOf, composerButtonLabel } = await import("../ui/src/pi/model/composerButton.ts"))
+  ;({ composerReasonOf } = await import("../ui/src/pi/model/composerReason.ts"))
+  ;({ dialogCardState, PI_DIALOG_RECEIPT_MS } = await import("../ui/src/pi/model/dialogCard.ts"))
+  ;({ toolWeightOf, mergeExploreRuns, exploreSummaryOf } = await import("../ui/src/pi/model/toolWeight.ts"))
+  ;({ turnReceipts } = await import("../ui/src/pi/model/receipts.ts"))
+  ;({ changesOfSession } = await import("../ui/src/pi/model/changes.ts"))
+  ;({ migratePiPrefs, setPiPref, DEFAULT_PI_PREFS } = await import("../ui/src/pi/model/prefs.ts"))
+  ;({ modelRowsOf, modelDefaultOf, modelMenuEntriesOf, modelThinkingOptionsOf, modelFactsLineOf } = await import("../ui/src/pi/model/models.ts"))
+  ;({ nextComposerTextOverflow } = await import("../ui/src/components/pi/composer/options.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const NOW = Date.UTC(2026, 9, 24, 8, 0, 0)
 const MIN = 60_000

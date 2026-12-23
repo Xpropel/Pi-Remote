@@ -5,6 +5,7 @@
 // tmp + fsync + rename, mode 0600. Persistence exists only to preserve unread items across restarts; memory is primary.
 // Write failures (disk full / read-only) are logged and memory keeps serving without taking down the relay.
 "use strict";
+const fs = require("node:fs");
 const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
 const path = require("node:path");
 const { safeKey } = require("./index");
@@ -113,9 +114,10 @@ class InboxStore {
     this._now = typeof opts.now === "function" ? opts.now : Date.now;
     /** accountId -> { entries: Map<key, entry>, tombs: Map<key, {goneAt, goneReason}> }, lazy-loaded */
     this._accounts = new Map();
-    /** Pending deltas for broadcast (drained during rooms.flush): key -> wire entry / removed keys */
+    /** Pending deltas for broadcast (drained during rooms.flush): `${accountId}\0${key}` -> wire entry / { accountId, key } */
     this._changeUpserts = new Map();
-    this._changeRemoved = new Set();
+    this._changeRemoved = new Map();
+    this._scanPending = false;
     /** Section 1.6 push hook: notify subscribers receive transition events (created/updated/removed), deduped by entry key. */
     this._pendingReads = new Set();
     this._pendingWrites = new Set();
@@ -190,7 +192,7 @@ class InboxStore {
     if (retry) {
       for (const old of this._evictOverflow(bucket)) {
         this._pendingWrites.add(accountId);
-        this._noteRemoved(old.key);
+        this._noteRemoved(accountId, old.key);
       }
     }
     return true;
@@ -231,6 +233,11 @@ class InboxStore {
 
   retryWrites() {
     let recovered = false;
+    if (this._scanPending) {
+      const before = this._accounts.size;
+      this.primeAll();
+      if (this._accounts.size > before) recovered = true;
+    }
     for (const accountId of this._pendingReads) {
       if (this._restore(accountId, this._accounts.get(accountId))) recovered = true;
     }
@@ -250,20 +257,48 @@ class InboxStore {
     return () => this._listeners.delete(listener);
   }
 
-  _noteUpsert(entry) {
-    this._changeRemoved.delete(entry.key);
-    this._changeUpserts.set(entry.key, wireOf(entry));
+  _changeKey(accountId, key) {
+    return `${accountId}\0${key}`;
   }
 
-  _noteRemoved(key) {
-    this._changeUpserts.delete(key);
-    this._changeRemoved.add(key);
+  _noteUpsert(entry) {
+    const ck = this._changeKey(entry.accountId, entry.key);
+    this._changeRemoved.delete(ck);
+    this._changeUpserts.set(ck, wireOf(entry));
+  }
+
+  _noteRemoved(accountId, key) {
+    const ck = this._changeKey(accountId, key);
+    this._changeUpserts.delete(ck);
+    this._changeRemoved.set(ck, { accountId, key });
+  }
+
+  /** Drain accumulated changes grouped per account: Map<accountId, { upserts, removed }>, or null if empty. */
+  drainChangesByAccount() {
+    if (!this._changeUpserts.size && !this._changeRemoved.size) return null;
+    const byAccount = new Map();
+    const bucket = (accountId) => {
+      let out = byAccount.get(accountId);
+      if (!out) {
+        out = { upserts: [], removed: [] };
+        byAccount.set(accountId, out);
+      }
+      return out;
+    };
+    for (const entry of this._changeUpserts.values()) bucket(entry.accountId).upserts.push(entry);
+    for (const { accountId, key } of this._changeRemoved.values()) bucket(accountId).removed.push(key);
+    this._changeUpserts.clear();
+    this._changeRemoved.clear();
+    return byAccount;
   }
 
   /** Drain accumulated changes since the last flush (wire-shaped upserts, removed key list). */
   drainChanges() {
     if (!this._changeUpserts.size && !this._changeRemoved.size) return null;
-    const out = { upserts: [...this._changeUpserts.values()], removed: [...this._changeRemoved] };
+    const out = {
+      upserts: [...this._changeUpserts.values()],
+      removed: [...this._changeRemoved.values()].map(item => item.key),
+    };
     this._changeUpserts.clear();
     this._changeRemoved.clear();
     return out;
@@ -300,7 +335,7 @@ class InboxStore {
     for (const victim of evicted) {
       const removed = victim === entry ? prev : victim;
       if (!removed) continue;
-      this._noteRemoved(removed.key);
+      this._noteRemoved(removed.accountId, removed.key);
       this._emit({ type: "removed", key: removed.key, reason: "resolved", entry: wireOf(removed), at: now });
     }
     if (!retained) return null;
@@ -349,7 +384,7 @@ class InboxStore {
       bucket.entries.set(key, prev);
       return false;
     }
-    this._noteRemoved(key);
+    this._noteRemoved(accountId, key);
     this._emit({ type: "removed", key, reason: goneReason, entry: wireOf(prev), at: now });
     return true;
   }
@@ -388,6 +423,26 @@ class InboxStore {
   /** Preload an account's persisted ledger during startup so the first room_list carries restored items. */
   prime(accountId) {
     if (accountId) this._load(accountId);
+  }
+
+  /** Scan accountsDir and load every existing inbox.json so all accounts' unread entries survive restarts. */
+  primeAll() {
+    if (!this.dir) return;
+    const loaded = new Set([...this._accounts.keys(), ...this._pendingReads].map(safeKey));
+    let names;
+    try { names = fs.readdirSync(this.dir, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name); }
+    catch (error) { this._scanPending = error.code !== "ENOENT"; return; }
+    let pending = false;
+    for (const name of names) {
+      if (loaded.has(name)) continue;
+      const file = path.join(this.dir, name, "inbox.json");
+      const raw = readMetadata(file, data => Array.isArray(data.entries), this._scanPending);
+      if (raw === undefined) { pending = true; continue; }
+      if (!raw) continue;
+      const accountId = raw.entries.find(e => e && typeof e.accountId === "string" && e.accountId)?.accountId;
+      if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId);
+    }
+    this._scanPending = pending;
   }
 
   _knownAccounts() {
@@ -463,7 +518,7 @@ class InboxStore {
     for (const entry of gone) bucket.entries.delete(entry.key);
     this._persist(accountId, now);
     for (const entry of gone) {
-      this._noteRemoved(entry.key);
+      this._noteRemoved(accountId, entry.key);
       this._emit({ type: "removed", key: entry.key, reason: "stale", entry: wireOf(entry), at: now });
     }
     return gone.length;

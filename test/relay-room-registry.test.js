@@ -363,7 +363,7 @@ test("D: list() exposes createdAt and listFor() keeps it regardless of caps", ()
   const entry = rooms.list().find((e) => e.id === "listed-1");
   assert.ok(entry, "offline new room should appear in list");
   assert.equal(entry.createdAt, r.createdAt);
-  const viewedEntry = rooms.listFor({}).find((e) => e.id === "listed-1");
+  const viewedEntry = rooms.listFor({ _state: { accountId: "admin" } }).find((e) => e.id === "listed-1");
   assert.ok(viewedEntry);
   assert.equal(viewedEntry.createdAt, r.createdAt, "createdAt is not gated by cap");
 });

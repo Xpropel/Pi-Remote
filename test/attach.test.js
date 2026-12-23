@@ -3109,6 +3109,16 @@ test("samePinnedDir and activeDirectories allow OS aliases and Windows case whil
     assert.equal(samePinnedDir("/tmp/sample", "/private/tmp/sample", "darwin"), true);
     assert.equal(samePinnedDir("/var/folders/sample", "/private/var/folders/sample", "darwin"), true);
     assert.equal(samePinnedDir("/var/folders/sample", "/private/var/folders/other", "darwin"), false);
+    const parentLink = path.join(dir, "parent-link");
+    const childDir = path.join(other, "child");
+    fs.mkdirSync(childDir);
+    fs.symlinkSync(other, parentLink);
+    const altParentLink = path.join(parentLink, "child");
+    const swappedCaseReal = path.join(path.dirname(other), path.basename(other).toUpperCase(), "child");
+    // When ancestor is a symlink, case-folding must reject even if leaf is a real dir.
+    assert.equal(samePinnedDir(altParentLink, path.join(parentLink.toUpperCase(), "child"), "darwin"), false);
+    assert.equal(samePinnedDir(childDir, swappedCaseReal, "darwin"), true);
+    assert.equal(samePinnedDir(altParentLink, path.join(dir, "PARENT-LINK", "child"), "darwin"), false);
   }
 
   const { ctl: realCtl } = p9Ctl({ projects: [realProj], existsDir: () => true });
@@ -3118,6 +3128,8 @@ test("samePinnedDir and activeDirectories allow OS aliases and Windows case whil
   if (process.platform !== "win32") {
     assert.equal(realCtl.launchAllowed(symlinkProj), false, "real symlink escaping pinned path stays rejected");
     assert.equal(realCtl.launchAllowed(dangling), false, "dangling symlink stays rejected even with mock existsDir");
+    realCtl.projects = [dangling + "/"];
+    assert.equal(realCtl.launchAllowed(dangling + "/"), false, "dangling symlink with trailing slash stays rejected");
   }
   const prodCtl = new attach.AttachController({ platform: process.platform, projects: [realProj], status: false, writeOut: () => {} });
   prodCtl.projects = [syntheticMissing];

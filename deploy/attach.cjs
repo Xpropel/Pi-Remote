@@ -346,7 +346,8 @@ function activeDirectories(list, platform, allowMissing = null) {
       // Still reject dangling symlinks (lstat succeeds) and non-ENOENT errors.
       if (err && err.code === "ENOENT" && typeof allowMissing === "function") {
         try {
-          fs.lstatSync(item);
+          // Use resolved (trailing slashes stripped) so POSIX lstat does not follow a dangling symlink.
+          fs.lstatSync(resolved);
           return false;
         } catch (lstatErr) {
           return lstatErr && lstatErr.code === "ENOENT" && !!allowMissing(item);

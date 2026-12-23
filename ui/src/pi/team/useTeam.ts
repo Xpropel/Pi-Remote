@@ -30,7 +30,7 @@ export function useTeamChannel(client: TeamClient, thread: string) {
   const tryAgain = useRef<() => void>(() => {})
   const [revision, setRevision] = useState(0)
   const [policy, setPolicy] = useState(0)
-  const [stream, setStream] = useState<{ thread: string; id: string; text: string }>()
+  const [stream, setStream] = useState<{ thread: string; id: string; text: string; interrupted?: boolean }>()
   const activeThread = useRef(thread)
   const current = useRef<WebSocket | null>(null)
   const refresh = useCallback(() => setRevision(n => n + 1), [])
@@ -47,7 +47,7 @@ export function useTeamChannel(client: TeamClient, thread: string) {
   }, [connected, resume, thread])
 
   useEffect(() => {
-    let stopped = false, retry = 400, lastFrame = Date.now()
+    let stopped = false, dropped = false, retry = 400, lastFrame = Date.now()
     let timer: number | undefined, batch: number | undefined
     function connect() {
       if (stopped || !client.active) return
@@ -73,9 +73,17 @@ export function useTeamChannel(client: TeamClient, thread: string) {
             setPolicy(n => n + 1)
             refresh()
           } else if (phase === "ready" && frame.type === "delta" && frame.thread === activeThread.current) {
-            setStream(prev => ({
-              id: frame.id, thread: frame.thread, text: (prev?.id === frame.id ? prev!.text : "") + frame.text,
-            }))
+            const hadGap = dropped
+            dropped = false
+            setStream(prev => {
+              if (prev && prev.id === frame.id && prev.text && hadGap) {
+                return { id: frame.id, thread: frame.thread, text: prev.text + " … " + frame.text, interrupted: true }
+              }
+              if (prev && prev.id === frame.id && prev.interrupted) {
+                return { id: frame.id, thread: frame.thread, text: prev.text + frame.text, interrupted: true }
+              }
+              return { id: frame.id, thread: frame.thread, text: (prev && prev.id === frame.id ? prev.text : "") + frame.text }
+            })
           } else if (phase === "ready" && (frame.type === "policy" || frame.type === "refresh")) {
             if (frame.type === "policy") setPolicy(n => n + 1)
             if (!batch) batch = window.setTimeout(() => { batch = undefined; refresh() }, 65)
@@ -88,9 +96,12 @@ export function useTeamChannel(client: TeamClient, thread: string) {
         setConnected(false)
         setDisconnected(true)
         if (event.code === 4001) {
+          dropped = false
           setStream(undefined)
           return client.onExpired?.()
         }
+        dropped = true
+        setStream(prev => (prev ? { ...prev, interrupted: true } : prev))
         timer = window.setTimeout(connect, retry)
         retry = Math.min(12000, retry * 2)
       }

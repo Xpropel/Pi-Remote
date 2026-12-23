@@ -300,6 +300,7 @@ export const ZH_CN: Record<string, string> = {
   "Unknown command": "没有这个命令",
   "Reference file": "引用文件",
   "No matching files": "没有匹配文件",
+  "Multiple shared files match this name. Choose one below.": "有多个共享文件匹配此名称，请在下方选择。",
   "Images…": "图片…",
   "Text files…": "文本文件…",
   "Commands…": "命令…",

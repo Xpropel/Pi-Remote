@@ -392,19 +392,38 @@ function samePinnedDir(resolved, real, platform = HOST_PLATFORM) {
   const b = strip(real);
   if (a === b) return true;
   if (platform === "darwin") {
-    const match = /^\/(tmp|var|etc)(?=\/|$)/.exec(a);
+    const match = /^\/(tmp|var|etc)(?=\/|$)/i.exec(a);
     let canonical = a;
+    let aliasRoot = "";
     if (match) {
-      const root = "/" + match[1];
+      const rawRoot = "/" + match[1];
+      const lowerRoot = rawRoot.toLowerCase();
       try {
-        const target = fs.realpathSync.native(root);
-        if (target === "/private" + root) canonical = target + a.slice(root.length);
+        const target = fs.realpathSync.native(rawRoot);
+        if (target === "/private" + lowerRoot) {
+          canonical = target + a.slice(rawRoot.length);
+          aliasRoot = rawRoot;
+        }
       } catch {}
     }
-    if (canonical === b) return true;
-    // Only fold case when the directory itself is not a symlink (guards case-sensitive volumes).
+    if (canonical === b && (!aliasRoot || aliasRoot === aliasRoot.toLowerCase())) return true;
+    // Only fold case when neither the directory nor any ancestor (except macOS /tmp, /var, /etc) is a symlink.
     if (canonical.toLowerCase() === b.toLowerCase()) {
-      try { return !fs.lstatSync(resolved).isSymbolicLink(); } catch { return false; }
+      if (!a.startsWith("/")) return false;
+      const parts = a.split("/").filter(Boolean);
+      let cur = "";
+      try {
+        for (let i = 0; i < parts.length; i++) {
+          if (parts[i] === "." || parts[i] === "..") return false;
+          cur += "/" + parts[i];
+          if (fs.lstatSync(cur).isSymbolicLink()) {
+            if (!(i === 0 && aliasRoot && cur === aliasRoot)) return false;
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }

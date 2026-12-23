@@ -4,26 +4,35 @@
 // Pure Node test (neither attention.ts nor presence.ts depends on DOM).
 import test from "node:test"
 import assert from "node:assert/strict"
-import {
-  attentionCountByDevice,
-  attentionCountOf,
-  attentionForRoom,
-  attentionItemsOf,
-  attentionRoomTitle,
-  emptyRoomTurnTracker,
-  forgetRoomTurnEnd,
-  roomAttentionSeedOf,
-  roomTurnEndsOf,
-  roomTurnSeedsOf,
-  seedRoomTurnEnds,
-  trackRoomEventEdge,
-  trackRoomListEdges,
-  trackRoomOfflineEdge,
-} from "../ui/src/relay/attention.ts"
-import { attentionDotOf } from "../ui/src/relay/presence.ts"
-import { parseRooms } from "../ui/src/relay/devices.ts"
-import { dialogStatusPhrase, roomEventPhrase, roomStatusLine } from "../ui/src/relay/roomStatus.ts"
-import { cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX } from "../ui/src/relay/titleText.ts"
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let attentionCountByDevice, attentionCountOf, attentionForRoom, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
+let attentionDotOf, parseRooms, dialogStatusPhrase, roomEventPhrase, roomStatusLine, cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX
+try {
+  ;({
+    attentionCountByDevice,
+    attentionCountOf,
+    attentionForRoom,
+    attentionItemsOf,
+    attentionRoomTitle,
+    emptyRoomTurnTracker,
+    forgetRoomTurnEnd,
+    roomAttentionSeedOf,
+    roomTurnEndsOf,
+    roomTurnSeedsOf,
+    seedRoomTurnEnds,
+    trackRoomEventEdge,
+    trackRoomListEdges,
+    trackRoomOfflineEdge,
+  } = await import("../ui/src/relay/attention.ts"))
+  ;({ attentionDotOf } = await import("../ui/src/relay/presence.ts"))
+  ;({ parseRooms } = await import("../ui/src/relay/devices.ts"))
+  ;({ dialogStatusPhrase, roomEventPhrase, roomStatusLine } = await import("../ui/src/relay/roomStatus.ts"))
+  ;({ cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX } = await import("../ui/src/relay/titleText.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 function room(id, extra = {}) {
   return {

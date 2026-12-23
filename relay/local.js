@@ -1907,23 +1907,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // O2 gate/switch replay on bridge (re)connect (bridge memory resets to defaults).
             pushDialogGate(room, config, true);
             // Rooms that registered after the viewer's last explicit set
-            // adopt the account-wide value, so their bridges do not
-            // silently stay at the default (see viewer.js fan-out).
-            if (typeof room.dialogRemoteAnswer !== "boolean" && typeof rooms.accountSwitches.dialogRemoteAnswer === "boolean") {
-              room.dialogRemoteAnswer = rooms.accountSwitches.dialogRemoteAnswer;
+            // adopt their own account's value, so their bridges do not
+            // silently stay at the default (see viewer.js fan-out) or leak across accounts.
+            const roomSwitches = room.accountId ? rooms.accountSwitchesFor(room.accountId) : null;
+            if (roomSwitches && typeof room.dialogRemoteAnswer !== "boolean" && typeof roomSwitches.dialogRemoteAnswer === "boolean") {
+              room.dialogRemoteAnswer = roomSwitches.dialogRemoteAnswer;
             }
             if (typeof room.dialogRemoteAnswer === "boolean") {
               send(socket, { type: "dialog_answer_switch", room: room.id, enabled: room.dialogRemoteAnswer }, config);
             }
             // G1/G2 switch replay (same rule as dialog_answer_switch).
-            if (typeof room.askUserEnabled !== "boolean" && typeof rooms.accountSwitches.askUserEnabled === "boolean") {
-              room.askUserEnabled = rooms.accountSwitches.askUserEnabled;
+            if (roomSwitches && typeof room.askUserEnabled !== "boolean" && typeof roomSwitches.askUserEnabled === "boolean") {
+              room.askUserEnabled = roomSwitches.askUserEnabled;
             }
             if (typeof room.askUserEnabled === "boolean") {
               send(socket, { type: "ask_user_switch", room: room.id, enabled: room.askUserEnabled }, config);
             }
-            if (!room.approvalGateSwitch && rooms.accountSwitches.approvalGateSwitch) {
-              room.approvalGateSwitch = rooms.accountSwitches.approvalGateSwitch;
+            if (roomSwitches && !room.approvalGateSwitch && roomSwitches.approvalGateSwitch) {
+              room.approvalGateSwitch = roomSwitches.approvalGateSwitch;
             }
             if (room.approvalGateSwitch) {
               send(socket, { type: "approval_gate_switch", room: room.id, ...room.approvalGateSwitch }, config);

@@ -13,6 +13,7 @@ import android.media.audiofx.NoiseSuppressor;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.LocaleList;
 import android.os.Looper;
 import android.provider.Settings;
 import android.speech.RecognitionListener;
@@ -778,19 +779,42 @@ public class PiSpeechPlugin extends Plugin {
         return defaultLocaleTag();
     }
 
-    static String defaultLocaleTag() {
-        Locale sys = Locale.getDefault();
-        if (sys == null) return "en-US";
-        String lang = sys.getLanguage();
-        if (lang == null || lang.isEmpty()) return "en-US";
+    @Nullable
+    static String matchLocaleTag(@Nullable Locale locale) {
+        if (locale == null) return null;
+        String lang = locale.getLanguage();
+        if (lang == null || lang.isEmpty()) return null;
         String lower = lang.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("zh")) return "zh-CN";
-        if (lower.startsWith("ja")) return "ja-JP";
-        if (lower.startsWith("ko")) return "ko-KR";
-        if (lower.startsWith("es")) return "es-ES";
-        if (lower.startsWith("fr")) return "fr-FR";
-        if (lower.startsWith("en")) return "en-US";
-        return "en-US";
+        int sep = -1;
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if (c == '-' || c == '_') {
+                sep = i;
+                break;
+            }
+        }
+        String primary = sep >= 0 ? lower.substring(0, sep) : lower;
+        if (primary.equals("zh")) return "zh-CN";
+        if (primary.equals("ja")) return "ja-JP";
+        if (primary.equals("ko")) return "ko-KR";
+        if (primary.equals("es")) return "es-ES";
+        if (primary.equals("fr")) return "fr-FR";
+        if (primary.equals("en")) return "en-US";
+        return null;
+    }
+
+    static String defaultLocaleTag() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            LocaleList list = LocaleList.getDefault();
+            if (list != null) {
+                for (int i = 0; i < list.size(); i++) {
+                    String matched = matchLocaleTag(list.get(i));
+                    if (matched != null) return matched;
+                }
+            }
+        }
+        String matched = matchLocaleTag(Locale.getDefault());
+        return matched != null ? matched : "en-US";
     }
 
     private static boolean hasMicPermission(@Nullable Context ctx) {

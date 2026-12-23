@@ -381,6 +381,7 @@ for (const fault of ["short", "grew", "changed"]) {
     const store = open({ syncScanMaxBytes: 1, segmentMaxBytes: 0 });
     const raw = fs.promises.open;
     let changed = false;
+    let displaced = null;
     const probe = t.mock.method(fs.promises, "open", async (name, flags, ...rest) => {
       const handle = await raw(name, flags, ...rest);
       if (name === target && flags === "r+") {
@@ -398,7 +399,15 @@ for (const fault of ["short", "grew", "changed"]) {
               const replacement = target + ".new";
               expected = original.replace("reply-0", "reply-x");
               fs.writeFileSync(replacement, expected);
-              fs.renameSync(replacement, target);
+              if (process.platform === "win32") {
+                // Move the open target aside first: libuv's MoveFileExW rejects replacing an open destination on Windows.
+                displaced = target + ".old";
+                fs.renameSync(target, displaced);
+                fs.renameSync(replacement, target);
+                try { fs.unlinkSync(displaced); displaced = null; } catch {}
+              } else {
+                fs.renameSync(replacement, target);
+              }
             }
           }
           return result;
@@ -408,6 +417,7 @@ for (const fault of ["short", "grew", "changed"]) {
     });
     const info = await ready(store);
     probe.mock.restore();
+    if (displaced) try { fs.unlinkSync(displaced); } catch {}
     assert.equal(changed, true);
     assert.equal(info.indexFailed, true);
     assert.equal(fs.statSync(target).size, Buffer.byteLength(expected));

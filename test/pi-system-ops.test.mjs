@@ -9,7 +9,15 @@ import { fileURLToPath } from "node:url"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")
-const ops = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let ops
+try {
+  ops = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const NOW = 1_760_000_000_000
 

@@ -10,116 +10,49 @@ import os from "node:os"
 import path from "node:path"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
-import { emptyTranscript, imageAddressOf, imagesOf, reduceTranscript } from "../ui/src/relay/transcript.ts"
 import { emptySync, eventStep, snapshotStep } from "../ui/src/relay/sync.ts"
-import { CommandChannel } from "../ui/src/relay/commands.ts"
 import { PROTO, V3_SERVER, VIEWER_CAPS, authFrame, deviceRevokeFrame, hasCap, isCid, newCid, pairCreateFrame, serverInfo } from "../ui/src/relay/protocol.ts"
-import {
-  lazyRoomFromRow,
-  lazySendPhaseText,
-  lazySendTargets,
-  stepLazySend,
-  withLazyRoom,
-} from "../ui/src/relay/lazySession.ts"
-import { OFFLINE_SEND_COPY } from "../ui/src/chat/composer/composerPlan.ts"
-import { decideEnter, deriveComposer } from "../ui/src/chat/composerMachine.ts"
-import { PROGRESS_NOTICE_CODES, noticeChannel, noticeLevelForTone } from "../ui/src/chat/composer/noticeBridge.ts"
-import { getNoticeSnapshot, noticeStore, resetNoticeStoreForTest } from "../ui/src/chat/composer/noticeStore.ts"
-import { NOTICE_MAX_VISIBLE, NOTICE_QUEUE_LIMIT } from "../ui/src/chat/noticeCore.ts"
-import {
-  FORK_APPEND_HINT,
-  FORK_BACKFILL_COPY,
-  matchResourceCommand,
-  mergeForkDraft,
-  parseResourceCommands,
-  parseSlash,
-  parseSlashDetailed,
-  resourceCommandText,
-  resourceExecArgs,
-  withoutSlash,
-} from "../ui/src/chat/slashParse.ts"
-import { DEFAULT_TREE_JUMP_MODE, TREE_JUMP_MODES, flattenTree, treeJumpArgs } from "../ui/src/chat/treeFlatten.ts"
 import { optionsKey } from "../ui/src/chat/optionsKey.ts"
 import { shouldShowUsage } from "../ui/src/chat/usageLine.ts"
 import { currentThinkingLevel, parseThinkingLevels, thinkingLevelLabel } from "../ui/src/chat/thinkingLevels.ts"
-import {
-  COMPOSER_MAX_CHARS,
-  MAX_PENDING_IMAGES,
-  MIN_IMAGE_BUDGET_CHARS,
-  SEND_IMAGE_MAX_CHARS,
-  SEND_IMAGE_TOTAL_MAX_CHARS,
-  decodeTextFile,
-  deliveryPlan,
-  imageBudgetFor,
-  imageCharsTotal,
-  insertFileBlock,
-  mergeModelMeta,
-  modelLabel,
-  modelMetaFrom,
-  modelTitle,
-  parseSendMode,
-  planSendImages,
-  remainingImageSlots,
-  sendModeLabel,
-} from "../ui/src/chat/composerTools.ts"
-import {
-  ADMIN_TOKEN_COPY,
-  ADMIN_TOKEN_STORAGE_KEY,
-  DEVICE_COMMAND_TIMEOUT_MS,
-  HARNESS_START_TIMEOUT_MS,
-  RelayError,
-  adminTokenErrorText,
-  adminTokenReady,
-  attachCommand,
-  canRevoke,
-  composerGate,
-  cwdInProjects,
-  deviceAuthState,
-  deviceErrorText,
-  devicesFromRoomList,
-  reportedStartState,
-  findStartedRoom,
-  formatPairCode,
-  mergeDeviceSessions,
-  newlyPaired,
-  pairBaseline,
-  pairCommands,
-  idleDeviceHint,
-  pairRemainText,
-  parseRooms,
-  parseSessionList,
-  pickDefaultDevice,
-  pickEntryRoom,
-  tmuxCommand,
-  pickLoginRoom,
-  platformLabel,
-  preferredDeviceId,
-  relativeTime,
-  rosterActive,
-  sessionEmptyHint,
-} from "../ui/src/relay/devices.ts"
-import { contextReadout } from "../ui/src/relay/contextUsage.ts"
-import {
-  DEVICE_STRIP_LIMIT,
-  deviceActivityAt,
-  deviceGlyph,
-  deviceTooltipData,
-  sessionShowsSpinner,
-  stripDeviceSelection,
-} from "../ui/src/chat/deviceStripModel.ts"
-import { firstConnecting, headerMeta, linkBannerText, linkView, nextUnseen, pageTitle, roomStatusText } from "../ui/src/relay/presence.ts"
-import {
-  canMutateRemoteQueueItem,
-  parseRemoteQueueItem,
-  parseRemoteQueueState,
-  queueFullTextCacheStale,
-  remoteQueueImagesLabel,
-  remoteQueuePendingCount,
-  remoteQueueSegmentLabel,
-  remoteQueueStatusLabel,
-  remoteQueueTextSummary,
-} from "../ui/src/relay/remoteQueue.ts"
-import { compactionNumbersOf, compactionResultText, formatTokenCount } from "../ui/src/relay/compactionResult.ts"
+
+const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
+let emptyTranscript, imageAddressOf, imagesOf, reduceTranscript, CommandChannel
+let lazyRoomFromRow, lazySendPhaseText, lazySendTargets, stepLazySend, withLazyRoom
+let OFFLINE_SEND_COPY, decideEnter, deriveComposer
+let PROGRESS_NOTICE_CODES, noticeChannel, noticeLevelForTone
+let getNoticeSnapshot, noticeStore, resetNoticeStoreForTest, NOTICE_MAX_VISIBLE, NOTICE_QUEUE_LIMIT
+let FORK_APPEND_HINT, FORK_BACKFILL_COPY, matchResourceCommand, mergeForkDraft, parseResourceCommands, parseSlash, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash
+let DEFAULT_TREE_JUMP_MODE, TREE_JUMP_MODES, flattenTree, treeJumpArgs
+let COMPOSER_MAX_CHARS, MAX_PENDING_IMAGES, MIN_IMAGE_BUDGET_CHARS, SEND_IMAGE_MAX_CHARS, SEND_IMAGE_TOTAL_MAX_CHARS, decodeTextFile, deliveryPlan, imageBudgetFor, imageCharsTotal, insertFileBlock, mergeModelMeta, modelLabel, modelMetaFrom, modelTitle, parseSendMode, planSendImages, remainingImageSlots, sendModeLabel
+let ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, newlyPaired, pairBaseline, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint
+let contextReadout, DEVICE_STRIP_LIMIT, deviceActivityAt, deviceGlyph, deviceTooltipData, sessionShowsSpinner, stripDeviceSelection
+let firstConnecting, headerMeta, linkBannerText, linkView, nextUnseen, pageTitle, roomStatusText
+let canMutateRemoteQueueItem, parseRemoteQueueItem, parseRemoteQueueState, queueFullTextCacheStale, remoteQueueImagesLabel, remoteQueuePendingCount, remoteQueueSegmentLabel, remoteQueueStatusLabel, remoteQueueTextSummary
+let compactionNumbersOf, compactionResultText, formatTokenCount
+try {
+  ;({ emptyTranscript, imageAddressOf, imagesOf, reduceTranscript } = await import("../ui/src/relay/transcript.ts"))
+  ;({ CommandChannel } = await import("../ui/src/relay/commands.ts"))
+  ;({ lazyRoomFromRow, lazySendPhaseText, lazySendTargets, stepLazySend, withLazyRoom } = await import("../ui/src/relay/lazySession.ts"))
+  ;({ OFFLINE_SEND_COPY } = await import("../ui/src/chat/composer/composerPlan.ts"))
+  ;({ decideEnter, deriveComposer } = await import("../ui/src/chat/composerMachine.ts"))
+  ;({ PROGRESS_NOTICE_CODES, noticeChannel, noticeLevelForTone } = await import("../ui/src/chat/composer/noticeBridge.ts"))
+  ;({ getNoticeSnapshot, noticeStore, resetNoticeStoreForTest } = await import("../ui/src/chat/composer/noticeStore.ts"))
+  ;({ NOTICE_MAX_VISIBLE, NOTICE_QUEUE_LIMIT } = await import("../ui/src/chat/noticeCore.ts"))
+  ;({ FORK_APPEND_HINT, FORK_BACKFILL_COPY, matchResourceCommand, mergeForkDraft, parseResourceCommands, parseSlash, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash } = await import("../ui/src/chat/slashParse.ts"))
+  ;({ DEFAULT_TREE_JUMP_MODE, TREE_JUMP_MODES, flattenTree, treeJumpArgs } = await import("../ui/src/chat/treeFlatten.ts"))
+  ;({ COMPOSER_MAX_CHARS, MAX_PENDING_IMAGES, MIN_IMAGE_BUDGET_CHARS, SEND_IMAGE_MAX_CHARS, SEND_IMAGE_TOTAL_MAX_CHARS, decodeTextFile, deliveryPlan, imageBudgetFor, imageCharsTotal, insertFileBlock, mergeModelMeta, modelLabel, modelMetaFrom, modelTitle, parseSendMode, planSendImages, remainingImageSlots, sendModeLabel } = await import("../ui/src/chat/composerTools.ts"))
+  ;({ ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, newlyPaired, pairBaseline, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint } = await import("../ui/src/relay/devices.ts"))
+  ;({ contextReadout } = await import("../ui/src/relay/contextUsage.ts"))
+  ;({ DEVICE_STRIP_LIMIT, deviceActivityAt, deviceGlyph, deviceTooltipData, sessionShowsSpinner, stripDeviceSelection } = await import("../ui/src/chat/deviceStripModel.ts"))
+  ;({ firstConnecting, headerMeta, linkBannerText, linkView, nextUnseen, pageTitle, roomStatusText } = await import("../ui/src/relay/presence.ts"))
+  ;({ canMutateRemoteQueueItem, parseRemoteQueueItem, parseRemoteQueueState, queueFullTextCacheStale, remoteQueueImagesLabel, remoteQueuePendingCount, remoteQueueSegmentLabel, remoteQueueStatusLabel, remoteQueueTextSummary } = await import("../ui/src/relay/remoteQueue.ts"))
+  ;({ compactionNumbersOf, compactionResultText, formatTokenCount } = await import("../ui/src/relay/compactionResult.ts"))
+} finally {
+  if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
+  else delete globalThis.navigator
+}
 
 const require = createRequire(import.meta.url)
 const user = (text) => ({ role: "user", content: [{ type: "text", text }] })

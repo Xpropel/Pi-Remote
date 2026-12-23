@@ -507,6 +507,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       (room.accountId || DEFAULT_ACCOUNT) === accountId;
   }
 
+  function ownRoom(roomId) {
+    const candidate = rooms.peek(String(roomId || ""));
+    if (!candidate || (candidate.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) return null;
+    return rooms.touch(candidate);
+  }
+
   // An offline queue can outlive the device that originally registered
   // this room id. Keep the check and the dispatch in one synchronous turn.
   function rejectChangedTarget(socket, frame, room, origId) {
@@ -1298,7 +1304,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // New key-auth surface only: auth:"key", the bound viewerId, and the
             // account's agreed ackFp (null while unknown or diverged, §7). The token
             // path's auth_result below stays byte-identical for existing clients.
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot()), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
             if (hasCap(socket, "room.inbox")) {
               authResult.inbox = rooms.inboxSnapshotFor(socket);
@@ -1350,7 +1356,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             rooms.viewers.add(socket);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot()) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())) };
             if (config.serverName) authResult.serverName = config.serverName;
             // Inbox ledger snapshot (design D section 1, capability-gated): only attached for room.inbox clients.
             if (hasCap(socket, "room.inbox")) {
@@ -1381,7 +1387,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "list_rooms": {
-            const listFrame = { type: "room_list", devices: devicesViewFor(socket, rooms.deviceSnapshot()), rooms: rooms.listFor(socket) };
+            const listFrame = { type: "room_list", devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), rooms: rooms.listFor(socket) };
             if (hasCap(socket, "session.cleanup")) listFrame.cleanupPending = !!rooms.cleanup?.pending.size;
             // Inbox ledger snapshot (design D section 1): capability-gated like auth_result.
             if (hasCap(socket, "room.inbox")) listFrame.inbox = rooms.inboxSnapshotFor(socket);
@@ -1601,12 +1607,17 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           case "subscribe": {
             const rid = String(frame.room || "");
             const id = typeof frame.id === "string" && frame.id.length <= 128 ? frame.id : undefined;
+            const peeked = rooms.peek(rid);
+            if (peeked && (peeked.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) {
+              send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
+              return;
+            }
             if (rooms.cleanup?.holdsRoom(rid)) {
               send(socket, errorFrame("cleanup_pending", undefined, { room: rid, id }), config);
               return;
             }
             // Valid room = present in registry or transcript store; never create phantom rooms.
-            if (!rooms.peek(rid) && !store.exists(rid)) {
+            if (!peeked && !store.exists(rid)) {
               send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
               return;
             }
@@ -1629,6 +1640,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             const room = rooms.get(rid);
+            if (!peeked) room.accountId = viewerAccount();
             const already = room.viewers.has(socket);
             // L-19: validate capacity and join the new room before leaving the old room so room_full never drops it.
             if (!already) {
@@ -1743,7 +1755,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "message": {
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             if (!room) {
               send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
               return;
@@ -1806,7 +1818,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               else routeDeviceCommand(socket, frame);
               break;
             }
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             if (rejectChangedTarget(socket, frame, room, origId)) return;
@@ -1882,16 +1894,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "dialog_answer_switch": {
             // O2 dialog remote answer switch (UI -> relay -> bridge): saved for reconnects and pushed live.
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             const enabled = frame.enabled === true;
-            // The trio is presented as one global set in settings, so an
-            // explicit set lands on every room, not just the addressed
-            // one; the account record covers rooms that register later
-            // (register-time fallback in local.js).
-            rooms.accountSwitches.dialogRemoteAnswer = enabled;
+            const accountId = viewerAccount();
+            // Scope the trio per account so switches never cross account
+            // boundaries; push only to rooms owned by this account.
+            rooms.accountSwitchesFor(accountId).dialogRemoteAnswer = enabled;
             for (const anyRoom of rooms.map.values()) {
+              if ((anyRoom.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
               anyRoom.dialogRemoteAnswer = enabled;
               if (anyRoom.local) send(anyRoom.local, { type: "dialog_answer_switch", room: anyRoom.id, enabled }, config);
             }
@@ -1900,13 +1912,15 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "ask_user_switch": {
             // G1 ask_user switch: saved for reconnects and pushed live.
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             const enabled = frame.enabled === true;
-            // Account-wide application, same as dialog_answer_switch above.
-            rooms.accountSwitches.askUserEnabled = enabled;
+            const accountId = viewerAccount();
+            // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
+            rooms.accountSwitchesFor(accountId).askUserEnabled = enabled;
             for (const anyRoom of rooms.map.values()) {
+              if ((anyRoom.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
               anyRoom.askUserEnabled = enabled;
               if (anyRoom.local) send(anyRoom.local, { type: "ask_user_switch", room: anyRoom.id, enabled }, config);
             }
@@ -1915,7 +1929,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "approval_gate_switch": {
             // G2 approval gate switch: persists enabled + valid tier + tool list; invalid tier/tools omitted.
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             const stored = { enabled: frame.enabled === true };
@@ -1923,9 +1937,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (Array.isArray(frame.tools)) {
               stored.tools = frame.tools.filter((toolName) => typeof toolName === "string" && toolName && toolName.length <= 128).slice(0, 64);
             }
-            // Account-wide application, same as dialog_answer_switch above.
-            rooms.accountSwitches.approvalGateSwitch = stored;
+            const accountId = viewerAccount();
+            // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
+            rooms.accountSwitchesFor(accountId).approvalGateSwitch = stored;
             for (const anyRoom of rooms.map.values()) {
+              if ((anyRoom.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
               anyRoom.approvalGateSwitch = stored;
               if (anyRoom.local) send(anyRoom.local, { type: "approval_gate_switch", room: anyRoom.id, ...stored }, config);
             }
@@ -1989,7 +2005,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "dialog_answer": {
             // O2 dialog answer: validate, forward to bridge, correlate receipt (bridge resolves first arrival).
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             if (!store.encInfo(room.id) && plaintextPolicy() !== "allow") {
@@ -2093,7 +2109,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "abort": {
-            const room = rooms.touch(rooms.peek(String(frame.room || "")));
+            const room = ownRoom(frame.room);
             if (!room) {
               send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
               return;

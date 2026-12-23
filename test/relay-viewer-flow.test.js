@@ -173,12 +173,13 @@ test("a tool whose arguments are too large keeps its identity, time and latest u
   assert.equal(frames[0].event.type, "tool_execution_update");
 });
 
-test("healthy viewer with bufferedAmount 0 is not killed when another viewer saturates shared inFlight budget", async t => {
+test("healthy viewer with bufferedAmount 0 uses reserved headroom but cannot bypass global WIRE_BYTES cap", async t => {
   const sharedBudget = createViewerBudget();
   const bigCfg = { viewerMaxBufferBytes: 1024 * 1024, viewerLagBytes: 256 * 1024, maxPayloadBytes: 256 * 1024 };
+  const slowFrames = [];
   const slow = Object.assign(new EventEmitter(), {
     readyState: 1, bufferedAmount: 512 * 1024,
-    send() { /* never invokes callback */ },
+    send(data) { slowFrames.push(JSON.parse(data)); /* never invokes callback */ },
     terminate() { this.readyState = 3; this.emit("close"); },
   });
   const healthyFrames = [];
@@ -190,17 +191,50 @@ test("healthy viewer with bufferedAmount 0 is not killed when another viewer sat
   t.after(() => { slow.terminate(); healthy.terminate(); });
   installViewerFlow(slow, bigCfg, sharedBudget);
   installViewerFlow(healthy, bigCfg, sharedBudget);
-  // Saturate shared inFlight budget with stalled viewer.
-  sharedBudget.inFlight = 256 * 1024 * 1024;
+  // Fill the non-reserved region (WIRE_BYTES - RESERVED): lagged viewer queues, healthy viewer uses RESERVED.
+  const WIRE_BYTES = 128 * 1024 * 1024;
+  const RESERVED = 24 * 1024 * 1024 + 64 * 1024;
+  sharedBudget.inFlight = WIRE_BYTES - RESERVED;
+  assert.equal(send(slow, { type: "ack", id: "s-1" }, bigCfg), true);
+  assert.equal(slowFrames.length, 0, "lagged viewer must queue above non-reserved cap");
   for (let i = 0; i < 120; i++) {
     assert.equal(send(healthy, { type: "ack", id: "h-" + i }, bigCfg), true);
   }
-  assert.equal(healthy.readyState, 1, "healthy viewer must stay connected");
+  assert.equal(healthy.readyState, 1, "healthy viewer must stay connected using reserved headroom");
   assert.equal(healthyFrames.length, 120);
   assert.equal(sharedBudget.stalled, 0);
+  // Once global WIRE_BYTES itself is saturated, bufferedAmount === 0 must queue instead of bypassing the cap.
+  sharedBudget.inFlight = WIRE_BYTES;
+  const before = healthyFrames.length;
+  assert.equal(send(healthy, { type: "ack", id: "capped" }, bigCfg), true);
+  assert.equal(healthyFrames.length, before, "bufferedAmount 0 must not bypass WIRE_BYTES");
+  assert.equal(healthy._viewerFlow.pendingBytes > 0, true);
 });
 
-test("single frame larger than 4 MiB per-viewer queue cap still delivers when under socket hard cap", async t => {
+test("stalled send callbacks with bufferedAmount 0 still trigger STALL_MS abort", async t => {
+  const { performance } = require("node:perf_hooks");
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  const sharedBudget = createViewerBudget();
+  const bigCfg = { viewerMaxBufferBytes: 1024 * 1024, viewerLagBytes: 256 * 1024, maxPayloadBytes: 256 * 1024 };
+  const ws = Object.assign(new EventEmitter(), {
+    readyState: 1, bufferedAmount: 0,
+    send() { /* stalled callback */ },
+    terminate() { this.readyState = 3; this.emit("close"); },
+  });
+  t.after(() => ws.terminate());
+  installViewerFlow(ws, bigCfg, sharedBudget);
+  sharedBudget.inFlight = 128 * 1024 * 1024;
+  assert.equal(send(ws, { type: "ack", id: "stuck" }, bigCfg), true);
+  assert.equal(ws.readyState, 1);
+  assert.ok(ws._viewerFlow.pendingBytes > 0);
+  now += 3600;
+  await until(() => ws.readyState === 3);
+  assert.equal(sharedBudget.stalled, 1);
+  assert.equal(sharedBudget.bytes, 0);
+});
+
+test("single oversize frame in queue allows subsequent tiny frames while still bounding accumulation", async t => {
   const sharedBudget = createViewerBudget();
   const largeCfg = { viewerMaxBufferBytes: 12 * 1024 * 1024, viewerLagBytes: 2 * 1024 * 1024, maxPayloadBytes: 256 * 1024 };
   const sent = [];
@@ -214,13 +248,23 @@ test("single frame larger than 4 MiB per-viewer queue cap still delivers when un
   // Force queuing by saturating shared inFlight while bufferedAmount > 0.
   sharedBudget.inFlight = 256 * 1024 * 1024;
   const payload = JSON.stringify({ type: "snapshot", room: "big", messages: ["x".repeat(5 * 1024 * 1024)] });
+  const ack = JSON.stringify({ type: "ack", id: "tiny" });
   assert.ok(Buffer.byteLength(payload) > 4 * 1024 * 1024);
   assert.equal(send(ws, payload, largeCfg), true);
+  assert.equal(send(ws, ack, largeCfg), true, "tiny frame after single oversize frame must not trip deferred frame limit");
   assert.equal(ws.readyState, 1);
   ws.bufferedAmount = 0;
   sharedBudget.inFlight = 0;
-  await until(() => sent.length === 1);
+  await until(() => sent.length === 2);
   assert.equal(sent[0], payload);
+  assert.equal(sent[1], ack);
+  // A second oversize frame while one is already queued must still abort.
+  ws.bufferedAmount = 1024;
+  sharedBudget.inFlight = 256 * 1024 * 1024;
+  assert.equal(send(ws, payload, largeCfg), true);
+  assert.equal(send(ws, payload, largeCfg), false);
+  assert.equal(ws.readyState, 3);
+  assert.equal(sharedBudget.stalled, 1);
 });
 
 test("snapshotBodyFrom includes writePending and writeConflict sparsely and MessageDispatch guards missing maxPayloadBytes", () => {

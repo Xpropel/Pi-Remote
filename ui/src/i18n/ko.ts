@@ -300,6 +300,7 @@ export const KO: Record<string, string> = {
   "Unknown command": "알 수 없는 명령",
   "Reference file": "파일 참조",
   "No matching files": "일치하는 파일 없음",
+  "Multiple shared files match this name. Choose one below.": "이 이름과 일치하는 공유 파일이 여러 개 있습니다. 아래에서 선택하세요.",
   "Images…": "이미지…",
   "Text files…": "텍스트 파일…",
   "Commands…": "명령…",

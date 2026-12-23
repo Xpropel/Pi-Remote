@@ -131,7 +131,12 @@ function startRelay(overrides = {}, onFatalChannel) {
     rooms.sessionLookup = (accountId, deviceId, sessionId) => {
       try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
     };
-    rooms.deviceSnapshot = () => buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));
+    rooms.deviceSnapshot = (accountId) => {
+      if (accountId === undefined) return buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));
+      if (typeof accountId !== "string" || !accountId) return [];
+      return buildDeviceList(index, devices, rooms, accountId);
+    };
+    rooms.deviceAccountOf = (deviceId) => (deviceId && devices.get(deviceId)?.accountId) || "";
     rooms.deviceConns = () => [...devices.values()].map((deviceRecord) => deviceRecord.conn).filter(Boolean);
     const activeDir = personalDataDir(config, index);
     if (activeDir !== config.dataDir) dataDirLock.push(...acquireDataDirLock(activeDir));
@@ -151,7 +156,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     rooms.cleanup = new MultiAccountCleanup(config.accountsDir, normalizeAccount(config.accountId));
     rooms.bindStore(store);
     // Inbox ledger (design D section 1): stored under accountsDir as per-account inbox.json, metadata only;
-    // prime the default account so the first room_list after restart includes restored unread entries.
+    // prime all accounts so the first room_list after restart includes each account's restored unread entries.
     // A persisted session tombstone wins over an older ledger or timer file
     // if the previous process exited between the index and metadata writes.
     // A display lookup may fall back to a generic label. Restoring a
@@ -174,7 +179,7 @@ function startRelay(overrides = {}, onFatalChannel) {
       onSaved: (roomId, table, acks) => rooms.acknowledgeReceipts(roomId, table, acks),
     });
     const inboxStore = new InboxStore(config.accountsDir, { isDeleted });
-    inboxStore.prime(normalizeAccount(config.accountId));
+    inboxStore.primeAll();
     rooms.bindInbox(inboxStore);
     const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted });
     scheduleStore.primeAll();

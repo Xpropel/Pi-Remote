@@ -300,6 +300,7 @@ export const JA: Record<string, string> = {
   "Unknown command": "存在しないコマンドです",
   "Reference file": "ファイルを参照",
   "No matching files": "一致するファイルがありません",
+  "Multiple shared files match this name. Choose one below.": "この名前に一致する共有ファイルが複数あります。下から選択してください。",
   "Images…": "画像…",
   "Text files…": "テキストファイル…",
   "Commands…": "コマンド…",

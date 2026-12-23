@@ -40,7 +40,7 @@ class SendLedger {
     this.current = new Map();
     this.loaded = false;
     this.warning = false;
-    this._deferredReleases = new Set();
+    this._deferredReleases = new Map();
   }
 
   _digest(cid) {
@@ -81,11 +81,28 @@ class SendLedger {
       if (current.get(digest)?.at !== prior.at) throw new Error("recent handoffs missing");
       current.set(digest, prior);
     }
+    const appliedDeferred = [];
+    for (const [digest, claim] of this._deferredReleases) {
+      if (current.get(digest) === claim) {
+        current.delete(digest);
+        appliedDeferred.push([digest, claim]);
+      }
+    }
     this.revision = info;
     this.current = current;
     this.bytes = Buffer.byteLength(body);
     this.rows = lines.length;
-    if (partial || this.rows >= COMPACT_AFTER) this._compact();
+    if (partial || appliedDeferred.length || this.rows >= COMPACT_AFTER) {
+      try {
+        this._compact();
+      } catch (error) {
+        for (const [digest, claim] of appliedDeferred) this.current.set(digest, claim);
+        throw error;
+      }
+      this._deferredReleases.clear();
+    } else if (this._deferredReleases.size) {
+      this._deferredReleases.clear();
+    }
     this.loaded = true;
   }
 
@@ -119,9 +136,9 @@ class SendLedger {
   // Stage the updated ledger in a sibling temp file so the live ledger is
   // never modified before fsync succeeds and is never held open across an
   // async fsync (allowing atomic external replacements on Windows too).
-  _append(digest, at, defer = false) {
+  _append(digest, at, defer = false, claim = null) {
     if (at < 0 && this.syncing) {
-      this._deferredReleases.add(digest);
+      if (claim) this._deferredReleases.set(digest, claim);
       return true;
     }
     let fd;
@@ -130,7 +147,6 @@ class SendLedger {
     try {
       const priorRevision = this._stat();
       if (!sameRevision(this.revision, priorRevision)) throw new Error("send ledger changed before append");
-      const first = !priorRevision;
       ensureParent(this.file);
       const rows = [];
       let rowCount = 0;
@@ -159,7 +175,7 @@ class SendLedger {
         fs.renameSync(tmp, this.file);
         tmp = null;
         this.revision = this._stat();
-        if (first) syncParent(this.file);
+        syncParent(this.file);
         this.bytes = size;
         this.rows = rowCount;
         this.warning = false;
@@ -167,7 +183,7 @@ class SendLedger {
       }
       this.syncing = true;
       keepTmp = true;
-      return this._flush(fd, tmp, priorRevision, size, rowCount, first);
+      return this._flush(fd, tmp, priorRevision, size, rowCount);
     } catch (error) {
       if (fd != null) try { fs.closeSync(fd); } catch {}
       if (tmp && !keepTmp && error.code !== "EEXIST") {
@@ -183,7 +199,25 @@ class SendLedger {
     if (!sameRevision(now, expected)) throw new Error("ledger replaced during flush");
   }
 
-  async _flush(fd, tmp, priorRevision, size, rowCount, first) {
+  _flushDeferredReleases() {
+    if (!this._deferredReleases.size) return;
+    const removed = [];
+    for (const [digest, claim] of this._deferredReleases) {
+      if (this.current.get(digest) === claim) {
+        this.current.delete(digest);
+        removed.push([digest, claim]);
+      }
+    }
+    try {
+      if (removed.length) this._compact();
+      this._deferredReleases.clear();
+    } catch (error) {
+      for (const [digest, claim] of removed) this.current.set(digest, claim);
+      this._failed(error);
+    }
+  }
+
+  async _flush(fd, tmp, priorRevision, size, rowCount) {
     let committed = false;
     try {
       try {
@@ -194,7 +228,7 @@ class SendLedger {
       fs.renameSync(tmp, this.file);
       committed = true;
       this.revision = this._stat();
-      if (first) syncParent(this.file);
+      syncParent(this.file);
       this.bytes = size;
       this.rows = rowCount;
       this.warning = false;
@@ -206,12 +240,8 @@ class SendLedger {
       this.syncing = false;
       if (!committed) {
         try { fs.unlinkSync(tmp); } catch {}
-      }
-      if (this._deferredReleases.size) {
-        this._deferredReleases.clear();
-        if (committed && this.loaded) {
-          try { this._compact(); } catch (error) { this._failed(error); }
-        }
+      } else if (this.loaded && this._deferredReleases.size) {
+        this._flushDeferredReleases();
       }
     }
   }
@@ -253,8 +283,9 @@ class SendLedger {
         // claim or recreate a ledger that a deletion has invalidated.
         if (result.ok || result.code === "result_unknown" || result.code === "timeout") return;
         if (!this.loaded || this.current.get(digest) !== claim) return;
-        this._append(digest, -now);
-        this.current.delete(digest);
+        const ok = this._append(digest, -now, false, claim);
+        if (!ok) this._deferredReleases.set(digest, claim);
+        else if (this._deferredReleases.get(digest) !== claim) this.current.delete(digest);
       },
     };
   }

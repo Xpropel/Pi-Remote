@@ -2142,7 +2142,10 @@
 [data-pi-root] .pi-citation-pill,
 [data-pi-root] .pi-citation-tail:has(> .pi-citation-pill),
 [data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > .pi-citation-pill),
-[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> .pi-citation-pill) {
+[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > :is(strong, em, del) > .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> :is(strong, em, del) > .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del) > :is(strong, em, del):has(> .pi-citation-pill) {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
@@ -2169,12 +2172,16 @@
   user-select: none;
 }
 [data-pi-root] .pi-citation-tail:has(> .pi-citation-pill),
-[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > .pi-citation-pill) {
+[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > .pi-citation-pill),
+[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > :is(strong, em, del) > .pi-citation-pill) {
   white-space: nowrap;
 }
 [data-pi-root] .pi-citation-tail > .pi-citation-pill,
 [data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> .pi-citation-pill),
-[data-pi-root] .pi-citation-tail > :is(strong, em, del) > .pi-citation-pill {
+[data-pi-root] .pi-citation-tail > :is(strong, em, del) > .pi-citation-pill,
+[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> :is(strong, em, del) > .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del) > :is(strong, em, del):has(> .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del) > :is(strong, em, del) > .pi-citation-pill {
   min-width: 0;
 }
 [data-pi-root] .pi-citation-pill:is(:hover, :focus-visible) {
