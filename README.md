@@ -326,6 +326,25 @@ For production server deployment (systemd, reverse proxy, token management, trou
 
 The [Docker template](deploy/docker/README.md) keeps both ports on this computer. Existing Compose files without `PI_REMOTE_VIEWER_BIND` retain their all-interface viewer binding. See [backup and recovery](deploy/docker/README.md#back-up-and-restore) before upgrading.
 
+### Tailscale private-network mode
+
+If your devices share a Tailscale tailnet, you can keep both relay ports on `127.0.0.1` with zero public ports and let Tailscale handle WireGuard encryption plus trusted HTTPS (browser and mobile voice input work out of the box):
+
+```bash
+# Generate a Tailscale-ready personal relay config (loopback + allowLegacyLocal=false)
+node deploy/setup.cjs --local --tailscale
+
+# Or start Docker with the Tailscale overlay (from deploy/docker)
+docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
+
+# Expose HTTPS privately over your tailnet only
+tailscale serve --bg https / http://127.0.0.1:7002
+```
+
+- For cross-machine `pi` hosts over Tailscale, set `"localHost": "tailscale"` (or `PI_REMOTE_LOCAL_HOST=tailscale`) in `relay/config.json` to bind port `7001` only to the detected `100.64.0.0/10` address. `viewerHost: "tailscale"` works the same way.
+- `npm run qr` and `npm run personal -- --diagnose` detect `tailscale serve` and warn if public Funnel is enabled (read-only; never prints hostnames/IPs in diagnostics). Tailscale addresses stay separate from plain LAN QR candidates.
+- Private team mode (`8443`) supports the same pattern via `"deploymentMode": "tailscale"` in `<team-data-dir>/config.json` (see [team/config.example.json](team/config.example.json)) and `tailscale serve --bg https / http://127.0.0.1:8443`.
+
 ---
 
 ## Sending and scheduling messages
@@ -355,8 +374,11 @@ The following settings cover the personal relay. The [team service](DOC/90-priva
 - **Separated credentials**: Local extension channel (7001) and viewer channel (7002) use distinct tokens (plus optional Ed25519 device key auth & QR pairing). Secrets and `.env` files are gitignored.
 - **Strict path jail & ephemeral-only file relay**: `get_file` is strictly confined to the session's `cwd` (blocking `..` traversal and symlink escapes). The relay's 5-minute file cache stays strictly in memory, is never written to disk, expires automatically after 5 minutes, and is completely bypassed for E2EE encrypted rooms.
 - **Connection gating**: A device is only reachable while its attach window / extension is running.
-- **Local shell toggles**: Remote bash and interactive PTY shell can be disabled locally via `PI_REMOTE_ALLOW_BASH=0` or `PI_REMOTE_DISABLE_SHELL=1`.
-- **Single-user self-hosted design**: Anyone holding your viewer token can interact with your sessions; always protect public access with a private network, Cloudflare Tunnel, or TLS reverse proxy.
+- **Server-only config templates**: Complete operator settings live in [relay/config.example.json](relay/config.example.json) (copied to `relay/config.json`) and [team/config.example.json](team/config.example.json) (`<team-data-dir>/config.json`, or `--config`). Web, iOS, and Android clients cannot override these server settings.
+- **Optional permission & execution policies (convenient personal defaults)**: Personal mode keeps daily use friction-free by default (`adminToken` optional, `requireAdminForCommands=false`, `requireAdminForStt=false`, `allowRemoteBash=true`, `allowRemoteShell=true`; team mode `requireAdminProof=false`). Operators who want stricter separation can enable those flags directly in server config or environment variables.
+- **HTTP security headers & CSP**: Static responses, `/healthz`, and `/api/stt/*` emit `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; static pages use SHA-256 `script-src` hashes for `index.html` inline bootstrap scripts (with optional `cspConnectSrc` / `cspExtraConnectSrc` and `securityHeaders: false` opt-out).
+- **Local shell & `ask_user` toggles**: Disable remote bash with `PI_REMOTE_ALLOW_BASH=0`, interactive PTY shell with `PI_REMOTE_ALLOW_SHELL=0`, or both with `PI_REMOTE_DISABLE_SHELL=1`. Set `PI_REMOTE_ASK_USER=0` to skip registering `ask_user` so a host extension such as `pi-ask-user` stays authoritative (see `.env.example` for the `ctx.ui.custom()` fallback note).
+- **Single-user self-hosted design**: Anyone holding your viewer token can interact with your sessions; always protect remote access with Tailscale, a private network, Cloudflare Tunnel, or a TLS reverse proxy.
 
 ---
 
@@ -395,6 +417,9 @@ If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues
 ## Documentation
 
 - Deployment & troubleshooting: [deploy/README.md](deploy/README.md)
+- Docker Compose deployment: [deploy/docker/README.md](deploy/docker/README.md)
+- Server-only relay config template: [relay/config.example.json](relay/config.example.json)
+- Private team mode & config template: [DOC/90-private-team-mode.md](DOC/90-private-team-mode.md), [team/config.example.json](team/config.example.json)
 - UI development: [ui/README.md](ui/README.md)
 - Sync protocol & command specs: [readyUI/data-interface.md](readyUI/data-interface.md)
 - Terminal vs. remote capability inventory: [readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)

@@ -326,6 +326,25 @@ pi                              # 任意终端/目录直接运行 pi —— 无�
 
 新建 [Docker 配置](deploy/docker/README.md)时两个端口都只供本机使用。旧的 `.env` 缺少 `PI_REMOTE_VIEWER_BIND` 时，网页端口仍会监听所有网卡。私用可加上 `PI_REMOTE_VIEWER_BIND=127.0.0.1`，再执行 `docker compose up -d`。升级前请先[备份并验证恢复副本](deploy/docker/README.md#back-up-and-restore)。
 
+### Tailscale 私网模式
+
+如果你的多台设备都在同一个 Tailscale 网络里，可以让中继两个端口都只监听 `127.0.0.1`、零公网端口开放，由 Tailscale 负责 WireGuard 加密和可信 HTTPS 证书（浏览器与手机语音输入开箱即用）：
+
+```bash
+# 生成 Tailscale 个人中继配置（回环监听 + 默认关闭共享 localToken）
+node deploy/setup.cjs --local --tailscale
+
+# 或在 deploy/docker 目录使用 Tailscale overlay 启动
+docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
+
+# 仅在私网内暴露 HTTPS
+tailscale serve --bg https / http://127.0.0.1:7002
+```
+
+- **跨机接入 `7001`**：在 `relay/config.json` 设置 `"localHost": "tailscale"`（或环境变量 `PI_REMOTE_LOCAL_HOST=tailscale`），可让 `7001` 仅绑定本机探测到的 `100.64.0.0/10` 地址；`viewerHost: "tailscale"` 同理。
+- **二维码与诊断**：`npm run qr` 与 `npm run personal -- --diagnose` 支持只读探测 `tailscale serve` 和公网 Funnel 告警（诊断报告不输出主机名/IP），且 Tailscale 地址会与普通局域网二维码候选分离。
+- **团队模式（`8443`）**：在 `<team-data-dir>/config.json` 设置 `"deploymentMode": "tailscale"`（详见 [team/config.example.json](team/config.example.json)），再运行 `tailscale serve --bg https / http://127.0.0.1:8443`。
+
 ---
 
 ## 消息发送和定时任务
@@ -355,8 +374,11 @@ pi                              # 任意终端/目录直接运行 pi —— 无�
 - **双通道令牌隔离**：扩展通道（7001）与观看端通道（7002）使用独立令牌，并支持 Ed25519 设备密钥鉴权与扫码配对；敏感配置与 `.env` 均已加入 `.gitignore`。
 - **严格路径监狱与零落盘文件缓存**：`get_file` 严格限制在当前会话 `cwd` 内（拦截 `..` 穿越与符号链接逃逸）；中转端 5 分钟临时缓存仅驻留内存、绝不写盘、到期自动清除，且端到端加密房间（E2EE）绝不缓存明文文件。
 - **连接门控**：设备仅在连接窗口 / 扩展运行期间在线，关闭即立即断开。
-- **终端权限可控**：可通过本机环境变量 `PI_REMOTE_ALLOW_BASH=0` 关闭远程 bash，或 `PI_REMOTE_DISABLE_SHELL=1` 同时关闭交互式终端与远程 bash。
-- **单用户自托管定位**：持有 viewer token 即具备向本机会话发消息的能力，公网访问请务必配合内网穿透、Cloudflare Tunnel 或 TLS 反向代理使用。
+- **仅服务端可改的完整配置文件**：个人中继配置见 [relay/config.example.json](relay/config.example.json)（复制到 `relay/config.json`），私人团队配置见 [team/config.example.json](team/config.example.json)（`<team-data-dir>/config.json` 或 `--config`）。Web / iOS / Android 前端均无法修改这些服务端参数。
+- **可选权限与执行策略（个人默认便利优先）**：个人模式默认免 `adminToken` 即可完成日常操作（`requireAdminForCommands=false`、`requireAdminForStt=false`、`allowRemoteBash=true`、`allowRemoteShell=true`；团队模式 `requireAdminProof=false`）。需要更严格隔离时，可直接在服务端配置或环境变量里一键开启。
+- **HTTP 安全响应头与 CSP**：静态页面、`/healthz` 和 `/api/stt/*` 统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；静态页面为 `index.html` 内联启动脚本自动计算 SHA-256 `script-src` hash（支持 `cspConnectSrc` / `cspExtraConnectSrc` 与 `securityHeaders: false`）。
+- **终端与 `ask_user` 独立开关**：可通过 `PI_REMOTE_ALLOW_BASH=0` 关闭远程 bash、`PI_REMOTE_ALLOW_SHELL=0` 单独关闭交互式 PTY shell，或 `PI_REMOTE_DISABLE_SHELL=1` 同时关闭。设置 `PI_REMOTE_ASK_USER=0` 可跳过注册本扩展的 `ask_user` 以便与宿主 `pi-ask-user` 共存（`ctx.ui.custom()` 回退副作用见 `.env.example`）。
+- **单用户自托管定位**：持有 viewer token 即具备向本机会话发消息的能力，远程访问请务必配合 Tailscale、私网隧道、Cloudflare Tunnel 或 TLS 反向代理使用。
 
 ---
 
@@ -395,6 +417,9 @@ cd ui && npx tsc -b && npm run build
 ## 更多文档
 
 - 部署与排障：[deploy/README.md](deploy/README.md)
+- Docker Compose 部署：[deploy/docker/README.md](deploy/docker/README.md)
+- 个人中继服务端配置模板：[relay/config.example.json](relay/config.example.json)
+- 私人团队模式与配置模板：[DOC/90-private-team-mode.zh-CN.md](DOC/90-private-team-mode.zh-CN.md)、[team/config.example.json](team/config.example.json)
 - 界面开发：[ui/README.md](ui/README.md)
 - 同步协议与命令定义：[readyUI/data-interface.md](readyUI/data-interface.md)
 - 终端与远端能力对照：[readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
