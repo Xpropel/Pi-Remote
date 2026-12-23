@@ -76,13 +76,12 @@ export function useTeamChannel(client: TeamClient, thread: string) {
             const hadGap = dropped
             dropped = false
             setStream(prev => {
-              if (prev && prev.id === frame.id && prev.text && hadGap) {
-                return { id: frame.id, thread: frame.thread, text: prev.text + " … " + frame.text, interrupted: true }
-              }
-              if (prev && prev.id === frame.id && prev.interrupted) {
-                return { id: frame.id, thread: frame.thread, text: prev.text + frame.text, interrupted: true }
-              }
-              return { id: frame.id, thread: frame.thread, text: (prev && prev.id === frame.id ? prev.text : "") + frame.text }
+              const same = prev && prev.id === frame.id
+              const text = (same ? prev.text : "") + frame.text
+              const interrupted = Boolean(same && (prev.interrupted || (prev.text && hadGap)))
+              return interrupted
+                ? { id: frame.id, thread: frame.thread, text, interrupted: true }
+                : { id: frame.id, thread: frame.thread, text }
             })
           } else if (phase === "ready" && (frame.type === "policy" || frame.type === "refresh")) {
             if (frame.type === "policy") setPolicy(n => n + 1)

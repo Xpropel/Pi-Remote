@@ -116,6 +116,30 @@ test.describe("Chinese browser without an interface language preference", () => 
       await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
       await expect(page.getByLabel(ZH_LANG_LABEL, { exact: true })).toHaveValue("zh-CN")
     })
+
+    test(`${layout}: settings language control reflects auto-detected zh-CN and allows switching to English`, async ({ page }) => {
+      await page.setViewportSize(layout === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 960 })
+      await relayFixture(page)
+      await page.goto("/")
+      await page.getByLabel("\u67e5\u770b\u7aef token", { exact: true }).fill("test-viewer")
+      await page.getByRole("button", { name: "\u8fde\u63a5", exact: true }).click()
+      await openSettings(page, layout, "zh-CN")
+      if (layout === "desktop") {
+        const select = page.getByLabel(ZH_LANG_LABEL, { exact: true })
+        await expect(select).toHaveValue("zh-CN")
+        await Promise.all([page.waitForEvent("load"), select.selectOption("en")])
+      } else {
+        const picker = page.getByRole("button", { name: ZH_LANG_LABEL, exact: true })
+        await expect(picker).toContainText(LANGUAGE_NAMES["zh-CN"])
+        await picker.click()
+        await Promise.all([
+          page.waitForEvent("load"),
+          page.getByRole("listbox", { name: ZH_LANG_LABEL, exact: true }).getByRole("option", { name: "English" }).click(),
+        ])
+      }
+      await expect(page.locator("html")).toHaveAttribute("lang", "en")
+      expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).prefs.language, SETTINGS)).toBe("en")
+    })
   }
 })
 
@@ -172,6 +196,9 @@ test("phone language menu tolerates a pending scroll and dismisses when its trig
   })
   await expect(menu).toBeHidden()
   await picker.click()
-  await menu.getByRole("option", { name: LANGUAGE_NAMES["zh-CN"] }).click()
+  await Promise.all([
+    page.waitForEvent("load"),
+    menu.getByRole("option", { name: LANGUAGE_NAMES["zh-CN"] }).click(),
+  ])
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
 })

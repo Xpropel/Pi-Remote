@@ -334,7 +334,8 @@ test("CSP, case-insensitive local host check, and Vary: Origin merging work clea
   assert.match(csp, /font-src 'self' data:/);
   assert.match(csp, /img-src 'self' data: blob:/);
   assert.match(csp, /style-src 'self' 'unsafe-inline'/);
-  assert.match(csp, new RegExp(`connect-src 'self' ws://127\\.0\\.0\\.1:${f.app.port} https://viewer\\.example wss://viewer\\.example`));
+  assert.match(csp, new RegExp(`connect-src 'self' ws://127\\.0\\.0\\.1:${f.app.port} https://viewer\\.example wss://viewer\\.example https: wss: http://localhost:\\* http://127\\.0\\.0\\.1:\\* http://\\[::1\\]:\\* ws://localhost:\\* ws://127\\.0\\.0\\.1:\\* ws://\\[::1\\]:\\*`));
+  assert.doesNotMatch(csp, /connect-src[^;]*\s(?:http:|ws:|\*)(?:\s|;|$)/);
   assert.match(csp, /object-src 'none'/);
   assert.doesNotMatch(csp, /unsafe-eval/);
 
@@ -344,5 +345,6 @@ test("CSP, case-insensitive local host check, and Vary: Origin merging work clea
   const builder = makeWebCspBuilder(tmp, "https://group.example", ["https://viewer.example"], undefined);
   const built = builder({ headers: { host: "127.0.0.1:8443" } });
   assert.match(built, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
-  assert.match(built, /connect-src 'self' wss:\/\/group\.example https:\/\/viewer\.example wss:\/\/viewer\.example/);
+  assert.match(built, /connect-src 'self' wss:\/\/group\.example https:\/\/viewer\.example wss:\/\/viewer\.example https: wss: http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\* http:\/\/\[::1\]:\* ws:\/\/localhost:\* ws:\/\/127\.0\.0\.1:\* ws:\/\/\[::1\]:\*/);
+  assert.doesNotMatch(built, /connect-src[^;]*\s(?:http:|ws:|\*)(?:\s|;|$)/);
 });

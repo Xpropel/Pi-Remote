@@ -182,6 +182,11 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
     [{ languages: ['de-DE'], language: 'ja-JP' }, 'ja'],
   ]
 
+  const verifyHtml = fs.readFileSync(path.join(root, '../deploy/verify.html'), 'utf8')
+  const verifyMatch = verifyHtml.match(/(function matchLanguageTag[\s\S]*?function resolveLang[\s\S]*?\n\})/)
+  assert.ok(verifyMatch, 'missing deploy/verify.html language resolver')
+  const verifyI18n = Object.fromEntries(SUPPORTED_LANGUAGES.map((lang) => [lang, {}]))
+
   const originalWindow = globalThis.window
   try {
     for (const [nav, systemExpected] of navigatorCases) {
@@ -209,6 +214,12 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
           const vmWindow = { localStorage }
           runInNewContext(langScript, { document, window: vmWindow, navigator: nav })
           assert.equal(document.documentElement.lang, runtimeLang, `index.html parity ${JSON.stringify(nav)} / ${String(raw)}`)
+          const verifyLang = runInNewContext(verifyMatch[1] + '\nresolveLang();', {
+            I18N: verifyI18n,
+            localStorage,
+            navigator: nav,
+          })
+          assert.equal(verifyLang, runtimeLang, `verify.html parity ${JSON.stringify(nav)} / ${String(raw)}`)
         }
       })
     }

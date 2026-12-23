@@ -117,7 +117,9 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
   const follow = useRef(true)
   const last = useRef(data)
   const top = useRef<number | null>(null)
-  const delta = data.running && channel.stream?.id === data.running ? channel.stream.text : ""
+  const stream = data.running && channel.stream?.id === data.running ? channel.stream : undefined
+  const delta = stream?.text ?? ""
+  const interrupted = Boolean(stream?.interrupted)
   // Reconcile tail updates without silently dropping messages when >=40 arrive.
   useEffect(() => {
     const prior = last.current
@@ -220,8 +222,8 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
         )}
         {tailRows.map(renderRow)}
         {data.running && (
-          <article data-sender="assistant" data-reconnecting={channel.disconnected || undefined}>
-            <small>Pi · {channel.disconnected ? t("Reconnecting…") : t("Running")}</small>
+          <article data-sender="assistant" data-reconnecting={channel.disconnected || undefined} data-interrupted={interrupted || undefined}>
+            <small>Pi · {channel.disconnected ? t("Reconnecting…") : interrupted ? t("Running") + " · …" : t("Running")}</small>
             <PiProse markdown={delta} streaming />
           </article>
         )}

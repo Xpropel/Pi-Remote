@@ -548,9 +548,16 @@ test("disconnecting mid-stream preserves partial chunks as reconnecting and reco
   await expect(page.getByText("Partial chunk preserved")).toBeVisible()
   await expect(page.getByText("Pi · Reconnecting…")).toBeVisible()
 
-  worker.send({ type: "result", id: offer.id, state: "done", text: "Authoritative completed reply" })
   await context.setOffline(false)
+  await expect(page.getByText(/Connection lost/)).toHaveCount(0, { timeout: 12000 })
+  worker.send({ type: "delta", id: offer.id, text: " tail" })
+  await expect(page.locator('article[data-interrupted="true"]')).toContainText("Partial chunk preserved tail")
+  await expect(page.locator('article[data-interrupted="true"] small')).toContainText("Pi · Running · …")
+  expect(await page.locator('article[data-interrupted="true"]').innerText()).not.toContain(" … tail")
+
+  worker.send({ type: "result", id: offer.id, state: "done", text: "Authoritative completed reply" })
   await expect(page.getByText("Authoritative completed reply")).toBeVisible({ timeout: 12000 })
   await expect(page.getByText("Partial chunk preserved")).toHaveCount(0)
+  await expect(page.locator('article[data-interrupted="true"]')).toHaveCount(0)
   await expect(page.getByText(/Reconnecting…/)).toHaveCount(0)
 })

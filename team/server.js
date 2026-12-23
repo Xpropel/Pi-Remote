@@ -207,6 +207,21 @@ function makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) {
       connect.add(origin);
       connect.add(origin.replace(/^http/, "ws"));
     }
+    // The hosted web shell lets users enter any valid separate team origin (https/wss, or loopback http/ws
+    // matching teamOrigin()). Each target team server still enforces its own Origin allowlist and bearer auth;
+    // API responses keep strict API_CSP and remote cleartext http:/ws: remain blocked.
+    for (const source of [
+      "https:",
+      "wss:",
+      "http://localhost:*",
+      "http://127.0.0.1:*",
+      "http://[::1]:*",
+      "ws://localhost:*",
+      "ws://127.0.0.1:*",
+      "ws://[::1]:*",
+    ]) {
+      connect.add(source);
+    }
     return [
       "default-src 'self'",
       `script-src ${scripts}`,
