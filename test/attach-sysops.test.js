@@ -1425,7 +1425,7 @@ function isolatedWorker(t) {
   const { ctl, dir } = makeCtl({ platform: process.platform, launcher: "hidden" });
   ctl.env = { ...ctl.env, PI_CODING_AGENT_DIR: path.join(dir, "agent"), PI_CODING_AGENT_SESSION_DIR: path.join(dir, "history") };
   ctl.childEnv = { ...ctl.childEnv, PI_CODING_AGENT_DIR: ctl.env.PI_CODING_AGENT_DIR };
-  ctl.projects = [dir];
+  ctl.projects = [fs.realpathSync.native(dir)];
   ctl.opsKillProcess = () => { throw new Error("unexpected process signal"); };
   ctl.sessionLookup = async id => ({ cwd: dir, path: path.join(dir, id + ".jsonl") });
   const markers = attach.exitCodeDir(dir, ctl.childEnv);
