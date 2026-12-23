@@ -1130,18 +1130,19 @@ test("CommandChannel: assigns codes for local failures (result_unknown/offline/c
   await assert.rejects(pending, (e) => e.code === "closed" && e.message === "bye")
 })
 
-test("roster: parses auth/paired, normalizes invalid values to null/false, defaults unregistered placeholder", () => {
+test("roster: parses auth/paired/keyFp, normalizes invalid values to null/false, defaults unregistered placeholder", () => {
   const devices = devicesFromRoomList(
     [
       { id: "a", name: "Mac", platform: "macos", online: true, auth: "token", paired: true },
       { id: "b", name: "PC", platform: "windows", online: true, auth: "legacy", paired: false },
       { id: "c", name: "Old", online: false, auth: "weird", paired: "yes" },
+      { id: "d", name: "Keyed", platform: "linux", online: true, auth: "key", paired: false, keyFp: "a1b2" },
     ],
     [{ id: "r1", online: true }],
   )
   assert.deepEqual(
-    devices.map((d) => [d.id, d.auth, d.paired]),
-    [["a", "token", true], ["b", "legacy", false], ["c", null, false], ["Unregistered device", null, false]],
+    devices.map((d) => [d.id, d.auth, d.paired, d.keyFp ?? null]),
+    [["a", "token", true, null], ["b", "legacy", false, null], ["c", null, false, null], ["d", "key", false, "a1b2"], ["Unregistered device", null, false, null]],
   )
 })
 
@@ -1167,6 +1168,8 @@ test("device auth state copy and revoke eligibility; unregistered device cannot 
   assert.equal(canRevoke({ id: "a", auth: null, paired: true }), true)
   assert.equal(canRevoke({ id: "a", auth: "token", paired: false }), true)
   assert.equal(canRevoke({ id: "a", auth: "legacy", paired: false }), false)
+  assert.equal(canRevoke({ id: "a", auth: "key", paired: false }), true)
+  assert.equal(canRevoke({ id: "a", auth: null, paired: false, keyFp: "a1b2" }), true)
   assert.equal(canRevoke({ id: "Unregistered device", auth: null, paired: true }), false)
 })
 

@@ -258,10 +258,12 @@ export type Device = {
   firstSeenAt: number | null
   /** Connection window expiry timestamp (sent while window is online; null when offline or old relay) */
   windowExpiresAt: number | null
-  /** Auth mode of current online connection (v4 device.token): token = device token, legacy = shared localToken; null when offline or old relay */
-  auth: "token" | "legacy" | null
+  /** Auth mode of current online connection (v4 device.token): token = device token, key = device identity key, legacy = shared localToken; null when offline or old relay */
+  auth: "token" | "legacy" | "key" | null
   /** Whether a valid device token exists (paired and not revoked) */
   paired: boolean
+  /** Device identity key fingerprint (sent when client declares crypto.auth; absent on old relays or token-only devices) */
+  keyFp?: string | null
   /**
    * Device <-> relay heartbeat RTT (ms; smoothed integer from relay ping/pong measurements).
    * Populated only when online with at least one pong sample; null when offline, freshly connected, or old relay.
@@ -444,9 +446,9 @@ export function deviceAuthState(device: Pick<Device, "auth" | "paired">): { text
   return { text: t("Not paired"), tone: "muted" }
 }
 
-/** Only devices with a revocable token or currently connected via token can be revoked; unregistered legacy devices have no identity */
-export function canRevoke(device: Pick<Device, "id" | "auth" | "paired">): boolean {
-  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token")
+/** Devices with a revocable token, a token connection, or a registered identity key can be revoked; unregistered legacy devices have no identity */
+export function canRevoke(device: Pick<Device, "id" | "auth" | "paired" | "keyFp">): boolean {
+  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token" || device.auth === "key" || !!device.keyFp)
 }
 
 /** Device platform display name. relay normalizes darwin / win32 to macos / windows; tolerates legacy values too. */
@@ -1110,8 +1112,9 @@ function parseDevice(raw: unknown): Device | null {
     lastAttachAt: typeof raw.lastAttachAt === "number" ? raw.lastAttachAt : null,
     firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : null,
     windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
-    auth: raw.auth === "token" || raw.auth === "legacy" ? raw.auth : null,
+    auth: raw.auth === "token" || raw.auth === "legacy" || raw.auth === "key" ? raw.auth : null,
     paired: raw.paired === true,
+    ...(typeof raw.keyFp === "string" && raw.keyFp ? { keyFp: raw.keyFp } : {}),
     // Latency allowlist: finite non-negative numbers only; absent / null / string / negative -> null (never write "no sample" as 0ms)
     latencyMs:
       typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0

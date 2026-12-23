@@ -47,10 +47,12 @@ export type PiDevice = {
   firstSeenAt: number | null
   /** Connection window expiry timestamp (sent while window is online; null when offline or on older relays) */
   windowExpiresAt: number | null
-  /** Auth mode of current online connection: token = device token, legacy = shared localToken; null when offline or on older relays */
-  auth: "token" | "legacy" | null
+  /** Auth mode of current online connection: token = device token, key = device identity key, legacy = shared localToken; null when offline or on older relays */
+  auth: "token" | "legacy" | "key" | null
   /** Whether a valid device token exists (paired and not revoked) */
   paired: boolean
+  /** Device identity key fingerprint (sent when client declares crypto.auth; absent on old relays or token-only devices) */
+  keyFp?: string | null
 }
 
 export type PiListedSession = {
