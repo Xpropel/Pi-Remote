@@ -82,6 +82,9 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     deinit {
+        cancelDemoTimers()
+        dismissTimer?.invalidate()
+        dismissTimer = nil
         NotificationCenter.default.removeObserver(self)
         endBackgroundKeepAlive()
     }
@@ -99,7 +102,9 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
     private func beginBackgroundKeepAlive() {
         guard bgTaskId == .invalid else { return }
         bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "PiRemoteLiveActivity") { [weak self] in
-            self?.endBackgroundKeepAlive()
+            DispatchQueue.main.async {
+                self?.endBackgroundKeepAlive()
+            }
         }
     }
 

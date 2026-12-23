@@ -373,7 +373,7 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(bridgeVc, /CIColorInvert/);
   assert.match(bridgeVc, /class PiSpeechPlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
   assert.match(bridgeVc, /SFSpeechRecognizer/);
-  assert.match(bridgeVc, /Locale\(identifier: lang\.isEmpty \? "en-US" : lang\)/);
+  assert.match(bridgeVc, /Locale\(identifier: Self\.resolveSpeechLocaleIdentifier\(lang\)\)/);
   assert.match(bridgeVc, /AVAudioEngine/);
   assert.equal(HAS_CJK.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
 
@@ -635,7 +635,31 @@ test("iOS native Cloud STT 16kHz PCM WAV recorder integrates cleanly with voice.
   assert.match(bridgeVc, /AVAudioSession\.interruptionNotification/);
   assert.match(bridgeVc, /"wavLevel"/);
   assert.match(bridgeVc, /"wavAutoStop"/);
+  assert.match(bridgeVc, /static func resolveSpeechLocaleIdentifier\(/);
+  assert.match(bridgeVc, /Locale\.preferredLanguages/);
+  assert.match(bridgeVc, /let explicit = raw\?\.trimmingCharacters\(in: \.whitespacesAndNewlines\) \?\? ""/);
+  assert.match(bridgeVc, /if !explicit\.isEmpty \{\s*return explicit\s*\}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("zh"\) \{ return "zh-CN" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("ja"\) \{ return "ja-JP" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("ko"\) \{ return "ko-KR" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("es"\) \{ return "es-ES" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("fr"\) \{ return "fr-FR" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("en"\) \{ return "en-US" \}/);
+  assert.match(bridgeVc, /return "en-US"/);
+  assert.match(bridgeVc, /Locale\(identifier: Self\.resolveSpeechLocaleIdentifier\(lang\)\)/);
+  assert.equal(/lang\.isEmpty \? "en-US" : lang/.test(bridgeVc), false, "empty lang must follow system preferredLanguages before en-US fallback");
+  assert.match(bridgeVc, /request\.append\(buffer\)/, "audio tap captures request directly to avoid cross-thread self.recognitionRequest race");
   assert.equal(/[\u4e00-\u9fff]/.test(bridgeVc), false, "PiBridgeViewController.swift must remain pure ASCII");
+
+  const appPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "Info.plist"), "utf8");
+  const extPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "PiLiveActivityExtension", "Info.plist"), "utf8");
+  for (const [name, plist] of [["App", appPlist], ["PiLiveActivityExtension", extPlist]]) {
+    assert.match(plist, /<key>CFBundleDevelopmentRegion<\/key>\s*<string>en<\/string>/, `${name} Info.plist development region must stay en`);
+    assert.match(plist, /<key>CFBundleLocalizations<\/key>/, `${name} Info.plist must declare CFBundleLocalizations`);
+    for (const loc of ["en", "zh-Hans", "ja", "ko", "es", "fr"]) {
+      assert.match(plist, new RegExp(`<string>${loc}</string>`), `${name} Info.plist missing localization ${loc}`);
+    }
+  }
 
   const composer = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "ComposerContainer.tsx"), "utf8");
   assert.match(composer, /data-stt-mode=\{dictation\.mode\}/);
