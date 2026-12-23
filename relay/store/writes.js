@@ -1,5 +1,5 @@
 "use strict";
-const { entryJson, fileStamp, sameVersion, recoverable } = require("./pressure");
+const { entryJson, fileStamp, sameVersion, recoverable, isUnsupportedDirSyncError } = require("./pressure");
 /**
  * relay/store/writes.js — Live event recording, tool-end metadata, remote
  * echo supersede/failure, write batching & fsync durability, segment sealing,
@@ -266,18 +266,19 @@ const writeMethods = {
   /** fsync the data directory for entry durability: file fsync covers data blocks only, not new/renamed/deleted entries.
    *  Best effort: Windows and some filesystems disallow directory fsync, so warn once and degrade without blocking writes
    *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost). */
-  _fsyncDir(dir = this.dir, { strict = false } = {}) {
+  _fsyncDir(dir = this.dir, { strict = false, room = null } = {}) {
     let fd;
     try {
       fd = fs.openSync(dir, "r");
       fs.fsyncSync(fd);
+      if (room) room._dirSyncUnsupported = false;
       return true;
     } catch (dirFsyncError) {
       // Until a migration commits, a real directory I/O failure must abort
       // publication. Preserve the usual fallback on unsupported filesystems.
-      const unsupported = ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(dirFsyncError.code)
-        || (process.platform === "win32" && ["EPERM", "EACCES"].includes(dirFsyncError.code));
+      const unsupported = isUnsupportedDirSyncError(dirFsyncError);
       if (strict && !unsupported) throw dirFsyncError;
+      if (room && unsupported) room._dirSyncUnsupported = true;
       this._warnDirSync(dir, dirFsyncError);
       return false;
     } finally {
@@ -295,19 +296,25 @@ const writeMethods = {
    *  force=true is used after pointer renames so the new directory entry is synced even if synced previously. */
   _syncRoomDir(room, { force = false } = {}) {
     const now = this._now();
-    if (!force && room.dirSynced) return true;
+    if (!force && (room.dirSynced || room._dirSyncUnsupported)) return room.dirSynced;
     if (!force && room._dirSyncRetryAt && now < room._dirSyncRetryAt) return false;
-    return this._noteDirSync(room, this._fsyncDir(room.dir || path.dirname(room.file)));
+    return this._noteDirSync(room, this._fsyncDir(room.dir || path.dirname(room.file), { room }));
   },
 
   _noteDirSync(room, success) {
     if (success) {
       room.dirSynced = true;
+      room._dirSyncUnsupported = false;
       room._dirSyncRetryAt = 0;
       room._dirSyncTries = 0;
       return true;
     }
     room.dirSynced = false;
+    if (room._dirSyncUnsupported) {
+      room._dirSyncRetryAt = 0;
+      room._dirSyncTries = 0;
+      return false;
+    }
     room._dirSyncTries = (room._dirSyncTries || 0) + 1;
     const delay = Math.min(
       DIR_FSYNC_RETRY_MAX_MS,
@@ -380,7 +387,7 @@ const writeMethods = {
     try { size = fs.statSync(room.file).size; } catch { return false; }
     if (size <= 0 || !this._fsyncFile(room.file, room._fileStamp)) return false;
     if (!this._moveSegment(room, size)) return false;
-    this._fsyncDir(room.dir);
+    this._fsyncDir(room.dir, { room });
     this._writeManifest(room);
     return true;
   },
@@ -408,6 +415,7 @@ const writeMethods = {
     room._observed = null;
     room._fileStamp = null;
     room.dirSynced = false;
+    room._dirSyncUnsupported = false;
     room.sealedBytes += size;
     room._manifestEntries[room.segs.length - 1] = entry;
     room._segLines = 0;
@@ -476,9 +484,12 @@ const writeMethods = {
         if (!(bytesWritten > 0)) throw new Error("writeSync wrote 0 bytes");
         written += bytesWritten;
       }
-      if (staged) staged.publish(data.length);
+      if (staged) {
+        fd = undefined;
+        staged.publish(data.length);
+      }
       rememberBytes(room, off, data);
-      room._fileStamp = fileStamp(fd);
+      room._fileStamp = fileStamp(staged ? room.file : fd);
       if (room._fileStamp?.size !== off + data.length) room._backingChanged = true;
       return { ok: true, off, size: off + data.length, writtenLines: lineCount, partial: false };
     } catch (writeError) {
@@ -669,7 +680,7 @@ const writeMethods = {
       room._syncPending = false;
       room._unsynced = false;
       this._budget.update(room);
-      if (!room.dirSynced) this._syncRoomDir(room);
+      if (!room.dirSynced && !room._dirSyncUnsupported) this._syncRoomDir(room);
     }
     if (!room.buf.length) return this._clearRetry(room);
     const batchLines = room.buf;
@@ -692,7 +703,7 @@ const writeMethods = {
       this._clearRetry(room);
       // Sync directory entry after first successful write to a new file so filename survives power loss.
       // _syncRoomDir keeps dirSynced=false on failure and retries with backoff on later flushes.
-      if (sync && !room.dirSynced) this._syncRoomDir(room);
+      if (sync && !room.dirSynced && !room._dirSyncUnsupported) this._syncRoomDir(room);
       if (allowCheckpoint) this._maybeCheckpoint(room);
       if (sync) this._budget.update(room);
       return;
@@ -789,6 +800,7 @@ const writeMethods = {
       room.resetFailed = false;
       // New (or freshly truncated) file: re-sync directory entry (retries with backoff on failure).
       room.dirSynced = false;
+      room._dirSyncUnsupported = false;
       room._dirSyncRetryAt = 0;
       room._dirSyncTries = 0;
       room.fileCapped = false;
@@ -1448,6 +1460,7 @@ const writeMethods = {
     const out = {};
     if (room._indexFailed) out.historyIncomplete = true;
     if (room._writeFailures) out.writePending = true;
+    if (room._writeFailures && room._writeConflict) out.writeConflict = true;
     if (room.fileCapped) out.fileCapped = true;
     if (room.capWarned) out.fileWarned = true;
     if (room.dropped > 0) out.dropped = room.dropped;

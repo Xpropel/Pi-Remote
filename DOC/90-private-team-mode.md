@@ -28,7 +28,7 @@ npm run team -- init --name Studio --admin Lin
 npm run team -- serve
 ```
 
-Save the initial administrator's member key when printed in the interactive terminal. For noninteractive initialization, add `--out /private/owner.ptkey` to write a **new** private file. Put secrets and backups outside both the checkout and any served directory. Sign in on the same computer at `http://127.0.0.1:8443`. The default data directory is `~/.pi-remote-team`. Use the same `--data DIR` on each server command if you change it. The directory must be private to the service account (0700 on Unix).
+Save the initial administrator's member key when printed in the interactive terminal. For noninteractive initialization, add `--out /private/owner.ptkey` to write a **new** private file. Put secrets and backups outside both the checkout and any served directory. Sign in on the same computer at `http://127.0.0.1:8443`. The default data directory is `~/.pi-remote-team`. Use the same `--data DIR` on each server command if you change it. On Unix, the data directory and database files must be owned by the service account with mode 0700 / 0600 and a single link (`nlink === 1`). On Windows, private file, directory, and database isolation relies on NTFS ACLs.
 
 ### Phone or another computer
 
@@ -42,6 +42,7 @@ npm run team -- serve --listen 192.168.1.20 --port 8443 \
 ```
 
 - With a TLS reverse proxy, run `npm run team -- serve --public-origin https://group.example.net` and proxy that dedicated origin to `http://127.0.0.1:8443`. Forward the original `Origin` and `Authorization` headers. Enable WebSocket upgrades for `/team/v1/events` and `/team/v1/host`. Preserve paths, disable API caching and avoid logging request bodies or credentials.
+- By default, forwarded IP headers (`X-Forwarded-For`, `X-Real-IP`) are **ignored** (`--trust-proxy` is off by default), so clients behind a proxy share a rate-limit budget per surface (login, admin verification, and WebSocket). If every request arrives through a trusted reverse proxy that appends the client address to `X-Forwarded-For` (and overwrites/strips untrusted `X-Real-IP`), pass `--trust-proxy` so the server uses the validated right-most forwarded IP. Never pass `--trust-proxy` when clients can connect directly to the team server port.
 
 Open the team origin in a browser or enter its address in the app. The server accepts its own web origin and bundled mobile clients. If a separate trusted Pi Remote web app serves the login page, add `--allow-origin https://viewer.example.net` to the team server command. Repeat for each trusted origin. Use the team site directly when no separate origin is needed. Never disable certificate verification. For a private CA, install trust on each client and set `NODE_EXTRA_CA_CERTS` for the Node worker as appropriate.
 
@@ -74,7 +75,7 @@ npm run team -- host --host-dir "$HOME/team-hosts/atlas" --model PROVIDER/MODEL_
 
 On PowerShell set `$env:PI_CODING_AGENT_DIR` in a dedicated shell for the login command and close that shell afterward. The host command also accepts the dedicated profile's `defaultProvider` and `defaultModel` when `--model` is omitted. Its offline check verifies the configured model ID without sending a message. It cannot verify a provider's balance or availability.
 
-Leave the team server and worker running. The worker starts a fresh, text-only Pi process per turn with an empty working directory. It forwards the current prompt and up to 24 recent messages within a 96 KiB history budget. It does not automatically send file snapshots to Pi. Tools, extensions, MCP, skills, context files, terminal access and personal credentials are disabled or excluded. Use a dedicated OS account for filesystem isolation.
+Leave the team server and worker running. The worker starts a fresh, text-only Pi process per turn with an empty working directory. It forwards the current prompt and up to 24 recent messages within a 96 KiB history budget (truncating the latest message on a UTF-8 boundary when that single message exceeds 96 KiB). It does not automatically send file snapshots to Pi. Only `NODE_EXTRA_CA_CERTS`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (and their lowercase variants), and on Windows `SystemRoot`, `WINDIR`, `ComSpec`, and `PATHEXT` are forwarded alongside the isolated `PATH` and profile paths. Tools, extensions, MCP, skills, context files, terminal access, `HOME`, and personal `PI_*` or provider credentials are disabled or excluded. Use a dedicated OS account for filesystem isolation (and NTFS ACLs on Windows).
 
 The first real prompt may consume model credit. In **Shared projects** check the device and project names, create a session and send a short message. If the project is absent, check the grant and enrollment. If it is offline, check the worker's connection and certificate. If a turn fails, verify the dedicated provider account and exact model, then review the task before sending again.
 

@@ -802,13 +802,27 @@ test("receipt directory sync is part of a host's durable acknowledgement", t => 
 
 test("a silent short handoff write cannot authorize dispatch and a missing newline preserves a prior ID", t => {
   const { store, room, ledger, restart } = handoffs(t);
+  const originalOpen = fs.openSync;
+  const originalClose = fs.closeSync;
   const original = fs.appendFileSync;
+  const trackedFds = new Set();
+  const openHook = t.mock.method(fs, "openSync", (file, ...args) => {
+    const fd = originalOpen(file, ...args);
+    if (String(file) === ledger || String(file).startsWith(ledger + ".")) trackedFds.add(fd);
+    return fd;
+  });
+  const closeHook = t.mock.method(fs, "closeSync", (fd) => {
+    trackedFds.delete(fd);
+    return originalClose(fd);
+  });
   const partial = t.mock.method(fs, "appendFileSync", (file, value, ...args) => {
-    const target = file === ledger || (Number.isInteger(file) && fs.fstatSync(file).ino === fs.statSync(ledger).ino);
+    const target = file === ledger || (Number.isInteger(file) && trackedFds.has(file));
     original(file, target ? value.slice(0, 10) : value, ...args);
   });
   assert.equal(store.reserveSend(room, "partial").state, "failed");
   partial.mock.restore();
+  openHook.mock.restore();
+  closeHook.mock.restore();
   assert.equal(store.reserveSend(room, "partial").state, "reserved");
   fs.truncateSync(ledger, fs.statSync(ledger).size - 1);
   assert.equal(restart().reserveSend(room, "partial").state, "duplicate");
@@ -989,4 +1003,31 @@ test("a wall-clock rollback on restart preserves all dispositions without changi
   assert.equal(resumed.reserveSend(room, "failed").state, "final");
   advance(1);
   for (const kind of kinds) assert.equal(resumed.reserveSend(room, kind).state, "reserved");
+});
+
+test("sync and async fsync failures leave no un-fsynced send record on disk so retries reserve cleanly", async t => {
+  const { store, room, ledger, restart } = handoffs(t);
+  // First commit succeeds so we verify both append-over-existing and first-write cases.
+  assert.equal(store.reserveSend(room, "committed").state, "reserved");
+  const stable = fs.readFileSync(ledger, "utf8");
+
+  const syncFail = t.mock.method(fs, "fsyncSync", () => { throw Object.assign(new Error("sync io"), { code: "EIO" }); });
+  assert.equal(store.reserveSend(room, "sync-failed").state, "failed");
+  syncFail.mock.restore();
+  assert.equal(fs.readFileSync(ledger, "utf8"), stable);
+  assert.equal(restart().reserveSend(room, "sync-failed").state, "reserved");
+  const beforeAsync = fs.readFileSync(ledger, "utf8");
+
+  const asyncFail = t.mock.method(fs, "fsync", (_fd, done) => {
+    setImmediate(() => done(Object.assign(new Error("async sync io"), { code: "EIO" })));
+  });
+  const pending = store.reserveSend(room, "async-failed", true);
+  assert.equal(pending.state, "reserved");
+  assert.equal(await pending.ready, false);
+  asyncFail.mock.restore();
+  assert.equal(fs.readFileSync(ledger, "utf8"), beforeAsync);
+  assert.equal(store.reserveSend(room, "async-failed").state, "reserved");
+  assert.equal(store.reserveSend(room, "committed").state, "duplicate");
+  // No leftover temp files.
+  assert.deepEqual(fs.readdirSync(path.dirname(ledger)).filter(name => name.endsWith(".tmp")), []);
 });

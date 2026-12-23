@@ -56,7 +56,7 @@ function changeJson(before, changes) {
 
 function withStoppedRelay(root, env, config, operation) {
   const { state } = inspectAttachWindow(resolveAttachFile(path.join(root, ".env"), env));
-  if (attachPidAlive(Number(state?.pid))) throw new Error("Stop the active attach window before changing this installation.");
+  if (attachPidAlive(Number(state?.pid), state?.birth)) throw new Error("Stop the active attach window before changing this installation.");
   const dirs = [config.dataDir || "data/rooms", config.accountsDir || "data/accounts"]
     .map(dir => path.resolve(root, dir)).filter(dir => fs.existsSync(dir));
   let locks;

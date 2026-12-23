@@ -899,3 +899,21 @@ test("web compilation retries one installed tool failure with a separate output,
   assert.deepEqual(tries, ["run", "run", "run", "ci", "run"]);
   assert.equal(read(index), published);
 });
+
+test("findPiPackageDir walks host paths even when caller passes another platform label", t => {
+  const { findPiPackageDir } = require("../deploy/lib/attach-sysops.cjs");
+  const { root } = fixture(t);
+  const pkgDir = path.join(root, "pi-pkg");
+  const bin = path.join(pkgDir, "dist", "cli.js");
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, "");
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+    name: "@earendil-works/pi-coding-agent",
+    version: "1.10.0",
+    engines: { node: ">=99.9.9" },
+  }));
+  const other = process.platform === "win32" ? "linux" : "win32";
+  const found = findPiPackageDir(bin, other);
+  assert.equal(found?.version, "1.10.0");
+  assert.equal(found?.minimumNode, "99.9.9");
+});

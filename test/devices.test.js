@@ -1494,3 +1494,157 @@ test("two pairing dialogs: regeneration retires only the predecessor; the roster
   assert.equal((await pair(next, "Laptop")).ok, true);
   assert.equal((await pair(next, "Duplicate")).ok, false);
 });
+
+test("multi-account isolation: key/token auth, rooms, receipts, schedules (primeAll), and strict purge events stay isolated", async (t) => {
+  const dataDir = tmpDir();
+  const accountsDir = path.join(dataDir, "accounts");
+  const seed = new AccountIndex(accountsDir);
+  // Pre-seed two separate accounts: "admin" (relay default) and "bob" (second account).
+  seed.touchAccount("admin", 10);
+  seed.touchAccount("bob", 10);
+  const bobToken = "bob-device-secret-token";
+  const bobTokenHash = crypto.createHash("sha256").update(bobToken).digest("hex");
+  seed.upsertDevice("bob", { id: "dev-bob-tok", name: "Bob Token PC", platform: "linux", projects: ["/bob"], pairedAt: 10, updatedAt: 10 });
+  seed.issueDeviceToken("bob", "dev-bob-tok", bobTokenHash, 10);
+  const bobKeys = crypto.generateKeyPairSync("ed25519");
+  const bobBox = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const bobSignPub = bobKeys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const bobBoxPub = bobBox.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const bobKeyFp = crypto.createHash("sha256").update(Buffer.from(bobSignPub, "base64")).digest("hex").slice(0, 16);
+  seed.upsertDevice("bob", {
+    id: "dev-bob-key",
+    name: "Bob Key PC",
+    platform: "macos",
+    projects: ["/bob-key"],
+    pairedAt: 10,
+    updatedAt: 10,
+    keys: { sign: { alg: "ed25519", pub: bobSignPub, addedAt: 10 }, box: { alg: "p256", pub: bobBoxPub } },
+  });
+  seed.applyManifest("bob", "dev-bob-tok", { full: true, updatedAt: 10, sessions: [{ id: "bob-old", name: "Bob Secret", cwd: "/bob", updatedAt: 10 }] });
+  seed.applyManifest("admin", "dev-admin", { full: true, updatedAt: 10, sessions: [{ id: "admin-old", name: "Admin Session", cwd: "/admin", updatedAt: 10 }] });
+
+  // Pre-seed schedules for both accounts to verify scheduleStore.primeAll() restores both isolated.
+  const { ScheduleStore } = require("../relay/scheduleStore.js");
+  const preSched = new ScheduleStore(accountsDir);
+  const dueAt = Date.now() + 60000;
+  const adminSch = preSched.create("admin", { roomId: "room-admin", deviceId: "dev-admin", text: "admin-tick", segment: "steer", kind: "once", at: dueAt, nextAt: dueAt, expireAt: dueAt + 60000 });
+  const bobSch = preSched.create("bob", { roomId: "room-bob", deviceId: "dev-bob-tok", text: "bob-tick", segment: "steer", kind: "once", at: dueAt, nextAt: dueAt, expireAt: dueAt + 60000 });
+  assert.ok(adminSch && bobSch);
+
+  const { purgeSessions } = require("../relay/purge.js");
+  const { authPayload } = require("../relay/pairing.js");
+  const { recordFinalFrame } = require("../relay/receipts.js");
+
+  const relay = await boot({ dataDir, accountId: "admin", persistTranscripts: true });
+  t.after(async () => { await relay.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+
+  // 1. primeAll loaded both accounts' schedules into isolated buckets.
+  assert.equal(relay.schedule.store.get("admin", adminSch.id)?.text, "admin-tick");
+  assert.equal(relay.schedule.store.get("bob", bobSch.id)?.text, "bob-tick");
+  assert.equal(relay.schedule.store.get("admin", bobSch.id), null);
+  assert.equal(relay.schedule.store.get("bob", adminSch.id), null);
+
+  // 2. Both deviceToken auth and Ed25519 key auth succeed for "bob" (no profile_mismatch).
+  const bobWin = client(relay.localPort);
+  t.after(() => bobWin.close());
+  await bobWin.opened;
+  bobWin.send({ type: "auth", role: "local", proto: 4, deviceId: "dev-bob-tok", deviceToken: bobToken });
+  const bobTokAuth = await bobWin.type("auth_result");
+  assert.equal(bobTokAuth.ok, true, JSON.stringify(bobTokAuth));
+  assert.equal(bobTokAuth.deviceId, "dev-bob-tok");
+
+  const bobKeyWin = client(relay.localPort);
+  t.after(() => bobKeyWin.close());
+  await bobKeyWin.opened;
+  const clientNonceBytes = crypto.randomBytes(16);
+  const clientNonce = clientNonceBytes.toString("base64");
+  bobKeyWin.send({ type: "auth", role: "local", proto: 4, deviceId: "dev-bob-key", keyFp: bobKeyFp, clientNonce });
+  const challenge = await bobKeyWin.type("auth_challenge");
+  const sig = crypto.sign(null, authPayload("dev-bob-key", Buffer.from(challenge.nonce, "base64"), clientNonceBytes), bobKeys.privateKey).toString("base64");
+  bobKeyWin.send({ type: "auth_response", sig });
+  const bobKeyAuth = await bobKeyWin.type("auth_result");
+  assert.equal(bobKeyAuth.ok, true, JSON.stringify(bobKeyAuth));
+  assert.equal(bobKeyAuth.deviceId, "dev-bob-key");
+
+  // 3. Registering devices & rooms keeps "bob" isolated from "admin" (even when client claims wrong accountId).
+  registerDevice(bobWin, { id: "dev-bob-tok", accountId: "admin", projects: ["/bob"] });
+  const bobExt = client(relay.localPort);
+  t.after(() => bobExt.close());
+  await bobExt.opened;
+  bobExt.send({ type: "auth", role: "local", proto: 4, deviceId: "dev-bob-tok", deviceToken: bobToken });
+  await bobExt.type("auth_result");
+  bobExt.send({ type: "room_register", room: { id: "room-bob", label: "Bob Room", cwd: "/bob", deviceId: "dev-bob-tok", accountId: "admin" } });
+  await bobExt.type("room_registered");
+
+  const adminWin = await authedLocal(relay);
+  t.after(() => adminWin.close());
+  registerDevice(adminWin, { id: "dev-admin", projects: ["/admin"] });
+  const adminExt = await authedLocal(relay);
+  t.after(() => adminExt.close());
+  adminExt.send({ type: "room_register", room: { id: "room-admin", label: "Admin Room", cwd: "/admin", deviceId: "dev-admin" } });
+  await adminExt.type("room_registered");
+
+  const roomAdmin = relay.rooms.peek("room-admin");
+  const roomBob = relay.rooms.peek("room-bob");
+  assert.equal(roomAdmin.accountId, "admin");
+  assert.equal(roomBob.accountId, "bob");
+  assert.equal(relay.devices.get("dev-bob-tok").accountId, "bob");
+  assert.equal(relay.index.getDeviceRow("admin", "dev-bob-tok"), null);
+  assert.ok(relay.index.getDeviceRow("bob", "dev-bob-tok"));
+
+  // Cross-account schedule creation into room-bob from admin fails with no_room.
+  const crossSch = relay.rooms.createSchedule("admin", { roomId: "room-bob", text: "nope", segment: "steer", kind: "once", at: Date.now() + 60000 });
+  assert.equal(crossSch.code, "no_room");
+
+  // Real admin viewer only sees room-admin, never room-bob.
+  const { v: adminViewer, auth: adminAuth } = await (async () => {
+    const v = await authedViewer(relay);
+    t.after(() => v.close());
+    return { v, auth: v.frames.find(f => f.type === "auth_result") };
+  })();
+  assert.ok(adminAuth);
+  adminViewer.send({ type: "list_rooms", id: "lr-1" });
+  const lr = await adminViewer.type("room_list", f => (f.rooms || []).some(r => r.id === "room-admin"));
+  assert.equal(lr.rooms.some(r => r.id === "room-bob"), false, "admin viewer must not see bob rooms");
+
+  // 4. Receipts stay isolated per account.
+  recordFinalFrame(roomAdmin, "cid-admin", "delivered", Date.now());
+  recordFinalFrame(roomBob, "cid-bob", "delivered", Date.now());
+  relay.rooms.receipts.save(roomAdmin);
+  relay.rooms.receipts.save(roomBob);
+  assert.ok(relay.rooms.receipts.lookup({ accountId: "admin", deviceId: "dev-admin", roomId: "room-admin" }, "cid-admin"));
+  assert.equal(relay.rooms.receipts.lookup({ accountId: "admin", deviceId: "dev-bob-tok", roomId: "room-bob" }, "cid-bob"), null);
+  assert.ok(relay.rooms.receipts.lookup({ accountId: "bob", deviceId: "dev-bob-tok", roomId: "room-bob" }, "cid-bob"));
+
+  // 5. Purge events: MultiAccountCleanup supports "bob" and strictly checks viewer._state.accountId === accountId.
+  const bobFrames = [];
+  const adminMockFrames = [];
+  const missingAcctFrames = [];
+  const bobMock = { readyState: 1, bufferedAmount: 0, _state: { accountId: "bob", caps: new Set(["session.purge", "room.schedule"]) }, send: s => bobFrames.push(JSON.parse(s)) };
+  const adminMock = { readyState: 1, bufferedAmount: 0, _state: { accountId: "admin", caps: new Set(["session.purge", "room.schedule"]) }, send: s => adminMockFrames.push(JSON.parse(s)) };
+  const missingMock = { readyState: 1, bufferedAmount: 0, _state: { caps: new Set(["session.purge"]) }, send: s => missingAcctFrames.push(JSON.parse(s)) };
+  relay.rooms.viewers.add(bobMock);
+  relay.rooms.viewers.add(adminMock);
+  relay.rooms.viewers.add(missingMock);
+  t.after(() => {
+    relay.rooms.viewers.delete(bobMock);
+    relay.rooms.viewers.delete(adminMock);
+    relay.rooms.viewers.delete(missingMock);
+  });
+
+  // schedule_update for bob does not leak to admin.
+  relay.rooms.schedule.store._dirtyRooms.add("bob|room-bob");
+  relay.rooms._flushSchedule();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(bobFrames.some(f => f.type === "schedule_update" && f.room === "room-bob"));
+  assert.equal(adminMockFrames.some(f => f.type === "schedule_update" && f.room === "room-bob"), false);
+
+  const purged = purgeSessions({ accountId: "bob", deviceId: "dev-bob-tok", ids: ["bob-old"], rooms: relay.rooms, store: relay.store, devices: relay.devices, index: relay.index, config: relay.cfg });
+  assert.deepEqual(purged, ["bob-old"]);
+  assert.ok(bobFrames.some(f => f.type === "session_removed" && f.ids.includes("bob-old")));
+  assert.equal(adminMockFrames.some(f => f.type === "session_removed"), false, "admin viewer must not receive bob purge");
+  assert.equal(missingAcctFrames.some(f => f.type === "session_removed"), false, "viewer lacking accountId must not receive purge");
+  assert.equal(relay.index.getSession("admin", "dev-admin", "admin-old").deleted, false);
+  assert.equal(relay.index.getSession("bob", "dev-bob-tok", "bob-old").deleted, true);
+});

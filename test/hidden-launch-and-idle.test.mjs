@@ -159,6 +159,8 @@ test("run-pi-hidden helpers: parseArgs, quoteCmdArg, buildPiCommand, mergeEnvFil
   assert.equal(runHidden.quoteCmdArg("plain"), "plain");
   assert.equal(runHidden.quoteCmdArg(""), '""');
   assert.equal(runHidden.quoteCmdArg('a b "c"'), '"a b ""c"""');
+  assert.equal(runHidden.quoteCmdArg("50%"), '"50%%"');
+  assert.equal(runHidden.quoteCmdArg("a %PATH% b"), '"a %%PATH%% b"');
 
   const winCmd = runHidden.buildPiCommand(
     "C:\\Users\\me\\AppData\\Roaming\\npm\\pi.cmd",
@@ -168,8 +170,20 @@ test("run-pi-hidden helpers: parseArgs, quoteCmdArg, buildPiCommand, mergeEnvFil
   );
   assert.equal(winCmd.file, "C:\\Windows\\System32\\cmd.exe");
   assert.equal(winCmd.windowsVerbatimArguments, true);
-  assert.deepEqual(winCmd.args.slice(0, 3), ["/d", "/s", "/c"]);
-  assert.match(winCmd.args[3], /^"C:\\Users\\me\\AppData\\Roaming\\npm\\pi\.cmd --mode rpc --session "C:\\my work\\s1\.jsonl""$/);
+  assert.deepEqual(winCmd.args.slice(0, 4), ["/d", "/v:off", "/s", "/c"]);
+  assert.match(winCmd.args[4], /^"C:\\Users\\me\\AppData\\Roaming\\npm\\pi\.cmd --mode rpc --session "C:\\my work\\s1\.jsonl""$/);
+
+  const winPct = runHidden.buildPiCommand(
+    "C:\\Users\\me\\AppData\\Roaming\\npm\\pi.cmd",
+    ["--mode", "rpc", "--session", "C:\\50%\\s1.jsonl"],
+    "win32",
+    { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+  );
+  assert.deepEqual(winPct.args.slice(0, 4), ["/d", "/v:off", "/s", "/c"]);
+  assert.equal(winPct.args[4].includes("50%"), false);
+  assert.ok(winPct.args[4].includes('"%PI_REMOTE_HIDDEN_ARG_4%"'));
+  assert.equal(winPct.env.PI_REMOTE_HIDDEN_ARG_4, "C:\\50%\\s1.jsonl");
+  assert.throws(() => runHidden.buildPiCommand("C:\\pi.cmd", ["--session", "bad\nline"], "win32", {}), /newline/);
 
   const winExe = runHidden.buildPiCommand("C:\\bin\\pi.exe", ["--mode", "rpc"], "win32", {});
   assert.equal(winExe.file, "C:\\bin\\pi.exe");
@@ -504,7 +518,7 @@ test("a slow hidden start stays owned across the reply deadline and roster churn
   const frames = [];
   const children = [];
   const ctl = new attach.AttachController({
-    deviceId: "local", platform: "linux", projects: [dir], agentDir: dir,
+    deviceId: "local", platform: process.platform, projects: [dir], agentDir: dir,
     exitHome: dir, env: { HOME: dir }, launcher: "hidden", launchWaitMs: 15000,
     status: false, writeOut: () => {},
     spawnImpl: (_file, _args, options) => {
@@ -542,7 +556,7 @@ test("synchronous spawn failures, early exits and replaced claims are isolated",
   const dir = mkTmp(t);
   const children = [];
   const ctl = new attach.AttachController({
-    deviceId: "local", projects: [dir], agentDir: dir, env: {}, platform: "linux",
+    deviceId: "local", projects: [dir], agentDir: dir, env: {}, platform: process.platform,
     status: false, writeOut: () => {}, launcher: "hidden",
     spawnImpl: () => { throw new Error("process limit"); },
   });
@@ -575,7 +589,7 @@ test("synchronous spawn failures, early exits and replaced claims are isolated",
 test("hidden launch failure replies never quote Pi output", async (t) => {
   const dir = mkTmp(t);
   const child = new EventEmitter();
-  const ctl = new attach.AttachController({ platform: "linux", env: {}, agentDir: dir, projects: [dir],
+  const ctl = new attach.AttachController({ platform: process.platform, env: {}, agentDir: dir, projects: [dir],
     exitHome: dir, launcher: "hidden", spawnImpl: () => child, status: false, writeOut: () => {} });
   const ready = ctl.launch({ cwd: dir, source: "remote" });
   await new Promise(resolve => setImmediate(resolve));

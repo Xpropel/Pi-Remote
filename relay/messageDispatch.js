@@ -18,7 +18,8 @@ class MessageDispatch {
     this.active = new Map();
     this.count = 0;
     this.bytes = 0;
-    this.maxBytes = Math.max(8 * 1024 * 1024, config.maxPayloadBytes);
+    const maxPayload = Number(config && config.maxPayloadBytes);
+    this.maxBytes = Math.max(8 * 1024 * 1024, Number.isFinite(maxPayload) && maxPayload > 0 ? maxPayload : 0);
   }
 
   handle(socket, frame, bytes, route) {

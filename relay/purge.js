@@ -116,11 +116,11 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
     return [];
   }
   if (purgedIds.length) {
-    if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds))) return [];
+    if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds, accountId))) return [];
     // Match the viewer's SESSION_REMOVED_MAX_IDS. A full manifest may retire
     // many more sessions than one viewer frame accepts.
     const recipients = [...rooms.viewers].filter((viewer) => hasCap(viewer, "session.purge") &&
-      (!viewer._state?.accountId || viewer._state.accountId === accountId));
+      viewer._state?.accountId === accountId);
     const batchSize = 200;
     for (let i = 0; i < purgedIds.length; i += batchSize) {
       broadcast(recipients, { type: "session_removed", deviceId, ids: purgedIds.slice(i, i + batchSize) }, config);

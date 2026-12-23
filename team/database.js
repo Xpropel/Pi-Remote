@@ -80,7 +80,9 @@ function privateDir(folder) {
 function outsideWeb(root) {
   const web = path.resolve(__dirname, "../web");
   const served = fs.existsSync(web) ? fs.realpathSync(web) : web;
-  check(root !== served && !root.startsWith(served + path.sep), "unsafe_directory");
+  const lhs = process.platform === "win32" ? root.toLowerCase() : root;
+  const rhs = process.platform === "win32" ? served.toLowerCase() : served;
+  check(lhs !== rhs && !lhs.startsWith(rhs + path.sep), "unsafe_directory");
   return root;
 }
 
@@ -140,7 +142,7 @@ function openTeam(dir) {
   const file = databaseFile(dir);
   check(fs.existsSync(file), "not_initialized");
   const stat = fs.lstatSync(file);
-  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || !(stat.mode & 0o077)), "unsafe_database");
+  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
   const db = new TeamDatabase(file);
   try {
     check(db.one("PRAGMA user_version").user_version === 1 && db.team(), "unsupported_database");
@@ -170,7 +172,7 @@ async function restoreTeam(dir, src, adminName) {
   const parent = path.dirname(target);
   check(!fs.existsSync(target), "already_initialized");
   const stat = fs.lstatSync(src);
-  check(stat.isFile() && (process.platform === "win32" || !(stat.mode & 0o077)), "unsafe_database");
+  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
   const stage = fs.mkdtempSync(path.join(parent, ".restore-"));
   try {
     const file = databaseFile(stage);

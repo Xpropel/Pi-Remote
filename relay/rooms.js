@@ -1147,7 +1147,10 @@ class Rooms {
   /** Per-connection inbox snapshot view ((b+), crypto.dialog): sealed-title
    *  entries are stripped for connections without the cap (see inboxViewFor). */
   inboxSnapshotFor(socket) {
-    return inboxViewFor(socket, this.inboxSnapshot());
+    const accountId = socket?._state?.accountId;
+    const items = this.inboxSnapshot();
+    const scoped = accountId ? items.filter(entry => entry.accountId === accountId) : items;
+    return inboxViewFor(socket, scoped);
   }
   /** Dismiss a done/error inbox item (store rejects waiting entries) and broadcast the delta. */
   dismissInbox(key) {
@@ -1188,7 +1191,10 @@ class Rooms {
       if (!changes) return;
       for (const viewerConnection of this.viewers) {
         if (!hasCap(viewerConnection, "room.inbox")) continue;
-        send(viewerConnection, { type: "inbox_update", upserts: inboxViewFor(viewerConnection, changes.upserts), removed: changes.removed }, this.config);
+        const accountId = viewerConnection._state?.accountId;
+        const upserts = accountId ? changes.upserts.filter(entry => entry.accountId === accountId) : changes.upserts;
+        if (!upserts.length && !changes.removed.length) continue;
+        send(viewerConnection, { type: "inbox_update", upserts: inboxViewFor(viewerConnection, upserts), removed: changes.removed }, this.config);
       }
     });
   }
@@ -1322,10 +1328,9 @@ class Rooms {
   restoreScheduledRoom(entry) {
     if (this.cleanup?.has(entry.accountId, entry.deviceId, entry.roomId)) return null;
     if (!entry.deviceId || !safeId(entry.roomId) || this.disposed) return null;
-    const accountId = String(this.config.accountId || "").trim() || DEFAULT_ACCOUNT;
-    if (entry.accountId !== accountId) return null;
+    const accountId = typeof entry.accountId === "string" && entry.accountId.trim() ? entry.accountId.trim() : DEFAULT_ACCOUNT;
     const existing = this.peek(entry.roomId);
-    if (existing) return existing;
+    if (existing) return existing.accountId && existing.accountId !== accountId ? null : existing;
     const session = this.sessionLookup?.(accountId, entry.deviceId, entry.roomId);
     if (session?.deleted) return null;
     const room = this.get(entry.roomId, { activity: false });
@@ -1412,6 +1417,7 @@ class Rooms {
         const schedules = this.schedule.store.listRoom(accountId, roomId);
         for (const viewerConnection of this.viewers) {
           if (!hasCap(viewerConnection, "room.schedule")) continue;
+          if (viewerConnection._state?.accountId && viewerConnection._state.accountId !== accountId) continue;
           send(viewerConnection, { type: "schedule_update", room: roomId, schedules }, this.config);
         }
       }
@@ -1736,7 +1742,10 @@ class Rooms {
   }
   /** Capability-pruned room list for one socket (shared by auth_result, list_rooms, and broadcasts). */
   listFor(socket) {
-    return roomsViewFor(socket, this.list());
+    const accountId = socket?._state?.accountId;
+    const raw = this.list();
+    const scoped = accountId ? raw.filter(entry => entry.accountId === accountId) : raw;
+    return roomsViewFor(socket, scoped);
   }
   broadcastRoomList() {
     // Coalesce burst triggers into one broadcast on the next setImmediate
@@ -1748,32 +1757,36 @@ class Rooms {
       let devices = [];
       try { devices = this.deviceSnapshot(); } catch (rosterError) { log("device snapshot error:", rosterError.message); }
       const rooms = this.list();
-      // P9 A: group connections by capability mask and compute each pruned view once.
-      const views = new Map(); // capKey (+crypto bits) -> pruned room list
-      const viewFor = (viewerConnection) => {
-        const key = roomListCapKey(viewerConnection)
+      // P9 A: group connections by capability mask (+ account scope) and compute each pruned view once.
+      const views = new Map(); // accountScope + capKey (+crypto bits) -> pruned room list
+      const viewFor = (viewerConnection, accountId = "") => {
+        const capBits = roomListCapKey(viewerConnection)
           | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
           | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
+        const key = `${accountId}\0${capBits}`;
         let view = views.get(key);
         if (!view) {
-          view = roomsViewFor(viewerConnection, rooms);
+          const scoped = accountId ? rooms.filter(entry => entry.accountId === accountId) : rooms;
+          view = roomsViewFor(viewerConnection, scoped);
           views.set(key, view);
         }
         return view;
       };
-      const groups = new Map(); // capKey (+inbox/crypto bits) -> { view, devices, inbox, conns }
+      const groups = new Map(); // accountScope + capKey (+inbox/crypto bits) -> { accountId, view, devices, inbox, conns }
       let cachedInboxSnapshot = null; // Lazy-computed once for groups declaring room.inbox
       for (const viewerConnection of this.viewers) {
         const withInbox = hasCap(viewerConnection, "room.inbox");
-        const key = roomListCapKey(viewerConnection) | (withInbox ? INBOX_MASK : 0)
+        const accountId = viewerConnection._state?.accountId || "";
+        const capBits = roomListCapKey(viewerConnection) | (withInbox ? INBOX_MASK : 0)
           | (hasCap(viewerConnection, "session.cleanup") ? CLEANUP_MASK : 0)
           | (hasCap(viewerConnection, "device.pair-status") ? PAIR_MASK : 0)
           | (hasCap(viewerConnection, "crypto.auth") ? AUTH_MASK : 0)
           | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
           | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
+        const key = `${accountId}\0${capBits}`;
         let group = groups.get(key);
         if (!group) {
-          group = { view: viewFor(viewerConnection), devices: devicesViewFor(viewerConnection, devices), inbox: withInbox, sample: viewerConnection, conns: [] };
+          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devices), inbox: withInbox, sample: viewerConnection, conns: [] };
           groups.set(key, group);
         }
         group.conns.push(viewerConnection);
@@ -1784,9 +1797,10 @@ class Rooms {
         if (hasCap(group.sample, "session.cleanup")) frame.cleanupPending = !!this.cleanup?.pending.size;
         if (group.inbox) {
           if (!cachedInboxSnapshot) cachedInboxSnapshot = this.inboxSnapshot();
+          const scopedInbox = group.accountId ? cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId) : cachedInboxSnapshot;
           // (b+): the shared snapshot is raw; each group gets its own
           // crypto.dialog view of it (group members share the cap bit).
-          frame.inbox = inboxViewFor(group.sample, cachedInboxSnapshot);
+          frame.inbox = inboxViewFor(group.sample, scopedInbox);
         }
         broadcast(group.conns, JSON.stringify(frame), this.config);
       }

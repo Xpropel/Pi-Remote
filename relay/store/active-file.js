@@ -97,7 +97,7 @@ function stageFirstBatch(room, expected) {
   if (expected?.size !== 0) changedFile(room, expected);
   room._fileStamp = expected;
   const file = path.join(room.dir, ".append!" + room.id + "!" + newRev() + ".tmp");
-  const fd = fs.openSync(file, "wx", 0o600);
+  let fd = fs.openSync(file, "wx", 0o600);
   let published = false;
   return {
     fd,
@@ -106,11 +106,16 @@ function stageFirstBatch(room, expected) {
       if (saved?.size !== bytes || !sameVersion(saved, fileStamp(file))) throw new Error("Incomplete staged segment");
       const current = fileStamp(room.file);
       if (!sameVersion(expected, current)) changedFile(room, current);
+      // Close before renaming so Windows does not reject renaming an open handle.
+      fs.closeSync(fd);
+      fd = undefined;
       fs.renameSync(file, room.file);
       published = true;
       room.dirSynced = false;
+      room._dirSyncUnsupported = false;
     },
     discard() {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} fd = undefined; }
       if (!published) { try { fs.unlinkSync(file); } catch {} }
     },
   };

@@ -4,7 +4,7 @@
 // Remote requests supply neither these directories nor the project list.
 const fs = require("node:fs");
 const path = require("node:path");
-const { agentDirectory, piDirectory, normalizeDir, unsafePath } = require("./attach-env.cjs");
+const { agentDirectory, piDirectory, normalizeDir, samePinnedDir, unsafePath } = require("./attach-env.cjs");
 const { encodeCwdDir, insideDir, locateForRemoval, readSessionHeader } = require("./attach-launch.cjs");
 const { attachReadJsonObjectFile } = require("./config-bridge.cjs");
 const { listSessionFiles, sessionIdFromFileName } = require("../session-library.cjs");
@@ -64,7 +64,7 @@ function folders(ctl, activeCwd, openedFile) {
       // Only explicitly configured workspace roots are scanned. Never let
       // a checkout redirect the device library outside its own directory.
       const real = fs.realpathSync.native(cwd);
-      if (path.resolve(cwd) !== real) { result.incomplete = true; continue; }
+      if (!samePinnedDir(path.resolve(cwd), real, ctl.platform)) { result.incomplete = true; continue; }
       const file = path.join(cwd, ".pi", "settings.json");
       if (fs.existsSync(file) && !insideDir(fs.realpathSync.native(file), real, ctl.platform)) {
         result.incomplete = true;

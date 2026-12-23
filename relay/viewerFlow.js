@@ -67,9 +67,11 @@ function installViewerFlow(socket, config, budget, replay) {
 
   function writable(buffered, bytes) {
     // Reserve enough for a normal new subscription while stalled sockets
-    // consume the rest. Count uncompressed bytes until ws completes send.
+    // consume the rest. Healthy sockets with zero kernel backlog should not
+    // stall behind other viewers' in-flight bursts. Count uncompressed bytes
+    // until ws completes send.
     const available = wireLimit - (buffered > lag ? RESERVED : 0);
-    return buffered + bytes <= limit && budget.inFlight + bytes <= available;
+    return buffered + bytes <= limit && ((buffered === 0 && writing + bytes <= limit) || budget.inFlight + bytes <= available);
   }
 
   function write(data, bytes) {
@@ -109,7 +111,8 @@ function installViewerFlow(socket, config, budget, replay) {
       buffered = socket.bufferedAmount;
     }
     lastBuffered = buffered;
-    if (queue.length && now - progressedAt >= STALL_MS) return abort("no drain progress");
+    const localBacklog = queue.length && (buffered > 0 || buffered + queue[0].bytes > limit);
+    if (localBacklog && now - progressedAt >= STALL_MS) return abort("no drain progress");
     if (gaps.size && !queue.length) {
       const room = socket._room;
       if (!room?.online || (!room.busy && !room.assistantDraft && !room.runningTools?.length)) {
@@ -163,7 +166,10 @@ function installViewerFlow(socket, config, budget, replay) {
       bytes = Buffer.byteLength(data);
     }
     if (!queue.length && writable(buffered, bytes)) return write(data, bytes);
-    if (held + bytes > capacity || queue.length >= FRAME_LIMIT || budget.bytes + bytes > PER_RELAY) {
+    const singleOversize = bytes > capacity && bytes <= limit && !queue.some(item => item.bytes > capacity);
+    const overHeld = singleOversize ? held + bytes > limit : held + bytes > capacity;
+    const overRelay = singleOversize && held === 0 ? budget.bytes + bytes > Math.max(PER_RELAY, limit) : budget.bytes + bytes > PER_RELAY;
+    if (overHeld || queue.length >= FRAME_LIMIT || overRelay) {
       return abort("deferred frame limit");
     }
     if (!queue.length) {

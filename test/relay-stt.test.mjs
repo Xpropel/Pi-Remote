@@ -265,7 +265,13 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
       token: VIEWER_TOKEN,
       payload: { providerId: "dashscope", model: "qwen3-asr-flash" },
     })
-    assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, "en")
+    assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, undefined, "default probe leaves language unset for auto-detection")
+    await clientStt.testSttProvider({
+      relayUrl: relayWsUrl,
+      token: VIEWER_TOKEN,
+      payload: { providerId: "dashscope", model: "qwen3-asr-flash", language: "zh-CN" },
+    })
+    assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, "zh")
 
     // 6. Test /api/stt/transcribe (raw WAV binary -> default Bailian 3.8 omni)
     const wav = sttMod.createTestWavBuffer(0.4, 16000)

@@ -1590,3 +1590,50 @@ test("only a verified empty Pi session can request its original id without a his
   assert.throws(() => attach.buildSpawnSpec({ ...plan, sessionPath: "saved.jsonl" }), /Invalid session/);
   assert.throws(() => attach.buildSpawnSpec({ ...plan, emptySessionId: "--resume" }), /Invalid session/);
 });
+
+test("spawnPiCommand and doctorMain safely wrap Windows .cmd/.bat shims via cmd.exe", async t => {
+  const { spawnPiCommand } = require("../deploy/lib/attach-sysops.cjs");
+  const seen = [];
+  const shim = "C:\\Users\\50% User\\AppData\\Roaming\\npm\\pi.cmd";
+  const fakeSpawn = (file, args, opts) => {
+    seen.push({ file, args, opts });
+    return { status: 0, stdout: "pi 1.10.0\n", stderr: "" };
+  };
+  spawnPiCommand(fakeSpawn, shim, ["--version"], { encoding: "utf8", timeout: 4000, windowsHide: true }, "win32", {
+    ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    SystemRoot: "C:\\Windows",
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].file, "C:\\Windows\\System32\\cmd.exe");
+  assert.deepEqual(seen[0].args, ["/d", "/v:off", "/s", "/c", '""%PI_LAUNCHER%" --version"']);
+  assert.equal(seen[0].opts.windowsVerbatimArguments, true);
+  assert.equal(seen[0].opts.env.PI_LAUNCHER, shim);
+  assert.throws(() => spawnPiCommand(fakeSpawn, "C:\\bad\"path\\pi.cmd", ["--version"], {}, "win32", {}), /not a valid launcher path/);
+  assert.throws(() => spawnPiCommand(fakeSpawn, shim, ["--bad arg"], {}, "win32", {}), /Unsupported Pi flag/);
+
+  const dir = tmpDir();
+  const envPath = path.join(dir, ".env");
+  const agentDir = path.join(dir, "agent");
+  const fakeShim = path.join(dir, "pi.cmd");
+  fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+  fs.writeFileSync(fakeShim, "@echo off\r\n");
+  fs.writeFileSync(envPath, `PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_TOKEN=t1\nPI_REMOTE_PI_BIN=${fakeShim}\n`);
+  const calls = [];
+  const lines = [];
+  await attach.doctorMain({}, envPath, {
+    writeOut: (line) => lines.push(String(line)),
+    platform: "win32",
+    probe: async () => ({ ok: true }),
+    env: { ComSpec: "C:\\Windows\\System32\\cmd.exe", PI_CODING_AGENT_DIR: agentDir },
+    spawnSyncImpl: (file, args, opts) => {
+      calls.push({ file, args, opts });
+      return { status: 0, stdout: "1.10.0\n", stderr: "" };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, "C:\\Windows\\System32\\cmd.exe");
+  assert.deepEqual(calls[0].args, ["/d", "/v:off", "/s", "/c", '""%PI_LAUNCHER%" --version"']);
+  assert.equal(calls[0].opts.env.PI_LAUNCHER, fakeShim);
+  assert.equal(calls[0].opts.windowsVerbatimArguments, true);
+  assert.ok(lines.some((line) => line.includes("1.10.0")), lines.join("\n"));
+});

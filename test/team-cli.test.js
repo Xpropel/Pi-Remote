@@ -73,3 +73,37 @@ test("a command-line registration uses a private code file and requires the conf
   assert.equal((await f.owner.call("members")).projects[0].enrolled, true);
   assert.equal(await enroll(ticket.id), 1);
 });
+
+test("serve accepts --trust-proxy flag cleanly", async t => {
+  const net = require("node:net");
+  const probe = net.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+
+  const { root, dir } = fixture(t);
+  const proc = spawn(process.execPath, [cli, "serve", "--data", dir, "--listen", "127.0.0.1", "--port", String(port), "--trust-proxy"], {
+    env: { ...process.env, HOME: root, USERPROFILE: root }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  const ready = Promise.withResolvers();
+  proc.stdout.on("data", buf => {
+    output += buf;
+    if (output.includes("Team service listening on")) ready.resolve();
+  });
+  proc.stderr.on("data", buf => { output += buf; });
+  try {
+    await Promise.race([
+      ready.promise,
+      once(proc, "close").then(([code]) => { throw new Error("serve exited early: " + code + " " + output); }),
+    ]);
+    assert.match(output, new RegExp(`Team service listening on http://127\\.0\\.0\\.1:${port}\\b`));
+  } finally {
+    // Shut down serve before fixture(t) cleanup runs (node:test executes t.after hooks FIFO).
+    if (proc.exitCode === null) {
+      proc.kill("SIGTERM");
+      await once(proc, "close");
+    }
+  }
+});

@@ -87,6 +87,7 @@ const {
   findOnPath,
   piBinaryProblem,
   findPiInfo,
+  spawnPiCommand,
   md5File,
 } = require("./attach-sysops.cjs");
 
@@ -184,7 +185,15 @@ async function doctorMain(args, envPath, options = {}) {
     else {
       let version = "";
       try {
-        const r = spawnSyncImpl(piInfo.path, ["--version"], { encoding: "utf8", timeout: 4000 });
+        const doctorEnv = options.env || process.env;
+        const isWinShim = platform === "win32" && /\.(?:cmd|bat)$/i.test(piInfo.path);
+        const spawnOpts = {
+          encoding: "utf8",
+          timeout: 4000,
+          windowsHide: true,
+          ...(isWinShim ? { env: options.env ? { ...process.env, ...options.env } : process.env } : {}),
+        };
+        const r = spawnPiCommand(spawnSyncImpl, piInfo.path, ["--version"], spawnOpts, platform, doctorEnv);
         if (r && r.status === 0) version = /^(?:pi\s+)?v?(\d{1,5}\.\d{1,5}\.\d{1,5})(?=$|[-+])/i.exec(String(r.stdout || "").trim())?.[1] || "";
       } catch {}
       if (version) add("ok", "pi", `${piInfo.path} · ${version}`);

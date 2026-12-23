@@ -187,6 +187,8 @@ function snapshotBodyFrom(snapshot) {
   // shows a dedicated "stopped saving at the storage cap" notice instead of
   // folding the cap into the generic truncated meaning.
   if (snapshot.historyIncomplete) body += `,"historyIncomplete":true`;
+  if (snapshot.writePending) body += `,"writePending":true`;
+  if (snapshot.writeConflict) body += `,"writeConflict":true`;
   if (snapshot.fileCapped) body += `,"fileCapped":true`;
   if (snapshot.fileWarned) body += `,"fileWarned":true`;
   if (typeof snapshot.dropped === "number" && snapshot.dropped > 0) body += `,"dropped":${snapshot.dropped}`;

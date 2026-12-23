@@ -49,8 +49,15 @@ function recoverable(room) {
   return room.segs.every(seg => unchanged(seg.stamp, fileStamp(seg.file)));
 }
 
+function isUnsupportedDirSyncError(error) {
+  return !!error && (
+    ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(error.code) ||
+    (process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code))
+  );
+}
+
 function canReload(room) {
-  return room.metaWritten && room.dirSynced && !room.buf.length && !room.timer &&
+  return room.metaWritten && (room.dirSynced || room._dirSyncUnsupported) && !room.buf.length && !room.timer &&
     !room._syncPending && !room._writeFailures && !room._diskStateStale &&
     !room._indexFailed && !room.indexPartial && !room._encMetaNeedsFlush &&
     !room._indexing && !room._journal?.length && !room._staging &&
@@ -198,4 +205,4 @@ class StoreRooms extends Map {
   }
 }
 
-module.exports = { TranscriptBudget, StoreRooms, entryJson, savedBytes, stamp, fileStamp, unchanged, sameVersion, recoverable };
+module.exports = { TranscriptBudget, StoreRooms, entryJson, savedBytes, stamp, fileStamp, unchanged, sameVersion, recoverable, isUnsupportedDirSyncError };
