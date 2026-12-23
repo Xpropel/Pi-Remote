@@ -19,6 +19,7 @@ const voiceMod = await import("../ui/src/platform/voice.ts")
 
 const LOCAL_TOKEN = "test-stt-local-token-3a9d7c"
 const VIEWER_TOKEN = "test-stt-viewer-token-8f4e2b"
+const ADMIN_TOKEN = "test-stt-admin-token-4c7d1e"
 
 test("SttStore: built-in Bailian & DeepSeek defaults, 0600 storage, key masking, custom CRUD, and SSRF guard", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stt-store-"))
@@ -189,7 +190,9 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
       quiet: true,
       exitOnListenError: false,
       localToken: LOCAL_TOKEN,
+      allowLegacyLocal: true,
       viewerToken: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       perMessageDeflate: false,
     })
     const relayHttpBase = `http://127.0.0.1:${relay.viewerPort}`
@@ -213,6 +216,7 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     await clientStt.saveSttConfig({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       provider: {
         id: "dashscope",
         name: "Alibaba Cloud Bailian",
@@ -226,6 +230,7 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     await clientStt.saveSttConfig({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       provider: {
         id: "deepseek",
         name: "DeepSeek Voice",
@@ -238,6 +243,7 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     const cfgAfter = await clientStt.saveSttConfig({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       provider: {
         id: "local-whisper",
         name: "Local Whisper",
@@ -255,6 +261,7 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     const testDash = await clientStt.testSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       payload: { providerId: "dashscope" },
     })
     assert.equal(testDash.ok, true)
@@ -263,12 +270,14 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     await clientStt.testSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       payload: { providerId: "dashscope", model: "qwen3-asr-flash" },
     })
     assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, undefined, "default probe leaves language unset for auto-detection")
     await clientStt.testSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       payload: { providerId: "dashscope", model: "qwen3-asr-flash", language: "zh-CN" },
     })
     assert.equal(JSON.parse(seenRequests.at(-1).bodyText).asr_options.language, "zh")
@@ -370,9 +379,26 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
     const afterDel = await clientStt.deleteSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
+      adminToken: ADMIN_TOKEN,
       id: "local-whisper",
     })
     assert.equal(afterDel.providers.length, 2)
+
+    // 13. A viewer token cannot change config or trigger /api/stt/test (otherwise it could send stored keys to an arbitrary upstream).
+    const viewerPut = await fetch(`${relayHttpBase}/api/stt/config`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ activeProviderId: "dashscope" }),
+    })
+    assert.equal(viewerPut.status, 403)
+    assert.equal((await viewerPut.json()).code, "admin_required")
+    const viewerTest = await fetch(`${relayHttpBase}/api/stt/test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "dashscope" }),
+    })
+    assert.equal(viewerTest.status, 403)
+    assert.equal((await viewerTest.json()).code, "admin_required")
   } finally {
     if (relay) await relay.close()
     await new Promise((resolve) => mockUpstream.close(resolve))

@@ -176,6 +176,7 @@ async function bootRelay(t) {
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     flushIntervalMs: 10,
     perMessageDeflate: false,

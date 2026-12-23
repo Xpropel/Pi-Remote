@@ -44,7 +44,7 @@ The build uses the public npm registry and verifies each package against its loc
 3. Open `http://192.168.1.42:7002/` using your own address, or run `docker compose exec relay node deploy/qr.cjs` and scan the QR code. Enter the viewer token on the phone.
 4. To return to this computer only, set `PI_REMOTE_VIEWER_BIND=127.0.0.1`, rerun `docker compose up -d` and check the binding again.
 
-**Existing installations** that omit or clear `PI_REMOTE_VIEWER_BIND` keep the original all-interface port mapping. To make one local, add the loopback value explicitly. The relay still listens inside Docker so the published ports can reach it. HTTP on the LAN is unencrypted. Use trusted networks, restrict the firewall, and use HTTPS when crossing network boundaries.
+**Existing installations** that omit or clear `PI_REMOTE_VIEWER_BIND` now default to host loopback (`127.0.0.1`). To expose the viewer on the network, set `PI_REMOTE_VIEWER_BIND` explicitly (for example `0.0.0.0` or a private LAN address) and add TLS and firewall restrictions; the relay still listens inside Docker so the published binding controls host reachability. HTTP on the LAN is unencrypted. Use trusted networks, restrict the firewall, and use HTTPS when crossing network boundaries.
 
 ### Tailscale-only mode (recommended for remote access)
 

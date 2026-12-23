@@ -83,6 +83,7 @@ test("relay config supports lanPolicy, allowLanLocal, allowIpv6Lan and controlle
     const cfgPath = path.join(dir, "config.json");
     fs.writeFileSync(cfgPath, JSON.stringify({
       localToken: LOCAL_TOKEN,
+      allowLegacyLocal: true,
       viewerToken: VIEWER_TOKEN,
       lanPolicy: "private-subnet",
       allowLanLocal: true,

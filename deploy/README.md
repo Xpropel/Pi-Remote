@@ -42,7 +42,7 @@ The local host only makes outbound connections: port `7001` accepts only `role=l
   To connect remotely to `7001`, pick one of these options:
   1. **SSH tunnel (recommended, no extra components)**: run `ssh -N -L 7001:127.0.0.1:7001 root@<your-server-ip>` locally, then set `PI_REMOTE_RELAY=ws://127.0.0.1:7001` in `.env`. Port `7001` does not need to be exposed publicly.
   2. **Reverse proxy + TLS**: use Caddy to terminate TLS automatically and proxy `wss://<domain>/local` to `127.0.0.1:7001`.
-- Port `7002` binds to all interfaces by default so phones can connect. **Over plaintext `ws`, `viewerToken` can be sniffed**, and anyone holding it can prompt a tool-enabled `pi` -- equivalent to remote execution. Use it only over a trusted LAN/tunnel, or put TLS in front of `7002`:
+- Port `7002` binds to `127.0.0.1` by default (set `PI_REMOTE_VIEWER_HOST` explicitly for LAN/direct connects; **prefer the Tailscale mode below**). **Over plaintext `ws`, `viewerToken` can be sniffed**, and anyone holding it can prompt a tool-enabled `pi` -- equivalent to remote execution. Use it only over a trusted LAN/tunnel, or put TLS in front of `7002`:
 
 ```caddy
 # /etc/caddy/Caddyfile
@@ -76,7 +76,7 @@ tailscale serve --bg https / http://127.0.0.1:7002
 
 - Both personal (`7001`/`7002`) and private team (`8443`) services can stay strictly on `127.0.0.1`. For team mode, set `"deploymentMode": "tailscale"` and `"publicOrigin": "https://<machine>.<tailnet>.ts.net"` in `<team-data-dir>/config.json` (see `team/config.example.json`) and run `tailscale serve --bg https / http://127.0.0.1:8443`.
 - For cross-machine `7001` connections, forward `127.0.0.1:7001` over an SSH tunnel or private Tailscale TCP forward rather than binding `0.0.0.0`.
-- **Complete server-only settings templates**: see `relay/config.example.json` (personal relay) and `team/config.example.json` (private team server). In personal mode, convenience defaults stay enabled (`requireAdminForCommands=false`, `requireAdminForStt=false`, `allowRemoteBash=true`, `allowRemoteShell=true`, `adminToken` optional); operators who want stricter separation can enable those flags directly in server config without changing any frontend code.
+- **Complete server-only settings templates**: see `relay/config.example.json` (personal relay) and `team/config.example.json` (private team server). Secure defaults are enabled: both relay channels bind loopback, shared `localToken` login is off, `requireAdminForCommands=true`, `requireAdminForStt=true`, and remote bash/shell are blocked. Operators can relax individual flags explicitly in server config or environment variables.
 
 ### 1.3 Personal LAN Usage (TLS Context -- Not Required Here)
 

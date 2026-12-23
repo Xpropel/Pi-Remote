@@ -2025,6 +2025,7 @@ test("Track1A: relay/viewer.js session.file_ops routes directly without rooms or
     quiet: true,
     exitOnListenError: false,
     localToken: "test-local-token-fileops",
+    allowLegacyLocal: true,
     viewerToken: "test-viewer-token-fileops",
     adminToken: "test-admin-token-fileops",
     perMessageDeflate: false,

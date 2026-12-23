@@ -502,8 +502,8 @@ export function deviceAuthState(device: Pick<Device, "auth" | "paired">): { text
 }
 
 /** Active keys and device tokens can be revoked. Unregistered shared-token connections have no device identity. */
-export function canRevoke(device: Pick<Device, "id" | "auth" | "paired">): boolean {
-  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token" || device.auth === "key")
+export function canRevoke(device: Pick<Device, "id" | "auth" | "paired" | "keyFp">): boolean {
+  return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token" || device.auth === "key" || !!device.keyFp)
 }
 
 /** Device platform display name. relay normalizes darwin / win32 to macos / windows; tolerates legacy values too. */

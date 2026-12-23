@@ -385,7 +385,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     const deviceId = "dev-file-order", cwd = "/work/demo"
     const relay = await startRelay({
       localPort: 0, viewerPort: 0, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
-      localToken: "test-local-file-order", viewerToken: "test-viewer-file-order", dataDir, quiet: true,
+      localToken: "test-local-file-order", allowLegacyLocal: true, viewerToken: "test-viewer-file-order", dataDir, quiet: true,
     })
     t.after(async () => {
       await relay.close()
@@ -463,6 +463,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
       viewerPort: 0,
       host: "127.0.0.1",
       localToken: LOCAL_TOK,
+      allowLegacyLocal: true,
       viewerToken: VIEWER_TOK,
       dataDir,
       quiet: true,
@@ -692,6 +693,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       viewerPort: 0,
       host: "127.0.0.1",
       localToken: LOCAL_TOK,
+      allowLegacyLocal: true,
       viewerToken: VIEWER_TOK,
       dataDir,
       fileCacheTtlMs: 90,

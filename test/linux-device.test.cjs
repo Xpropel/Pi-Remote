@@ -549,6 +549,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
     quiet: true,
     exitOnListenError: false,
     localToken: "lt",
+    allowLegacyLocal: true,
     viewerToken: "vt",
     adminToken: ADMIN_TOKEN,
     persistTranscripts: false,

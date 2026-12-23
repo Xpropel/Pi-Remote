@@ -28,6 +28,7 @@ function boot(extra = {}) {
     quiet: true,
     exitOnListenError: false,
     localToken: "lt",
+    allowLegacyLocal: true,
     viewerToken: "vt",
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,
@@ -460,7 +461,7 @@ test("roster: shared-token window has auth=legacy, paired=false", async (t) => {
   assert.equal(row.paired, false);
 });
 
-test("allowLegacyLocal=false rejects shared token; pairing and device token work; PI_REMOTE_ALLOW_LEGACY_LOCAL=0 disables it", async (t) => {
+test("allowLegacyLocal defaults to false: shared localToken login is rejected; PI_REMOTE_ALLOW_LEGACY_LOCAL=1 opts back in", async (t) => {
   const relay = await boot({ allowLegacyLocal: false });
   t.after(() => relay.close());
   const c = client(relay.localPort);
@@ -482,7 +483,9 @@ test("allowLegacyLocal=false rejects shared token; pairing and device token work
   const prev = process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
   try {
     delete process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
-    assert.equal(loadConfig().allowLegacyLocal, true, "shared token remains accepted by default during migration");
+    assert.equal(loadConfig().allowLegacyLocal, false, "only paired device tokens are accepted by default");
+    process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL = "1";
+    assert.equal(loadConfig().allowLegacyLocal, true);
     process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL = "0";
     assert.equal(loadConfig().allowLegacyLocal, false);
     process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL = "false";

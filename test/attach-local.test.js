@@ -358,7 +358,7 @@ test("setup --local: 0600 config.json, 3 distinct tokens, loopback .env matching
   assert.equal(cfg.localPort, 7001);
   assert.equal(cfg.viewerPort, 7002);
   assert.equal(cfg.localHost, "127.0.0.1");
-  assert.equal(cfg.viewerHost, "0.0.0.0");
+  assert.equal(cfg.viewerHost, "127.0.0.1");
   assert.equal(cfg.serverName, "test-host");
   assert.equal(cfg.tunnel.mode, "quick");
   const tokens = [cfg.localToken, cfg.viewerToken, cfg.adminToken];

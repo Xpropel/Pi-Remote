@@ -274,14 +274,21 @@ test("PI_REMOTE_ASK_USER=0 holds fallback select dialog for remote answering", a
   }
 })
 
-test("PI_REMOTE_ALLOW_SHELL=0 disables interactive shell independently", () => {
-  process.env.PI_REMOTE_ALLOW_SHELL = "0"
-  const b = new ext.Bridge()
-  b.roomId = "r"
+test("interactive shell is off by default and PI_REMOTE_ALLOW_SHELL=0 keeps it disabled", () => {
+  const prev = process.env.PI_REMOTE_ALLOW_SHELL
   try {
-    assert.throws(() => b.cmdShellOpen({}), /PI_REMOTE_ALLOW_SHELL=0/)
-  } finally {
-    b.clearTimers()
     delete process.env.PI_REMOTE_ALLOW_SHELL
+    const b = new ext.Bridge()
+    b.roomId = "r"
+    try {
+      assert.throws(() => b.cmdShellOpen({}), /PI_REMOTE_ALLOW_SHELL=1/)
+      process.env.PI_REMOTE_ALLOW_SHELL = "0"
+      assert.throws(() => b.cmdShellOpen({}), /PI_REMOTE_ALLOW_SHELL=1/)
+    } finally {
+      b.clearTimers()
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PI_REMOTE_ALLOW_SHELL
+    else process.env.PI_REMOTE_ALLOW_SHELL = prev
   }
 })

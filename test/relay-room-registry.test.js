@@ -179,6 +179,7 @@ function boot(extra = {}) {
     quiet: true,
     exitOnListenError: false,
     localToken: "lt",
+    allowLegacyLocal: true,
     viewerToken: "vt",
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,

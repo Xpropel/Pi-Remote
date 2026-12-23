@@ -302,6 +302,32 @@ test("CommandChannel: switches to relay timeoutMs after accept and settles on ac
   assert.equal(ch.size, 0)
 })
 
+test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room and device commands", async () => {
+  const ch = new CommandChannel({ acceptTimeoutMs: 1000, getAdminToken: () => "secret-admin-token" })
+  const ws = fakeSocket()
+  ch.attach(ws)
+  const settings = ch.command("r", "settings_set", { patch: {} })
+  const frame = ws.sent[0]
+  assert.equal(frame.adminToken, "secret-admin-token")
+  ch.ack({ id: frame.id, ok: true })
+  await settings
+  const read = ch.command("r", "get_settings", {})
+  const readFrame = ws.sent[1]
+  assert.equal("adminToken" in readFrame, false)
+  ch.ack({ id: readFrame.id, ok: true })
+  await read
+  const device = ch.deviceCommand("device-1", "update_components", undefined, 1000, "lost")
+  const devFrame = ws.sent[2]
+  assert.equal(devFrame.adminToken, "secret-admin-token")
+  ch.ack({ id: devFrame.id, ok: true })
+  await device
+  const plain = ch.deviceCommand("device-1", "get_host_diag", undefined, 1000, "lost")
+  const plainFrame = ws.sent[3]
+  assert.equal("adminToken" in plainFrame, false)
+  ch.ack({ id: plainFrame.id, ok: true })
+  await plain
+})
+
 test("CommandChannel: preserves structured data.reason on failed ack; omits data field when absent", async () => {
   // Body search depends on this (A-3 round 2): an encrypted room and an
   // old extension both reject with code "unsupported"; only the ack's
@@ -1164,6 +1190,8 @@ test("device auth state copy and revoke eligibility; unregistered device cannot 
   assert.equal(canRevoke({ id: "a", auth: null, paired: true }), true)
   assert.equal(canRevoke({ id: "a", auth: "token", paired: false }), true)
   assert.equal(canRevoke({ id: "a", auth: "legacy", paired: false }), false)
+  assert.equal(canRevoke({ id: "a", auth: "key", paired: false }), true)
+  assert.equal(canRevoke({ id: "a", auth: null, paired: false, keyFp: "a1b2" }), true)
   assert.equal(canRevoke({ id: "Unregistered device", auth: null, paired: true }), false)
 })
 
