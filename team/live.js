@@ -1,7 +1,7 @@
 "use strict";
 
 const { WebSocket, WebSocketServer } = require("ws");
-const { check, exact } = require("./access");
+const { check, exact, TeamError } = require("./access");
 const { RESPONSE_BYTES } = require("./jobs");
 
 function send(socket, payload) {
@@ -39,8 +39,8 @@ class TeamLive {
   online(id) { return this.hosts.get(id)?.socket.readyState === WebSocket.OPEN; }
 
   accept(req, socket, head, worker) {
-    const addr = req.socket.remoteAddress;
-    if (this.wss.clients.size >= 256 || this.limiter.blocked(addr)) return socket.destroy();
+    const addr = this.limiter.address ? this.limiter.address(req) : req.socket.remoteAddress;
+    if (this.wss.clients.size >= 256 || this.limiter.blocked("ws", addr)) return socket.destroy();
     this.wss.handleUpgrade(req, socket, head, ws => {
       let peer;
       ws.isAlive = true;
@@ -59,7 +59,7 @@ class TeamLive {
           check(!binary && (worker && peer || raw.length < 1024));
           const frame = JSON.parse(raw.toString());
           if (!peer) {
-            check(!this.limiter.blocked(addr));
+            check(!this.limiter.blocked("ws", addr));
             exact(frame, ["type", "token"]);
             check(frame.type === "auth");
             if (worker) {
@@ -100,7 +100,7 @@ class TeamLive {
             peer.thread = frame.thread;
           }
         } catch {
-          if (!peer) this.limiter.fail(addr);
+          if (!peer) this.limiter.fail("ws", addr);
           ws.close(peer ? 4002 : 4001);
         }
       });
@@ -160,6 +160,8 @@ class TeamLive {
       if (payload) {
         peer.job = frame.id;
         peer.bytes = 0;
+        peer.stopping = null;
+        peer.failedTurn = null;
         send(socket, { type: "run", ...payload });
       } else {
         send(socket, { type: "skip", id: frame.id });
@@ -169,17 +171,36 @@ class TeamLive {
       if (frame.type === "delta") {
         exact(frame, ["type","id","text"]);
         check(typeof frame.text === "string" && frame.text);
-        peer.bytes += Buffer.byteLength(frame.text);
-        check(peer.bytes <= RESPONSE_BYTES);
+        if (peer.failedTurn) return;
+        const nextBytes = peer.bytes + Buffer.byteLength(frame.text);
+        if (nextBytes > RESPONSE_BYTES) {
+          peer.failedTurn = "response_too_large";
+          peer.stopping = Date.now();
+          try { this.store.finish(host, peer.job, "failed"); } catch { /* already closed out */ }
+          send(socket, { type: "abort", id: peer.job, reason: "response_too_large" });
+          this.refresh(host.id);
+          return;
+        }
+        peer.bytes = nextBytes;
         const job = this.store.running(host, peer.job);
         if (job) this.delta(job, frame.text);
         return;
       }
       exact(frame, ["type","id","state","text"]);
       check(frame.type === "result");
-      this.store.finish(host, peer.job, frame.state, frame.text);
+      if (!peer.failedTurn) {
+        try {
+          this.store.finish(host, peer.job, frame.state, frame.text);
+        } catch (err) {
+          if (!(err instanceof TeamError)) throw err;
+          try { this.store.finish(host, peer.job, "failed"); } catch { /* already closed out */ }
+          send(socket, { type: "turn_error", id: peer.job, error: err.code });
+        }
+      }
       peer.job = null;
+      peer.bytes = 0;
       peer.stopping = null;
+      peer.failedTurn = null;
     }
     this.refresh(host.id);
     this.pump();

@@ -135,7 +135,7 @@ function purgeHarness({ roomFileExists, drop } = {}) {
   const viewer = {
     readyState: 1,
     bufferedAmount: 0,
-    _state: { caps: new Set(["session.purge"]) },
+    _state: { accountId: "admin", caps: new Set(["session.purge"]) },
     send(data) { frames.push(JSON.parse(data)); },
   };
   const room = { id, online: false, viewers: new Set([viewer]) };
@@ -1371,7 +1371,9 @@ test("personal relay retains the old profile, ignores its timers and copies, and
   const other = await boot({ dataDir, accountId: "other" });
   try {
     assert.notEqual(other.store.dir, dataDir);
-    assert(!other.schedule.store._knownAccounts().includes("home"));
+    // Multi-account mode loads all accounts' schedule tables via scheduleStore.primeAll(),
+    // while keeping transcript directories separated and each account's rooms isolated.
+    assert(other.schedule.store._knownAccounts().includes("home"));
     assert.equal(other.store.info(ROOM).msgCount, 0);
     other.store.record(ROOM, { type: "remote_message", text: "second entry" });
     other.schedule.tick(Date.now() + 180000);

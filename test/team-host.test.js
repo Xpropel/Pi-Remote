@@ -7,8 +7,9 @@ const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { setTimeout: delay } = require("node:timers/promises");
 const { fixture, service, cleanup } = require("./helpers/team");
-const { startHost, enrollHost, collect } = require("../team/host");
-const { piOptions } = require("../team/pi");
+const { startHost, enrollHost, collect, samePath } = require("../team/host");
+const { piOptions, findPiPackage, resolveBinEntry } = require("../team/pi");
+const { RESPONSE_BYTES } = require("../team/jobs");
 
 async function until(fn) {
   const deadline = Date.now() + 7000;
@@ -181,4 +182,150 @@ test("a reviewer change previews all affected work and rejects a stale confirmat
   assert.equal(items[0].state, "interrupted");
   await f.owner.call("jobs/" + decision.id, { action: "dismiss" });
   assert.deepEqual((await f.owner.call("projects/" + p.id)).pending, []);
+});
+
+test("piOptions allowlists safe proxy, CA, and Windows system vars while isolating credentials", t => {
+  const { root } = fixture(t);
+  const fakeEnv = {
+    PATH: "/usr/bin",
+    HOME: "/personal/home",
+    USERPROFILE: "/personal/home",
+    NODE_EXTRA_CA_CERTS: "/etc/ssl/corp.pem",
+    HTTP_PROXY: "http://proxy.local:8080",
+    HTTPS_PROXY: "http://proxy.local:8443",
+    NO_PROXY: "localhost,127.0.0.1",
+    http_proxy: "http://proxy.local:8080",
+    https_proxy: "http://proxy.local:8443",
+    no_proxy: "localhost",
+    OPENAI_API_KEY: "sk-secret",
+    ANTHROPIC_API_KEY: "sk-ant-secret",
+    PI_API_KEY: "pi-secret",
+    PI_REMOTE_VIEWER_TOKEN: "viewer-secret",
+    ALL_PROXY: "socks5://should-not-leak",
+  };
+  const posix = piOptions(root, fakeEnv, "linux");
+  assert.equal(posix.env.NODE_EXTRA_CA_CERTS, "/etc/ssl/corp.pem");
+  assert.equal(posix.env.HTTP_PROXY, "http://proxy.local:8080");
+  assert.equal(posix.env.HTTPS_PROXY, "http://proxy.local:8443");
+  assert.equal(posix.env.NO_PROXY, "localhost,127.0.0.1");
+  assert.equal(posix.env.http_proxy, "http://proxy.local:8080");
+  assert.equal(posix.env.https_proxy, "http://proxy.local:8443");
+  assert.equal(posix.env.no_proxy, "localhost");
+  assert.equal(posix.env.OPENAI_API_KEY, undefined);
+  assert.equal(posix.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(posix.env.PI_API_KEY, undefined);
+  assert.equal(posix.env.PI_REMOTE_VIEWER_TOKEN, undefined);
+  assert.equal(posix.env.ALL_PROXY, undefined);
+  assert.notEqual(posix.env.HOME, fakeEnv.HOME);
+  assert.notEqual(posix.env.USERPROFILE, fakeEnv.USERPROFILE);
+
+  const win = piOptions(root, {
+    ...fakeEnv,
+    Path: "C:\\Windows\\System32",
+    comspec: "C:\\Windows\\System32\\cmd.exe",
+    pathext: ".COM;.EXE;.CMD",
+    windir: "C:\\Windows",
+    systemroot: "C:\\Windows",
+  }, "win32");
+  assert.equal(win.env.ComSpec, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(win.env.PATHEXT, ".COM;.EXE;.CMD");
+  assert.equal(win.env.WINDIR, "C:\\Windows");
+  assert.equal(win.env.SystemRoot, "C:\\Windows");
+  assert.equal(win.env.APPDATA, win.env.HOME);
+  assert.equal(win.env.LOCALAPPDATA, win.env.HOME);
+  assert.equal(win.env.OPENAI_API_KEY, undefined);
+  assert.equal(win.env.PI_API_KEY, undefined);
+});
+
+test("resolveBinEntry and findPiPackage handle string bin, object bin, Volta, pnpm, nvm, and samePath", t => {
+  const { root } = fixture(t);
+  const makePkg = pkgDir => {
+    fs.mkdirSync(path.join(pkgDir, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, "dist", "cli.js"), "// cli\n");
+    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+      version: "1.10.0",
+      bin: "./dist/cli.js",
+    }));
+  };
+
+  // String bin + object bin + escape rejection
+  const strPkg = path.join(root, "str-pkg");
+  makePkg(strPkg);
+  assert.equal(resolveBinEntry(strPkg, "./dist/cli.js"), fs.realpathSync(path.join(strPkg, "dist", "cli.js")));
+  assert.equal(resolveBinEntry(strPkg, { pi: "./dist/cli.js" }), fs.realpathSync(path.join(strPkg, "dist", "cli.js")));
+  fs.writeFileSync(path.join(root, "outside.js"), "");
+  assert.throws(() => resolveBinEntry(strPkg, "../outside.js"), { code: "pi_required" });
+  assert.throws(() => resolveBinEntry(strPkg, undefined), { code: "pi_required" });
+
+  // Volta layout
+  const voltaHome = path.join(root, "volta");
+  const voltaPkg = path.join(voltaHome, "tools", "image", "packages", "@earendil-works", "pi-coding-agent", "lib", "node_modules", "@earendil-works", "pi-coding-agent");
+  makePkg(voltaPkg);
+  fs.mkdirSync(path.join(voltaHome, "bin"), { recursive: true });
+  const voltaBin = path.join(voltaHome, "bin", "pi");
+  fs.writeFileSync(voltaBin, "#!/bin/sh\n");
+  assert.equal(findPiPackage(voltaBin, { platform: "linux", env: { VOLTA_HOME: voltaHome }, home: root }).packageDir, fs.realpathSync(voltaPkg));
+
+  // pnpm global/5 layout
+  const pnpmHome = path.join(root, "pnpm");
+  const pnpmPkg = path.join(pnpmHome, "global", "5", "node_modules", "@earendil-works", "pi-coding-agent");
+  makePkg(pnpmPkg);
+  const pnpmBin = path.join(pnpmHome, "pi");
+  fs.writeFileSync(pnpmBin, "#!/bin/sh\n");
+  assert.equal(findPiPackage(pnpmBin, { platform: "linux", env: { PNPM_HOME: pnpmHome }, home: root }).packageDir, fs.realpathSync(pnpmPkg));
+
+  // pnpm shim reference
+  const shimDir = path.join(root, "shim");
+  const shimPkg = path.join(shimDir, "node_modules", ".pnpm", "@earendil-works+pi-coding-agent@1.10.0", "node_modules", "@earendil-works", "pi-coding-agent");
+  makePkg(shimPkg);
+  const shimBin = path.join(shimDir, "pi.cmd");
+  fs.writeFileSync(shimBin, `"%~dp0\\node_modules\\.pnpm\\@earendil-works+pi-coding-agent@1.10.0\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js" %*\n`);
+  assert.equal(findPiPackage(shimBin, { platform: "linux", env: {}, home: path.join(root, "empty-home") }).packageDir, fs.realpathSync(shimPkg));
+
+  // nvm layout
+  const nvmDir = path.join(root, "nvm");
+  const nvmPkg = path.join(nvmDir, "versions", "node", "v22.20.0", "lib", "node_modules", "@earendil-works", "pi-coding-agent");
+  makePkg(nvmPkg);
+  fs.mkdirSync(path.join(nvmDir, "versions", "node", "v22.20.0", "bin"), { recursive: true });
+  assert.equal(findPiPackage("", { platform: "linux", env: { NVM_DIR: nvmDir }, home: path.join(root, "empty-home") }).packageDir, fs.realpathSync(nvmPkg));
+
+  // Windows case-insensitive realpathSync comparison
+  assert.equal(samePath("C:\\Users\\Alice\\file.txt", "c:\\users\\alice\\file.txt", "win32"), true);
+  assert.equal(samePath("/Users/Alice/file.txt", "/users/alice/file.txt", "linux"), false);
+});
+
+test("startHost keeps running when a turn exceeds 192 KiB or returns invalid output", async t => {
+  const f = await service(t);
+  const dir = path.join(f.root, "host-robust");
+  const ticket = await f.owner.call("projects", { ...await f.owner.guard(), device: "Box", name: "Robust" });
+  await enrollHost({ dir, server: f.base, code: ticket.code, root: f.root, grantOwner: true, confirm: () => true });
+  const logs = [];
+  const online = Promise.withResolvers();
+  let stopped = false;
+  const host = startHost({
+    dir,
+    log: state => { logs.push(state); if (state === "online") online.resolve(); },
+    onStop: () => { stopped = true; },
+    execute: (job, delta) => {
+      if (job.message === "big-delta") {
+        delta("x".repeat(RESPONSE_BYTES + 1));
+        return { state: "done", text: "ignored" };
+      }
+      if (job.message === "big-result") return { state: "done", text: "y".repeat(RESPONSE_BYTES + 1) };
+      return { state: "done", text: "recovered" };
+    },
+  });
+  cleanup(t, () => host.close());
+  await online.promise;
+  const p = (await f.owner.call("self")).projects[0];
+  const conv = await f.owner.call("projects/" + p.id + "/sessions", { title: "Robust" });
+  const send = message => f.owner.call("sessions/" + conv.id + "/messages", { message, request: randomUUID() });
+  await send("big-delta");
+  await send("big-result");
+  await send("ok");
+  await until(async () => (await f.owner.call("sessions/" + conv.id)).messages.at(-1)?.body === "recovered");
+  assert.equal(stopped, false);
+  assert(logs.some(line => line.includes("turn_failed: response_too_large")));
+  assert(logs.some(line => line.includes("turn_failed: bad_message")));
 });

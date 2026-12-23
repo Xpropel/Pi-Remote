@@ -735,16 +735,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
   const activeAccount = normalizeAccount(config.accountId);
   const unavailable = "Device records are temporarily unavailable. The connection will retry.";
-  const profileMismatch = { code: "profile_mismatch", error: PROTOCOL.errors.profile_mismatch.message };
   // Never infer a new device from an unreadable roster. A temporary I/O
   // fault should recover through the existing reconnect path.
-  const deviceIssue = (id, checkTokens = false) => {
+  const deviceIssue = (id, checkTokens = false, fallbackAccount = activeAccount) => {
     if (!id) return null;
     try {
-      const account = devices.get(id)?.accountId || index.findDevice(id, { strict: true })?.accountId || activeAccount;
-      if (account !== activeAccount) return profileMismatch;
-      index.getDeviceRow(activeAccount, id);
-      if (checkTokens) index.hasDeviceToken(activeAccount, id);
+      const account = devices.get(id)?.accountId || index.findDevice(id, { strict: true })?.accountId || fallbackAccount;
+      index.getDeviceRow(account, id);
+      if (checkTokens) index.hasDeviceToken(account, id);
       return null;
     } catch {
       return { code: "server_error", error: unavailable };
@@ -899,7 +897,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   const issueForPairEntry = ({ code, entry, cleaned, presentedToken, exceptWs, keys }) => {
     const now = Date.now();
     const deviceId = cleaned.wantId || crypto.randomUUID();
-    const issue = deviceIssue(deviceId, true);
+    const issue = deviceIssue(deviceId, true, entry.accountId);
     if (issue) return { ok: false, ...issue };
     const accountId = boundAccount(index, devices, deviceId, entry.accountId);
     // Device identity keys (phase 1): validated (and pop-verified) public keys; absent means legacy token pairing.
@@ -1399,7 +1397,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               log("key auth signature verification failed:", pend.deviceId);
               return fail("auth_failed", "Invalid signature");
             }
-            if (pend.accountId !== activeAccount) return fail("profile_mismatch");
             const protoError = helloVersionError(pend.hello);
             if (protoError) {
               log("local protocol version too low, rejecting handshake:", protoError.message, "source:", source);
@@ -1476,7 +1473,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               log("device token auth failed:", deviceId || "-", tokenCheck.code);
               return fail(tokenCheck.code, tokenCheck.code === "auth_failed" ? "Invalid device token" : "");
             }
-            if (tokenCheck.accountId !== activeAccount) return fail("profile_mismatch");
             state.auth = "token";
             state.boundDeviceId = deviceId;
             state.accountId = tokenCheck.accountId;
@@ -1531,8 +1527,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               rejectLegacyPaired(socket, "device_register", id);
               return;
             }
-            // A previous owner was checked above. Never take an account from the frame.
-            const accountId = activeAccount;
+            // Keep existing account ownership and never trust accountId from the frame.
+            const resolvedAccount = boundAccount(index, devices, id, config.accountId);
+            if (state.accountId && state.accountId !== resolvedAccount) {
+              mismatch(socket, "device_register", id);
+              return;
+            }
+            const accountId = state.accountId || resolvedAccount;
             const claimed = typeof frame.accountId === "string" ? frame.accountId.trim() : "";
             if (claimed && claimed !== accountId) log("device_register reported mismatched accountId (ignored):", id, "claimed=" + claimed, "bound=" + accountId);
             let dev = devices.get(id);
@@ -1618,7 +1619,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             const dev = devices.get(deviceId);
             // Account is bound server-side (window -> dev.accountId, room -> index lookup, else config.accountId).
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
+            const resolvedAccount = boundAccount(index, devices, deviceId, config.accountId);
+            if (state.accountId && state.accountId !== resolvedAccount) {
+              mismatch(socket, "session_manifest", deviceId);
+              return;
+            }
+            const accountId = state.accountId || resolvedAccount;
             const fromWindow = socket._deviceId === deviceId && dev && dev.conn === socket;
             let fromRoom = false;
             if (!fromWindow) {
@@ -1721,7 +1727,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }
             }
             if (!fromWindow && !fromRoom) return;
-            const archiveAccountId = (dev && dev.accountId) || boundAccount(index, devices, deviceId, config.accountId);
+            const archiveAccountId = state.accountId || (dev && dev.accountId) || boundAccount(index, devices, deviceId, config.accountId);
             const sessionId = typeof frame.session?.id === "string" ? frame.session.id.trim() : "";
             if (!sessionId || rooms.cleanup?.unavailable || rooms.cleanup?.has(archiveAccountId, deviceId, sessionId)) return;
             try { if (index.getSession(archiveAccountId, deviceId, sessionId)?.deleted) return; }
@@ -1759,6 +1765,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             if (existing && existing.accountId && state.accountId && existing.accountId !== state.accountId) {
+              mismatch(socket, "room_register", claimedDevice);
+              return;
+            }
+            const resolvedRoomAccount = boundAccount(index, devices, claimedDevice, config.accountId);
+            if (state.accountId && state.accountId !== resolvedRoomAccount) {
               mismatch(socket, "room_register", claimedDevice);
               return;
             }
@@ -1823,7 +1834,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             room.cwd = canonicalCwd((frame.room && frame.room.cwd) || room.cwd, (frame.room && frame.room.platform) || room.platform);
             room.deviceId = (frame.room && typeof frame.room.deviceId === "string" && frame.room.deviceId.trim()) ? frame.room.deviceId.trim() : null;
             // Bind room account server-side via device lookup; ignore room.accountId
-            room.accountId = boundAccount(index, devices, room.deviceId, config.accountId);
+            room.accountId = state.accountId || boundAccount(index, devices, room.deviceId, config.accountId);
             if (rooms.receipts?.attach(room)) rooms.invalidate(room.id);
             if (frame.room && frame.room.deviceName) room.deviceName = String(frame.room.deviceName).slice(0, MAX_DEVICE_NAME);
             if (frame.room && frame.room.platform) room.platform = normalizePlatform(String(frame.room.platform)) || room.platform;

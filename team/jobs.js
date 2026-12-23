@@ -7,6 +7,22 @@ const PROMPT_BYTES = 32 * 1024;
 const RESPONSE_BYTES = 192 * 1024;
 const CONTEXT_BYTES = 96 * 1024;
 
+function sliceUtf8Start(str, maxBytes) {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes) return str;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function fitContextBody(body, maxBytes) {
+  const marker = "\n...[truncated]";
+  const markerBytes = Buffer.byteLength(marker);
+  if (maxBytes <= markerBytes) return sliceUtf8Start(body, maxBytes);
+  return sliceUtf8Start(body, maxBytes - markerBytes) + marker;
+}
+
 function allowed(db, id, revision, project, right) {
   const grant = db.one(`SELECT g.bits FROM members m JOIN grants g ON g.member=m.id
     WHERE m.id=? AND m.revision=? AND m.active=1 AND m.key_hash IS NOT NULL AND g.project=?`, id, revision, project);
@@ -141,8 +157,14 @@ class TeamStore extends Projects {
       const history = [];
       let size = 0;
       for (const row of this.db.all("SELECT role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
-        size += Buffer.byteLength(row.body);
-        if (size > CONTEXT_BYTES) break;
+        const rowBytes = Buffer.byteLength(row.body);
+        if (size + rowBytes > CONTEXT_BYTES) {
+          if (history.length === 0) {
+            history.push({ role: row.role, body: fitContextBody(row.body, CONTEXT_BYTES) });
+          }
+          break;
+        }
+        size += rowBytes;
         history.push(row);
       }
       this.db.run("UPDATE jobs SET state='running',dispatched=? WHERE id=?", now, jobId);
@@ -176,4 +198,4 @@ class TeamStore extends Projects {
   }
 }
 
-module.exports = { TeamStore, RESPONSE_BYTES, PROMPT_BYTES };
+module.exports = { TeamStore, RESPONSE_BYTES, PROMPT_BYTES, CONTEXT_BYTES, fitContextBody };

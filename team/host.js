@@ -8,6 +8,11 @@ const { privateDir } = require("./database");
 const { sharedFiles, FILE_LIMIT } = require("./projects");
 const { serverOrigin } = require("./server");
 const { preparePi } = require("./pi");
+const { RESPONSE_BYTES } = require("./jobs");
+
+function samePath(a, b, platform = process.platform) {
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
 
 function readPrivate(file, limit = 8192) {
   const stat = fs.lstatSync(file);
@@ -32,7 +37,7 @@ function collect(root, selections) {
     const name = parts.at(-1);
     check(!/^(?:auth|models|host|credentials|secrets?)\.json$|^id_(rsa|ed25519|dsa|ecdsa)|\.(?:pfx|pem|key|env|sqlite|p12|jks)$/i.test(name), "file_name");
     const stat = fs.lstatSync(current);
-    check(stat.isFile() && stat.nlink === 1 && stat.size <= FILE_LIMIT && fs.realpathSync(current) === current, "file_type");
+    check(stat.isFile() && stat.nlink === 1 && stat.size <= FILE_LIMIT && samePath(fs.realpathSync(current), current), "file_type");
     const bytes = fs.readFileSync(current);
     let content;
     try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
@@ -122,6 +127,11 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
           backoff = 500;
           log("online");
         } else if (phase === "idle") {
+          if (frame.type === "abort" && frame.id === offered) return;
+          if (frame.type === "turn_error" && frame.id === offered) {
+            log("turn_failed" + (typeof frame.error === "string" && frame.error ? ": " + frame.error : ""));
+            return;
+          }
           check(frame.type === "offer" && frame.revision === revision && /^[a-f0-9]{32}$/.test(frame.id));
           offered = frame.id;
           phase = "claim";
@@ -131,17 +141,36 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
           if (frame.type === "skip") { phase = "idle"; return; }
           check(frame.type === "run" && frame.revision === revision && typeof frame.message === "string" && Array.isArray(frame.history));
           phase = "running";
+          let bytes = 0;
+          let failedLocal = false;
           const controller = new AbortController();
           const work = Promise.resolve().then(() => run(frame, text => {
-            if (!controller.signal.aborted) send({ type: "delta", id: frame.id, text });
-          }, controller.signal)).catch(() => ({ state: "failed" })).then(result => {
+            if (controller.signal.aborted || typeof text !== "string" || !text) return;
+            bytes += Buffer.byteLength(text);
+            if (bytes > RESPONSE_BYTES) {
+              failedLocal = true;
+              controller.abort();
+              return;
+            }
+            send({ type: "delta", id: frame.id, text });
+          }, controller.signal)).catch(() => ({ state: "failed" })).then(rawResult => {
+            const result = failedLocal
+              ? { state: "failed" }
+              : (rawResult && ["done","failed","interrupted"].includes(rawResult.state) ? rawResult : { state: "failed" });
+            if (result.state === "done" && (typeof result.text !== "string" || !result.text.trim() || Buffer.byteLength(result.text) > RESPONSE_BYTES)) {
+              log("turn_failed: bad_message");
+              phase = "idle";
+              send({ type: "result", id: frame.id, state: "failed" });
+              return;
+            }
             phase = "idle";
-            if (result.state === "failed") log("turn_failed");
+            if (result.state === "failed") log(failedLocal ? "turn_failed: response_too_large" : "turn_failed");
             send({ type: "result", id: frame.id, state: result.state, text: result.text });
           });
           turn = { controller, work };
         } else {
           check(frame.type === "abort" && frame.id === offered);
+          if (typeof frame.reason === "string" && frame.reason) log("turn_failed: " + frame.reason);
           turn.controller.abort();
         }
       } catch { socket.close(4002); }
@@ -172,4 +201,4 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
   };
 }
 
-module.exports = { startHost, enrollHost, readPrivate, collect };
+module.exports = { startHost, enrollHost, readPrivate, collect, samePath };

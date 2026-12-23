@@ -33,21 +33,26 @@ function safeKey(id) {
   return sanitized + "-" + hash;
 }
 
-function readMap(file) {
+function readMapWithMeta(file) {
   const map = new Map();
   let text = "";
   try {
     text = fs.readFileSync(file, "utf8");
   } catch (readError) {
-    if (readError && readError.code === "ENOENT") return map;
+    if (readError && readError.code === "ENOENT") return { map, needsCompact: false };
     throw readError;
   }
+  const seen = new Set();
+  let needsCompact = false;
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const record = JSON.parse(trimmed);
       if (record && typeof record.id === "string" && record.id) {
+        if (seen.has(record.id)) needsCompact = true;
+        seen.add(record.id);
+        if (record.deleted && !isMinimalTombstone(record)) needsCompact = true;
         // Prefer newer updatedAt for the same id: migrations or manual edits can leave newer rows before older ones;
         // ties or missing timestamps still follow append order (later wins).
         const previous = map.get(record.id);
@@ -57,10 +62,34 @@ function readMap(file) {
         map.set(record.id, record);
       }
     } catch {
+      needsCompact = true;
       /* Skip corrupted lines so one bad line doesn't block subsequent updates */
     }
   }
-  return map;
+  return { map, needsCompact };
+}
+
+function readMap(file) {
+  return readMapWithMeta(file).map;
+}
+
+// Open with "r+" (creating via "wx+" when absent) so reads, positional writes,
+// fstat checks, ftruncate rollbacks, and fsync all operate on one descriptor
+// across both POSIX and Windows (avoiding O_APPEND ftruncate failures and
+// mixed path-level appendFileSync/statSync calls).
+function openForAppendRw(file) {
+  for (;;) {
+    try {
+      return fs.openSync(file, "r+", 0o600);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      try {
+        return fs.openSync(file, "wx+", 0o600);
+      } catch (createError) {
+        if (createError.code !== "EEXIST") throw createError;
+      }
+    }
+  }
 }
 
 // The directory lease gives the relay exclusive write ownership. Read one
@@ -69,7 +98,7 @@ function readMap(file) {
 function appendRows(file, rows, invalidate, companion) {
   if (!rows.length) return;
   ensureParent(file);
-  const fd = fs.openSync(file, "a+", 0o600);
+  const fd = openForAppendRw(file);
   try {
     const { size, dev, ino } = fs.fstatSync(fd);
     let separator = "";
@@ -80,8 +109,13 @@ function appendRows(file, rows, invalidate, companion) {
     }
     const batch = Buffer.from(separator + rows.map(row => JSON.stringify(row)).join("\n") + "\n");
     try {
-      fs.appendFileSync(file, batch, { mode: 0o600 });
-      const end = fs.statSync(file);
+      let written = 0;
+      while (written < batch.length) {
+        const count = fs.writeSync(fd, batch, written, batch.length - written, size + written);
+        if (!(count > 0)) throw new Error("Incomplete index append");
+        written += count;
+      }
+      const end = fs.fstatSync(fd);
       if (end.size !== size + batch.length || end.dev !== dev || end.ino !== ino) throw new Error("Incomplete index append");
       fs.fsyncSync(fd);
       if (!size) syncParent(file);
@@ -282,6 +316,7 @@ class AccountIndex {
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
     this.hotSessions = new Set();
+    this.needsCompact = new Set();
     this.lastCompactAt = new Map();
     this.lastTokenCompactAt = new Map();
     fs.mkdirSync(this.dir, { recursive: true });
@@ -293,6 +328,7 @@ class AccountIndex {
   release() {
     this.fileCache.clear();
     this.hotSessions.clear();
+    this.needsCompact.clear();
     this.tokenCache.clear();
     this.lastManifestAt.clear();
     this.lastCompactAt.clear();
@@ -305,8 +341,11 @@ class AccountIndex {
   _map(file) {
     let map = this.fileCache.get(file);
     if (!map) {
-      map = readMap(file);
+      const loaded = readMapWithMeta(file);
+      map = loaded.map;
       this.fileCache.set(file, map);
+      if (loaded.needsCompact) this.needsCompact.add(file);
+      else this.needsCompact.delete(file);
     }
     // Only evict session indexes. Live credentials and the per-device
     // ordering fence have separate lifetimes. A cache miss is bounded
@@ -330,8 +369,10 @@ class AccountIndex {
       appendRows(file, rows, () => {
         this.fileCache.delete(file);
         this.hotSessions.delete(file);
+        this.needsCompact.delete(file);
       });
       for (const row of rows) map.set(row.id, row);
+      this.needsCompact.add(file);
     }
     this._compactIfLarge(file);
   }
@@ -344,6 +385,7 @@ class AccountIndex {
     const next = new Map(map);
     next.set(row.id, row);
     rewriteFromMap(file, next);
+    this.needsCompact.delete(file);
     map.set(row.id, row);
   }
 
@@ -365,6 +407,7 @@ class AccountIndex {
         keep.set(id, r);
       }
       rewriteFromMap(file, keep);
+      this.needsCompact.delete(file);
     });
   }
 
@@ -1038,13 +1081,14 @@ class AccountIndex {
     const file = this._sessionsFile(account, device);
     const current = this._map(file);
     const timestamp = num(at, Date.now());
+    const needsCompact = this.needsCompact.has(file);
     let map;
     for (const raw of sessionIds) {
       const id = typeof raw === "string" ? raw.trim() : "";
       if (!id) return false;
       const prev = current.get(id);
       const prevAt = num(prev && prev.updatedAt, 0);
-      if (isMinimalTombstone(prev) && prevAt > timestamp) continue;
+      if (isMinimalTombstone(prev) && (prevAt > timestamp || (prevAt === timestamp && !needsCompact))) continue;
       if (!map) map = new Map(current);
       map.set(id, { kind: "session", id, deleted: true, updatedAt: Math.max(timestamp, prevAt) });
     }
@@ -1055,6 +1099,7 @@ class AccountIndex {
       console.warn("[index] failed to persist session tombstones:", tombstoneError.message);
       return false;
     }
+    this.needsCompact.delete(file);
     this.fileCache.set(file, map);
     return true;
   }

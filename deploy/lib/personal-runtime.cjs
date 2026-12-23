@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { findPiInfo, findOnPath, findPiPackageDir, piBinaryProblem, piUpgradeAvailable } = require("./attach-sysops.cjs");
+const { findPiInfo, findOnPath, findPiPackageDir, piBinaryProblem, piUpgradeAvailable, spawnPiCommand } = require("./attach-sysops.cjs");
 
 function probePi(env, spawn = spawnSync, platform = process.platform) {
   return inspectRuntime(env, spawn, platform).version;
@@ -36,17 +36,7 @@ function probeIsolated(env, spawn, platform, dir) {
     throw new Error("Pi is unavailable. Install it with npm install -g @earendil-works/pi-coding-agent and check PI_REMOTE_PI_BIN or PATH.");
   }
   if (pi.path !== "pi" && !path.isAbsolute(pi.path)) pi.path = path.resolve(pi.path);
-  const run = args => {
-    // Windows npm creates a .cmd shim. Keep the path out of the command
-    // string and pass only literal flags, never a user's argument.
-    if (platform === "win32" && /\.(cmd|bat)$/i.test(pi.path)) {
-      if (/["\r\n]/.test(pi.path)) throw new Error("PI_REMOTE_PI_BIN is not a valid launcher path.");
-      return spawn(env.ComSpec || "cmd.exe", ["/d", "/v:off", "/s", "/c", '""%PI_LAUNCHER%" ' + args.join(" ") + '"'], {
-        ...options, env: { ...probeEnv, PI_LAUNCHER: pi.path }, windowsVerbatimArguments: true,
-      });
-    }
-    return spawn(pi.path, args, options);
-  };
+  const run = args => spawnPiCommand(spawn, pi.path, args, options, platform, env);
   const result = pi.path === "pi" && pathVersion ? pathVersion : run(["--version"]);
   const version = result?.status === 0 && !result.error &&
     String(result.stdout || "").trim().match(/^(?:pi\s+)?v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)$/i)?.[1];
@@ -56,7 +46,7 @@ function probeIsolated(env, spawn, platform, dir) {
     // stderr can include paths or arbitrary configuration values.
     throw new Error("The selected executable cannot run Pi with extensions. Check pi --version, the Node version required by Pi and PI_REMOTE_PI_BIN.");
   }
-  const entry = pi.path === "pi" ? findOnPath(["pi"], platform, env) : pi.path;
+  const entry = pi.path === "pi" ? findOnPath(platform === "win32" ? ["pi.exe", "pi.cmd", "pi.bat", "pi"] : ["pi"], platform, env) : pi.path;
   const release = findPiPackageDir(entry, platform);
   const minimum = release?.version === version ? release.minimumNode : null;
   const warning = minimum && piUpgradeAvailable(process.versions.node, minimum)

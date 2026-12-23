@@ -39,7 +39,7 @@ const { commandTimeoutMs, pruneDedupe } = require("./commands");
 const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
 const { Rooms, shrinkImagesDeep } = require("./rooms");
 const { ackTrackerOf } = require("./acktrack");
-const { SessionCleanup } = require("./sessionCleanup");
+const { MultiAccountCleanup } = require("./sessionCleanup");
 const { purgeSessions } = require("./purge");
 const { InboxStore } = require("./inbox");
 const { DeliveryReceipts } = require("./receipts");
@@ -148,7 +148,7 @@ function startRelay(overrides = {}, onFatalChannel) {
       persist: !!config.persistTranscripts,
       maxRoomFileBytes: config.persistMaxRoomBytes,
     });
-    rooms.cleanup = new SessionCleanup(config.accountsDir, normalizeAccount(config.accountId));
+    rooms.cleanup = new MultiAccountCleanup(config.accountsDir, normalizeAccount(config.accountId));
     rooms.bindStore(store);
     // Inbox ledger (design D section 1): stored under accountsDir as per-account inbox.json, metadata only;
     // prime the default account so the first room_list after restart includes restored unread entries.
@@ -176,10 +176,8 @@ function startRelay(overrides = {}, onFatalChannel) {
     const inboxStore = new InboxStore(config.accountsDir, { isDeleted });
     inboxStore.prime(normalizeAccount(config.accountId));
     rooms.bindInbox(inboxStore);
-    // Personal mode owns one account at a time. Opening a different
-    // profile must neither dispatch nor retire the previous one's timers.
     const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted });
-    scheduleStore.prime(normalizeAccount(config.accountId));
+    scheduleStore.primeAll();
     const scheduleEngine = new ScheduleEngine({
       store: scheduleStore,
       inbox: inboxStore,

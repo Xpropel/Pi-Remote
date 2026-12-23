@@ -208,6 +208,48 @@ test("short rename and failed fork sync preserve the original file and do not pu
   assert.equal(renamed.archive.messageCount, 2);
 });
 
+test("short rename falls back to non-append r+ handle when ftruncateSync fails on O_APPEND fd", t => {
+  const dir = fixture(t);
+  const file = piFile(dir);
+  const before = fs.readFileSync(file);
+  const origOpen = fs.openSync;
+  const origWrite = fs.writeSync;
+  const origTrunc = fs.ftruncateSync;
+  const origClose = fs.closeSync;
+  const openFlags = new Map();
+  const openFds = new Set();
+  let truncateCalls = 0;
+
+  t.mock.method(fs, "openSync", function (target, flags, mode) {
+    const fd = origOpen.call(this, target, flags, mode);
+    if (target === file) {
+      openFlags.set(fd, flags);
+      openFds.add(fd);
+    }
+    return fd;
+  });
+  t.mock.method(fs, "writeSync", function (fd, bytes, offset) {
+    return origWrite.call(this, fd, bytes, offset, 5);
+  });
+  t.mock.method(fs, "ftruncateSync", function (fd, len) {
+    truncateCalls += 1;
+    const flags = openFlags.get(fd);
+    if (typeof flags === "number" && (flags & fs.constants.O_APPEND) !== 0) {
+      throw Object.assign(new Error("EACCES: cannot truncate O_APPEND fd"), { code: "EACCES" });
+    }
+    return origTrunc.call(this, fd, len);
+  });
+  t.mock.method(fs, "closeSync", function (fd) {
+    openFds.delete(fd);
+    return origClose.call(this, fd);
+  });
+
+  assert.throws(() => library.renameSessionFileOnDisk(file, "Fallback title"), /Incomplete session name write/);
+  assert.equal(truncateCalls, 2, "must retry ftruncateSync on a non-append handle");
+  assert.equal(openFds.size, 0, "all file descriptors must be closed");
+  assert.deepEqual(fs.readFileSync(file), before, "original bytes must be restored identically");
+});
+
 test("large tree scan, rename and branch copy use offsets and preserve only the chosen branch", async t => {
   const file = piFile(fixture(t));
   const rows = [];

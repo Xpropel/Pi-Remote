@@ -68,7 +68,18 @@ if ($same) {
   $tmp = "$dst.tmp.$PID"
   try {
     Copy-Item -LiteralPath $src -Destination $tmp -Force
-    Move-Item -LiteralPath $tmp -Destination $dst -Force
+    try {
+      Move-Item -LiteralPath $tmp -Destination $dst -Force
+    } catch {
+      # Move-Item -Force in Windows PowerShell 5.1 may refuse to overwrite a symlink target: remove the link first, then rename.
+      $dstEntry = Get-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+      if ($dstEntry -and $dstEntry.LinkType) {
+        Remove-Item -LiteralPath $dst -Force
+        Move-Item -LiteralPath $tmp -Destination $dst -Force
+      } else {
+        throw
+      }
+    }
   } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }

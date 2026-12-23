@@ -461,11 +461,24 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   };
 }
 
+function verifyAndTruncateAppended(handle: any, stat: fs.Stats, data: Buffer, written: number): boolean {
+  const current = fs.fstatSync(handle);
+  if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size + written) return false;
+  const suffix = Buffer.alloc(written);
+  if (fs.readSync(handle, suffix, 0, written, stat.size) !== written ||
+      !suffix.equals(data.subarray(0, written)) || fs.fstatSync(handle).size !== stat.size + written) {
+    return false;
+  }
+  fs.ftruncateSync(handle, stat.size);
+  fs.fsyncSync(handle);
+  return true;
+}
+
 // Append just one small rename entry. Opening without O_CREAT avoids
 // recreating a file removed by Pi between validation and the write.
 export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
   const data = Buffer.from(line, "utf8");
-  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
+  let fd: number | null = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
   let written = 0;
   try {
     const live = fs.fstatSync(fd);
@@ -479,17 +492,26 @@ export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
   } catch (error) {
     // On a short write or sync error undo only a verifiable suffix from
     // this operation. Never truncate through another writer's append.
-    if (written > 0 && fs.fstatSync(fd).size === stat.size + written) {
-      const suffix = Buffer.alloc(written);
-      if (fs.readSync(fd, suffix, 0, written, stat.size) === written &&
-          suffix.equals(data.subarray(0, written)) && fs.fstatSync(fd).size === stat.size + written) {
-        fs.ftruncateSync(fd, stat.size);
-        fs.fsyncSync(fd);
+    if (written > 0) {
+      try {
+        verifyAndTruncateAppended(fd, stat, data, written);
+      } catch {
+        // On Windows, ftruncateSync (or positioned read) on an O_APPEND handle can fail.
+        // Close it and retry on a non-append read/write ("r+") handle after re-verifying identity and bytes.
+        fs.closeSync(fd);
+        fd = null;
+        let truncFd: number | null = null;
+        try {
+          truncFd = fs.openSync(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+          verifyAndTruncateAppended(truncFd, stat, data, written);
+        } finally {
+          if (truncFd !== null) { try { fs.closeSync(truncFd); } catch {} }
+        }
       }
     }
     throw error;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== null) fs.closeSync(fd);
   }
 }
 

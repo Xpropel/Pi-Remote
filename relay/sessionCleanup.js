@@ -132,4 +132,111 @@ class SessionCleanup {
   }
 }
 
-module.exports = { SessionCleanup };
+class MultiAccountCleanup {
+  constructor(dir, defaultAccountId) {
+    this.dir = dir;
+    this.defaultAccountId = defaultAccountId;
+    this.buckets = new Map();
+    this.latest = new Map();
+    this.generation = 0;
+    this._scanUnavailable = false;
+    this._bucket(defaultAccountId);
+    this._scanExisting();
+  }
+
+  _bucket(accountId) {
+    let bucket = this.buckets.get(accountId);
+    if (!bucket) {
+      bucket = new SessionCleanup(this.dir, accountId);
+      this.buckets.set(accountId, bucket);
+    }
+    return bucket;
+  }
+
+  _scanExisting() {
+    let names;
+    try {
+      names = fs.readdirSync(this.dir, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name);
+    } catch (error) {
+      this._scanUnavailable = error.code !== "ENOENT";
+      return;
+    }
+    let failed = false;
+    for (const name of names) {
+      const file = path.join(this.dir, name, "pending-removals.json");
+      const doc = readMetadata(file, data => data.v === 1 && typeof data.accountId === "string" &&
+        data.accountId.length > 0 && name === safeKey(data.accountId) &&
+        Array.isArray(data.entries) && data.entries.every(validRow), this._scanUnavailable);
+      if (doc === undefined) { failed = true; continue; }
+      if (!doc) continue;
+      if (!this.buckets.has(doc.accountId)) this._bucket(doc.accountId);
+    }
+    this._scanUnavailable = failed;
+  }
+
+  get unavailable() {
+    if (this._scanUnavailable) return true;
+    for (const bucket of this.buckets.values()) if (bucket.unavailable) return true;
+    return false;
+  }
+
+  get dirty() {
+    for (const bucket of this.buckets.values()) if (bucket.dirty) return true;
+    return false;
+  }
+
+  get pending() {
+    const buckets = this.buckets;
+    return {
+      get size() {
+        let total = 0;
+        for (const bucket of buckets.values()) total += bucket.pending.size;
+        return total;
+      },
+    };
+  }
+
+  has(accountId, deviceId, id) {
+    return !!this.buckets.get(accountId)?.has(accountId, deviceId, id);
+  }
+
+  holdsRoom(id) {
+    for (const bucket of this.buckets.values()) if (bucket.holdsRoom(id)) return true;
+    return false;
+  }
+
+  begin(accountId, deviceId, ids) {
+    if (this._scanUnavailable || typeof accountId !== "string" || !accountId.trim()) return false;
+    return this._bucket(accountId).begin(accountId, deviceId, ids);
+  }
+
+  finish(deviceId, ids, accountId) {
+    let ok = true;
+    const targets = accountId ? [this.buckets.get(accountId)].filter(Boolean) : [...this.buckets.values()];
+    for (const bucket of targets) {
+      const before = bucket.generation;
+      if (!bucket.finish(deviceId, ids)) { ok = false; continue; }
+      if (bucket.generation > before) {
+        const gen = ++this.generation;
+        for (const id of ids) {
+          const key = keyOf(deviceId, id);
+          this.latest.delete(key);
+          this.latest.set(key, gen);
+          if (this.latest.size > 4096) this.latest.delete(this.latest.keys().next().value);
+        }
+      }
+    }
+    return ok;
+  }
+
+  completedSince(deviceId, id, generation) {
+    return (this.latest.get(keyOf(deviceId, id)) || 0) > generation;
+  }
+
+  retry(run) {
+    if (this._scanUnavailable) this._scanExisting();
+    for (const bucket of this.buckets.values()) bucket.retry(run);
+  }
+}
+
+module.exports = { SessionCleanup, MultiAccountCleanup };

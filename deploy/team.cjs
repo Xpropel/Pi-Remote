@@ -11,7 +11,7 @@ const { check, TeamError } = require("../team/access");
 const usage = `Pi Remote · private team
   npm run team -- init    --name NAME --admin NAME [--out NEW_FILE]
   npm run team -- serve   [--listen 127.0.0.1] [--port 8443] [--cert CERT --key KEY]
-                          [--public-origin URL] [--allow-origin URL ...]
+                          [--public-origin URL] [--allow-origin URL ...] [--trust-proxy]
   npm run team -- recover --admin NAME [--out NEW_FILE]
   npm run team -- backup  --out NEW_FILE
   npm run team -- restore --from BACKUP --admin NAME --data NEW_DIR [--out NEW_FILE]
@@ -26,7 +26,7 @@ Use a separate host directory and Pi profile for every project. See DOC/90-priva
 
 const allowed = {
   init: "data name admin out",
-  serve: "data listen port cert key public-origin allow-origin",
+  serve: "data listen port cert key public-origin allow-origin trust-proxy",
   recover: "data admin out",
   backup: "data out",
   restore: "data admin out from",
@@ -39,7 +39,7 @@ function options(command, args) {
   const names = allowed[command].split(" ");
   try {
     const { values } = parseArgs({ args, options: Object.fromEntries(names.map(name => [name, {
-      type: ["require-approval","grant-owner","check"].includes(name) ? "boolean" : "string",
+      type: ["require-approval","grant-owner","check","trust-proxy"].includes(name) ? "boolean" : "string",
       multiple: ["share","allow-origin"].includes(name),
     }])) });
     check(Object.values(values).every(v => v !== ""), "usage");
@@ -132,7 +132,12 @@ async function main([command, ...args]) {
     const host = o.listen || "127.0.0.1";
     check(Number.isInteger(port) && port >= 1 && port <= 65535 && !!o.cert === !!o.key, "usage");
     const tls = o.cert ? { cert: fs.readFileSync(o.cert), key: fs.readFileSync(o.key) } : undefined;
-    const app = await startTeamServer({ dir, host, port, tls, publicOrigin: o["public-origin"], allowedOrigins: o["allow-origin"] });
+    const app = await startTeamServer({
+      dir, host, port, tls,
+      publicOrigin: o["public-origin"],
+      allowedOrigins: o["allow-origin"],
+      trustProxy: Boolean(o["trust-proxy"]),
+    });
     stopOnSignal(app);
     console.log("Team service listening on " + (tls ? "https://" : "http://") + (host.includes(":") ? "[" + host + "]" : host) + ":" + app.port);
     if (!fs.existsSync(path.join(__dirname, "../web/index.html"))) {

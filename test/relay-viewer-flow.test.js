@@ -172,3 +172,70 @@ test("a tool whose arguments are too large keeps its identity, time and latest u
   assert.equal(frames.length, 1);
   assert.equal(frames[0].event.type, "tool_execution_update");
 });
+
+test("healthy viewer with bufferedAmount 0 is not killed when another viewer saturates shared inFlight budget", async t => {
+  const sharedBudget = createViewerBudget();
+  const bigCfg = { viewerMaxBufferBytes: 1024 * 1024, viewerLagBytes: 256 * 1024, maxPayloadBytes: 256 * 1024 };
+  const slow = Object.assign(new EventEmitter(), {
+    readyState: 1, bufferedAmount: 512 * 1024,
+    send() { /* never invokes callback */ },
+    terminate() { this.readyState = 3; this.emit("close"); },
+  });
+  const healthyFrames = [];
+  const healthy = Object.assign(new EventEmitter(), {
+    readyState: 1, bufferedAmount: 0,
+    send(data, cb) { healthyFrames.push(JSON.parse(data)); cb?.(); },
+    terminate() { this.readyState = 3; this.emit("close"); },
+  });
+  t.after(() => { slow.terminate(); healthy.terminate(); });
+  installViewerFlow(slow, bigCfg, sharedBudget);
+  installViewerFlow(healthy, bigCfg, sharedBudget);
+  // Saturate shared inFlight budget with stalled viewer.
+  sharedBudget.inFlight = 256 * 1024 * 1024;
+  for (let i = 0; i < 120; i++) {
+    assert.equal(send(healthy, { type: "ack", id: "h-" + i }, bigCfg), true);
+  }
+  assert.equal(healthy.readyState, 1, "healthy viewer must stay connected");
+  assert.equal(healthyFrames.length, 120);
+  assert.equal(sharedBudget.stalled, 0);
+});
+
+test("single frame larger than 4 MiB per-viewer queue cap still delivers when under socket hard cap", async t => {
+  const sharedBudget = createViewerBudget();
+  const largeCfg = { viewerMaxBufferBytes: 12 * 1024 * 1024, viewerLagBytes: 2 * 1024 * 1024, maxPayloadBytes: 256 * 1024 };
+  const sent = [];
+  const ws = Object.assign(new EventEmitter(), {
+    readyState: 1, bufferedAmount: 1024,
+    send(data, cb) { sent.push(data); cb?.(); },
+    terminate() { this.readyState = 3; this.emit("close"); },
+  });
+  t.after(() => ws.terminate());
+  installViewerFlow(ws, largeCfg, sharedBudget);
+  // Force queuing by saturating shared inFlight while bufferedAmount > 0.
+  sharedBudget.inFlight = 256 * 1024 * 1024;
+  const payload = JSON.stringify({ type: "snapshot", room: "big", messages: ["x".repeat(5 * 1024 * 1024)] });
+  assert.ok(Buffer.byteLength(payload) > 4 * 1024 * 1024);
+  assert.equal(send(ws, payload, largeCfg), true);
+  assert.equal(ws.readyState, 1);
+  ws.bufferedAmount = 0;
+  sharedBudget.inFlight = 0;
+  await until(() => sent.length === 1);
+  assert.equal(sent[0], payload);
+});
+
+test("snapshotBodyFrom includes writePending and writeConflict sparsely and MessageDispatch guards missing maxPayloadBytes", () => {
+  const { snapshotBodyFrom } = require("../relay/wire");
+  const { MessageDispatch } = require("../relay/messageDispatch");
+  const clean = JSON.parse("{" + snapshotBodyFrom({ rev: "r", seq: 1, truncated: false, items: [] }) + "}");
+  assert.equal("writePending" in clean, false);
+  assert.equal("writeConflict" in clean, false);
+  const dirty = JSON.parse("{" + snapshotBodyFrom({ rev: "r", seq: 1, truncated: false, writePending: true, writeConflict: true, items: [] }) + "}");
+  assert.equal(dirty.writePending, true);
+  assert.equal(dirty.writeConflict, true);
+  const d1 = new MessageDispatch({}, {}, {});
+  assert.equal(Number.isFinite(d1.maxBytes) && d1.maxBytes >= 8 * 1024 * 1024, true);
+  const d2 = new MessageDispatch({}, { maxPayloadBytes: undefined }, {});
+  assert.equal(d2.maxBytes, 8 * 1024 * 1024);
+  const d3 = new MessageDispatch({}, { maxPayloadBytes: 16 * 1024 * 1024 }, {});
+  assert.equal(d3.maxBytes, 16 * 1024 * 1024);
+});

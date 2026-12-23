@@ -376,6 +376,41 @@ function initHint(platform = HOST_PLATFORM) {
  * Absolute path. On local POSIX, resolve symlinks because pi reports getcwd()'s real path
  * (e.g. /tmp is /private/tmp on macOS), while allowlists may use symlinks or different casing.
  */
+/**
+ * Compare a resolved allowlist/browse directory path with its realpathSync.native target.
+ * Allows OS system symlinks on macOS (/tmp, /var, /etc -> /private/*) and case differences
+ * on Windows (and macOS non-symlink paths on APFS), while still rejecting symlink escapes.
+ */
+function samePinnedDir(resolved, real, platform = HOST_PLATFORM) {
+  if (resolved === real) return true;
+  if (platform === "win32") {
+    const cleanWin = (p) => String(p).replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "");
+    return cleanWin(resolved).toLowerCase() === cleanWin(real).toLowerCase();
+  }
+  const strip = (p) => String(p).replace(/\/+$/, "") || "/";
+  const a = strip(resolved);
+  const b = strip(real);
+  if (a === b) return true;
+  if (platform === "darwin") {
+    const match = /^\/(tmp|var|etc)(?=\/|$)/.exec(a);
+    let canonical = a;
+    if (match) {
+      const root = "/" + match[1];
+      try {
+        const target = fs.realpathSync.native(root);
+        if (target === "/private" + root) canonical = target + a.slice(root.length);
+      } catch {}
+    }
+    if (canonical === b) return true;
+    // Only fold case when the directory itself is not a symlink (guards case-sensitive volumes).
+    if (canonical.toLowerCase() === b.toLowerCase()) {
+      try { return !fs.lstatSync(resolved).isSymbolicLink(); } catch { return false; }
+    }
+    return false;
+  }
+  return false;
+}
+
 function realDir(p, platform = HOST_PLATFORM) {
   let resolved = pathApi(platform).resolve(String(p));
   if (platform === HOST_PLATFORM) {
@@ -1230,6 +1265,7 @@ module.exports = {
   pathApi,
   startPiFor,
   initHint,
+  samePinnedDir,
   realDir,
   launchDir,
   isDirSafe,

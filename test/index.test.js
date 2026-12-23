@@ -885,15 +885,31 @@ test("credential changes fail on an incomplete write, keep the old binding and a
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const idx = new AccountIndex(dir);
   idx.issueDeviceToken("admin", "old", "first");
-  const real = fs.appendFileSync;
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeSync;
+  const realClose = fs.closeSync;
+  const trackedFds = new Set();
   try {
-    fs.appendFileSync = (file, data, ...args) => {
-      if (!String(file).endsWith("device-tokens.jsonl")) return real(file, data, ...args);
-      real(file, data.slice(0, 10), ...args);
+    fs.openSync = (file, ...args) => {
+      const fd = realOpen(file, ...args);
+      if (String(file).endsWith("device-tokens.jsonl")) trackedFds.add(fd);
+      return fd;
+    };
+    fs.closeSync = (fd) => {
+      trackedFds.delete(fd);
+      return realClose(fd);
+    };
+    fs.writeSync = (fd, buffer, offset = 0, length, position) => {
+      if (!trackedFds.has(fd)) return realWrite(fd, buffer, offset, length, position);
+      realWrite(fd, buffer, offset, Math.min(10, length), position);
       throw Object.assign(new Error("partial write"), { code: "ENOSPC" });
     };
     assert.throws(() => idx.revokeDeviceTokens("admin", "old"), /partial write/);
-  } finally { fs.appendFileSync = real; }
+  } finally {
+    fs.openSync = realOpen;
+    fs.writeSync = realWrite;
+    fs.closeSync = realClose;
+  }
   assert.throws(() => idx.issueDeviceToken("admin", "old", "next", 6100, () => { throw new Error("roster refused"); }), /roster refused/);
   for (const active of [idx, new AccountIndex(dir)]) {
     assert.equal(active.hasDeviceToken("admin", "old"), true);
@@ -986,21 +1002,62 @@ test("partial manifest batches roll back before a later successful update become
   assert(apply(1, "stable").ok);
   const file = index._sessionsFile("admin", "desk");
   const before = fs.readFileSync(file);
-  const append = fs.appendFileSync;
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeSync;
+  const realClose = fs.closeSync;
   for (const fault of ["short", "reported", "complete"]) {
-    const hook = t.mock.method(fs, "appendFileSync", (target, body, ...args) => {
-      if (target !== file) return append(target, body, ...args);
-      append(target, fault === "complete" ? body : body.subarray(0, body.indexOf(10) + 8), ...args);
-      if (fault !== "short") throw Object.assign(Error("injected"), { code: "ENOSPC" });
+    const trackedFds = new Set();
+    let shortOnce = false;
+    const openHook = t.mock.method(fs, "openSync", (target, ...args) => {
+      const fd = realOpen(target, ...args);
+      if (target === file) trackedFds.add(fd);
+      return fd;
+    });
+    const closeHook = t.mock.method(fs, "closeSync", (fd) => {
+      trackedFds.delete(fd);
+      return realClose(fd);
+    });
+    const hook = t.mock.method(fs, "writeSync", (fd, body, offset = 0, length, position) => {
+      if (!trackedFds.has(fd)) return realWrite(fd, body, offset, length, position);
+      if (fault === "short") {
+        if (shortOnce) return 0;
+        shortOnce = true;
+        return realWrite(fd, body, offset, Math.min(body.indexOf(10, offset) - offset + 8, length), position);
+      }
+      const sliceLen = fault === "complete" ? length : Math.min(body.indexOf(10, offset) - offset + 8, length);
+      realWrite(fd, body, offset, sliceLen, position);
+      throw Object.assign(Error("injected"), { code: "ENOSPC" });
     });
     assert.equal(apply(3, "torn-a", "torn-b").reason, "write_failed");
     hook.mock.restore();
+    openHook.mock.restore();
+    closeHook.mock.restore();
     assert.deepEqual(fs.readFileSync(file), before);
     assert.equal(index.listSessions("admin", "desk").total, 1);
   }
   assert(apply(2, "retry").ok, "a failed batch never advances the timestamp guard");
   const reopened = new AccountIndex(dir);
   assert.deepEqual(reopened.listSessions("admin", "desk").sessions.map(row => row.id).sort(), ["retry", "stable"]);
+  index.release();
+  reopened.release();
+});
+
+test("forgetSessions skips pointless rewrite when minimal tombstone is already compacted at same timestamp", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const index = new AccountIndex(dir);
+  index.applyManifest("admin", "d1", { sessions: [sess("one", { name: "Secret" })], updatedAt: 100 });
+  const file = index._sessionsFile("admin", "d1");
+  assert.equal(index.forgetSessions("admin", "d1", ["one"], 200), true);
+  assert.equal(fs.readFileSync(file, "utf8").includes("Secret"), false);
+  const rename = t.mock.method(fs, "renameSync");
+  assert.equal(index.forgetSessions("admin", "d1", ["one"], 200), true);
+  assert.equal(rename.mock.calls.filter(c => c.arguments[1] === file).length, 0);
+  // Fresh instance loading an already-compacted minimal tombstone also skips rewrite at the same timestamp.
+  const reopened = new AccountIndex(dir);
+  assert.equal(reopened.forgetSessions("admin", "d1", ["one"], 200), true);
+  assert.equal(rename.mock.calls.filter(c => c.arguments[1] === file).length, 0);
+  rename.mock.restore();
   index.release();
   reopened.release();
 });

@@ -114,6 +114,7 @@ const {
   pathApi,
   startPiFor,
   initHint,
+  samePinnedDir,
   realDir,
   launchDir,
   normalizeDir,
@@ -334,11 +335,25 @@ function pinDirectories(list, platform) {
   }))];
 }
 
-function activeDirectories(list, platform) {
+function activeDirectories(list, platform, allowMissing = null) {
   if (platform !== HOST_PLATFORM) return list;
   return list.filter(item => {
-    try { return path.resolve(item) === fs.realpathSync.native(item); }
-    catch { return false; }
+    const resolved = path.resolve(item);
+    try {
+      return samePinnedDir(resolved, fs.realpathSync.native(item), platform);
+    } catch (err) {
+      // Tests may inject a mock existsDir with synthetic paths that do not exist on disk.
+      // Still reject dangling symlinks (lstat succeeds) and non-ENOENT errors.
+      if (err && err.code === "ENOENT" && typeof allowMissing === "function") {
+        try {
+          fs.lstatSync(item);
+          return false;
+        } catch (lstatErr) {
+          return lstatErr && lstatErr.code === "ENOENT" && !!allowMissing(item);
+        }
+      }
+      return false;
+    }
   });
 }
 
@@ -465,6 +480,7 @@ class AttachController {
      * instead of only allowlisted projects; injectable for tests.
      */
     this.sessionLookup = options.sessionLookup || ((id) => history.find(this, id));
+    this._customExistsDir = typeof options.existsDir === "function";
     this.existsDir = options.existsDir || ((p) => {
       try {
         return fs.statSync(p).isDirectory();
@@ -1823,8 +1839,9 @@ class AttachController {
 
   /** P9 C: directories permitted for remote/local launches (allowlist or inside browseRoots). */
   launchAllowed(cwd) {
-    if (cwdAllowed(cwd, activeDirectories(this.projects, this.platform), this.platform)) return true;
-    const roots = activeDirectories(this.browseRoots, this.platform);
+    const allowMissing = this._customExistsDir ? this.existsDir : null;
+    if (cwdAllowed(cwd, activeDirectories(this.projects, this.platform, allowMissing), this.platform)) return true;
+    const roots = activeDirectories(this.browseRoots, this.platform, allowMissing);
     if (!roots.length) return false;
     try { return insideRoots(realDir(String(cwd), this.platform), roots, this.platform); }
     catch { return false; }

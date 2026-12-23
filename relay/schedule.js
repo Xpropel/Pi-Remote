@@ -124,6 +124,9 @@ class ScheduleEngine {
     const validated = validateScheduleInput(raw, previous?.createdAt ?? now);
     if (!validated.fields) return validated;
     const room = this.host && typeof this.host.peekRoom === "function" ? this.host.peekRoom(validated.fields.roomId) : null;
+    if (room && room.accountId && room.accountId !== accountId) {
+      return { code: "no_room", error: "Session not found" };
+    }
     const fields = { ...validated.fields, deviceId: room ? (room.deviceId || UNREGISTERED_DEVICE) : null };
     if (previous) return this._resolveCreation(previous, fields);
     if (this.store.armedCount(accountId, validated.fields.roomId) >= SCHEDULE_ROOM_ARMED_MAX) {

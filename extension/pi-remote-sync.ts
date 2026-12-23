@@ -1736,45 +1736,105 @@ export function refreshDeviceIdFromEnvFile(
   return "";
 }
 
-function tryAcquireAutoAttachLock(lockFile: string, now: number, id: string, fsImpl: any = fs, alive: (pid: number) => boolean = pidAlive): boolean {
+function tryAcquireAutoAttachLock(
+  lockFile: string,
+  now: number,
+  id: string,
+  fsImpl: any = fs,
+  alive: (pid: number, birth?: string) => boolean = pidAlive,
+): boolean {
   try {
     fsImpl.mkdirSync(path.dirname(lockFile), { recursive: true });
   } catch {}
-  const tryCreate = () => {
-    const payload = JSON.stringify({ pid: process.pid, at: now, id });
-    const tmp = lockFile + "." + id + ".tmp";
+  const tryCreateAt = (target: string, token: string): boolean => {
+    const birth = piProcessIdentity(process.pid)?.birth;
+    const payload = JSON.stringify({ pid: process.pid, at: now, id: token, ...(birth ? { birth } : {}) });
+    const tmp = target + "." + token + ".tmp";
     try {
       fsImpl.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
-      fsImpl.linkSync(tmp, lockFile);
+      fsImpl.linkSync(tmp, target);
     } finally { try { fsImpl.unlinkSync(tmp); } catch {} }
     return true;
   };
+  const releaseIfOwned = (target: string, token: string) => {
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(target, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && parsed.id === token) fsImpl.unlinkSync(target);
+    } catch {}
+  };
+  const statOf = (target: string) => (fsImpl.lstatSync ? fsImpl.lstatSync(target) : fsImpl.statSync(target));
+  const isStale = (target: string): { stale: boolean; raw: string | null; missing?: boolean; dev?: any; ino?: any; mtimeMs?: number } => {
+    try {
+      const raw = fsImpl.readFileSync(target, "utf8");
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      const at = Number(parsed && parsed.at);
+      const ownerPid = Number(parsed && parsed.pid);
+      const birth = typeof parsed?.birth === "string" && /^\d{1,24}$/.test(parsed.birth) ? parsed.birth : undefined;
+      const staleByTime = !Number.isFinite(at) || now - at > AUTO_ATTACH_LOCK_STALE_MS;
+      const staleByPid = Number.isInteger(ownerPid) && ownerPid > 0 && !alive(ownerPid, birth);
+      if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return { stale: false, raw };
+      return { stale: true, raw };
+    } catch (e: any) {
+      if (e?.code === "ENOENT") return { stale: true, raw: null, missing: true };
+      try {
+        const st = statOf(target);
+        if (now - st.mtimeMs > AUTO_ATTACH_LOCK_STALE_MS) {
+          return { stale: true, raw: null, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
+        }
+      } catch (statErr: any) {
+        if (statErr?.code === "ENOENT") return { stale: true, raw: null, missing: true };
+      }
+      return { stale: false, raw: null };
+    }
+  };
   try {
-    return tryCreate();
+    return tryCreateAt(lockFile, id);
   } catch (e: any) {
     if (!e || e.code !== "EEXIST") return false;
   }
-  // Check whether the existing lock is stale (expired or owner dead).
+  const initial = isStale(lockFile);
+  if (!initial.stale) return false;
+  // Serialize stale-lock recovery with a guard hard-link so two processes can
+  // never observe the same stale lock and have one unlink the other's fresh lock.
+  const guard = lockFile + ".recover";
+  const guardId = id + "-recover";
+  let gotGuard = false;
   try {
-    const raw = fsImpl.readFileSync(lockFile, "utf8");
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    const at = Number(parsed && parsed.at);
-    const ownerPid = Number(parsed && parsed.pid);
-    const staleByTime = !Number.isFinite(at) || now - at > AUTO_ATTACH_LOCK_STALE_MS;
-    const staleByPid = Number.isInteger(ownerPid) && ownerPid > 0 && !alive(ownerPid);
-    if (!staleByTime && !staleByPid && at <= now + AUTO_ATTACH_LOCK_STALE_MS) return false;
-    if (fsImpl.readFileSync(lockFile, "utf8") !== raw) return false;
-    try { fsImpl.unlinkSync(lockFile); } catch {}
-    return tryCreate();
-  } catch {
-    try {
-      const st = fsImpl.statSync(lockFile);
-      if (now - st.mtimeMs > AUTO_ATTACH_LOCK_STALE_MS) {
-        try { fsImpl.unlinkSync(lockFile); } catch {}
-        return tryCreate();
+    gotGuard = tryCreateAt(guard, guardId);
+  } catch (e: any) {
+    if (e?.code !== "EEXIST") return false;
+    const guardState = isStale(guard);
+    if (!guardState.stale) return false;
+    if (guardState.raw !== null) {
+      try { if (fsImpl.readFileSync(guard, "utf8") === guardState.raw) fsImpl.unlinkSync(guard); } catch {}
+    } else if (!guardState.missing) {
+      try {
+        const st2 = statOf(guard);
+        if (st2.dev === guardState.dev && st2.ino === guardState.ino && st2.mtimeMs === guardState.mtimeMs) {
+          fsImpl.unlinkSync(guard);
+        }
+      } catch {}
+    }
+    try { gotGuard = tryCreateAt(guard, guardId); } catch { return false; }
+  }
+  if (!gotGuard) return false;
+  try {
+    const current = isStale(lockFile);
+    if (!current.stale) return false;
+    if (current.missing) return tryCreateAt(lockFile, id);
+    if (initial.raw !== null) {
+      if (current.raw !== initial.raw) return false;
+    } else if (!initial.missing) {
+      if (current.raw !== null || current.dev !== initial.dev || current.ino !== initial.ino || current.mtimeMs !== initial.mtimeMs) {
+        return false;
       }
-    } catch {}
+    }
+    try { fsImpl.unlinkSync(lockFile); } catch {}
+    return tryCreateAt(lockFile, id);
+  } catch {
     return false;
+  } finally {
+    releaseIfOwned(guard, guardId);
   }
 }
 
@@ -4976,11 +5036,24 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   };
 }
 
+function verifyAndTruncateAppended(handle: any, stat: fs.Stats, data: Buffer, written: number): boolean {
+  const current = fs.fstatSync(handle);
+  if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size + written) return false;
+  const suffix = Buffer.alloc(written);
+  if (fs.readSync(handle, suffix, 0, written, stat.size) !== written ||
+      !suffix.equals(data.subarray(0, written)) || fs.fstatSync(handle).size !== stat.size + written) {
+    return false;
+  }
+  fs.ftruncateSync(handle, stat.size);
+  fs.fsyncSync(handle);
+  return true;
+}
+
 // Append just one small rename entry. Opening without O_CREAT avoids
 // recreating a file removed by Pi between validation and the write.
 export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
   const data = Buffer.from(line, "utf8");
-  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
+  let fd: number | null = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
   let written = 0;
   try {
     const live = fs.fstatSync(fd);
@@ -4994,17 +5067,26 @@ export function appendSessionInfo(file: string, stat: fs.Stats, line: string) {
   } catch (error) {
     // On a short write or sync error undo only a verifiable suffix from
     // this operation. Never truncate through another writer's append.
-    if (written > 0 && fs.fstatSync(fd).size === stat.size + written) {
-      const suffix = Buffer.alloc(written);
-      if (fs.readSync(fd, suffix, 0, written, stat.size) === written &&
-          suffix.equals(data.subarray(0, written)) && fs.fstatSync(fd).size === stat.size + written) {
-        fs.ftruncateSync(fd, stat.size);
-        fs.fsyncSync(fd);
+    if (written > 0) {
+      try {
+        verifyAndTruncateAppended(fd, stat, data, written);
+      } catch {
+        // On Windows, ftruncateSync (or positioned read) on an O_APPEND handle can fail.
+        // Close it and retry on a non-append read/write ("r+") handle after re-verifying identity and bytes.
+        fs.closeSync(fd);
+        fd = null;
+        let truncFd: number | null = null;
+        try {
+          truncFd = fs.openSync(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+          verifyAndTruncateAppended(truncFd, stat, data, written);
+        } finally {
+          if (truncFd !== null) { try { fs.closeSync(truncFd); } catch {} }
+        }
       }
     }
     throw error;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== null) fs.closeSync(fd);
   }
 }
 
@@ -5352,7 +5434,7 @@ function profileDocument(bytes, label, ErrorType) {
   if (bytes === null) return { data: {}, existed: false };
   let data;
   try {
-    const body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
     data = body.trim() ? JSON.parse(body) : {};
   } catch {
     throw profileIoError(ErrorType, "Existing " + label + " is not valid JSON; skipped writing to avoid corrupting the original file");

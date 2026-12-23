@@ -62,8 +62,10 @@ function emptyOperationStatus() {
  * Returns { packageDir, version } or null when the package is not on disk
  * (single-file pi builds have no package tree to find).
  */
-function findPiPackageDir(startPath, platform = HOST_PLATFORM) {
-  const pa = pathApi(platform);
+function findPiPackageDir(startPath, _platform = HOST_PLATFORM) {
+  // This walks the host filesystem directly, so always use the host path API
+  // even if a caller passes a different platform label (e.g. Windows running a linux-mode test).
+  const pa = path;
   let start = String(startPath || "").trim();
   if (!start) return null;
   try {
@@ -428,6 +430,27 @@ function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform =
   return null;
 }
 
+/**
+ * Invoke a Pi executable or Windows .cmd/.bat shim safely.
+ * Keeps the shim path out of the cmd.exe command string via PI_LAUNCHER and
+ * accepts only literal flag tokens so metacharacters never expand.
+ */
+function spawnPiCommand(spawnFn, piPath, args, options = {}, platform = HOST_PLATFORM, env = process.env) {
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(piPath)) {
+    if (/["\r\n]/.test(piPath)) throw new Error("PI_REMOTE_PI_BIN is not a valid launcher path.");
+    if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || !/^[A-Za-z0-9._-]+$/.test(a))) {
+      throw new Error("Unsupported Pi flag argument.");
+    }
+    const baseEnv = options.env || env;
+    return spawnFn(env.ComSpec || env.COMSPEC || "cmd.exe", ["/d", "/v:off", "/s", "/c", '""%PI_LAUNCHER%" ' + args.join(" ") + '"'], {
+      ...options,
+      env: { ...baseEnv, PI_LAUNCHER: piPath },
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawnFn(piPath, args, options);
+}
+
 /** Legacy wrapper: returns only the path string (empty string if not found). */
 function findPiBinary(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   const info = findPiInfo(spawnSyncImpl, environ, platform);
@@ -513,5 +536,6 @@ module.exports = {
   piBinaryProblem,
   findPiInfo,
   findPiBinary,
+  spawnPiCommand,
   md5File,
 };

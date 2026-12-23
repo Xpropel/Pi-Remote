@@ -1,9 +1,14 @@
 "use strict";
 
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { service } = require("./helpers/team");
+const { authLimit, clientAddress, appendVary, local, makeWebCspBuilder } = require("../team/server");
+const { RESPONSE_BYTES } = require("../team/jobs");
 
 const chat = (f, project) => f.owner.call("projects/" + project.id + "/sessions", { title: "Same title" });
 const post = (account, t, data = {}, status) => account.call("sessions/" + t.id + "/messages",
@@ -157,4 +162,187 @@ test("revocation stops active streaming, rejects late output and cannot revive e
   assert.equal(await host.closed, 4001);
   await fresh.call("sessions/" + thread.id, null, 404);
   assert.notEqual((await f.project("Host")).id, p.id);
+});
+
+test("rate limits ignore forwarded headers by default, honor them only with trustProxy, and isolate surfaces", async t => {
+  const untrusted = await service(t);
+  for (let i = 0; i < 20; i++) {
+    const res = await fetch(untrusted.api + "login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113." + (i + 1) },
+      body: JSON.stringify({ key: "bad-attempt-" + i }),
+    });
+    assert.equal(res.status, 401);
+  }
+  const blocked = await fetch(untrusted.api + "login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.99" },
+    body: JSON.stringify({ key: untrusted.first.key }),
+  });
+  assert.equal(blocked.status, 429);
+
+  // Separate buckets: login lockout must not block authenticated WS or admin proof verification.
+  const ws = await untrusted.connect(untrusted.owner.session);
+  ws.ws.close();
+  await untrusted.owner.call("invites", { ...await untrusted.owner.guard(), name: "Allowed" });
+
+  // Empty proof must not penalize admin, login, or WS buckets.
+  for (let i = 0; i < 25; i++) {
+    const version = (await untrusted.owner.call("members")).version;
+    await untrusted.owner.call("invites", { version, proof: "", name: "Empty" + i }, 403);
+    await untrusted.owner.call("invites", { version, proof: "   ", name: "Space" + i }, 403);
+  }
+  await untrusted.owner.call("invites", { ...await untrusted.owner.guard(), name: "StillWorks" });
+  const ws2 = await untrusted.connect(untrusted.owner.session);
+  ws2.ws.close();
+
+  // Explicit trustProxy honors the validated right-most X-Forwarded-For hop only.
+  const proxied = await service(t, undefined, { trustProxy: true });
+  for (let i = 0; i < 20; i++) {
+    const res = await fetch(proxied.api + "login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.2, 198.51.100.1" },
+      body: JSON.stringify({ key: "bad-proxy-" + i }),
+    });
+    assert.equal(res.status, 401);
+  }
+  const sameClient = await fetch(proxied.api + "login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.7, 198.51.100.1" },
+    body: JSON.stringify({ key: proxied.first.key }),
+  });
+  assert.equal(sameClient.status, 429);
+  const otherClient = await fetch(proxied.api + "login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.2" },
+    body: JSON.stringify({ key: proxied.first.key }),
+  });
+  assert.equal(otherClient.status, 200);
+});
+
+test("clientAddress parsing and authLimit eviction preserve active blocks", () => {
+  const req = (remote, headers = {}) => ({ socket: { remoteAddress: remote }, headers });
+  assert.equal(clientAddress(req("::ffff:127.0.0.1", { "x-forwarded-for": "198.51.100.5" }), false), "127.0.0.1");
+  assert.equal(clientAddress(req("127.0.0.1", { "x-forwarded-for": "198.51.100.9, 198.51.100.5:443" }), true), "198.51.100.5");
+  assert.equal(clientAddress(req("127.0.0.1", { "x-forwarded-for": "198.51.100.9, invalid", "x-real-ip": "198.51.100.8" }), true), "127.0.0.1");
+  assert.equal(clientAddress(req("127.0.0.1", { "x-real-ip": "[2001:db8:1:2::99]:8080" }), true), "2001:db8:1:2::/64");
+  assert.equal(clientAddress(req("127.0.0.1", { "x-forwarded-for": "::ffff:203.0.113.42" }), true), "203.0.113.42");
+
+  let now = 1_000_000;
+  const limiter = authLimit({ now: () => now });
+  // blocked() must not allocate entries.
+  for (let i = 0; i < 5000; i++) assert.equal(limiter.blocked("ws", "clean-" + i), false);
+  assert.equal(limiter.size("ws"), 0);
+
+  // Fill with expiring noise, advance clock past expiry, keep one active attacker.
+  for (let i = 0; i < 4095; i++) limiter.fail("login", "old-" + i);
+  now += 50_000;
+  for (let i = 0; i < 20; i++) limiter.fail("login", "attacker");
+  assert.equal(limiter.blocked("login", "attacker"), true);
+  now += 20_000; // old-* expired, attacker still active for 40s more.
+  limiter.fail("login", "new-user");
+  assert.equal(limiter.blocked("login", "attacker"), true);
+  assert.equal(limiter.size("login"), 2);
+
+  // When full with no expired entries, evict non-blocked entries before blocked attackers.
+  for (let i = 0; i < 4094; i++) limiter.fail("admin", "single-" + i);
+  for (let i = 0; i < 20; i++) limiter.fail("admin", "admin-attacker");
+  limiter.fail("admin", "extra");
+  assert.equal(limiter.blocked("admin", "admin-attacker"), true);
+});
+
+test("oversized delta and invalid finish fail only that turn without closing the worker socket", async t => {
+  const f = await service(t);
+  const p = await f.project("RobustHost");
+  const thread = await chat(f, p);
+  const host = await f.connect(p.key, true);
+
+  // 1) Streaming delta exceeding 192 KiB.
+  const job1 = await post(f.owner, thread, { message: "huge stream" });
+  await host.wait("offer");
+  host.send({ type: "claim", id: job1.id });
+  await host.wait("run");
+  host.send({ type: "delta", id: job1.id, text: "a".repeat(RESPONSE_BYTES + 10) });
+  const abort = await host.wait("abort");
+  assert.equal(abort.id, job1.id);
+  assert.equal(abort.reason, "response_too_large");
+  // Simulate trailing in-flight delta and result arriving after server aborted.
+  host.send({ type: "delta", id: job1.id, text: "late-chunk" });
+  host.send({ type: "result", id: job1.id, state: "done", text: "ignored" });
+
+  // 2) finish() validation failure (oversized final result, empty text, invalid state).
+  for (const bad of [
+    { state: "done", text: "b".repeat(RESPONSE_BYTES + 1) },
+    { state: "done", text: "   " },
+    { state: "bogus", text: "nope" },
+  ]) {
+    const job = await post(f.owner, thread, { message: "bad finish" });
+    const offer = await host.wait("offer");
+    assert.equal(offer.id, job.id);
+    host.send({ type: "claim", id: job.id });
+    await host.wait("run");
+    host.send({ type: "result", id: job.id, ...bad });
+    const errFrame = await host.wait("turn_error");
+    assert.equal(errFrame.id, job.id);
+  }
+
+  // 3) Same WS connection still processes a valid turn afterward.
+  const good = await post(f.owner, thread, { message: "still alive" });
+  const offerGood = await host.wait("offer");
+  assert.equal(offerGood.id, good.id);
+  host.send({ type: "claim", id: good.id });
+  await host.wait("run");
+  host.send({ type: "result", id: good.id, state: "done", text: "ok" });
+  let history;
+  for (let i = 0; i < 40; i++) {
+    history = (await f.owner.call("sessions/" + thread.id)).messages;
+    if (history.at(-1)?.body === "ok") break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(history.at(-1).body, "ok");
+  const pending = (await f.owner.call("projects/" + p.id)).pending;
+  assert.equal(pending.length, 4);
+  assert(pending.every(item => item.state === "failed"));
+  assert.equal(host.ws.readyState, 1);
+});
+
+test("CSP, case-insensitive local host check, and Vary: Origin merging work cleanly", async t => {
+  assert.equal(local("LOCALHOST"), true);
+  assert.equal(local("LocalHost"), true);
+  assert.equal(local("localhost.evil"), false);
+
+  const headers = new Map([["vary", "Accept-Encoding"]]);
+  const mockRes = {
+    getHeader: k => headers.get(k.toLowerCase()),
+    setHeader: (k, v) => headers.set(k.toLowerCase(), v),
+  };
+  appendVary(mockRes, "Origin");
+  appendVary(mockRes, "origin");
+  assert.equal(headers.get("vary"), "Accept-Encoding, Origin");
+
+  const f = await service(t, undefined, { allowedOrigins: ["https://viewer.example"] });
+  const apiRes = await fetch(f.api + "info", { headers: { Origin: "https://viewer.example" } });
+  assert.equal(apiRes.status, 200);
+  assert.equal(apiRes.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+  assert.match(apiRes.headers.get("vary") || "", /\bOrigin\b/);
+  const noOriginRes = await fetch(f.api + "info");
+  assert.match(noOriginRes.headers.get("vary") || "", /\bOrigin\b/);
+
+  const pageRes = await fetch(f.base + "/?team=1");
+  const csp = pageRes.headers.get("content-security-policy") || "";
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /font-src 'self' data:/);
+  assert.match(csp, /img-src 'self' data: blob:/);
+  assert.match(csp, /style-src 'self' 'unsafe-inline'/);
+  assert.match(csp, new RegExp(`connect-src 'self' ws://127\\.0\\.0\\.1:${f.app.port} https://viewer\\.example wss://viewer\\.example`));
+  assert.match(csp, /object-src 'none'/);
+  assert.doesNotMatch(csp, /unsafe-eval/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-csp-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(tmp, "index.html"), "<html><head><script>\r\nconsole.log(1);\r\n</script><script src=\"/app.js\"></script></head></html>");
+  const builder = makeWebCspBuilder(tmp, "https://group.example", ["https://viewer.example"], undefined);
+  const built = builder({ headers: { host: "127.0.0.1:8443" } });
+  assert.match(built, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
+  assert.match(built, /connect-src 'self' wss:\/\/group\.example https:\/\/viewer\.example wss:\/\/viewer\.example/);
 });

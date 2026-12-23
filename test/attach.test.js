@@ -1881,7 +1881,7 @@ test("planLaunch: sessionId form locates file across root, reads header cwd, che
   assert.equal(plan.ok, true);
   assert.equal(plan.status, "spawn");
   assert.equal(plan.sessionId, "s9");
-  assert.equal(plan.sessionPath, file, "finds file by id across the whole session root");
+  assert.equal(plan.sessionPath, fs.realpathSync.native(file), "finds file by id across the whole session root");
   assert.equal(plan.cwd, cwdInside, "reads cwd from session header");
 
   const outsideCwd = path.join(os.tmpdir(), "pi-attach-outside-proj-" + Date.now());
@@ -3084,4 +3084,42 @@ test("moving an allowed directory must not redirect the old device's launch or b
   assert.equal(lastResult(frames).ok,false);
   const result = await ctl.planLaunch({ cwd: other, source: "remote" });
   assert.equal(result.code,"cwd_not_allowed");
+});
+
+test("samePinnedDir and activeDirectories allow OS aliases and Windows case while rejecting symlink escapes and dangling links", (t) => {
+  const { samePinnedDir } = require("../deploy/lib/attach-env.cjs");
+  assert.equal(samePinnedDir("d:\\Work\\App", "D:\\work\\app\\", "win32"), true);
+  assert.equal(samePinnedDir("D:\\Work\\App", "\\\\?\\D:\\work\\app", "win32"), true);
+  assert.equal(samePinnedDir("D:\\Work\\App", "D:\\work\\other", "win32"), false);
+  assert.equal(samePinnedDir("/tmp/proj", "/tmp/other", "linux"), false);
+
+  const { rootReal: dir } = tmpBrowseRoot(t);
+  const realProj = path.join(dir, "real-proj");
+  const other = path.join(dir, "other");
+  const symlinkProj = path.join(dir, "link-proj");
+  const dangling = path.join(dir, "dangling-proj");
+  const syntheticMissing = path.join(dir, "does-not-exist-on-disk");
+  fs.mkdirSync(realProj);
+  fs.mkdirSync(other);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(other, symlinkProj);
+    fs.symlinkSync(path.join(dir, "missing-target"), dangling);
+  }
+  if (process.platform === "darwin" && fs.realpathSync.native("/tmp") === "/private/tmp") {
+    assert.equal(samePinnedDir("/tmp/sample", "/private/tmp/sample", "darwin"), true);
+    assert.equal(samePinnedDir("/var/folders/sample", "/private/var/folders/sample", "darwin"), true);
+    assert.equal(samePinnedDir("/var/folders/sample", "/private/var/folders/other", "darwin"), false);
+  }
+
+  const { ctl: realCtl } = p9Ctl({ projects: [realProj], existsDir: () => true });
+  realCtl.projects = [realProj, symlinkProj, dangling, syntheticMissing];
+  assert.equal(realCtl.launchAllowed(realProj), true);
+  assert.equal(realCtl.launchAllowed(syntheticMissing), true);
+  if (process.platform !== "win32") {
+    assert.equal(realCtl.launchAllowed(symlinkProj), false, "real symlink escaping pinned path stays rejected");
+    assert.equal(realCtl.launchAllowed(dangling), false, "dangling symlink stays rejected even with mock existsDir");
+  }
+  const prodCtl = new attach.AttachController({ platform: process.platform, projects: [realProj], status: false, writeOut: () => {} });
+  prodCtl.projects = [syntheticMissing];
+  assert.equal(prodCtl.launchAllowed(syntheticMissing), false, "without mock existsDir, missing paths stay rejected");
 });

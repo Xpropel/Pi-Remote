@@ -1114,12 +1114,14 @@ function createSttHttpHandler({
             prompt: typeof body.prompt === "string" ? body.prompt : (baseProvider && baseProvider.prompt) || "",
             apiKey: (typeof body.apiKey === "string" && body.apiKey.trim()) || (baseProvider && baseProvider.apiKey) || "",
           };
+          // Do not force "en" or "zh" on connectivity probes so single-language models are not rejected.
+          const probeLanguage = typeof body.language === "string" ? body.language.trim() : "";
           const testWav = createTestWavBuffer();
           const result = await transcribeWithProvider({
             provider: candidate,
             audioBuffer: testWav,
             audioInfo: { format: "wav", mime: "audio/wav", ext: "wav" },
-            language: "en",
+            language: probeLanguage,
             fetchImpl,
           });
           sendJson(response, 200, {

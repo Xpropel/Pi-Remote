@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const crypto = require("node:crypto");
-const { fileStamp, sameVersion } = require("./pressure");
+const { fileStamp, sameVersion, isUnsupportedDirSyncError } = require("./pressure");
 const { PREWARM_CHUNK } = require("./codec");
 
 // Only the files contributing to this scan. Listing the directory on every
@@ -62,7 +62,10 @@ async function syncDirectory(store, room, currentRoom = () => true) {
     if (currentRoom()) store._noteDirSync(room, true);
   } catch (error) {
     store._warnDirSync(room.dir, error);
-    if (currentRoom()) store._noteDirSync(room, false);
+    if (currentRoom()) {
+      store._noteDirSync(room, false);
+      if (isUnsupportedDirSyncError(error)) room._dirSyncUnsupported = true;
+    }
   }
 }
 
@@ -139,7 +142,7 @@ async function syncReplayed(store, room) {
     if (!owns() || !room._unsynced) return;
     if (!synced || !sameVersion(expected, fileStamp(room.file))) throw new Error("Transcript changed during sync");
     room._unsynced = false;
-    if (!room.dirSynced) await syncDirectory(store, room, owns);
+    if (!room.dirSynced && !room._dirSyncUnsupported) await syncDirectory(store, room, owns);
     if (owns()) store._budget.update(room);
   } catch (error) {
     if (!owns() || !room._unsynced || room._writeFailures) return;

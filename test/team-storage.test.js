@@ -7,7 +7,7 @@ const { join } = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { fixture, service, cleanup } = require("./helpers/team");
 const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/database");
-const { TeamStore } = require("../team/jobs");
+const { TeamStore, CONTEXT_BYTES } = require("../team/jobs");
 const { startTeamServer } = require("../team/server");
 const { permits, checkedMask } = require("../team/access");
 
@@ -114,4 +114,49 @@ test("startup refuses remote cleartext and rejects untrusted browser origins", a
   assert.equal(form.status, 415);
   await f.anonymous("info?secret=test", undefined, 400);
   await f.anonymous("login", { key: "x".repeat(205000) }, 413);
+});
+
+test("dispatch truncates an oversized latest reply on UTF-8 boundaries instead of sending empty history", async t => {
+  const f = await service(t);
+  const p = await f.project("ContextHost");
+  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Long" });
+  const host = await f.connect(p.key, true);
+
+  const firstJob = await f.owner.call("sessions/" + thread.id + "/messages", { message: "prompt", request: randomUUID() });
+  await host.wait("offer");
+  host.send({ type: "claim", id: firstJob.id });
+  await host.wait("run");
+  // Multi-byte UTF-8 reply exceeding CONTEXT_BYTES (96 KiB) but under RESPONSE_BYTES (192 KiB).
+  const longReply = "中".repeat(40_000) + "😀".repeat(100);
+  assert(Buffer.byteLength(longReply) > CONTEXT_BYTES);
+  host.send({ type: "result", id: firstJob.id, state: "done", text: longReply });
+
+  const nextJob = await f.owner.call("sessions/" + thread.id + "/messages", { message: "follow up", request: randomUUID() });
+  await host.wait("offer");
+  host.send({ type: "claim", id: nextJob.id });
+  const run = await host.wait("run");
+  assert.equal(run.history.length, 1);
+  assert.equal(run.history[0].role, "assistant");
+  assert(Buffer.byteLength(run.history[0].body) <= CONTEXT_BYTES);
+  assert(run.history[0].body.endsWith("\n...[truncated]"));
+  assert(!run.history[0].body.includes("\uFFFD"));
+});
+
+test("database rejects hardlinked databases and backups on open/restore and accepts uppercase localhost", async t => {
+  const setup = fixture(t);
+  const app = await startTeamServer({ dir: setup.dir, host: "LOCALHOST", port: 0 });
+  await app.close();
+
+  const dbFile = join(setup.dir, "team.sqlite");
+  const link = join(setup.root, "team-link.sqlite");
+  fs.linkSync(dbFile, link);
+  assert.throws(() => openTeam(setup.dir), { code: "unsafe_database" });
+  fs.unlinkSync(link);
+
+  const copy = join(setup.root, "backup.sqlite");
+  await backupTeam(setup.dir, copy);
+  const copyLink = join(setup.root, "backup-link.sqlite");
+  fs.linkSync(copy, copyLink);
+  await assert.rejects(() => restoreTeam(join(setup.root, "restored-link"), copy, "Owner"), { code: "unsafe_database" });
+  fs.unlinkSync(copyLink);
 });

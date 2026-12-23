@@ -40,6 +40,7 @@ class SendLedger {
     this.current = new Map();
     this.loaded = false;
     this.warning = false;
+    this._deferredReleases = new Set();
   }
 
   _digest(cid) {
@@ -115,68 +116,103 @@ class SendLedger {
     this.warning = true;
   }
 
-  // Append in the same turn as the reservation. Keep the descriptor
-  // open until the kernel confirms durability, without stalling unrelated
-  // rooms. A release from an earlier command can append in the meantime.
+  // Stage the updated ledger in a sibling temp file so the live ledger is
+  // never modified before fsync succeeds and is never held open across an
+  // async fsync (allowing atomic external replacements on Windows too).
   _append(digest, at, defer = false) {
+    if (at < 0 && this.syncing) {
+      this._deferredReleases.add(digest);
+      return true;
+    }
     let fd;
+    let tmp = null;
+    let keepTmp = false;
     try {
-      if (!this.syncing && this.rows >= COMPACT_AFTER) this._compact();
-      const first = !this.rows;
-      if (first) ensureParent(this.file);
-      const line = lineFor(digest, at);
-      const end = this.bytes + Buffer.byteLength(line);
-      const flags = fs.constants.O_APPEND | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0) |
-        (this.revision ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL);
-      fd = fs.openSync(this.file, flags, 0o600);
-      const prior = fs.fstatSync(fd);
-      if (!prior.isFile() || prior.nlink !== 1 || prior.size !== this.bytes ||
-          (this.revision && !sameRevision(prior, this.revision))) throw new Error("send ledger changed before append");
-      fs.appendFileSync(fd, line);
-      const info = fs.fstatSync(fd);
-      if (info.size !== end) throw new Error("short ledger append");
-      this.revision = info;
+      const priorRevision = this._stat();
+      if (!sameRevision(this.revision, priorRevision)) throw new Error("send ledger changed before append");
+      const first = !priorRevision;
+      ensureParent(this.file);
+      const rows = [];
+      let rowCount = 0;
+      for (const [key, claim] of this.current) {
+        if (at < 0 && key === digest) continue;
+        rows.push(lineFor(key, claim.at));
+        rowCount++;
+      }
+      if (at > 0) {
+        rows.push(lineFor(digest, at));
+        rowCount++;
+      }
+      const body = rows.join("");
+      const size = Buffer.byteLength(body);
+      tmp = this.file + "." + crypto.randomUUID() + ".tmp";
+      const flags = fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+      fd = fs.openSync(tmp, flags, 0o600);
+      if (size) fs.appendFileSync(fd, body);
+      const staged = fs.fstatSync(fd);
+      if (staged.size !== size) throw new Error("short ledger append");
       if (!defer) {
         const open = fd;
         fd = null;
         try { fs.fsyncSync(open); } finally { fs.closeSync(open); }
-        this._verify(info);
+        this._verifyRevision(priorRevision);
+        fs.renameSync(tmp, this.file);
+        tmp = null;
+        this.revision = this._stat();
         if (first) syncParent(this.file);
+        this.bytes = size;
+        this.rows = rowCount;
+        this.warning = false;
+        return true;
       }
-      this.bytes = end;
-      this.rows++;
-      this.warning = false;
-      if (!defer) return true;
       this.syncing = true;
-      return this._flush(fd, info, first);
+      keepTmp = true;
+      return this._flush(fd, tmp, priorRevision, size, rowCount, first);
     } catch (error) {
       if (fd != null) try { fs.closeSync(fd); } catch {}
+      if (tmp && !keepTmp && error.code !== "EEXIST") {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
       this._failed(error);
       return false;
     }
   }
 
-  _verify(info) {
+  _verifyRevision(expected) {
     const now = this._stat();
-    if (!now || now.dev !== info.dev || now.ino !== info.ino || !sameRevision(now, this.revision)) {
-      throw new Error("ledger replaced during flush");
-    }
+    if (!sameRevision(now, expected)) throw new Error("ledger replaced during flush");
   }
 
-  async _flush(fd, info, first) {
+  async _flush(fd, tmp, priorRevision, size, rowCount, first) {
+    let committed = false;
     try {
       try {
         await new Promise((resolve, reject) => fs.fsync(fd, error => error ? reject(error) : resolve()));
       } finally { fs.closeSync(fd); }
       if (!this.loaded) return false;
-      this._verify(info);
+      this._verifyRevision(priorRevision);
+      fs.renameSync(tmp, this.file);
+      committed = true;
+      this.revision = this._stat();
       if (first) syncParent(this.file);
+      this.bytes = size;
+      this.rows = rowCount;
+      this.warning = false;
       return true;
     } catch (error) {
       this._failed(error);
       return false;
     } finally {
       this.syncing = false;
+      if (!committed) {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+      if (this._deferredReleases.size) {
+        this._deferredReleases.clear();
+        if (committed && this.loaded) {
+          try { this._compact(); } catch (error) { this._failed(error); }
+        }
+      }
     }
   }
 
@@ -233,6 +269,10 @@ class SendLedger {
 
   clear() {
     this.loaded = false;
+    this.revision = undefined;
+    this.bytes = 0;
+    this.rows = 0;
+    this._deferredReleases.clear();
     this.current.clear();
   }
 }

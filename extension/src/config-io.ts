@@ -40,7 +40,7 @@ function profileDocument(bytes, label, ErrorType) {
   if (bytes === null) return { data: {}, existed: false };
   let data;
   try {
-    const body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
     data = body.trim() ? JSON.parse(body) : {};
   } catch {
     throw profileIoError(ErrorType, "Existing " + label + " is not valid JSON; skipped writing to avoid corrupting the original file");

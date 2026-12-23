@@ -63,9 +63,9 @@ function recordFailure(file, code) {
 }
 
 function quoteCmdArg(value) {
-  const s = String(value);
+  const s = String(value).replace(/%/g, "%%");
   if (!s) return '""';
-  if (/[\s"&|<>^()]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  if (/[\s"&|<>^()%]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
 
@@ -83,10 +83,24 @@ function mergeEnvFile(baseEnv, envFile) {
 function buildPiCommand(piBin, piArgs, platform = process.platform, env = process.env) {
   if (platform === "win32" && /\.(?:cmd|bat)$/i.test(piBin)) {
     const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
-    const line = [piBin, ...piArgs].map(quoteCmdArg).join(" ");
+    const extraEnv = {};
+    const tokens = [piBin, ...piArgs].map((raw, idx) => {
+      const s = String(raw);
+      if (/[\r\n]/.test(s)) throw new Error("Command argument contains disallowed newline characters");
+      // cmd.exe /c expands %VAR% even inside double quotes and does not treat %% as a literal %.
+      // Pass tokens containing % through environment variables with /v:off so they remain literal.
+      if (s.includes("%")) {
+        const key = `PI_REMOTE_HIDDEN_ARG_${idx}`;
+        extraEnv[key] = s;
+        return `"%${key}%"`;
+      }
+      return quoteCmdArg(s);
+    });
+    const line = tokens.join(" ");
     return {
       file: comspec,
-      args: ["/d", "/s", "/c", `"${line}"`],
+      args: ["/d", "/v:off", "/s", "/c", `"${line}"`],
+      ...(Object.keys(extraEnv).length ? { env: extraEnv } : {}),
       windowsVerbatimArguments: true,
     };
   }
@@ -184,7 +198,16 @@ function main() {
   if (process.env.PI_REMOTE_LAUNCH_ID) childEnv.PI_REMOTE_LAUNCH_ID = process.env.PI_REMOTE_LAUNCH_ID;
   else delete childEnv.PI_REMOTE_LAUNCH_ID;
   if (process.env.PI_REMOTE_PROFILE_BOUND === "1") {
-    for (const key of ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_REMOTE_PI_BIN"]) {
+    for (const key of [
+      "PI_CODING_AGENT_DIR",
+      "PI_CODING_AGENT_SESSION_DIR",
+      "PI_REMOTE_PROJECTS",
+      "PI_REMOTE_DEVICE_KEY_FILE",
+      "PI_REMOTE_ATTACH_FILE",
+      "PI_REMOTE_LAUNCHER",
+      "PI_REMOTE_IDLE_TIMEOUT_MINUTES",
+      "PI_REMOTE_PI_BIN",
+    ]) {
       if (process.env[key]) childEnv[key] = process.env[key];
       else delete childEnv[key];
     }
@@ -205,6 +228,7 @@ function main() {
   if (opts.extra.length) piArgs.push(...opts.extra);
 
   const cmd = buildPiCommand(piBin, piArgs, process.platform, childEnv);
+  if (cmd.env) Object.assign(childEnv, cmd.env);
   const probe = typeof process.send === "function";
   let child;
   try {

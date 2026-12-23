@@ -1058,6 +1058,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const deviceRecord = devices.get(deviceId);
     // Resolve account server-side so offline devices never look up the wrong account.
     const accountId = boundAccount(index, devices, deviceId, config.accountId);
+    if (accountId !== viewerAccount()) {
+      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
+      return;
+    }
     // Running sessions cannot be deleted.
     const live = rooms.peek(sessionId);
     if (live && live.online) {
@@ -2256,6 +2260,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             const accountId = boundAccount(index, devices, deviceId, config.accountId);
+            if (accountId !== viewerAccount()) {
+              send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
+              return;
+            }
             let revoked = 0;
             try {
               const known = devices.has(deviceId) || !!index.getDeviceRow(accountId, deviceId) || index.hasDeviceToken(accountId, deviceId);

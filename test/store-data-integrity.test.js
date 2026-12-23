@@ -732,3 +732,30 @@ test("aggregate cache: opening a room takes priority over a prewarmed copy, disa
     assert.equal(store.cacheStats().residentBytes, 0);
   }
 });
+
+test("aggregate cache: unsupported directory fsync (Windows EPERM/ENOTSUP) still allows eviction once file is durable", async t => {
+  const dir = tmpDir();
+  const store = new RoomStore(dir, { ...FAST, cacheTotalMaxBytes: 1 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const realOpen = fs.openSync;
+  const targetDir = path.resolve(dir);
+  t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+    if (path.resolve(String(file)) === targetDir && flags === "r") {
+      throw Object.assign(new Error("dir fsync unsupported"), { code: "ENOTSUP" });
+    }
+    return realOpen(file, flags, ...rest);
+  });
+  const sync = store._fsyncFile;
+  store._fsyncFile = () => false;
+  store.seedOrMerge("win-job", [user("saved")]);
+  await store.settleCache();
+  const room = store.rooms.get("win-job");
+  assert.equal(room._syncPending, true);
+  assert.equal(store.rooms.size, 1, "must not evict before file fsync succeeds");
+  store._fsyncFile = sync;
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.rooms.size, 0, "must evict once file is synced even when dir fsync is unsupported");
+  assert.equal(store.cacheStats().evicted, 1);
+  assertCleanJsonl(store._file("win-job"), [1]);
+});
