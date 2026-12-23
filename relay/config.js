@@ -431,6 +431,9 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   } else if (config.lanPolicy === "private-subnet") {
     const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
     if (!hasExplicitViewer && !process.env.PI_REMOTE_VIEWER_HOST) {
+      if (config.deploymentMode === "tailscale") {
+        console.warn(`[config] lanPolicy="private-subnet" overrides deploymentMode="tailscale" loopback viewerHost default (binding all interfaces with private-subnet source filtering). Set viewerHost explicitly if you want loopback-only.`);
+      }
       config.viewerHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
     }
     if (config.allowLanLocal) {

@@ -717,11 +717,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     response.writeHead(426, { "Content-Type": "text/plain" });
     response.end(http.STATUS_CODES[426]);
   });
-  const wss = new WebSocketServer({ server, maxPayload: config.localMaxPayloadBytes });
-  wss.on("connection", (socket, req) => {
-    if (!localSourceAllowed(req)) {
-      try { socket.close(1008, "Private network only"); } catch { try { socket.terminate(); } catch {} }
-    }
+  const wss = new WebSocketServer({
+    server,
+    maxPayload: config.localMaxPayloadBytes,
+    // Reject disallowed sources at HTTP upgrade so no connection listener ever runs.
+    verifyClient: (info, done) => (localSourceAllowed(info.req) ? done(true) : done(false, 403, "Private network only")),
   });
   wss.httpServer = server;
   // Propagate listen errors (e.g. port in use) via onError; direct callers keep exitOnListenError default.

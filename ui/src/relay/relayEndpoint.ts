@@ -488,6 +488,8 @@ export function classifyEndpointTier(wsUrl: string): number {
  * Race `/healthz` across candidate endpoints belonging to the SAME relay instance
  * (`expectedRelayId` must match before switching), preferring LAN > IPv6 > Tailscale > Public
  * and breaking ties by latency. Skips insecure ws:// candidates on HTTPS browser pages.
+ * Note: `relayId` is a non-secret routing hint only (never an authentication factor);
+ * session security relies on token / identity-key auth and E2EE.
  */
 export async function probeFastestRelayEndpoint(options: {
   primaryUrl: string

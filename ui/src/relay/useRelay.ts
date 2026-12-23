@@ -1773,7 +1773,7 @@ export function useRelay(landing?: RelayLanding) {
         isActive: () => genRef.current === gen && !stopRef.current,
         onBetterUrl: (url) => {
           preferredEndpointRef.current = { primaryUrl: targetUrl, url }
-          if (!authedRef.current && wsRef.current === currentSocket) {
+          if (!authedRef.current && wsRef.current === currentSocket && currentSocket.readyState === WebSocket.CONNECTING) {
             try { currentSocket.close() } catch {}
           }
         },
@@ -2928,6 +2928,7 @@ export function useRelay(landing?: RelayLanding) {
       ws.close()
     }
     bindDisconnect(ws, gen, () => {
+      if (!authedRef.current && activeWsUrl !== targetUrl && preferredEndpointRef.current?.url === activeWsUrl) preferredEndpointRef.current = null
       traffic.reset()
       navSync.disconnect()
       setRemoteControllers(EMPTY_CONTROLLERS_STATE)

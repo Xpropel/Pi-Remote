@@ -327,7 +327,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   const { serveReadiness } = require("./readiness");
   const serveViewer = (request, response) => {
     if (!sourceAllowed(request)) {
-      response.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      const sec = config.securityHeaders === false ? {} : {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+      };
+      response.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...sec });
       response.end(JSON.stringify({ ok: false, error: "Access restricted to private network sources" }));
       return;
     }

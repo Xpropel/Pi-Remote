@@ -245,3 +245,50 @@ test("personal diagnostics flags Windows Public firewall profile without leaking
     fs.rmSync(agentDir, { recursive: true, force: true });
   }
 });
+
+test("PR #6 follow-up optimizations: tailscale+private-subnet warning, local verifyClient, viewer 403 headers, pre-auth fallback reset", () => {
+  const { loadConfig } = require("../relay/config.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lan-opt-"));
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    const cfgPath = path.join(dir, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      deploymentMode: "tailscale",
+      lanPolicy: "private-subnet",
+      localToken: "opt-local-token-0123456789abcdef",
+      viewerToken: "opt-viewer-token-0123456789abcde",
+    }));
+    const prevViewer = process.env.PI_REMOTE_VIEWER_HOST;
+    const prevMode = process.env.PI_REMOTE_MODE;
+    const prevLan = process.env.PI_REMOTE_LAN_POLICY;
+    delete process.env.PI_REMOTE_VIEWER_HOST;
+    delete process.env.PI_REMOTE_MODE;
+    delete process.env.PI_REMOTE_LAN_POLICY;
+    try {
+      const cfg = loadConfig(cfgPath);
+      assert.equal(cfg.viewerHost, "0.0.0.0");
+      assert.ok(warnings.some((w) => w.includes('lanPolicy="private-subnet"') && w.includes('deploymentMode="tailscale"')));
+    } finally {
+      if (prevViewer !== undefined) process.env.PI_REMOTE_VIEWER_HOST = prevViewer;
+      if (prevMode !== undefined) process.env.PI_REMOTE_MODE = prevMode;
+      if (prevLan !== undefined) process.env.PI_REMOTE_LAN_POLICY = prevLan;
+    }
+  } finally {
+    console.warn = origWarn;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const localSrc = fs.readFileSync(path.join(__dirname, "..", "relay", "local.js"), "utf8");
+  assert.match(localSrc, /verifyClient:\s*\(info,\s*done\)\s*=>\s*\(localSourceAllowed\(info\.req\)\s*\?\s*done\(true\)\s*:\s*done\(false,\s*403,\s*"Private network only"\)\)/);
+
+  const viewerSrc = fs.readFileSync(path.join(__dirname, "..", "relay", "viewer.js"), "utf8");
+  assert.match(viewerSrc, /Access restricted to private network sources/);
+  assert.match(viewerSrc, /const sec = config\.securityHeaders === false \? \{\} : \{[\s\S]*?"X-Content-Type-Options": "nosniff"/);
+
+  const useRelaySrc = fs.readFileSync(path.join(__dirname, "..", "ui", "src", "relay", "useRelay.ts"), "utf8");
+  assert.match(useRelaySrc, /currentSocket\.readyState === WebSocket\.CONNECTING/);
+  assert.match(useRelaySrc, /if \(!authedRef\.current && activeWsUrl !== targetUrl && preferredEndpointRef\.current\?\.url === activeWsUrl\) preferredEndpointRef\.current = null/);
+  assert.ok(useRelaySrc.split(/\r?\n/).length <= 5100, "useRelay.ts stays within modularization line guard");
+});

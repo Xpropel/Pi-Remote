@@ -202,6 +202,9 @@ function startRelay(overrides = {}, onFatalChannel) {
       maxBytes: config.fileCacheMaxBytes,
       maxItems: config.fileCacheMaxItems,
     });
+    // Non-secret same-instance routing hint exposed on /healthz so clients avoid
+    // switching to a different relay after DHCP IP changes. Not an auth secret;
+    // sessions remain protected by token / identity-key authentication and E2EE.
     let relayId = "";
     try {
       const idFile = path.join(config.accountsDir, ".relay-id");
