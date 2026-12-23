@@ -87,6 +87,8 @@ export interface SttTranscribeResult {
 export interface SttAuthParams {
   relayUrl?: string | null
   token?: string | null
+  /** Optional admin token for config writes and /api/stt/test; falls back to `token` when unset. */
+  adminToken?: string | null
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }
@@ -141,6 +143,30 @@ export function resolveSttHttpBase(relayUrl?: string | null): string {
     return window.location.origin.replace(/\/+$/, "")
   }
   return ""
+}
+
+function authTokenOf(params: SttAuthParams): string | null {
+  const admin = typeof params.adminToken === "string" ? params.adminToken.trim() : ""
+  return admin || params.token || null
+}
+
+async function fetchWithAdminFallback(
+  fn: typeof fetch,
+  url: string,
+  init: Omit<RequestInit, "headers">,
+  params: SttAuthParams,
+  extraHeaders?: Record<string, string>,
+): Promise<Response> {
+  const primary = authTokenOf(params)
+  const admin = typeof params.adminToken === "string" ? params.adminToken.trim() : ""
+  const viewer = typeof params.token === "string" ? params.token.trim() : ""
+  const res = await fn(url, { ...init, headers: authHeadersOf(primary, extraHeaders) })
+  // If a stale adminToken failed with 401 and a distinct viewer token is present, retry once with the viewer token
+  // so personal mode (requireAdminForStt: false) still works seamlessly.
+  if (res.status === 401 && admin && viewer && admin !== viewer) {
+    return fn(url, { ...init, headers: authHeadersOf(viewer, extraHeaders) })
+  }
+  return res
 }
 
 function authHeadersOf(token?: string | null, extra?: Record<string, string>): Record<string, string> {
@@ -231,13 +257,13 @@ export async function saveSttConfig(
   if (params.provider) payload.provider = params.provider
   if (params.setActive === true) payload.setActive = true
 
-  const res = await fn(`${base}/api/stt/config`, {
-    method: "PUT",
-    cache: "no-store",
-    headers: authHeadersOf(params.token, { "Content-Type": "application/json" }),
-    body: JSON.stringify(payload),
-    signal: params.signal,
-  })
+  const res = await fetchWithAdminFallback(
+    fn,
+    `${base}/api/stt/config`,
+    { method: "PUT", cache: "no-store", body: JSON.stringify(payload), signal: params.signal },
+    params,
+    { "Content-Type": "application/json" },
+  )
   const data = await parseJsonResponse<Record<string, unknown>>(res)
   const snapshot = normalizeConfigSnapshot(data)
   notifySttConfigChanged(snapshot, params)
@@ -248,12 +274,12 @@ export async function deleteSttProvider(params: SttAuthParams & { id: string }):
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
-  const res = await fn(`${base}/api/stt/config/${encodeURIComponent(params.id)}`, {
-    method: "DELETE",
-    cache: "no-store",
-    headers: authHeadersOf(params.token),
-    signal: params.signal,
-  })
+  const res = await fetchWithAdminFallback(
+    fn,
+    `${base}/api/stt/config/${encodeURIComponent(params.id)}`,
+    { method: "DELETE", cache: "no-store", signal: params.signal },
+    params,
+  )
   const data = await parseJsonResponse<Record<string, unknown>>(res)
   const snapshot = normalizeConfigSnapshot(data)
   notifySttConfigChanged(snapshot, params)
@@ -264,13 +290,13 @@ export async function testSttProvider(params: SttAuthParams & { payload?: SttTes
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
-  const res = await fn(`${base}/api/stt/test`, {
-    method: "POST",
-    cache: "no-store",
-    headers: authHeadersOf(params.token, { "Content-Type": "application/json" }),
-    body: JSON.stringify(params.payload ?? {}),
-    signal: params.signal,
-  })
+  const res = await fetchWithAdminFallback(
+    fn,
+    `${base}/api/stt/test`,
+    { method: "POST", cache: "no-store", body: JSON.stringify(params.payload ?? {}), signal: params.signal },
+    params,
+    { "Content-Type": "application/json" },
+  )
   const data = await parseJsonResponse<SttTestResult>(res)
   return data
 }

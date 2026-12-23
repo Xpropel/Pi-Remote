@@ -1,0 +1,23 @@
+# Optional Compose overlay for private Tailscale-only operation.
+# Usage (from deploy/docker):
+#   docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
+#   tailscale serve --bg https / http://127.0.0.1:7002
+#
+# Inside the container both listeners MUST bind 0.0.0.0 so Docker's host-loopback
+# port mappings reach container eth0. Network isolation on the HOST is enforced
+# by the 127.0.0.1 ports below. Legacy shared localToken logins default off.
+services:
+  relay:
+    environment:
+      PI_REMOTE_MODE: "tailscale"
+      PI_REMOTE_LOCAL_HOST: "0.0.0.0"
+      PI_REMOTE_VIEWER_HOST: "0.0.0.0"
+      PI_REMOTE_ALLOW_LEGACY_LOCAL: ${PI_REMOTE_ALLOW_LEGACY_LOCAL:-0}
+      PI_REMOTE_VIEWER_BIND: "127.0.0.1"
+      PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS: ${PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS:-0}
+      PI_REMOTE_REQUIRE_ADMIN_FOR_STT: ${PI_REMOTE_REQUIRE_ADMIN_FOR_STT:-0}
+      PI_REMOTE_ALLOW_BASH: ${PI_REMOTE_ALLOW_BASH:-1}
+      PI_REMOTE_ALLOW_SHELL: ${PI_REMOTE_ALLOW_SHELL:-1}
+    ports:
+      - "127.0.0.1:${PI_REMOTE_VIEWER_PORT:-7002}:7002"
+      - "127.0.0.1:${PI_REMOTE_LOCAL_PORT:-7001}:7001"

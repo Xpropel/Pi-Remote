@@ -102,25 +102,35 @@ function randomToken(randomBytes = crypto.randomBytes) {
 }
 
 /** Build local relay config.json contents (three distinct tokens; tunnel field reserved for named tunnels, only quick is written here). */
-function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes } = {}) {
+function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes, tailscale = false, publicUrl = "" } = {}) {
   const tokens = new Set();
   while (tokens.size < 3) tokens.add(randomToken(randomBytes));
   const [localToken, viewerToken, adminToken] = [...tokens];
-  return {
+  const cfg = {
+    deploymentMode: tailscale ? "tailscale" : "direct",
     localPort: 7001,
     viewerPort: 7002,
     localHost: "127.0.0.1",
-    viewerHost: "0.0.0.0",
+    viewerHost: tailscale ? "127.0.0.1" : "0.0.0.0",
     localToken,
     viewerToken,
     adminToken,
+    requireAdminForCommands: false,
+    requireAdminForStt: false,
+    allowRemoteBash: true,
+    allowRemoteShell: true,
+    allowLegacyLocal: tailscale ? false : true,
+    securityHeaders: true,
+    cspExtraConnectSrc: [],
     serverName: cleanLocalServerName(hostname),
+    ...(publicUrl ? { publicUrl: String(publicUrl).trim() } : {}),
     dataDir: path.join(root, "data", "rooms"),
     accountsDir: path.join(root, "data", "accounts"),
     // Reserved tunnel config: only mode:"quick" (account-free quick tunnel, ephemeral URL) is implemented here;
     // named tunnels (custom domain) will add mode:"named" with name/hostname later and are not read or implemented in this version.
     tunnel: { mode: "quick" },
   };
+  return cfg;
 }
 
 function setupLocal(options = {}) {
@@ -146,7 +156,7 @@ function setupLocal(options = {}) {
     writeError("Warning: --force rebuild rotates all three relay tokens. Existing pairing/login tokens become invalid immediately; devices must re-pair via attach --link.");
   }
 
-  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes });
+  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, publicUrl: options.publicUrl || "" });
   if (options.localOnly) {
     config.viewerHost = "127.0.0.1";
     config.personalAccess = "local";
@@ -177,6 +187,10 @@ function setupLocal(options = {}) {
   out("  1) deploy/attach.sh --link           Scan to exchange this device for a proper device token (same flow as server mode)");
   out("  2) deploy/attach.sh --qr             Open the attach window and show a one-scan mobile QR code (same LAN Wi-Fi)");
   out("  3) deploy/attach.sh --tunnel         Open the attach window with a temporary Cloudflare public domain and print its QR code");
+  if (options.tailscale) {
+    out("  Tailscale mode enabled: both relay channels bind 127.0.0.1 and allowLegacyLocal is false.");
+    out("  Expose HTTPS over your tailnet with: tailscale serve --bg https / http://127.0.0.1:7002");
+  }
   out("  Or run npm run qr / deploy/attach.sh --share anytime to view QR codes (supports browser and Android / iOS app one-tap join)");
   return { code: 0, configPath, envPath: localEnvPath, config };
 }
@@ -198,7 +212,30 @@ function maybeWriteAutoProfile(rootDir, targetEnvPath) {
 function main(argv) {
   const cliArgs = Array.isArray(argv) ? argv : [];
   if (cliArgs.includes("--local")) {
-    const res = setupLocal({ force: cliArgs.includes("--force") });
+    let publicUrl = "";
+    for (let i = 0; i < cliArgs.length; i++) {
+      if (cliArgs[i] === "--public-url") {
+        const next = cliArgs[i + 1];
+        if (!next || next.startsWith("--")) {
+          console.error("--public-url requires a URL value (e.g. --public-url https://node.tailnet.ts.net).");
+          return 2;
+        }
+        publicUrl = String(next).trim();
+        i++;
+      } else if (cliArgs[i].startsWith("--public-url=")) {
+        publicUrl = cliArgs[i].slice("--public-url=".length).trim();
+        if (!publicUrl) {
+          console.error("--public-url requires a non-empty URL value.");
+          return 2;
+        }
+      }
+    }
+    const res = setupLocal({
+      force: cliArgs.includes("--force"),
+      tailscale: cliArgs.includes("--tailscale"),
+      localOnly: cliArgs.includes("--local-only"),
+      publicUrl,
+    });
     if (res.code === 0) maybeWriteAutoProfile(ROOT, res.envPath);
     return res.code;
   }

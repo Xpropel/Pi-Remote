@@ -41,7 +41,27 @@ export type CommandChannelOptions = {
   slackMs?: number
   /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
+  /** Optional admin token getter; attached on ADMIN_ONLY_COMMANDS when configured (relay enforces only when requireAdminForCommands is true). */
+  getAdminToken?: () => string | null | undefined
 }
+
+/** Mirrors relay/commands.js ADMIN_ONLY_COMMANDS. */
+export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([
+  "settings_set",
+  "upsert_model_provider",
+  "delete_model_provider",
+  "upsert_provider_model",
+  "upsert_provider_models",
+  "delete_provider_model",
+  "upsert_mcp_server",
+  "toggle_mcp_server",
+  "delete_mcp_server",
+  "set_prevent_sleep",
+  "harness_restart",
+  "update_pi",
+  "restart_host",
+  "update_components",
+])
 
 /** The inbound WebSocket limit is on the entire serialized UTF-8 payload.
  * JSON escaping, CJK text and image bytes all count. */
@@ -51,11 +71,12 @@ export function payloadLimitMessage(): string {
   return t("Message too large for this relay. Shorten the text or remove an attachment.")
 }
 
-function roomFrame(id: string, room: string, command: string, args?: Record<string, unknown>, key?: string, target?: RoomTarget | null) {
+function roomFrame(id: string, room: string, command: string, args?: Record<string, unknown>, key?: string, target?: RoomTarget | null, adminToken?: string) {
   return JSON.stringify({
     type: "command", id, room, command, args: args ?? {}, dedupeKey: key || id,
     expectedClearedAt: target ? target.clearedAt || 0 : undefined,
     expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId,
+    ...(adminToken ? { adminToken } : {}),
   })
 }
 
@@ -86,11 +107,19 @@ export class CommandChannel {
   private readonly acceptTimeoutMs: number
   private readonly slackMs: number
   private readonly graceMs: number
+  private readonly getAdminToken?: () => string | null | undefined
 
   constructor(opts: CommandChannelOptions = {}) {
     this.acceptTimeoutMs = opts.acceptTimeoutMs ?? 10000
     this.slackMs = opts.slackMs ?? 5000
     this.graceMs = opts.graceMs ?? 20000
+    this.getAdminToken = opts.getAdminToken
+  }
+
+  private adminTokenOf(command: string): string | undefined {
+    if (!ADMIN_ONLY_COMMANDS.has(command)) return undefined
+    const admin = String(this.getAdminToken?.() ?? "").trim()
+    return admin || undefined
   }
 
   get size(): number {
@@ -117,7 +146,7 @@ export class CommandChannel {
   /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
   command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
     const id = this.nextId("c")
-    const frame = roomFrame(id, room, command, args, dedupeKey, this.roomTarget?.(room))
+    const frame = roomFrame(id, room, command, args, dedupeKey, this.roomTarget?.(room), this.adminTokenOf(command))
     return this.start(id, command, frame, true, lostMessage, null)
   }
 
@@ -128,7 +157,8 @@ export class CommandChannel {
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
     const id = this.nextId("c")
-    const frame = JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id })
+    const adminToken = this.adminTokenOf(command)
+    const frame = JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id, ...(adminToken ? { adminToken } : {}) })
     return this.start(id, command, frame, false, lostMessage, Date.now() + Math.max(0, deadlineMs))
   }
 

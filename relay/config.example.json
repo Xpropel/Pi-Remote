@@ -1,12 +1,26 @@
 {
-  "_note": "Relay config template without real tokens. Copy to relay/config.json (gitignored) or configure via environment variables. Keys starting with _ are documentation only and ignored by the relay. Defaults match DEFAULT_CONFIG in relay/config.js; omitting a key uses the default. localToken, viewerToken, and adminToken must each be at least 16 characters; the placeholder change-me and shorter values are treated as unset.",
-  "_tokens": "localToken: shared secret for extension/attach on port 7001 (compatibility period). viewerToken: shared secret for web/mobile on port 7002 (exposed to browsers, must be independent and random). adminToken: admin token for creating pairing codes and revoking devices (at least 16 chars and distinct from the other two). All three can be overridden by PI_REMOTE_LOCAL_TOKEN, PI_REMOTE_VIEWER_TOKEN, and PI_REMOTE_ADMIN_TOKEN (env wins).",
+  "_note": "Complete server-side settings template for the Pi-Remote personal relay (no real tokens). Copy to relay/config.json (gitignored) or configure via PI_REMOTE_* environment variables (env wins over config.json). Keys starting with _ are documentation only and ignored by the relay. IMPORTANT: These settings are server-only and CANNOT be modified from the Web, iOS, or Android UI. User appearance/editor/sync preferences live separately in the frontend. Defaults match DEFAULT_CONFIG in relay/config.js; omitting a key uses the default. localToken, viewerToken, and adminToken must each be at least 16 characters; the placeholder change-me and shorter values are treated as unset.",
 
+  "_mode": "Deployment mode (server-only): \"direct\" (default, backward-compatible LAN/cloud deployments) or \"tailscale\" (private Tailscale Serve preset: defaults localHost/viewerHost to 127.0.0.1 and allowLegacyLocal to false unless explicitly overridden below or by env vars). Overridable via PI_REMOTE_MODE.",
+  "deploymentMode": "direct",
+
+  "_tokens": "localToken: shared secret for extension/attach on port 7001 (compatibility period). viewerToken: shared secret for web/mobile on port 7002 (exposed to browsers, must be independent and random). adminToken: OPTIONAL in personal mode for daily use; required only for creating pairing codes, revoking devices, managing viewer identity keys, or when requireAdminForCommands / requireAdminForStt are set to true (at least 16 chars and distinct from the other two). All three can be overridden by PI_REMOTE_LOCAL_TOKEN, PI_REMOTE_VIEWER_TOKEN, and PI_REMOTE_ADMIN_TOKEN.",
   "localToken": "change-me",
   "viewerToken": "change-me",
   "adminToken": "",
 
-  "_listen": "Listen addresses and ports. The local channel defaults to loopback (extension/attach connect locally or via tunnel); change localHost (or PI_REMOTE_LOCAL_HOST) explicitly to expose it publicly. The viewer channel defaults to all interfaces for mobile access and can be narrowed via PI_REMOTE_VIEWER_HOST. port=0 picks a random port (for tests).",
+  "_permissions": "Server-only privilege separation & remote execution policy (frontends cannot override). All defaults prioritize convenience in personal mode: requireAdminForCommands=false, requireAdminForStt=false, allowRemoteBash=true, allowRemoteShell=true. Turn requireAdminForCommands=true to require adminToken/adminSig for host-mutating config/system commands (settings_set, model/MCP provider writes, set_prevent_sleep, harness_restart, update_pi, restart_host, update_components; note this does not cover session chat/file commands such as delete_session, rename_session_file, or fork_session_file). Turn requireAdminForStt=true to require adminToken for PUT/DELETE /api/stt/config and POST /api/stt/test (reads and transcription stay viewer-accessible). Set allowRemoteBash=false or allowRemoteShell=false to block remote bash or interactive PTY shell centrally at the relay (hosts also support PI_REMOTE_ALLOW_BASH=0, PI_REMOTE_ALLOW_SHELL=0, and PI_REMOTE_DISABLE_SHELL=1). Env overrides: PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS, PI_REMOTE_REQUIRE_ADMIN_FOR_STT, PI_REMOTE_ALLOW_BASH, PI_REMOTE_ALLOW_SHELL, PI_REMOTE_DISABLE_SHELL.",
+  "requireAdminForCommands": false,
+  "requireAdminForStt": false,
+  "allowRemoteBash": true,
+  "allowRemoteShell": true,
+
+  "_securityHeaders": "HTTP security headers on viewer static assets, status pages, and /healthz (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, and Content-Security-Policy). script-src uses exact SHA-256 hashes of index.html inline bootstrap scripts when readable. Default connect-src allows 'self' ws: wss: http: https: so LAN and separate Team origins work; set cspConnectSrc (string array) to strictly replace that default list, and cspExtraConnectSrc to append extra entries. Overridable via PI_REMOTE_SECURITY_HEADERS.",
+  "securityHeaders": true,
+  "cspConnectSrc": null,
+  "cspExtraConnectSrc": [],
+
+  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost (or PI_REMOTE_LOCAL_HOST) to \"tailscale\" binds port 7001 only to the detected Tailscale IPv4 address (100.64.0.0/10) for cross-machine pi hosts inside the same tailnet. Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
   "localPort": 7001,
   "viewerPort": 7002,
   "localHost": "127.0.0.1",
@@ -19,7 +33,7 @@
   "rateBurst": 60,
   "maxViewersPerRoom": 20,
 
-  "_viewerAuth": "Viewer auth protection (port 7002 is public and the token is visible in the page): lock a source for viewerAuthLockMs after viewerAuthFailMax failures within viewerAuthFailWindowMs; successful auth resets the counter. maxUnauthenticatedViewers caps concurrent connected-but-unauthenticated viewers.",
+  "_viewerAuth": "Viewer auth protection (port 7002 is reachable by viewers and the token is visible in the page): lock a source for viewerAuthLockMs after viewerAuthFailMax failures within viewerAuthFailWindowMs; successful auth resets the counter. maxUnauthenticatedViewers caps concurrent connected-but-unauthenticated viewers.",
   "viewerAuthFailMax": 10,
   "viewerAuthFailWindowMs": 60000,
   "viewerAuthLockMs": 30000,
@@ -29,7 +43,7 @@
   "dataDir": "data/rooms",
   "accountsDir": "data/accounts",
   "cacheSize": 500,
-  "_cacheBudget": "cacheTotalMaxBytes is the target for hot transcript payloads across rooms (0 disables pressure management). Keep unflushed or memory-only text even above the target. snapshotCacheMaxBytes bounds short-lived serialized replies (0 disables reuse).",
+  "_cacheBudget": "cacheTotalMaxBytes is the target for hot transcript payloads across rooms (0 disables pressure management). Keep unflushed or memory-only text even above the target. snapshotCacheMaxBytes bounds short-lived serialized responses (0 disables reuse).",
   "cacheTotalMaxBytes": 100663296,
   "snapshotCacheMaxBytes": 33554432,
   "cacheMaxBytes": 16777216,
@@ -62,7 +76,7 @@
   "webRoot": "",
   "exitOnListenError": true,
 
-  "_identity": "Account and identity. accountId: all devices, rooms, and session manifests on this relay register under this account (default admin; overridable via PI_REMOTE_RELAY_ACCOUNT), ignoring client-reported values; previously registered devices keep their original account. serverName: optional display name for the relay server in the sidebar footer (empty falls back to window.location.hostname). publicUrl: optional public base URL (e.g., https://your-domain or a temporary tunnel URL; overridable via PI_REMOTE_PUBLIC_URL), used to build the QR code under Devices > Add controller. allowLegacyLocal: accept shared localToken during the compatibility period (PI_REMOTE_ALLOW_LEGACY_LOCAL=0 requires paired device tokens only). pairCodeTtlMs: pairing code TTL.",
+  "_identity": "Account and identity. accountId: all devices, rooms, and session manifests on this relay register under this account (default admin; overridable via PI_REMOTE_RELAY_ACCOUNT), ignoring client-reported values; previously registered devices keep their original account. serverName: optional display name for the relay server in the sidebar footer (empty falls back to window.location.hostname). publicUrl: optional public or Tailscale HTTPS base URL (e.g. https://<node>.<tailnet>.ts.net, custom domain, or tunnel URL; overridable via PI_REMOTE_PUBLIC_URL), used to build the QR code under Devices > Add controller. allowLegacyLocal: accept shared localToken during the compatibility period (defaults true in \"direct\" mode, false in \"tailscale\" mode; override via PI_REMOTE_ALLOW_LEGACY_LOCAL=0/1). pairCodeTtlMs: pairing code TTL.",
   "accountId": "admin",
   "serverName": "",
   "publicUrl": "",

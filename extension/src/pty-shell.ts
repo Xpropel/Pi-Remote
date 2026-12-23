@@ -390,8 +390,10 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
 
 export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (!bridge.roomId) throw new RemoteError("not_ready", "No active session room");
-  if (process.env.PI_REMOTE_DISABLE_SHELL === "1") {
-    throw new RemoteError("unsupported", "Interactive shell is disabled on this host");
+  // Interactive PTY shell is enabled by default for convenience; disable with PI_REMOTE_ALLOW_SHELL=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
+  const allowShellRaw = String(process.env.PI_REMOTE_ALLOW_SHELL || "").trim();
+  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowShellRaw)) {
+    throw new RemoteError("unsupported", "Interactive shell is disabled on this host (remove PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
   }
   const roomEncrypted = bridge.isRoomEncrypted(bridge.roomId);
   let enc: any = null;

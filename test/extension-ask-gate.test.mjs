@@ -137,3 +137,151 @@ test("By default ask_user enters active set on session bind and is removed when 
     b.clearTimers()
   }
 })
+
+/* ---------------- PI_REMOTE_ASK_USER=0 compatibility (host pi-ask-user) ---------------- */
+
+test("PI_REMOTE_ASK_USER=0 skips registering ask_user while registering commands and handlers", () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const registered = []
+    const commands = []
+    const handlers = new Map()
+    const pi = {
+      registerCommand: (name) => commands.push(name),
+      registerTool: (def) => registered.push(def),
+      on: (name, fn) => { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name).push(fn) },
+      getAllTools: () => [{ name: "ask_user", sourceInfo: { path: "/x/pi-ask-user/index.ts" } }],
+      getActiveTools: () => ["ask_user"],
+      setActiveTools: () => {},
+    }
+    ext.default(pi)
+    assert.equal(registered.some((d) => d.name === "ask_user"), false, "must not register a second ask_user")
+    assert.ok(commands.includes("pi-remote"), "other commands remain registered")
+    assert.ok((handlers.get("tool_call") || []).length >= 1, "approval handler remains registered")
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0 leaves host ask_user active-set membership untouched", () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    let active = ["read", "ask_user"]
+    const b = new ext.Bridge()
+    b.pi = {
+      getAllTools: () => [{ name: "ask_user", sourceInfo: { path: "/x/pi-ask-user/index.ts" } }],
+      getActiveTools: () => active.slice(),
+      setActiveTools: (next) => { active = next.slice() },
+    }
+    try {
+      b.syncAskUserActivation()
+      assert.deepEqual(active, ["read", "ask_user"], "sync must not remove host ask_user")
+      b.setAskUserEnabled(true)
+      assert.deepEqual(active, ["read", "ask_user"], "enabling switch must not touch host tool")
+      b.setAskUserEnabled(false)
+      assert.deepEqual(active, ["read", "ask_user"], "disabling switch must not touch host tool")
+      assert.equal(b.askUserEnabled, false)
+    } finally {
+      b.pi = null
+      b.clearTimers()
+    }
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0 falls back ui.custom when a remote viewer can answer", async () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const calls = []
+    const ui = {
+      select: async () => "x",
+      confirm: async () => true,
+      input: async () => "x",
+      editor: async () => "",
+      custom: async () => { calls.push("custom"); return "custom-value" },
+      notify: () => {},
+      setStatus: () => {},
+      setWidget: () => {},
+      setTitle: () => {},
+      setWorkingMessage: () => {},
+      setWorkingVisible: () => {},
+      setWorkingIndicator: () => {},
+      setHiddenThinkingLabel: () => {},
+    }
+    const b = new ext.Bridge()
+    b.ctx = { hasUI: true, mode: "tui", ui }
+    b.roomId = "r"
+    b.installDialogTap()
+    try {
+      const local = await ui.custom(() => ({}), {})
+      assert.equal(local, "custom-value", "original custom UI runs when no viewer is online")
+      assert.deepEqual(calls, ["custom"])
+      b.dialogGateHasViewers = true
+      const remote = await ui.custom(() => ({}), {})
+      assert.equal(remote, undefined, "returns undefined so host falls back to select/input/confirm")
+      assert.deepEqual(calls, ["custom"], "original custom UI is skipped while remote viewer can answer")
+    } finally {
+      b.uninstallDialogTap()
+      b.clearTimers()
+    }
+    assert.equal(typeof ui.custom, "function", "uninstall restores original method")
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0 holds fallback select dialog for remote answering", async () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const frames = []
+    const picked = []
+    const ui = {
+      select: async (title, options) => { picked.push(["select", title, options]); return options[0] },
+      confirm: async () => true,
+      input: async () => "x",
+      editor: async () => "",
+      custom: async () => "custom-value",
+      notify: () => {},
+      setStatus: () => {},
+      setWidget: () => {},
+      setTitle: () => {},
+      setWorkingMessage: () => {},
+      setWorkingVisible: () => {},
+      setWorkingIndicator: () => {},
+      setHiddenThinkingLabel: () => {},
+    }
+    const b = new ext.Bridge()
+    b.emitEvent = (ev) => frames.push(ev)
+    b.ctx = { hasUI: true, mode: "tui", ui }
+    b.roomId = "r"
+    b.dialogGateHasViewers = true
+    b.installDialogTap()
+    try {
+      assert.equal(await ui.custom(() => ({}), {}), undefined)
+      const p = ui.select("Pick one", ["A", "B"], {})
+      assert.ok(b.dialogActiveId, "select is held for remote answer")
+      assert.ok(frames.some((f) => f.type === "dialog_open" && f.kind === "select"), "viewer receives dialog_open")
+      assert.equal(picked.length, 0, "local dialog does not open while held")
+      b.noteDialogAnswer({ aid: "a1", dialogId: b.dialogActiveId, action: "submit", value: "A" })
+      assert.equal(await p, "A")
+    } finally {
+      b.uninstallDialogTap()
+      b.clearTimers()
+    }
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ALLOW_SHELL=0 disables interactive shell independently", () => {
+  process.env.PI_REMOTE_ALLOW_SHELL = "0"
+  const b = new ext.Bridge()
+  b.roomId = "r"
+  try {
+    assert.throws(() => b.cmdShellOpen({}), /PI_REMOTE_ALLOW_SHELL=0/)
+  } finally {
+    b.clearTimers()
+    delete process.env.PI_REMOTE_ALLOW_SHELL
+  }
+})

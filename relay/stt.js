@@ -907,8 +907,16 @@ function parseMultipartFormData(body, contentType) {
   return { fields, file };
 }
 
-function corsHeadersFor() {
+const STT_SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
+
+function corsHeadersFor(config) {
+  const sec = config && config.securityHeaders === false ? {} : STT_SECURITY_HEADERS;
   return {
+    ...sec,
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Pi-Viewer-Token, X-Stt-Provider, X-Stt-Model, X-Stt-Language",
@@ -917,18 +925,18 @@ function corsHeadersFor() {
   };
 }
 
-function sendJson(response, statusCode, payload) {
+function writeSttJson(response, statusCode, payload, config) {
   if (response.headersSent || response.writableEnded) return;
   const body = JSON.stringify(payload);
   response.writeHead(statusCode, {
-    ...corsHeadersFor(),
+    ...corsHeadersFor(config),
     "Content-Type": "application/json; charset=utf-8",
   });
   response.end(body);
 }
 
-function sendSttError(response, statusCode, message, errCode) {
-  sendJson(response, statusCode, { ok: false, error: message, code: errCode });
+function writeSttError(response, statusCode, message, errCode, config) {
+  writeSttJson(response, statusCode, { ok: false, error: message, code: errCode }, config);
 }
 
 function extractRequestToken(request) {
@@ -956,6 +964,8 @@ function createSttHttpHandler({
   noteLockedReject,
   fetchImpl,
 }) {
+  const sendJson = (response, statusCode, payload) => writeSttJson(response, statusCode, payload, config);
+  const sendSttError = (response, statusCode, message, errCode) => writeSttError(response, statusCode, message, errCode, config);
   const rateBuckets = new Map(); // source -> number[]
 
   function checkRateLimit(source) {
@@ -978,7 +988,7 @@ function createSttHttpHandler({
     return true;
   }
 
-  function verifyAuth(request, response) {
+  function verifyAuth(request, response, { adminOnly = false } = {}) {
     const source = requestSourceOf(request);
     const lockLeft = typeof authLockLeft === "function" ? authLockLeft(source) : 0;
     if (lockLeft > 0) {
@@ -992,6 +1002,11 @@ function createSttHttpHandler({
     if (!validViewer && !validAdmin) {
       if (typeof noteAuthFailure === "function") noteAuthFailure(source);
       sendSttError(response, 401, "A valid access token is required", "auth_required");
+      return false;
+    }
+    // Optional server-side privilege separation (off by default in personal mode for convenience).
+    if (adminOnly && config && config.requireAdminForStt === true && !validAdmin) {
+      sendSttError(response, 403, "Admin token is required for this STT operation (requireAdminForStt is enabled)", "admin_required");
       return false;
     }
     if (typeof noteAuthSuccess === "function") noteAuthSuccess(source);
@@ -1009,12 +1024,16 @@ function createSttHttpHandler({
     if (pathname !== "/api/stt" && !pathname.startsWith("/api/stt/")) return false;
 
     if (request.method === "OPTIONS") {
-      response.writeHead(204, corsHeadersFor());
+      response.writeHead(204, corsHeadersFor(config));
       response.end();
       return true;
     }
 
-    if (!verifyAuth(request, response)) return true;
+    const adminOnly =
+      (pathname === "/api/stt/config" && request.method === "PUT") ||
+      (pathname.startsWith("/api/stt/config/") && request.method === "DELETE") ||
+      (pathname === "/api/stt/test" && request.method === "POST");
+    if (!verifyAuth(request, response, { adminOnly })) return true;
 
     const accountId = accountIdOf();
     const source = requestSourceOf(request);

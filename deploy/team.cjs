@@ -10,7 +10,7 @@ const { check, TeamError } = require("../team/access");
 
 const usage = `Pi Remote · private team
   npm run team -- init    --name NAME --admin NAME [--out NEW_FILE]
-  npm run team -- serve   [--listen 127.0.0.1] [--port 8443] [--cert CERT --key KEY]
+  npm run team -- serve   [--config FILE] [--listen 127.0.0.1] [--port 8443] [--cert CERT --key KEY]
                           [--public-origin URL] [--allow-origin URL ...] [--trust-proxy]
   npm run team -- recover --admin NAME [--out NEW_FILE]
   npm run team -- backup  --out NEW_FILE
@@ -26,7 +26,7 @@ Use a separate host directory and Pi profile for every project. See DOC/90-priva
 
 const allowed = {
   init: "data name admin out",
-  serve: "data listen port cert key public-origin allow-origin trust-proxy",
+  serve: "data config listen port cert key public-origin allow-origin trust-proxy",
   recover: "data admin out",
   backup: "data out",
   restore: "data admin out from",
@@ -38,7 +38,7 @@ function options(command, args) {
   check(Object.hasOwn(allowed, command), "usage");
   const names = allowed[command].split(" ");
   try {
-    const { values } = parseArgs({ args, options: Object.fromEntries(names.map(name => [name, {
+    const { values } = parseArgs({ args, allowNegative: true, options: Object.fromEntries(names.map(name => [name, {
       type: ["require-approval","grant-owner","check","trust-proxy"].includes(name) ? "boolean" : "string",
       multiple: ["share","allow-origin"].includes(name),
     }])) });
@@ -128,18 +128,32 @@ async function main([command, ...args]) {
   }
   if (command === "serve") {
     const { startTeamServer } = require("../team/server");
-    const port = Number(o.port || 8443);
-    const host = o.listen || "127.0.0.1";
-    check(Number.isInteger(port) && port >= 1 && port <= 65535 && !!o.cert === !!o.key, "usage");
-    const tls = o.cert ? { cert: fs.readFileSync(o.cert), key: fs.readFileSync(o.key) } : undefined;
+    const { loadTeamConfig } = require("../team/config");
+    const fileCfg = loadTeamConfig({ dataDir: dir, configPath: o.config });
+    const port = o.port ? Number(o.port) : fileCfg.port;
+    const host = o.listen || fileCfg.host;
+    const certPath = o.cert || fileCfg.tlsCert;
+    const keyPath = o.key || fileCfg.tlsKey;
+    check(Number.isInteger(port) && port >= 1 && port <= 65535 && !!certPath === !!keyPath, "usage");
+    const tls = certPath ? { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) } : undefined;
+    const publicOrigin = o["public-origin"] || fileCfg.publicOrigin || undefined;
+    const allowedOrigins = o["allow-origin"] || fileCfg.allowedOrigins;
+    const trustProxy = o["trust-proxy"] !== undefined ? Boolean(o["trust-proxy"]) : fileCfg.trustProxy;
     const app = await startTeamServer({
       dir, host, port, tls,
-      publicOrigin: o["public-origin"],
-      allowedOrigins: o["allow-origin"],
-      trustProxy: Boolean(o["trust-proxy"]),
+      publicOrigin,
+      allowedOrigins,
+      trustProxy,
+      securityHeaders: fileCfg.securityHeaders,
+      requireAdminProof: fileCfg.requireAdminProof,
+      rateLimitMax: fileCfg.rateLimitMax,
+      rateLimitWindowMs: fileCfg.rateLimitWindowMs,
     });
     stopOnSignal(app);
     console.log("Team service listening on " + (tls ? "https://" : "http://") + (host.includes(":") ? "[" + host + "]" : host) + ":" + app.port);
+    if (fileCfg.deploymentMode === "tailscale" && !tls) {
+      console.log("Tailscale mode: expose HTTPS privately with `tailscale serve --bg https / http://127.0.0.1:" + app.port + "`");
+    }
     if (!fs.existsSync(path.join(__dirname, "../web/index.html"))) {
       console.warn("Web assets missing. Run npm --prefix ui ci and npm --prefix ui run build.");
     }

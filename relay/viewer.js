@@ -16,7 +16,7 @@ const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys, adminPayload } = require("./pairing");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
-const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
+const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, canonicalCwd, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { replaySessionArchives, requestPreview } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
@@ -274,13 +274,32 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   const rejectAdminAny = (socket, frame) => {
     if (adminAuthorized(config, frame) || adminSigAuthorized(socket, frame)) return false;
     const origId = frame.id ? String(frame.id) : null;
-    log("admin command rejected (neither adminToken nor adminSig passed):", frame.type);
+    const label = frame.command ? `${frame.type} (${frame.command})` : frame.type;
+    log("admin command rejected (neither adminToken nor adminSig passed):", label);
     send(socket, ackFrame(origId, false, { error: ADMIN_REQUIRED_TEXT, code: ADMIN_REQUIRED }), config);
     return true;
   };
+  /** Server-side remote execution policy gate (frontends cannot override). */
+  const SHELL_GATED_COMMANDS = new Set(["shell_open", "shell_input", "shell_resize"]);
+  const rejectPolicyBlockedCommand = (socket, frame, cmdName, extra = {}) => {
+    const origId = frame.id ? String(frame.id) : null;
+    if (config.allowRemoteBash === false && cmdName === "bash") {
+      send(socket, ackFrame(origId, false, { ...extra, error: "Remote bash is disabled on this relay (allowRemoteBash=false)", code: "unsupported" }), config);
+      return true;
+    }
+    if (config.allowRemoteShell === false && SHELL_GATED_COMMANDS.has(cmdName)) {
+      send(socket, ackFrame(origId, false, { ...extra, error: "Remote interactive shell is disabled on this relay (allowRemoteShell=false)", code: "unsupported" }), config);
+      return true;
+    }
+    return false;
+  };
   // Warn if adminToken equals viewerToken when startRelay is called directly (config loader warns once otherwise).
   warnAdminTokenSeparation(config);
-  const serveWeb = makeServeWeb(config.webRoot || path.join(ROOT, "web"));
+  const serveWeb = makeServeWeb(config.webRoot || path.join(ROOT, "web"), {
+    securityHeaders: config.securityHeaders !== false,
+    cspConnectSrc: config.cspConnectSrc,
+    cspExtraConnectSrc: config.cspExtraConnectSrc,
+  });
   const handleSttHttp = createSttHttpHandler({
     config,
     sttStore,
@@ -305,10 +324,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         const health = healthBody(rooms, relayContext.startedAt, config.serverName);
         if (config.personalAccess) health.lanReady = lan.ready();
         const body = JSON.stringify(health);
+        const baseSecurityHeaders = config.securityHeaders === false ? {} : {
+          "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Referrer-Policy": "no-referrer",
+        };
         response.writeHead(200, {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
           "Access-Control-Allow-Origin": "*",
+          ...baseSecurityHeaders,
         });
         response.end(request.method === "HEAD" ? undefined : body);
         return;
@@ -798,6 +823,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
     }
+    if (rejectPolicyBlockedCommand(socket, frame, cmdName, { deviceId })) return;
+    if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(cmdName) && rejectAdminAny(socket, frame)) return;
     // Device-level get_file: serve from 5-minute ephemeral memory cache when fresh (supports brief offline reads);
     // fetch live and backfill cache after expiry.
     let deviceGetFileScope = null;
@@ -1823,6 +1850,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             if (rejectChangedTarget(socket, frame, room, origId)) return;
             const roomCmdName = String(frame.command || "");
+            if (rejectPolicyBlockedCommand(socket, frame, roomCmdName, { room: room.id })) return;
+            if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
             const cmdEnc = store.encInfo(room.id);
             if (cmdEnc) {
               if (!hasCap(socket, "crypto.content")) {

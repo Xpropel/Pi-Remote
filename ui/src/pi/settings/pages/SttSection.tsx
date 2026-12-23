@@ -124,7 +124,7 @@ function useSttSettingsState() {
     if (!relay.token || savingActive) return
     setSavingActive(true)
     try {
-      const next = await saveSttConfig({ relayUrl: relay.relayUrl, token: relay.token, activeProviderId: providerId })
+      const next = await saveSttConfig({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, activeProviderId: providerId })
       setConfig(next)
       const picked = next.providers.find((item) => item.id === next.activeProviderId)
       act.notify(picked ? tpl`Switched speech recognition provider to ${picked.name}` : t("Updated default speech recognition provider"))
@@ -142,6 +142,7 @@ function useSttSettingsState() {
       const result = await testSttProvider({
         relayUrl: relay.relayUrl,
         token: relay.token,
+        adminToken: relay.adminToken,
         payload: { providerId: provider.id },
       })
       const note = tpl`Endpoint healthy · ${result.latencyMs} ms`
@@ -161,6 +162,7 @@ function useSttSettingsState() {
     const next = await saveSttConfig({
       relayUrl: relay.relayUrl,
       token: relay.token,
+      adminToken: relay.adminToken,
       provider: payload,
       setActive,
     })
@@ -170,7 +172,7 @@ function useSttSettingsState() {
 
   const removeProvider = async (id: string) => {
     if (!relay.token) throw new Error(t("Not connected to relay server"))
-    const next = await deleteSttProvider({ relayUrl: relay.relayUrl, token: relay.token, id })
+    const next = await deleteSttProvider({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, id })
     setConfig(next)
     act.notify(t("Deleted speech recognition provider"))
   }
@@ -185,7 +187,7 @@ function useSttSettingsState() {
     apiKey?: string
   }) => {
     if (!relay.token) throw new Error(t("Not connected to relay server"))
-    return testSttProvider({ relayUrl: relay.relayUrl, token: relay.token, payload })
+    return testSttProvider({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, payload })
   }
 
   const selectOptions = useMemo(() => {

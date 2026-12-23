@@ -142,7 +142,9 @@ class Projects extends Membership {
   removeThread(actor, id, body) {
     exact(body, ["proof"]);
     return this.db.write(() => {
-      this.verify(actor, body.proof);
+      if (this.requireAdminProof || body.proof !== undefined) {
+        this.verify(actor, body.proof);
+      }
       this.thread(actor, id, "delete");
       this.db.run("UPDATE threads SET deleted=?,title='' WHERE id=?", Date.now(), id);
       this.db.run("DELETE FROM messages WHERE thread=?", id);

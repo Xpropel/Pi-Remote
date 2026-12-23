@@ -23,6 +23,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const localQr = require("./lib/local-qr.cjs");
+const { probeTailscaleStatus } = require("../relay/tailscale");
 
 const ROOT = path.resolve(__dirname, "..");
 
@@ -348,6 +349,31 @@ async function main(argv, options = {}) {
       terminalWidth,
     });
     shownAny = true;
+  }
+  const tsProbe = typeof options.tailscaleProbe === "function"
+    ? options.tailscaleProbe({ port: cfg.viewerPort })
+    : probeTailscaleStatus({ port: cfg.viewerPort });
+  if (tsProbe && tsProbe.running) {
+    if (tsProbe.serveUrl && tsProbe.serveUrl !== cfg.publicUrl) {
+      localQr.printMobileJoinOffer({
+        title: "Tailscale Serve HTTPS QR code (private tailnet access):",
+        url: tsProbe.serveUrl,
+        viewerToken: tokenForQr,
+        serverName: cfg.serverName,
+        urlOnlyQr: cli.urlOnly,
+        appLinkQr: cli.app,
+        out,
+        terminalWidth,
+      });
+      shownAny = true;
+      if (tsProbe.funnelEnabled) {
+        out("[qr] Warning: Tailscale Funnel is enabled on this endpoint (publicly reachable). Disable Funnel for tailnet-only privacy.");
+      }
+    } else if (!tsProbe.serveUrl && Array.isArray(tsProbe.ips) && tsProbe.ips.length) {
+      out("");
+      out(`[qr] Tailscale detected (${tsProbe.ips[0]}). For private HTTPS access, run: tailscale serve --bg https / http://127.0.0.1:${cfg.viewerPort}`);
+      out(`[qr] For cross-machine pi hosts over Tailscale, set localHost: "tailscale" in relay/config.json and PI_REMOTE_RELAY=ws://${tsProbe.ips[0]}:${cfg.localPort} in the host .env.`);
+    }
   }
   if (!shownAny) {
     if (lan.hint) { out("[qr] " + lan.hint); return 1; }

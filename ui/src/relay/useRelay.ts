@@ -716,7 +716,7 @@ export function useRelay(landing?: RelayLanding) {
   const genRef = useRef(0)
   const roomsRef = useRef<RoomInfo[]>([])
   const commandTarget = useCallback((id: string) => roomTarget(roomsRef.current.find(item => item.id === id), ""), [])
-  const [channel] = useState(() => new CommandChannel())
+  const [channel] = useState(() => new CommandChannel({ getAdminToken: () => adminTokenRef.current }))
 
   /* ---------------- content decryption & E2EE shell crypto (Phase 3 + E2EE PTY) ---------------- */
   const {

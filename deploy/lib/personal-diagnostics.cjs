@@ -252,7 +252,7 @@ async function checkPorts(add, root, pair, window, inspect) {
   }
 }
 
-async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, nodeReady }) {
+async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, nodeReady }) {
   const checks = [];
   const add = (id, status, code, message, action) => checks.push({ id, status, code, message, ...(action ? { action } : {}) });
   add("node", nodeReady ? "ok" : "fail", nodeReady ? "supported" : "upgrade", "Node.js " + version(process.versions.node),
@@ -267,6 +267,26 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
   } else add("folders", "skip", "configuration", "Requires a valid local configuration.");
   const state = windowState(add, root, profile, pair, env);
   await checkPorts(add, root, pair, state, inspect);
+  if (pair && pair.config) {
+    try {
+      const ts = typeof probeTailscale === "function"
+        ? probeTailscale({ port: pair.config.viewerPort })
+        : require("../../relay/tailscale").probeTailscaleStatus({ port: pair.config.viewerPort, getInterfaces });
+      if (ts && ts.running) {
+        if (ts.funnelEnabled) {
+          add("tailscale", "warn", "funnel_enabled", "Tailscale Funnel is enabled on the viewer port, exposing it beyond your private tailnet.",
+            "Disable Tailscale Funnel if you intend tailnet-only private access.");
+        } else if (ts.serveUrl) {
+          add("tailscale", "ok", "serve_ready", "Tailscale is running with private HTTPS serve configured for the viewer port.");
+        } else if (Array.isArray(ts.ips) && ts.ips.length) {
+          add("tailscale", "info", "available", "Tailscale is running without HTTPS serve for the viewer port.",
+            "Optional: run `tailscale serve --bg https / http://127.0.0.1:" + pair.config.viewerPort + "` for private HTTPS access.");
+        }
+      }
+    } catch {
+      // Optional read-only probe: never fail personal diagnostics when Tailscale is absent.
+    }
+  }
   const failures = checks.filter(item => item.status === "fail").length;
   const warnings = checks.filter(item => item.status === "warn").length;
   return { format: "pi-remote-personal.v1", ok: failures === 0, failures, warnings, checks };

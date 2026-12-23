@@ -46,6 +46,17 @@ The build uses the public npm registry and verifies each package against its loc
 
 **Existing installations** that omit or clear `PI_REMOTE_VIEWER_BIND` keep the original all-interface port mapping. To make one local, add the loopback value explicitly. The relay still listens inside Docker so the published ports can reach it. HTTP on the LAN is unencrypted. Use trusted networks, restrict the firewall, and use HTTPS when crossing network boundaries.
 
+### Tailscale-only mode (recommended for remote access)
+
+Use the optional `docker-compose.tailscale.yml` overlay to keep both channels on host loopback, set `PI_REMOTE_MODE=tailscale`, and disable legacy shared `localToken` logins by default:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
+tailscale serve --bg https / http://127.0.0.1:7002
+```
+
+Open the `https://<machine>.<tailnet>.ts.net/` URL printed by `tailscale serve` on your phone or browser (WireGuard-encrypted with trusted HTTPS, no public ports needed). Inside the container, both `PI_REMOTE_LOCAL_HOST` and `PI_REMOTE_VIEWER_HOST` stay `0.0.0.0` so Docker's port forwarding can reach the container interface, while host-side isolation is enforced by binding both published ports to `127.0.0.1`. You can optionally toggle `PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS=1`, `PI_REMOTE_REQUIRE_ADMIN_FOR_STT=1`, `PI_REMOTE_ALLOW_BASH=0`, or `PI_REMOTE_ALLOW_SHELL=0` in `.env`.
+
 ## QR codes and optional tunnels
 
 The template sets `PI_REMOTE_QR_INCLUDE_TOKEN=0`. This keeps the reusable credential out of QR codes written to persistent logs. For a private, one-scan code in an interactive terminal, run `docker compose exec -e PI_REMOTE_QR_INCLUDE_TOKEN=1 relay node deploy/qr.cjs`. Treat the resulting code like a password. A host command using `--env` reads the selected profile by itself.

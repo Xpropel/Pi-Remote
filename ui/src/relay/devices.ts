@@ -274,6 +274,8 @@ export type Device = {
   /** Auth mode of current online connection (v4 device.token): token = device token, legacy = shared localToken; null when offline or old relay */
   auth: "token" | "key" | "legacy" | null
   pairRef?: string
+  /** Device identity key fingerprint (when registered with crypto.auth) */
+  keyFp?: string | null
   /** The relay has an active key or a device token. */
   paired: boolean
   /**
@@ -1187,6 +1189,7 @@ function parseDevice(raw: unknown): Device | null {
     windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
     auth: raw.auth === "token" || raw.auth === "legacy" || raw.auth === "key" ? raw.auth : null,
     ...(typeof raw.pairRef === "string" && /^[0-9a-f-]{36}$/.test(raw.pairRef) ? { pairRef: raw.pairRef } : {}),
+    ...(typeof raw.keyFp === "string" && raw.keyFp ? { keyFp: raw.keyFp } : {}),
     paired: raw.paired === true || raw.auth === "key",
     // Latency allowlist: finite non-negative numbers only; absent / null / string / negative -> null (never write "no sample" as 0ms)
     latencyMs:

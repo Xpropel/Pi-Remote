@@ -169,6 +169,8 @@ function rankLanCandidates(interfaces, defaultAddress = "") {
       if (!addr || addr.startsWith("169.254.") || addr.startsWith("127.")) continue;
       // 198.18.0.0/15 (RFC 2544) is commonly used by proxy TUN modes (Clash/Surge/sing-box) as fake IPs unreachable on LAN.
       if (addr.startsWith("198.18.") || addr.startsWith("198.19.")) continue;
+      // Exclude Tailscale CGNAT (100.64.0.0/10) from plain LAN candidates; Tailscale URLs are offered separately.
+      if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr)) continue;
       if (seen.has(addr)) continue;
       seen.add(addr);
       let score = 0;

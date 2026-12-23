@@ -7697,8 +7697,10 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
 
 export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (!bridge.roomId) throw new RemoteError("not_ready", "No active session room");
-  if (process.env.PI_REMOTE_DISABLE_SHELL === "1") {
-    throw new RemoteError("unsupported", "Interactive shell is disabled on this host");
+  // Interactive PTY shell is enabled by default for convenience; disable with PI_REMOTE_ALLOW_SHELL=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
+  const allowShellRaw = String(process.env.PI_REMOTE_ALLOW_SHELL || "").trim();
+  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowShellRaw)) {
+    throw new RemoteError("unsupported", "Interactive shell is disabled on this host (remove PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
   }
   const roomEncrypted = bridge.isRoomEncrypted(bridge.roomId);
   let enc: any = null;
@@ -8000,6 +8002,29 @@ export function bridgeInstallDialogTap(bridge: any) {
       if (ui[name] === wrapped && !bridge.tapOriginals.has(name)) bridge.tapOriginals.set(name, cur);
     }
     bridge.tapUi = ui;
+    // Compat mode (PI_REMOTE_ASK_USER=0): a host extension such as pi-ask-user
+    // owns the ask_user tool. Its option prompts use ctx.ui.custom(), which the
+    // dialog tap cannot observe; while a remote viewer can answer, return
+    // undefined so the host takes its own dialog fallback (select/input/confirm)
+    // that this tap can hold for the relay. Without a viewer the original custom
+    // component runs unchanged.
+    if (bridge.askUserRegistrationSkipped && typeof ui.custom === "function" && !(ui.custom as any)[TAP_TAG]) {
+      const origCustom = ui.custom;
+      const wrappedCustom: any = function (...args: any[]) {
+        const b = tapSink.bridge;
+        if (b && b.askUserRegistrationSkipped) {
+          try {
+            if (typeof b.canRemoteAnswerDirect === "function" && b.canRemoteAnswerDirect()) return Promise.resolve(undefined);
+          } catch {}
+        }
+        return origCustom.apply(ui, args);
+      };
+      wrappedCustom[TAP_TAG] = "customFallback";
+      try {
+        ui.custom = wrappedCustom;
+        if (ui.custom === wrappedCustom && !bridge.tapOriginals.has("custom")) bridge.tapOriginals.set("custom", origCustom);
+      } catch {}
+    }
     const ready = dialogMethods.every((name) => typeof ui[name] === "function" && !!(ui[name] as any)[TAP_TAG]);
     if (ready) {
       if (bridge.tapState !== "ok") {
@@ -8518,12 +8543,16 @@ export function bridgeForeignAskUserPresent(bridge: any): boolean {
 export function bridgeSyncAskUserActivation(bridge: any) {
   const pi = bridge.pi;
   if (!pi || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+  // Our own ask_user is absent from the registry (skipped via env or host rejected
+  // registration). The name in the active set belongs to a foreign tool (if any),
+  // so never touch its membership.
+  if (bridge.askUserRegistrationSkipped || bridge.askUserRegisterFailed) return;
   let active: string[] = [];
   try { active = pi.getActiveTools() || []; } catch { return; }
   if (!Array.isArray(active)) return;
   const has = active.includes(ASK_USER_TOOL_NAME);
   const remove = () => { try { pi.setActiveTools(active.filter((t: string) => t !== ASK_USER_TOOL_NAME)); } catch {} };
-  if (!bridge.askUserEnabled || bridge.askUserRegisterFailed) {
+  if (!bridge.askUserEnabled) {
     if (has) remove();
     return;
   }
@@ -8532,7 +8561,6 @@ export function bridgeSyncAskUserActivation(bridge: any) {
       bridge._askConflictLogged = true;
       log("Detected another extension registering ask_user: keeping this extension's ask_user inactive (disable the other extension to use ours)");
     }
-    if (has) remove();
     return;
   }
   if (!has) {
@@ -8542,6 +8570,13 @@ export function bridgeSyncAskUserActivation(bridge: any) {
 
 /** Apply ask_user switch (ask_user_switch frame): in-memory only, resets to env default on restart. */
 export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
+  if (bridge.askUserRegistrationSkipped || bridge.askUserRegisterFailed) {
+    if (bridge.askUserEnabled) {
+      bridge.askUserEnabled = false;
+      try { bridge.emitExtStatus(); } catch {}
+    }
+    return;
+  }
   const on = enabled === true;
   if (on !== bridge.askUserEnabled) {
     bridge.askUserEnabled = on;
@@ -16167,10 +16202,15 @@ export class Bridge {
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
    * Env vars only seed the initial value. ask_user is ON by default (2026-10-30
    * ruling: the tool must be in the model's default tool set or the ask flow
-   * can never start); PI_REMOTE_ASK_USER=0 is the explicit opt-out. The
+   * can never start); PI_REMOTE_ASK_USER=0 is the explicit opt-out (it also
+   * skips registering our own ask_user tool so a host extension such as
+   * pi-ask-user stays authoritative). The
    * approval gate stays opt-in: PI_REMOTE_APPROVAL_GATE=1 (+ _TIER / _TOOLS).
    * Runtime changes still arrive via ask_user_switch / approval_gate_switch. */
   askUserEnabled = process.env.PI_REMOTE_ASK_USER !== "0";
+
+  /** PI_REMOTE_ASK_USER=0: skip registering our ask_user tool so a host extension stays authoritative. */
+  askUserRegistrationSkipped = process.env.PI_REMOTE_ASK_USER === "0";
 
   /** Set true if registerTool throws (e.g. host rejects duplicate tool name): ask_user stays inactive permanently */
   askUserRegisterFailed = false;
@@ -16775,20 +16815,27 @@ export default function (pi: any) {
   // set is driven by syncAskUserActivation, which adds the tool at session
   // bind whenever the gate is on (the default) and no foreign same-name tool
   // is registered (§3.1/§3.4).
-  try {
-    pi.registerTool({
-      name: ASK_USER_TOOL_NAME,
-      label: "Ask User",
-      description: "Ask the user a question that requires a decision and wait for their answer. Use only when a user decision is genuinely needed; do not use it for small talk or questions you can answer yourself. Supports single-select (options, optionally ending with \"Other (type your own)...\"), multi-select (options + multi:true, optionally constrained by minSelect/maxSelect; no free-text option in multi-select), free text, and binary confirmation (kind:\"confirm\"). If the user cancels or times out, an unanswered result is returned; make a reasonable assumption to continue and state it in your reply.",
-      promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
-      exposure: "model-only",
-      defaultActive: false,
-      parameters: ASK_USER_PARAMETERS,
-      execute: async (_toolCallId: string, params: any, signal: any, _onUpdate: any, ctx: any) => bridge.executeAskUser(params, ctx, signal),
-    });
-  } catch (e: any) {
-    bridge.askUserRegisterFailed = true;
-    log("Failed to register ask_user tool:", e?.message);
+  // PI_REMOTE_ASK_USER=0 opts out completely (no registration): the host's
+  // own ask_user tool (e.g. pi-ask-user) stays authoritative and is never
+  // shadowed or deactivated.
+  if (bridge.askUserRegistrationSkipped) {
+    log("PI_REMOTE_ASK_USER=0: skipping registration of this extension's ask_user tool (host implementation stays authoritative)");
+  } else {
+    try {
+      pi.registerTool({
+        name: ASK_USER_TOOL_NAME,
+        label: "Ask User",
+        description: "Ask the user a question that requires a decision and wait for their answer. Use only when a user decision is genuinely needed; do not use it for small talk or questions you can answer yourself. Supports single-select (options, optionally ending with \"Other (type your own)...\"), multi-select (options + multi:true, optionally constrained by minSelect/maxSelect; no free-text option in multi-select), free text, and binary confirmation (kind:\"confirm\"). If the user cancels or times out, an unanswered result is returned; make a reasonable assumption to continue and state it in your reply.",
+        promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
+        exposure: "model-only",
+        defaultActive: false,
+        parameters: ASK_USER_PARAMETERS,
+        execute: async (_toolCallId: string, params: any, signal: any, _onUpdate: any, ctx: any) => bridge.executeAskUser(params, ctx, signal),
+      });
+    } catch (e: any) {
+      bridge.askUserRegisterFailed = true;
+      log("Failed to register ask_user tool:", e?.message);
+    }
   }
 
   // G2: tool approval gate (§4). Off by default; when enabled, prompts for confirmation before

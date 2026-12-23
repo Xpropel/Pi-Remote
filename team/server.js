@@ -105,7 +105,7 @@ function clientAddress(req, trustProxy = false) {
   return peer;
 }
 
-function makeBucketStore(nowFn) {
+function makeBucketStore(nowFn, maxAttempts = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS) {
   const attempts = new Map();
   function evictExpired(now) {
     for (const [key, entry] of attempts) {
@@ -122,26 +122,26 @@ function makeBucketStore(nowFn) {
     if (attempts.size >= LIMIT_MAP_MAX) {
       let victim;
       for (const [candidate, entry] of attempts) {
-        if (entry.count < LIMIT_MAX) { victim = candidate; break; }
+        if (entry.count < maxAttempts) { victim = candidate; break; }
       }
       attempts.delete(victim ?? attempts.keys().next().value);
     }
-    const entry = { count: 0, end: now + LIMIT_WINDOW_MS };
+    const entry = { count: 0, end: now + windowMs };
     attempts.set(key, entry);
     return entry;
   }
   return {
-    blocked: key => (get(key, false)?.count || 0) >= LIMIT_MAX,
+    blocked: key => (get(key, false)?.count || 0) >= maxAttempts,
     fail: key => { get(key, true).count++; },
     size: () => attempts.size,
   };
 }
 
-function authLimit({ trustProxy = false, now = Date.now } = {}) {
+function authLimit({ trustProxy = false, now = Date.now, max = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS } = {}) {
   const surfaces = {
-    login: makeBucketStore(now),
-    admin: makeBucketStore(now),
-    ws: makeBucketStore(now),
+    login: makeBucketStore(now, max, windowMs),
+    admin: makeBucketStore(now, max, windowMs),
+    ws: makeBucketStore(now, max, windowMs),
   };
   const bucket = surface => surfaces[surface] || surfaces.login;
   return {
@@ -346,16 +346,16 @@ function reply(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false }) {
+async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false, securityHeaders = true, requireAdminProof = false, rateLimitMax = LIMIT_MAX, rateLimitWindowMs = LIMIT_WINDOW_MS }) {
   check(local(host) || tls?.cert && tls?.key, "tls_required");
   check(typeof trustProxy === "boolean");
   const canonical = publicOrigin && serverOrigin(publicOrigin);
   const allowed = originPolicy(tls, publicOrigin, allowedOrigins);
   const locks = acquireDataDirLock(privateDir(dir));
   const webRoot = path.resolve(__dirname, "../web");
-  const serve = makeServeWeb(webRoot);
+  const serve = makeServeWeb(webRoot, { securityHeaders: false });
   const webCsp = makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls);
-  const limiter = authLimit({ trustProxy });
+  const limiter = authLimit({ trustProxy, max: rateLimitMax, windowMs: rateLimitWindowMs });
   let db, live, server, closing;
   const close = () => closing ||= (async () => {
     live?.close();
@@ -368,12 +368,14 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
   })();
   try {
     db = openTeam(dir);
-    const store = new TeamStore(db);
+    const store = new TeamStore(db, { requireAdminProof: requireAdminProof === true });
     live = new TeamLive(store, limiter);
     const handler = async (req, res) => {
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.setHeader("Referrer-Policy", "no-referrer");
-      res.setHeader("X-Frame-Options", "DENY");
+      if (securityHeaders !== false) {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.setHeader("X-Frame-Options", "DENY");
+      }
       const context = {};
       const address = limiter.address(req);
       try {
@@ -381,18 +383,18 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         const url = new URL(req.url, "http://localhost");
         if (!url.pathname.startsWith("/team/")) {
           if (url.pathname === "/healthz") {
-            res.setHeader("Content-Security-Policy", API_CSP);
+            if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);
             return reply(res, 200, { ok: true, mode: "team" });
           }
           if (url.pathname === "/" && !url.search) {
-            res.setHeader("Content-Security-Policy", API_CSP);
+            if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);
             res.writeHead(302, { Location: "/?team=1", "Cache-Control": "no-store" });
             return res.end();
           }
-          res.setHeader("Content-Security-Policy", webCsp(req));
+          if (securityHeaders !== false) res.setHeader("Content-Security-Policy", webCsp(req));
           return serve(req, res);
         }
-        res.setHeader("Content-Security-Policy", API_CSP);
+        if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);
         check(url.pathname.startsWith(api), "missing", 404);
         check(allowed(req), "origin_denied", 403);
         appendVary(res, "Origin");

@@ -10,9 +10,10 @@ const projectInfo = p => ({ id: p.id, name: p.name, device: p.device, revision: 
 // Member keys, redemption codes, session tokens and host keys have separate
 // namespaces. A valid member key never authenticates a device, or vice versa.
 class Membership {
-  constructor(db) {
+  constructor(db, options = {}) {
     this.db = db;
     this.id = db.team().id;
+    this.requireAdminProof = options.requireAdminProof === true;
   }
 
   login(body) {
@@ -50,7 +51,9 @@ class Membership {
   }
   guard(actor, body) {
     requireAdmin(actor);
-    this.verify(actor, body.proof);
+    if (this.requireAdminProof || body.proof !== undefined) {
+      this.verify(actor, body.proof);
+    }
     check(this.db.team().version === body.version, "conflict", 409);
   }
 

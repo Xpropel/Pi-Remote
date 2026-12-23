@@ -50,6 +50,8 @@ export type PiDevice = {
   /** Auth mode of current online connection: token = device token, legacy = shared localToken; null when offline or on older relays */
   auth: "token" | "key" | "legacy" | null
   pairRef?: string
+  /** Device identity key fingerprint (when registered with crypto.auth) */
+  keyFp?: string | null
   /** Whether a valid device token exists (paired and not revoked) */
   paired: boolean
 }

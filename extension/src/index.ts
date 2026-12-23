@@ -37,20 +37,27 @@ export default function (pi: any) {
   // set is driven by syncAskUserActivation, which adds the tool at session
   // bind whenever the gate is on (the default) and no foreign same-name tool
   // is registered (§3.1/§3.4).
-  try {
-    pi.registerTool({
-      name: ASK_USER_TOOL_NAME,
-      label: "Ask User",
-      description: "Ask the user a question that requires a decision and wait for their answer. Use only when a user decision is genuinely needed; do not use it for small talk or questions you can answer yourself. Supports single-select (options, optionally ending with \"Other (type your own)...\"), multi-select (options + multi:true, optionally constrained by minSelect/maxSelect; no free-text option in multi-select), free text, and binary confirmation (kind:\"confirm\"). If the user cancels or times out, an unanswered result is returned; make a reasonable assumption to continue and state it in your reply.",
-      promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
-      exposure: "model-only",
-      defaultActive: false,
-      parameters: ASK_USER_PARAMETERS,
-      execute: async (_toolCallId: string, params: any, signal: any, _onUpdate: any, ctx: any) => bridge.executeAskUser(params, ctx, signal),
-    });
-  } catch (e: any) {
-    bridge.askUserRegisterFailed = true;
-    log("Failed to register ask_user tool:", e?.message);
+  // PI_REMOTE_ASK_USER=0 opts out completely (no registration): the host's
+  // own ask_user tool (e.g. pi-ask-user) stays authoritative and is never
+  // shadowed or deactivated.
+  if (bridge.askUserRegistrationSkipped) {
+    log("PI_REMOTE_ASK_USER=0: skipping registration of this extension's ask_user tool (host implementation stays authoritative)");
+  } else {
+    try {
+      pi.registerTool({
+        name: ASK_USER_TOOL_NAME,
+        label: "Ask User",
+        description: "Ask the user a question that requires a decision and wait for their answer. Use only when a user decision is genuinely needed; do not use it for small talk or questions you can answer yourself. Supports single-select (options, optionally ending with \"Other (type your own)...\"), multi-select (options + multi:true, optionally constrained by minSelect/maxSelect; no free-text option in multi-select), free text, and binary confirmation (kind:\"confirm\"). If the user cancels or times out, an unanswered result is returned; make a reasonable assumption to continue and state it in your reply.",
+        promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
+        exposure: "model-only",
+        defaultActive: false,
+        parameters: ASK_USER_PARAMETERS,
+        execute: async (_toolCallId: string, params: any, signal: any, _onUpdate: any, ctx: any) => bridge.executeAskUser(params, ctx, signal),
+      });
+    } catch (e: any) {
+      bridge.askUserRegisterFailed = true;
+      log("Failed to register ask_user tool:", e?.message);
+    }
   }
 
   // G2: tool approval gate (§4). Off by default; when enabled, prompts for confirmation before

@@ -1,0 +1,29 @@
+{
+  "_note": "Complete server-side settings template for the Pi-Remote private team server. Copy to <team-data-dir>/config.json (default ~/.pi-remote-team/config.json) or pass --config FILE to `npm run team -- serve`. Keys starting with _ are documentation only and ignored. Precedence: CLI flags > PI_REMOTE_TEAM_* env vars > config.json > defaults. IMPORTANT: These settings are server-only and CANNOT be changed from the Web, iOS, or Android UI.",
+
+  "_mode": "Deployment mode: \"direct\" (default) or \"tailscale\". Both default to listening on 127.0.0.1:8443; in Tailscale mode expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:8443` and set publicOrigin to https://<node>.<tailnet>.ts.net. Overridable via PI_REMOTE_TEAM_MODE.",
+  "deploymentMode": "direct",
+
+  "_listen": "Listener address and port. Off-loopback bindings require tlsCert and tlsKey. Overridable via --listen / --port or PI_REMOTE_TEAM_HOST / PI_REMOTE_TEAM_PORT.",
+  "host": "127.0.0.1",
+  "port": 8443,
+
+  "_tls": "Optional TLS certificate and private key paths for direct HTTPS serving (leave empty behind Tailscale Serve or a TLS reverse proxy). Overridable via --cert / --key or PI_REMOTE_TEAM_TLS_CERT / PI_REMOTE_TEAM_TLS_KEY.",
+  "tlsCert": "",
+  "tlsKey": "",
+
+  "_origins": "Canonical public HTTPS origin (e.g. https://<node>.<tailnet>.ts.net) and extra allowed browser origins (for example when using the hosted web UI). Set trustProxy=true only behind a trusted reverse proxy that sets X-Forwarded-For. Overridable via --public-origin / --allow-origin / --trust-proxy or PI_REMOTE_TEAM_PUBLIC_ORIGIN / PI_REMOTE_TEAM_ALLOW_ORIGINS / PI_REMOTE_TEAM_TRUST_PROXY.",
+  "publicOrigin": "",
+  "allowedOrigins": [],
+  "trustProxy": false,
+
+  "_security": "HTTP security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Content-Security-Policy). Overridable via PI_REMOTE_TEAM_SECURITY_HEADERS.",
+  "securityHeaders": true,
+
+  "_admin": "Optional extra admin key re-verification for admin mutations (invites, member edits/resets, project creation/renewal/deletion, and session deletion). Defaults to false for convenience: signed-in admins do not have to re-enter their member key when proof is omitted. Explicitly passing proof (including \"\", whitespace, or null) is still strictly validated and returns 403 verify_key; only non-empty wrong keys count against the admin rate-limit bucket (so accidental blank submissions do not lock out an admin). Set true (or PI_REMOTE_TEAM_REQUIRE_ADMIN_PROOF=1) to mandate proof on every mutation.",
+  "requireAdminProof": false,
+
+  "_rateLimit": "Per-client/per-surface auth failure rate limit window (login, admin proof verification, and WebSocket auth).",
+  "rateLimitMax": 20,
+  "rateLimitWindowMs": 60000
+}

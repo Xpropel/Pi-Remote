@@ -18,6 +18,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const { keeperFile, viewerAddress } = require("./access");
+const { isTailscaleIpv4, tailscaleInterfaces } = require("./tailscale");
 const crypto = require("node:crypto");
 const { hasCap, send } = require("./wire");
 
@@ -239,6 +240,7 @@ function detectLanUrls(viewerPort, deps = {}) {
       const addr = String(info.address || "").trim();
       if (!addr || addr.startsWith("127.") || addr.startsWith("169.254.")) continue;
       if (addr.startsWith("198.18.") || addr.startsWith("198.19.")) continue;
+      if (isTailscaleIpv4(addr)) continue;
       if (seen.has(addr)) continue;
       seen.add(addr);
       let score = isVirtual ? 0 : 40;
@@ -252,7 +254,14 @@ function detectLanUrls(viewerPort, deps = {}) {
   return candidates.slice(0, 5).map((c) => `http://${c.addr}:${port}/`);
 }
 
-/** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs) for the Add Controller QR code. */
+/** Probe Tailscale IPv4 URLs (100.64.0.0/10) separately from LAN URLs so non-Tailscale phones never scan them by mistake. */
+function detectTailscaleUrls(viewerPort, deps = {}) {
+  const port = Number(viewerPort) || 7002;
+  const ifaces = tailscaleInterfaces(typeof deps.networkInterfaces === "function" ? deps.networkInterfaces : undefined);
+  return ifaces.slice(0, 3).map((item) => `http://${item.address}:${port}/`);
+}
+
+/** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs + separate Tailscale URLs) for the Add Controller QR code. */
 function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const viewerPort = Number(deps.viewerPort || (relayContext && relayContext.viewerPort) || (config && config.viewerPort)) || 7002;
   const livePublic = normalizeAccessOrigin(relayContext && relayContext.publicUrl);
@@ -264,8 +273,25 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const bound = !config?.personalAccess || relayContext?.lanAddress === selected;
   const lanUrls = selected === null ? detectLanUrls(viewerPort, deps) :
     selected && bound ? [`http://${selected}:${viewerPort}/`] : [];
+  let publicIsTs = false;
+  try {
+    if (publicUrl && /\.ts\.net$/i.test(new URL(publicUrl).hostname)) publicIsTs = true;
+  } catch {}
+  const liveTsServe = normalizeAccessOrigin(relayContext && relayContext.tailscaleServeUrl);
+  const tailscaleUrl = liveTsServe || (publicIsTs ? publicUrl : "");
+  const host = String(config?.viewerHost || "0.0.0.0").trim();
+  const tailscaleUrls = !config?.personalAccess && (host === "0.0.0.0" || host === "::" || isTailscaleIpv4(host))
+    ? (isTailscaleIpv4(host) ? [`http://${host}:${viewerPort}/`] : detectTailscaleUrls(viewerPort, deps))
+    : [];
   const serverName = cleanShortText((config && config.serverName) || "", 64);
-  return { publicUrl, lanUrls, viewerPort, serverName };
+  return {
+    publicUrl,
+    lanUrls,
+    viewerPort,
+    serverName,
+    ...(tailscaleUrl ? { tailscaleUrl } : {}),
+    ...(tailscaleUrls.length ? { tailscaleUrls } : {}),
+  };
 }
 
 /** Coalesce multiple connection changes in the same tick and broadcast the latest roster to controllers declaring `viewer.controllers` or subscribed. */
@@ -298,6 +324,7 @@ module.exports = {
   buildControllersSnapshot,
   readActiveLocalTunnelUrl,
   detectLanUrls,
+  detectTailscaleUrls,
   resolveDeploymentAccess,
   createControllersBroadcaster,
 };

@@ -57,7 +57,28 @@ The local host only makes outbound connections: port `7001` accepts only `role=l
 **Actual setting on the current deployment** (since 2026-10-09): devices connect to `IP:7001` over the public internet, so `/etc/pi-remote.env` explicitly sets `PI_REMOTE_LOCAL_HOST=0.0.0.0` -- an intentional override of the loopback default, restricted via `localToken` and security group rules. To revert to the default, switch the local host to an SSH tunnel (`PI_REMOTE_RELAY=ws://127.0.0.1:7001`) first, then remove that line from the env file.
 **Known pitfall**: changing only the code default without updating the server env file causes `7001` to listen only on loopback and leaves devices stuck reconnecting. After changing the bind address, always verify `ss -ltn | grep 7001` and confirm devices are online.
 
-### 1.2 Personal LAN Usage (TLS Context -- Not Required Here)
+### 1.2 Tailscale Private-Network Mode (Recommended for Remote Personal & Team Access)
+
+Tailscale encrypts traffic with WireGuard and `tailscale serve` terminates trusted HTTPS certificates automatically — no public ports, no third-party tunnel decryption, and browser/mobile voice recording works out of the box over HTTPS:
+
+```sh
+# Option A: generate a Tailscale-ready personal relay config (loopback + allowLegacyLocal=false)
+node deploy/setup.cjs --local --tailscale
+
+# Or enable in an existing relay/config.json (server-only settings; frontends cannot modify them):
+#   "deploymentMode": "tailscale"
+#   "publicUrl": "https://<machine>.<tailnet>.ts.net"
+# (env override: PI_REMOTE_MODE=tailscale)
+
+# Expose the loopback viewer port over your tailnet only (never funnel publicly):
+tailscale serve --bg https / http://127.0.0.1:7002
+```
+
+- Both personal (`7001`/`7002`) and private team (`8443`) services can stay strictly on `127.0.0.1`. For team mode, set `"deploymentMode": "tailscale"` and `"publicOrigin": "https://<machine>.<tailnet>.ts.net"` in `<team-data-dir>/config.json` (see `team/config.example.json`) and run `tailscale serve --bg https / http://127.0.0.1:8443`.
+- For cross-machine `7001` connections, forward `127.0.0.1:7001` over an SSH tunnel or private Tailscale TCP forward rather than binding `0.0.0.0`.
+- **Complete server-only settings templates**: see `relay/config.example.json` (personal relay) and `team/config.example.json` (private team server). In personal mode, convenience defaults stay enabled (`requireAdminForCommands=false`, `requireAdminForStt=false`, `allowRemoteBash=true`, `allowRemoteShell=true`, `adminToken` optional); operators who want stricter separation can enable those flags directly in server config without changing any frontend code.
+
+### 1.3 Personal LAN Usage (TLS Context -- Not Required Here)
 
 - When the relay and phone/laptop share a trusted home LAN, `http://<lan-ip>:7002` works directly; however, plaintext `ws` exposes `viewerToken`, session contents, and remote commands to anyone sniffing the same Layer-2 network. Public Wi-Fi, shared housing networks, and untrusted routers should not be treated as trusted LANs.
 - LAN-only does not eliminate risk: `viewerToken` allows prompting a tool-enabled `pi`. Never port-forward `7002` on your router. For cross-network personal access, prefer WireGuard, Tailscale, or SSH tunneling so transport encryption is handled at the link layer with no relay/UI changes.
