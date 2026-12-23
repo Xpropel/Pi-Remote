@@ -11,7 +11,7 @@ const reply = [
   "```txt\nnot-clickable.csv\n```",
 ].join("\n\n")
 
-async function personal(page: Page, native: boolean) {
+async function personal(page: Page, native: boolean, content = reply) {
   const reads: string[] = []
   await page.addInitScript(native => {
     if (native) {
@@ -36,7 +36,7 @@ async function personal(page: Page, native: boolean) {
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({ type: "snapshot", room, rev: "first", seq: 0, busy: false, messages: [
           { role: "user", content: "Show the review files", timestamp: Date.now() - 2000 },
-          { role: "assistant", content: reply, timestamp: Date.now() },
+          { role: "assistant", content, timestamp: Date.now() },
         ] })
       } else if (type === "command" && command === "get_file") {
         reads.push(args.path)
@@ -104,6 +104,41 @@ for (const layout of ["desktop", "Android"] as const) {
         await expect(page.locator('[data-pi-part="file-pane"]')).toContainText("Verified content")
         if (index === 3) await expect(page.locator('[data-pi-line="2"][data-highlighted="true"]')).toHaveCount(1)
       }
+    }
+  })
+
+  test(layout + " file names, type icons and line badges stay centered in mixed-language prose", async ({ page }) => {
+    const phone = layout === "Android"
+    await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1440, height: 900 })
+    const content = [
+      "入口在 `index.ts:2-3`，",
+      "图表脚本是 `chart.py`。",
+      "配置见 **settings.json**",
+      "结构见 [表结构](schema.sql)。",
+      "See report.csv for details.",
+      "结论见 复审结论.md。",
+    ].join("\n\n")
+    await personal(page, phone, content)
+    const links = page.locator("[data-pi-citation-pill]")
+    await expect(links).toHaveCount(6)
+    await expect(links.locator(".pi-citation-line")).toHaveCount(1)
+    await page.evaluate(() => document.fonts.ready)
+    const measurements = await links.evaluateAll(items => {
+      const center = (rect: DOMRect) => (rect.top + rect.bottom) / 2
+      const textCenter = (element: Element) => {
+        const range = document.createRange()
+        range.selectNodeContents(document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()!)
+        return center(range.getBoundingClientRect())
+      }
+      return items.map(link => {
+        const prose = textCenter(link.closest("p")!)
+        const parts = [textCenter(link.children[1]), ...[...link.children].map(el => center(el.getBoundingClientRect()))]
+        return { name: link.getAttribute("title"), offset: Math.max(...parts.map(y => Math.abs(y - prose))) }
+      })
+    })
+    for (const { name, offset } of measurements) {
+      // Allow for a fractional font size and platform font rounding.
+      expect(offset, name || layout).toBeLessThanOrEqual(1)
     }
   })
 }

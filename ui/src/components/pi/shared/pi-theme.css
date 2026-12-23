@@ -2136,21 +2136,23 @@
   display: inline;
 }
 
-/* File citations flow like text. Only the link and its small glyph are
-   colored at rest, so adjacent file names do not form a row of buttons. */
-[data-pi-root] .pi-citation-pill {
+/* Match the surrounding line box, regardless of whether the first flex
+   item is an SVG or a small text badge. The punctuation wrapper is the
+   inline box when present, so it needs the same alignment as a bare link. */
+[data-pi-root] .pi-citation-pill,
+[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill) {
   display: inline-flex;
   align-items: center;
-  gap: 0.28em;
   max-width: 100%;
-  vertical-align: -0.18em;
+  vertical-align: top;
+}
+[data-pi-root] .pi-citation-pill {
+  gap: 0.28em;
   padding: 0 0.04em;
   background: transparent;
   color: var(--cw-file-reference, var(--cw-link));
   font: inherit;
-  font-size: 1em;
   font-weight: 500;
-  line-height: 1.32;
   text-decoration: none;
   cursor: pointer;
   border-radius: 4px;
@@ -2165,10 +2167,6 @@
   user-select: none;
 }
 [data-pi-root] .pi-citation-tail:has(> .pi-citation-pill) {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  vertical-align: -0.18em;
   white-space: nowrap;
 }
 [data-pi-root] .pi-citation-tail > .pi-citation-pill { min-width: 0; }
@@ -2194,6 +2192,7 @@
   color: var(--cw-file-reference, var(--cw-link));
   font-size: 0.85em;
   font-weight: 500;
+  line-height: 1.32;
   font-variant-numeric: tabular-nums;
 }
 
