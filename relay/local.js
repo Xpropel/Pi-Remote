@@ -8,6 +8,7 @@ const { cleanCid } = require("./store");
 const PROTOCOL = require("./protocol.json");
 const { safeId, safeEqual, log, keyFingerprint } = require("./util");
 const { normalizeAccount } = require("./config");
+const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { RELAY_CAPS, parseHello, helloVersionError, helloText, hasCap, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, p256PubKey, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
@@ -698,12 +699,30 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   // Own the HTTP listener so shutdown can also end an unfinished upgrade.
   const http = require("node:http");
   const { serveReadiness } = require("./readiness");
+  const localSourceAllowed = (req) => {
+    const addr = req?.socket?.remoteAddress;
+    if (config.lanPolicy === "off") return isLoopbackIp(addr);
+    if (config.allowLanLocal === true || config.lanPolicy === "private-subnet") {
+      return isAllowedPrivateSource(addr, { allowIpv6Lan: config.allowIpv6Lan === true, allowTailscale: true });
+    }
+    return true;
+  };
   const server = http.createServer((request, response) => {
+    if (!localSourceAllowed(request)) {
+      response.writeHead(403, { "Content-Type": "text/plain" });
+      response.end("Forbidden");
+      return;
+    }
     if (serveReadiness(request, response, "local", config, relayContext)) return;
     response.writeHead(426, { "Content-Type": "text/plain" });
     response.end(http.STATUS_CODES[426]);
   });
   const wss = new WebSocketServer({ server, maxPayload: config.localMaxPayloadBytes });
+  wss.on("connection", (socket, req) => {
+    if (!localSourceAllowed(req)) {
+      try { socket.close(1008, "Private network only"); } catch { try { socket.terminate(); } catch {} }
+    }
+  });
   wss.httpServer = server;
   // Propagate listen errors (e.g. port in use) via onError; direct callers keep exitOnListenError default.
   wss.on("error", (listenError) => {

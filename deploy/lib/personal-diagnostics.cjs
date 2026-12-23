@@ -252,7 +252,7 @@ async function checkPorts(add, root, pair, window, inspect) {
   }
 }
 
-async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, nodeReady }) {
+async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, probeFirewall, nodeReady }) {
   const checks = [];
   const add = (id, status, code, message, action) => checks.push({ id, status, code, message, ...(action ? { action } : {}) });
   add("node", nodeReady ? "ok" : "fail", nodeReady ? "supported" : "upgrade", "Node.js " + version(process.versions.node),
@@ -267,7 +267,28 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
   } else add("folders", "skip", "configuration", "Requires a valid local configuration.");
   const state = windowState(add, root, profile, pair, env);
   await checkPorts(add, root, pair, state, inspect);
+  try {
+    const fw = typeof probeFirewall === "function"
+      ? probeFirewall()
+      : (process.platform === "win32" ? (() => {
+          const { execFileSync } = require("node:child_process");
+          const out = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Get-NetConnectionProfile | Where-Object { $_.InterfaceAlias -notmatch 'Tailscale' } | Select-Object -ExpandProperty NetworkCategory"], { encoding: "utf8", timeout: 1500, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+          return { hasPublicProfile: /\bPublic\b/i.test(String(out || "")) };
+        })() : null);
+    if (fw && fw.hasPublicProfile) {
+      add("firewall", "warn", "public_profile", "A non-Tailscale network adapter uses the Windows Public firewall profile, which blocks inbound LAN/IPv6 connections.",
+        "Prefer Tailscale for private access rather than changing shared/campus Wi-Fi to Private.");
+    }
+  } catch {
+    // Optional read-only probe.
+  }
   if (pair && pair.config) {
+    if (pair.config.lanPolicy === "private-subnet") {
+      add("lan_policy", "ok", "private_subnet", "LAN access uses private-subnet source filtering (resilient to DHCP changes).");
+    }
+    if (pair.config.allowIpv6Lan === true) {
+      add("ipv6_lan", "warn", "enabled", "Same-/64 IPv6 LAN access is enabled; verify TLS or firewall rules since ISP/campus IPv6 is globally routable.");
+    }
     try {
       const ts = typeof probeTailscale === "function"
         ? probeTailscale({ port: pair.config.viewerPort })

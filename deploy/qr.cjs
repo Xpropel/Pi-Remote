@@ -154,6 +154,8 @@ function resolveQrConfig(cli = {}, options = {}) {
     relayCfg.viewerHost, dockerEnvVars.PI_REMOTE_VIEWER_HOST);
   const personalAccess = relayCfg.personalAccess;
   const result = { viewerPort, localPort, viewerToken, serverName, publicUrl,
+    ...(relayCfg.lanPolicy ? { lanPolicy: relayCfg.lanPolicy } : {}),
+    ...(relayCfg.allowIpv6Lan === true ? { allowIpv6Lan: true } : {}),
     ...(publishedViewer ? { publishedViewer } : {}),
     ...(localQr.parseRelayCliArgs([], qrEnv).urlOnlyQr ? { urlOnlyQr: true } : {}),
     ...(viewerHost ? { viewerHost } : {}), ...(personalAccess != null ? { personalAccess } : {}) };
@@ -373,6 +375,15 @@ async function main(argv, options = {}) {
       out("");
       out(`[qr] Tailscale detected (${tsProbe.ips[0]}). For private HTTPS access, run: tailscale serve --bg https / http://127.0.0.1:${cfg.viewerPort}`);
       out(`[qr] For cross-machine pi hosts over Tailscale, set localHost: "tailscale" in relay/config.json and PI_REMOTE_RELAY=ws://${tsProbe.ips[0]}:${cfg.localPort} in the host .env.`);
+    }
+  }
+  if (cfg.allowIpv6Lan === true) {
+    const { lanIpv6Candidates } = require("../relay/access");
+    const v6 = lanIpv6Candidates(options.lanDeps?.networkInterfaces)[0];
+    if (v6) {
+      out("");
+      out(`[qr] Optional IPv6 LAN address (plaintext HTTP/WS; ensure firewall permits port ${cfg.viewerPort}): http://[${v6.address}]:${cfg.viewerPort}/`);
+      shownAny = true;
     }
   }
   if (!shownAny) {

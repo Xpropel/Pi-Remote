@@ -22,6 +22,7 @@ const { replaySessionArchives, requestPreview } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
 const { inspectLiveHistory, cancelResend, restartResend, queryKey, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
+const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
 const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess, createControllersBroadcaster } = require("./controllers");
 
@@ -295,6 +296,17 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   };
   // Warn if adminToken equals viewerToken when startRelay is called directly (config loader warns once otherwise).
   warnAdminTokenSeparation(config);
+  if (config.allowIpv6Lan === true && !config.publicUrl) {
+    console.error("[relay] warning: allowIpv6Lan is enabled without a configured publicUrl/TLS. Global IPv6 LAN candidates serve plaintext HTTP/WS inside the local /64 prefix; prefer Tailscale or TLS where possible.");
+  }
+  const sourceAllowed = (req) => {
+    const addr = req?.socket?.remoteAddress;
+    if (config.lanPolicy === "off") return isLoopbackIp(addr);
+    if (config.lanPolicy === "private-subnet") {
+      return isAllowedPrivateSource(addr, { allowIpv6Lan: config.allowIpv6Lan === true, allowTailscale: true });
+    }
+    return true;
+  };
   const serveWeb = makeServeWeb(config.webRoot || path.join(ROOT, "web"), {
     securityHeaders: config.securityHeaders !== false,
     cspConnectSrc: config.cspConnectSrc,
@@ -314,6 +326,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // /healthz is unauthenticated (for monitoring/loopback checks), /api/stt/* uses viewer auth, everything else serves static assets.
   const { serveReadiness } = require("./readiness");
   const serveViewer = (request, response) => {
+    if (!sourceAllowed(request)) {
+      response.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(JSON.stringify({ ok: false, error: "Access restricted to private network sources" }));
+      return;
+    }
     if (serveReadiness(request, response, "viewer", config, relayContext)) return;
     if (request.method === "GET" || request.method === "HEAD") {
       let pathname = "";
@@ -321,8 +338,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         pathname = new URL(request.url, "http://127.0.0.1").pathname;
       } catch {}
       if (pathname === "/healthz") {
-        const health = healthBody(rooms, relayContext.startedAt, config.serverName);
-        if (config.personalAccess) health.lanReady = lan.ready();
+        const health = healthBody(rooms, relayContext.startedAt, config.serverName, relayContext.relayId);
+        if (config.personalAccess && config.lanPolicy !== "private-subnet" && config.lanPolicy !== "off") health.lanReady = lan.ready();
         const body = JSON.stringify(health);
         const baseSecurityHeaders = config.securityHeaders === false ? {} : {
           "X-Content-Type-Options": "nosniff",
@@ -373,7 +390,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const actualPort = server.address().port;
     relayContext.viewerPort = actualPort;
     log(`viewer channel listening on :${actualPort}`);
-    lan.start(actualPort, () => onListening?.(actualPort));
+    if (config.lanPolicy === "private-subnet" || config.lanPolicy === "off") onListening?.(actualPort);
+    else lan.start(actualPort, () => onListening?.(actualPort));
   });
 
   const broadcastControllers = createControllersBroadcaster(rooms, config, relayContext);
@@ -1180,6 +1198,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   }
 
   wss.on("connection", (socket, req) => {
+    if (!sourceAllowed(req)) {
+      try { socket.close(1008, "Private network only"); } catch { try { socket.terminate(); } catch {} }
+      return;
+    }
     const greeting = require("./readiness").socketGreeting(req, "viewer", config);
     if (greeting) send(socket, greeting, config);
     socket._userAgent = String((req && req.headers && req.headers["user-agent"]) || "");

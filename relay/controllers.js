@@ -17,7 +17,7 @@
  */
 const fs = require("node:fs");
 const os = require("node:os");
-const { keeperFile, viewerAddress } = require("./access");
+const { keeperFile, viewerAddress, lanIpv6Candidates } = require("./access");
 const { isTailscaleIpv4, tailscaleInterfaces } = require("./tailscale");
 const crypto = require("node:crypto");
 const { hasCap, send } = require("./wire");
@@ -261,7 +261,14 @@ function detectTailscaleUrls(viewerPort, deps = {}) {
   return ifaces.slice(0, 3).map((item) => `http://${item.address}:${port}/`);
 }
 
-/** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs + separate Tailscale URLs) for the Add Controller QR code. */
+/** Probe opt-in IPv6 LAN URLs (ULA or local /64 prefix; excludes link-local and Tailscale ULA). */
+function detectIpv6LanUrls(viewerPort, deps = {}) {
+  const port = Number(viewerPort) || 7002;
+  const list = lanIpv6Candidates(typeof deps.networkInterfaces === "function" ? deps.networkInterfaces : undefined);
+  return list.slice(0, 3).map((item) => `http://[${item.address}]:${port}/`);
+}
+
+/** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs + Tailscale + opt-in IPv6 LAN) for the Add Controller QR code. */
 function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const viewerPort = Number(deps.viewerPort || (relayContext && relayContext.viewerPort) || (config && config.viewerPort)) || 7002;
   const livePublic = normalizeAccessOrigin(relayContext && relayContext.publicUrl);
@@ -269,8 +276,9 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const keeperTunnel = !livePublic && !cfgPublic ? readActiveLocalTunnelUrl(viewerPort, deps) : "";
   const publicUrl = livePublic || cfgPublic || keeperTunnel || "";
   const selected = viewerAddress(config, deps.networkInterfaces);
-  // Personal LAN access is advertised only after the additional listener is live.
-  const bound = !config?.personalAccess || relayContext?.lanAddress === selected;
+  // Personal LAN access is advertised only after the additional listener is live (private-subnet shares the main listener).
+  const usesPinnedLan = !!config?.personalAccess && config?.lanPolicy !== "private-subnet" && config?.lanPolicy !== "off";
+  const bound = !usesPinnedLan || relayContext?.lanAddress === selected;
   const lanUrls = selected === null ? detectLanUrls(viewerPort, deps) :
     selected && bound ? [`http://${selected}:${viewerPort}/`] : [];
   let publicIsTs = false;
@@ -280,8 +288,16 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const liveTsServe = normalizeAccessOrigin(relayContext && relayContext.tailscaleServeUrl);
   const tailscaleUrl = liveTsServe || (publicIsTs ? publicUrl : "");
   const host = String(config?.viewerHost || "0.0.0.0").trim();
-  const tailscaleUrls = !config?.personalAccess && (host === "0.0.0.0" || host === "::" || isTailscaleIpv4(host))
+  const strictLocalOnly = config?.personalAccess === "local" && config?.deploymentMode !== "tailscale" && config?.lanPolicy !== "private-subnet";
+  // Raw Tailscale IP URLs (http://100.x:port/) require the listener to actually accept on that interface.
+  // HTTPS `tailscaleUrl` (via `tailscale serve`) proxies to 127.0.0.1 and works cleanly alongside personalAccess.
+  const allowTsUrls = !strictLocalOnly && config?.lanPolicy !== "off" &&
+    (host === "0.0.0.0" || host === "::" || isTailscaleIpv4(host));
+  const tailscaleUrls = allowTsUrls
     ? (isTailscaleIpv4(host) ? [`http://${host}:${viewerPort}/`] : detectTailscaleUrls(viewerPort, deps))
+    : [];
+  const ipv6Urls = config?.allowIpv6Lan === true && (host === "::" || config?.lanPolicy === "private-subnet")
+    ? detectIpv6LanUrls(viewerPort, deps)
     : [];
   const serverName = cleanShortText((config && config.serverName) || "", 64);
   return {
@@ -291,6 +307,7 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
     serverName,
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
     ...(tailscaleUrls.length ? { tailscaleUrls } : {}),
+    ...(ipv6Urls.length ? { ipv6Urls } : {}),
   };
 }
 
@@ -325,6 +342,7 @@ module.exports = {
   readActiveLocalTunnelUrl,
   detectLanUrls,
   detectTailscaleUrls,
+  detectIpv6LanUrls,
   resolveDeploymentAccess,
   createControllersBroadcaster,
 };

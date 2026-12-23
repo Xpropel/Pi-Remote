@@ -20,7 +20,12 @@
   "cspConnectSrc": null,
   "cspExtraConnectSrc": [],
 
-  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost (or PI_REMOTE_LOCAL_HOST) to \"tailscale\" binds port 7001 only to the detected Tailscale IPv4 address (100.64.0.0/10) for cross-machine pi hosts inside the same tailnet. Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
+  "_lan": "Server-only LAN & IPv6 policy (frontends cannot override). lanPolicy: \"\" (legacy default: honor personalAccess if set, else viewerHost), \"off\" (loopback only), \"pinned\" (single private IPv4 via personalAccess), or \"private-subnet\" (survives DHCP / Wi-Fi IP changes by filtering accepted sockets to loopback, RFC1918, Tailscale, and optional same-/64 IPv6). allowLanLocal: default false; set true to permit private-subnet computers to reach port 7001 (with source-IP filtering). allowIpv6Lan: default false; opt in to same-/64 IPv6 LAN candidates and socket filtering (note campus/ISP IPv6 is globally routable; prefer TLS or Tailscale over plaintext HTTP/WS). Env overrides: PI_REMOTE_LAN_POLICY, PI_REMOTE_ALLOW_LAN_LOCAL, PI_REMOTE_ALLOW_IPV6_LAN.",
+  "lanPolicy": "",
+  "allowLanLocal": false,
+  "allowIpv6Lan": false,
+
+  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost or viewerHost to \"tailscale\" binds only to the detected Tailscale IPv4 address (100.64.0.0/10). Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
   "localPort": 7001,
   "viewerPort": 7002,
   "localHost": "127.0.0.1",
