@@ -204,6 +204,7 @@ test("Capacitor Android config, manifest, MainActivity, and PWA assets meet secu
 
   const manifest = fs.readFileSync(path.join(ROOT, "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
   assert.match(manifest, /android:usesCleartextTraffic="true"/);
+  assert.match(manifest, /android:allowBackup="false"/);
   assert.match(manifest, /android:windowSoftInputMode="adjustResize"/);
   assert.match(manifest, /android:scheme="pi-remote"/);
   assert.match(manifest, /android\.permission\.INTERNET/);

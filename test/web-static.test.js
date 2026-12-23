@@ -215,6 +215,19 @@ test("GET/HEAD only: other methods return 405 with Allow and never hit static fi
   assert.equal((await request("/healthz", "POST")).status, 405);
 });
 
+test("static assets carry security headers (CSP / nosniff / X-Frame-Options / Referrer-Policy)", async () => {
+  const r = await request("/");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers["x-content-type-options"], "nosniff");
+  assert.equal(r.headers["x-frame-options"], "DENY");
+  assert.equal(r.headers["referrer-policy"], "no-referrer");
+  const csp = String(r.headers["content-security-policy"] || "");
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /base-uri 'self'/);
+});
+
 test("GET /healthz: JSON, no-store; HEAD has empty body", async () => {
   const r = await request("/healthz");
   assert.equal(r.status, 200);

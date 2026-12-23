@@ -24,7 +24,7 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-relay-"));
 }
 
-function boot(dataDir = tmpDir()) {
+function boot(dataDir = tmpDir(), extra = {}) {
   return startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -37,6 +37,7 @@ function boot(dataDir = tmpDir()) {
     flushIntervalMs: 10,
     perMessageDeflate: false,
     persistTranscripts: true,
+    ...extra,
   });
 }
 
@@ -244,6 +245,33 @@ test("device.ops routing with an active session: still attach, never the room", 
   // connection never saw the operation.
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(ext.frames.some((f) => f.type === "command"), false, "extension room connection must not receive device operations");
+});
+
+test("admin-only commands: when requireAdminForCommands is enabled, viewer token alone is rejected (admin_required); adminToken passes", async (t) => {
+  const relay = await boot(tmpDir(), { requireAdminForCommands: true });
+  t.after(() => relay.close());
+  const DEV = "dev-admin-gate";
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4"]);
+  t.after(() => win.close());
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+
+  for (const command of ["settings_set", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server", "upsert_model_provider", "delete_provider_model", "set_prevent_sleep"]) {
+    v.send({ type: "command", id: "deny-" + command, deviceId: DEV, command, args: {} });
+    const ack = await v.type("ack", (f) => f.id === "deny-" + command);
+    assert.equal(ack.ok, false, command);
+    assert.equal(ack.code, "admin_required", command);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(win.frames.some((f) => f.type === "command"), false, "rejected admin commands must not reach attach");
+
+  v.send({ type: "command", id: "allow-mcp", deviceId: DEV, command: "upsert_mcp_server", args: {}, adminToken: ADMIN_TOKEN });
+  await v.type("command_accepted", (f) => f.id === "allow-mcp");
+  const forwarded = await win.type("command", (f) => f.command === "upsert_mcp_server");
+  assert.equal("adminToken" in forwarded, false, "adminToken is not forwarded to the host");
+  win.send({ type: "command_result", id: forwarded.id, ok: true, data: { ok: true } });
+  const ok = await v.type("ack", (f) => f.id === "allow-mcp");
+  assert.equal(ok.ok, true);
 });
 
 test("device.ops cap passthrough: roster features carry the cap only when attach declares it", async (t) => {

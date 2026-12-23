@@ -19,6 +19,7 @@ const voiceMod = await import("../ui/src/platform/voice.ts")
 
 const LOCAL_TOKEN = "test-stt-local-token-3a9d7c"
 const VIEWER_TOKEN = "test-stt-viewer-token-8f4e2b"
+const ADMIN_TOKEN = "test-stt-admin-token-4c7d1e"
 
 test("SttStore: built-in Bailian & DeepSeek defaults, 0600 storage, key masking, custom CRUD, and SSRF guard", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stt-store-"))
@@ -376,6 +377,47 @@ test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/mul
   } finally {
     if (relay) await relay.close()
     await new Promise((resolve) => mockUpstream.close(resolve))
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("Relay /api/stt/*: when requireAdminForStt is enabled, viewer token gets 403 admin_required on writes and test", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stt-admin-"))
+  fs.mkdirSync(path.join(base, "web"), { recursive: true })
+  fs.writeFileSync(path.join(base, "web", "index.html"), "<!doctype html><title>ok</title>")
+
+  const relay = await startRelay({
+    localPort: 0,
+    viewerPort: 0,
+    dataDir: path.join(base, "data"),
+    webRoot: path.join(base, "web"),
+    quiet: true,
+    exitOnListenError: false,
+    localToken: LOCAL_TOKEN,
+    viewerToken: VIEWER_TOKEN,
+    adminToken: ADMIN_TOKEN,
+    requireAdminForStt: true,
+    perMessageDeflate: false,
+  })
+  try {
+    const relayHttpBase = `http://127.0.0.1:${relay.viewerPort}`
+    const viewerPut = await fetch(`${relayHttpBase}/api/stt/config`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ activeProviderId: "dashscope" }),
+    })
+    assert.equal(viewerPut.status, 403)
+    assert.equal((await viewerPut.json()).code, "admin_required")
+
+    const viewerTest = await fetch(`${relayHttpBase}/api/stt/test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "dashscope" }),
+    })
+    assert.equal(viewerTest.status, 403)
+    assert.equal((await viewerTest.json()).code, "admin_required")
+  } finally {
+    await relay.close()
     fs.rmSync(base, { recursive: true, force: true })
   }
 })
