@@ -1893,7 +1893,8 @@ test("GET /healthz: unauthenticated, returns counts and version only without roo
   assert.match(res.headers.get("content-type"), /application\/json/);
   assert.equal(res.headers.get("cache-control"), "no-store");
   const body = await res.json();
-  assert.deepEqual(Object.keys(body).sort(), ["devices", "ok", "proto", "rooms", "uptimeSec", "version", "viewers"]);
+  assert.deepEqual(Object.keys(body).sort(), ["devices", "ok", "proto", "relayId", "rooms", "uptimeSec", "version", "viewers"]);
+  assert.match(body.relayId, /^[a-f0-9]{32}$/);
   assert.equal(body.ok, true);
   assert.equal(body.proto, PROTOCOL.proto);
   assert.equal(body.version, require("../relay/server.js").RELAY_VERSION);
