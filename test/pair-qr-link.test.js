@@ -334,7 +334,7 @@ test("R-2: purge skips session_removed broadcast when forgetSession returns fals
       _state: { accountId: "admin", caps: new Set(["session.purge"]) },
       send(data) { frames.push(JSON.parse(data)); },
     };
-    const room = { id, online: false, viewers: new Set([viewer]) };
+    const room = { id, accountId: "admin", online: false, viewers: new Set([viewer]) };
     const rooms = {
       viewers: new Set([viewer]),
       map: new Map([[id, room]]),

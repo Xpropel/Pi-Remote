@@ -927,7 +927,7 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   let deliverDone = null;
   const engine = new ScheduleEngine({ store: sstore, tickMs: 60000 });
   engine.bindHost({
-    peekRoom: () => ({ id: "rs1", online: true, deviceId: "d1" }),
+    peekRoom: () => ({ id: "rs1", accountId: "admin", online: true, deviceId: "d1" }),
     deliver: (_room, _entry, _fireNo, done) => { deliverDone = done; },
     onDirty: () => { changes++; },
   });

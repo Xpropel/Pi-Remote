@@ -40,8 +40,8 @@ function makeWorld(engineOpts = {}) {
     now: clock,
     setNow(v) { now = v; },
     advance(ms) { now += ms; },
-    addRoom(id, online = true) {
-      const room = { id, online, deviceId: "dev-1" };
+    addRoom(id, online = true, accountId = ACCT) {
+      const room = { id, accountId, online, deviceId: "dev-1" };
       rooms.set(id, room);
       return room;
     },
@@ -675,7 +675,9 @@ test("schedule creation keys are scoped, survive cancellation and cannot change 
   room.deviceId = "copied";
   assert.equal(w.engine.create(ACCT, input).code, "bad_args");
   room.deviceId = "dev-1";
-  assert.notEqual(w.engine.create("other", input).entry.id, task.id);
+  assert.equal(w.engine.create("other", input).code, "no_room", "other account cannot schedule on ACCT's room");
+  const otherRoom = w.addRoom("r-other", true, "other");
+  assert.notEqual(w.engine.create("other", { ...input, roomId: otherRoom.id }).entry.id, task.id);
   w.engine.cancel(ACCT, task.id);
   w.advance(90_000);
   const retry = w.engine.create(ACCT, input);

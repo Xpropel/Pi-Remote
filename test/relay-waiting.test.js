@@ -174,11 +174,12 @@ test("two broadcastRoomWaiting calls in same tick emit a single frame with both 
   const frames = [];
   const fakeViewer = {
     readyState: 1,
-    _state: { caps: new Set(["room.dialogs", "dialog.respond"]) },
+    _state: { accountId: "admin", caps: new Set(["room.dialogs", "dialog.respond"]) },
     send(data) { frames.push(JSON.parse(String(data))); },
   };
   const room = {
     id: "unit-room",
+    accountId: "admin",
     online: true,
     uiPrompt: null,
     dialogs: {
