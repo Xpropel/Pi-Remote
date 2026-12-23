@@ -69,6 +69,7 @@ public class LiveUpdateService extends Service {
 
     public static volatile String currentPhase = "idle";
     public static volatile boolean lastHasPromotable = false;
+    public static volatile boolean serviceRunning = false;
 
     private static volatile Icon cachedTransparentTrackerIcon = null;
 
@@ -288,6 +289,7 @@ public class LiveUpdateService extends Service {
             rawTaskTotal,
             start,
             end,
+            true,
             true
         );
         if (Build.VERSION.SDK_INT >= 36) {
@@ -326,6 +328,7 @@ public class LiveUpdateService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        serviceRunning = true;
         ensureChannel(this);
     }
 
@@ -452,7 +455,14 @@ public class LiveUpdateService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        Log.w(TAG, "Foreground service timeout hit (type=" + fgsType + "); clearing live update");
+        clearAndStop();
+    }
+
+    @Override
     public void onDestroy() {
+        serviceRunning = false;
         handler.removeCallbacksAndMessages(null);
         currentPhase = "idle";
         super.onDestroy();
@@ -465,6 +475,7 @@ public class LiveUpdateService extends Service {
     }
 
     private void clearAndStop() {
+        serviceRunning = false;
         handler.removeCallbacksAndMessages(null);
         phase = "idle";
         currentPhase = "idle";
@@ -542,7 +553,8 @@ public class LiveUpdateService extends Service {
             taskTotal,
             startedAtMs,
             finishedAtMs,
-            alertIfTerminal
+            alertIfTerminal,
+            false
         );
     }
 
@@ -564,7 +576,8 @@ public class LiveUpdateService extends Service {
         int taskTotal,
         long startedAtMs,
         long finishedAtMs,
-        boolean alertIfTerminal
+        boolean alertIfTerminal,
+        boolean directFallback
     ) {
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -627,17 +640,23 @@ public class LiveUpdateService extends Service {
             : null;
 
         if (Build.VERSION.SDK_INT >= 36) {
+            boolean keepOngoing = !directFallback || active;
             Notification.Builder b = new Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_pi_word)
                 .setContentTitle(cardTitle)
                 .setContentText(cardBody)
                 .setContentIntent(contentIntent)
-                .setOngoing(true)
+                .setOngoing(keepOngoing)
                 .setOnlyAlertOnce(!alertIfTerminal)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setColor(accentColorFor(phase))
                 .setShortCriticalText(chip);
+
+            if (!active && directFallback) {
+                b.setAutoCancel(true);
+                b.setTimeoutAfter("error".equals(phase) ? ERROR_AUTO_DISMISS_MS : DONE_AUTO_DISMISS_MS);
+            }
 
             if (providerIcon != null) {
                 b.setLargeIcon(providerIcon);
@@ -702,6 +721,12 @@ public class LiveUpdateService extends Service {
             .setColor(accentColorFor(phase));
         if (cardSubText != null) {
             compat.setSubText(cardSubText);
+        }
+        if (!active) {
+            compat.setAutoCancel(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                compat.setTimeoutAfter("error".equals(phase) ? ERROR_AUTO_DISMISS_MS : DONE_AUTO_DISMISS_MS);
+            }
         }
         if (progress >= 0 && progress <= 100 && taskTotal > 0) {
             compat.setProgress(100, progress, false);

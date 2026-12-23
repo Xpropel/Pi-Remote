@@ -60,7 +60,7 @@ public class PiWindowMetricsPlugin extends Plugin {
     private List<FoldingFeature> latestFoldingFeatures = Collections.emptyList();
     private boolean everSawFoldingFeature = false;
     private boolean emitScheduled = false;
-    private String lastEmittedJson = "";
+    private volatile String lastEmittedJson = "";
 
     private final Consumer<WindowLayoutInfo> layoutInfoConsumer = layoutInfo -> {
         if (layoutInfo == null) return;
@@ -97,9 +97,17 @@ public class PiWindowMetricsPlugin extends Plugin {
 
     @PluginMethod
     public void getMetrics(PluginCall call) {
-        JSObject snapshot = buildSnapshot();
-        lastEmittedJson = snapshot.toString();
-        call.resolve(snapshot);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            JSObject snapshot = buildSnapshot();
+            lastEmittedJson = snapshot.toString();
+            call.resolve(snapshot);
+            return;
+        }
+        mainHandler.post(() -> {
+            JSObject snapshot = buildSnapshot();
+            lastEmittedJson = snapshot.toString();
+            call.resolve(snapshot);
+        });
     }
 
     /** Coalesce bursts (fold drag / split resize / IME animation) to <= 60Hz. */

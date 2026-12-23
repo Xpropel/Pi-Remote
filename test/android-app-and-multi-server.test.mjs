@@ -1279,3 +1279,46 @@ test("explicit sign-out survives a failed removal of the primary login record", 
   initial.forget("first", true);
   assert.equal(new LoginSession(store, url).viewer, "");
 });
+
+test("Android hardening: FGS timeout, direct-fallback auto-dismiss, main-thread WindowMetrics, manifest backup, cutout bottom, speech sync, and WebView mask fallbacks", () => {
+  const liveSvc = fs.readFileSync(path.join(ROOT, "android/app/src/main/java/com/piremote/app/LiveUpdateService.java"), "utf8");
+  const livePlugin = fs.readFileSync(path.join(ROOT, "android/app/src/main/java/com/piremote/app/PiLiveUpdatePlugin.java"), "utf8");
+  const metricsPlugin = fs.readFileSync(path.join(ROOT, "android/app/src/main/java/com/piremote/app/PiWindowMetricsPlugin.java"), "utf8");
+  const mainActivity = fs.readFileSync(path.join(ROOT, "android/app/src/main/java/com/piremote/app/MainActivity.java"), "utf8");
+  const speechPlugin = fs.readFileSync(path.join(ROOT, "android/app/src/main/java/com/piremote/app/PiSpeechPlugin.java"), "utf8");
+  const manifest = fs.readFileSync(path.join(ROOT, "android/app/src/main/AndroidManifest.xml"), "utf8");
+  const teamCss = fs.readFileSync(path.join(ROOT, "ui/src/pi/team/team.css"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(ROOT, "ui/src/pi/mobile/mobile.css"), "utf8");
+
+  assert.match(liveSvc, /public void onTimeout\(int startId, int fgsType\)/);
+  assert.match(liveSvc, /public static volatile boolean serviceRunning = false;/);
+  assert.match(liveSvc, /boolean keepOngoing = !directFallback \|\| active;/);
+  assert.match(liveSvc, /b\.setTimeoutAfter\(/);
+  assert.match(liveSvc, /compat\.setTimeoutAfter\(/);
+  assert.match(livePlugin, /if \(!LiveUpdateService\.serviceRunning\)\s*\{\s*LiveUpdateService\.cancelDirect\(ctx\);\s*return;\s*\}/);
+
+  assert.match(metricsPlugin, /private volatile String lastEmittedJson = "";/);
+  assert.match(metricsPlugin, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
+  assert.match(metricsPlugin, /mainHandler\.post\(\(\) ->/);
+
+  assert.equal((mainActivity.match(/Math\.max\(sysBars\.bottom,\s*(?:Math\.max\()?cutout\.bottom/g) ?? []).length, 2);
+  assert.match(mainActivity, /lp\.width != ViewGroup\.LayoutParams\.MATCH_PARENT \|\| lp\.height != ViewGroup\.LayoutParams\.MATCH_PARENT/);
+
+  assert.doesNotMatch(speechPlugin, /recordMaxDurationMs/);
+  assert.match(speechPlugin, /PackageManager\.FEATURE_MICROPHONE/);
+  assert.match(speechPlugin, /new CountDownLatch\(1\)/);
+
+  assert.match(manifest, /android:allowBackup="false"/);
+
+  const teamFade = teamCss.match(/\.pt-chat-title::after\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(teamFade, /height:\s*44px;/);
+  assert.match(teamFade, /top:\s*100%;/);
+  assert.match(teamFade, /-webkit-mask-image:/);
+  assert.match(teamFade, /mask-image:/);
+  assert.doesNotMatch(teamFade, /rgb\(0 0 0 \//);
+
+  const mobileFade = mobileCss.match(/\[data-pi-phone-body\]:first-child::after\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(mobileFade, /top:\s*0;/);
+  assert.doesNotMatch(mobileFade, /rgb\(0 0 0 \//);
+  assert.match(mobileCss, /min-height:\s*48px;\s*height:\s*auto;\s*padding:\s*0 12px;/);
+});

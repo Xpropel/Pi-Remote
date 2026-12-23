@@ -73,13 +73,14 @@ public class MainActivity extends BridgeActivity {
                 int left = Math.max(sysBars.left, cutout.left);
                 int top = Math.max(sysBars.top, cutout.top);
                 int right = Math.max(sysBars.right, cutout.right);
+                int bottom = Math.max(sysBars.bottom, cutout.bottom);
                 if (
                     root.getPaddingLeft() != left
                         || root.getPaddingTop() != top
                         || root.getPaddingRight() != right
-                        || root.getPaddingBottom() != sysBars.bottom
+                        || root.getPaddingBottom() != bottom
                 ) {
-                    root.setPadding(left, top, right, sysBars.bottom);
+                    root.setPadding(left, top, right, bottom);
                     root.requestLayout();
                 }
             }
@@ -130,7 +131,7 @@ public class MainActivity extends BridgeActivity {
         int right = Math.max(sysBars.right, cutout.right);
         boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime());
         Insets ime = imeVisible ? windowInsets.getInsets(WindowInsetsCompat.Type.ime()) : Insets.NONE;
-        int bottom = Math.max(sysBars.bottom, ime.bottom);
+        int bottom = Math.max(sysBars.bottom, Math.max(cutout.bottom, ime.bottom));
         boolean changed = resetContentChildHeight(view);
         if (
             view.getPaddingLeft() != left
@@ -261,7 +262,7 @@ public class MainActivity extends BridgeActivity {
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
         ViewGroup.LayoutParams lp = webView.getLayoutParams();
-        if (lp != null) {
+        if (lp != null && (lp.width != ViewGroup.LayoutParams.MATCH_PARENT || lp.height != ViewGroup.LayoutParams.MATCH_PARENT)) {
             lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
             lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
             webView.setLayoutParams(lp);
