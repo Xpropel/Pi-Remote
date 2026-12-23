@@ -5,27 +5,25 @@ import Capacitor
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
     var window: UIWindow?
-    private weak var bridgeController: PiBridgeViewController?
+    fileprivate weak var bridgeController: PiBridgeViewController?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let win = UIWindow(frame: UIScreen.main.bounds)
-        win.backgroundColor = PiBridgeViewController.adaptiveCanvasColor
-        let vc = PiBridgeViewController()
-        self.bridgeController = vc
-        win.rootViewController = vc
-        win.makeKeyAndVisible()
-        self.window = win
-        #if DEBUG
-        if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--pi-open-url=") }) {
-            let raw = String(arg.dropFirst("--pi-open-url=".count))
-            if let url = URL(string: raw) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    _ = ApplicationDelegateProxy.shared.application(application, open: url, options: [:])
-                }
-            }
-        }
-        #endif
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
+    }
+
+    fileprivate func attach(window win: UIWindow, controller vc: PiBridgeViewController) {
+        self.window = win
+        self.bridgeController = vc
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
@@ -52,5 +50,74 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
         return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
+    }
+}
+
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    private var appDelegate: AppDelegate? {
+        UIApplication.shared.delegate as? AppDelegate
+    }
+
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let win = UIWindow(windowScene: windowScene)
+        win.backgroundColor = PiBridgeViewController.adaptiveCanvasColor
+        let vc = PiBridgeViewController()
+        win.rootViewController = vc
+        win.makeKeyAndVisible()
+        self.window = win
+        appDelegate?.attach(window: win, controller: vc)
+
+        if let url = connectionOptions.urlContexts.first?.url {
+            DispatchQueue.main.async {
+                _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: url, options: [:])
+            }
+        } else if let activity = connectionOptions.userActivities.first {
+            DispatchQueue.main.async {
+                _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: activity, restorationHandler: { _ in })
+            }
+        }
+        #if DEBUG
+        if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--pi-open-url=") }) {
+            let raw = String(arg.dropFirst("--pi-open-url=".count))
+            if let url = URL(string: raw) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: url, options: [:])
+                }
+            }
+        }
+        #endif
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        appDelegate?.bridgeController?.dismissKeyboardForBackground()
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        appDelegate?.bridgeController?.dismissKeyboardForBackground()
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        appDelegate?.bridgeController?.scheduleWebViewViewportResync()
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        appDelegate?.bridgeController?.scheduleWebViewViewportResync()
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for context in URLContexts {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
+        }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: userActivity, restorationHandler: { _ in })
     }
 }

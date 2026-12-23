@@ -373,7 +373,7 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(bridgeVc, /CIColorInvert/);
   assert.match(bridgeVc, /class PiSpeechPlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
   assert.match(bridgeVc, /SFSpeechRecognizer/);
-  assert.match(bridgeVc, /Locale\(identifier: lang\.isEmpty \? "en-US" : lang\)/);
+  assert.match(bridgeVc, /Locale\(identifier: Self\.resolveSpeechLocaleIdentifier\(lang\)\)/);
   assert.match(bridgeVc, /AVAudioEngine/);
   assert.equal(HAS_CJK.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
 
@@ -635,7 +635,31 @@ test("iOS native Cloud STT 16kHz PCM WAV recorder integrates cleanly with voice.
   assert.match(bridgeVc, /AVAudioSession\.interruptionNotification/);
   assert.match(bridgeVc, /"wavLevel"/);
   assert.match(bridgeVc, /"wavAutoStop"/);
+  assert.match(bridgeVc, /static func resolveSpeechLocaleIdentifier\(/);
+  assert.match(bridgeVc, /Locale\.preferredLanguages/);
+  assert.match(bridgeVc, /let explicit = raw\?\.trimmingCharacters\(in: \.whitespacesAndNewlines\) \?\? ""/);
+  assert.match(bridgeVc, /if !explicit\.isEmpty \{\s*return explicit\s*\}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("zh"\) \{ return "zh-CN" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("ja"\) \{ return "ja-JP" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("ko"\) \{ return "ko-KR" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("es"\) \{ return "es-ES" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("fr"\) \{ return "fr-FR" \}/);
+  assert.match(bridgeVc, /if system\.hasPrefix\("en"\) \{ return "en-US" \}/);
+  assert.match(bridgeVc, /return "en-US"/);
+  assert.match(bridgeVc, /Locale\(identifier: Self\.resolveSpeechLocaleIdentifier\(lang\)\)/);
+  assert.equal(/lang\.isEmpty \? "en-US" : lang/.test(bridgeVc), false, "empty lang must follow system preferredLanguages before en-US fallback");
+  assert.match(bridgeVc, /request\.append\(buffer\)/, "audio tap captures request directly to avoid cross-thread self.recognitionRequest race");
   assert.equal(/[\u4e00-\u9fff]/.test(bridgeVc), false, "PiBridgeViewController.swift must remain pure ASCII");
+
+  const appPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "Info.plist"), "utf8");
+  const extPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "PiLiveActivityExtension", "Info.plist"), "utf8");
+  for (const [name, plist] of [["App", appPlist], ["PiLiveActivityExtension", extPlist]]) {
+    assert.match(plist, /<key>CFBundleDevelopmentRegion<\/key>\s*<string>en<\/string>/, `${name} Info.plist development region must stay en`);
+    assert.match(plist, /<key>CFBundleLocalizations<\/key>/, `${name} Info.plist must declare CFBundleLocalizations`);
+    for (const loc of ["en", "zh-Hans", "ja", "ko", "es", "fr"]) {
+      assert.match(plist, new RegExp(`<string>${loc}</string>`), `${name} Info.plist missing localization ${loc}`);
+    }
+  }
 
   const composer = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "ComposerContainer.tsx"), "utf8");
   assert.match(composer, /data-stt-mode=\{dictation\.mode\}/);
@@ -766,10 +790,18 @@ test("iPadOS & iPad mini upgrade: PiWindowMetricsPlugin, UIKeyCommand HUD, scope
   assert.match(plist, /NSSupportsLiveActivities/);
   assert.match(plist, /UISupportedInterfaceOrientations~ipad[\s\S]{0,120}UIInterfaceOrientationLandscapeLeft/, "iPad prefers Landscape first");
   assert.equal(/UIApplicationSupportsMultipleScenes[\s\S]{0,60}<true\/>/.test(plist), false, "Multiple Scenes deferred to M4");
+  assert.match(plist, /<key>UIApplicationSceneManifest<\/key>/, "iOS 27 SDK requires UIApplicationSceneManifest");
+  assert.match(plist, /<key>UISceneDelegateClassName<\/key>\s*<string>\$\(PRODUCT_MODULE_NAME\)\.SceneDelegate<\/string>/);
+
+  const appDelegateScene = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "AppDelegate.swift"), "utf8");
+  assert.match(appDelegateScene, /class SceneDelegate:\s*UIResponder,\s*UIWindowSceneDelegate/);
+  assert.match(appDelegateScene, /configurationForConnecting/);
 
   const pbx = fs.readFileSync(path.join(ROOT, "ios", "App", "App.xcodeproj", "project.pbxproj"), "utf8");
   assert.match(pbx, /PiWindowMetricsPlugin\.swift in Sources/);
   assert.match(pbx, /TARGETED_DEVICE_FAMILY = "1,2"/);
+  assert.equal(/IPHONEOS_DEPLOYMENT_TARGET = 14\.0;/.test(pbx), false, "Xcode 27.3 rejects deployment target below 15.0");
+  assert.match(pbx, /IPHONEOS_DEPLOYMENT_TARGET = 15\.0;/);
 
   const metricsSwift = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiWindowMetricsPlugin.swift"), "utf8");
   assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(metricsSwift), false, "PiWindowMetricsPlugin.swift must be pure ASCII");

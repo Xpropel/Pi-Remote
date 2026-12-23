@@ -604,6 +604,8 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     deinit {
+        wavMeterTimer?.invalidate()
+        wavMeterTimer = nil
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -641,8 +643,24 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    static func resolveSpeechLocaleIdentifier(_ raw: String?, preferredLanguages: [String] = Locale.preferredLanguages) -> String {
+        let explicit = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !explicit.isEmpty {
+            return explicit
+        }
+        let system = preferredLanguages.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if system.hasPrefix("zh") { return "zh-CN" }
+        if system.hasPrefix("ja") { return "ja-JP" }
+        if system.hasPrefix("ko") { return "ko-KR" }
+        if system.hasPrefix("es") { return "es-ES" }
+        if system.hasPrefix("fr") { return "fr-FR" }
+        if system.hasPrefix("en") { return "en-US" }
+        return "en-US"
+    }
+
     @objc func isAvailable(_ call: CAPPluginCall) {
-        let speechReady = SFSpeechRecognizer()?.isAvailable ?? false
+        let locale = Locale(identifier: Self.resolveSpeechLocaleIdentifier(nil))
+        let speechReady = (SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer())?.isAvailable ?? false
         call.resolve([
             "available": speechReady,
             "wavRecorder": true,
@@ -881,7 +899,7 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
         sessionToken += 1
         let activeToken = sessionToken
 
-        let locale = Locale(identifier: lang.isEmpty ? "en-US" : lang)
+        let locale = Locale(identifier: Self.resolveSpeechLocaleIdentifier(lang))
         guard let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
               speechRecognizer.isAvailable else {
             call.resolve(["ok": false, "error": "service-not-allowed"])
@@ -911,9 +929,8 @@ public class PiSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.recognitionRequest?.append(buffer)
-            self.emitAudioLevelIfDue(buffer: buffer, token: activeToken)
+            request.append(buffer)
+            self?.emitAudioLevelIfDue(buffer: buffer, token: activeToken)
         }
 
         audioEngine.prepare()
