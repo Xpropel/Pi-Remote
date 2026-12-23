@@ -56,6 +56,22 @@ test("switching services, mistyped addresses and wrong-team keys never forward c
   await button(page, "Team").click()
   await expect(field(page, "Member login key")).toHaveValue("")
   await expect(field(page, "Team server address")).toHaveValue(a.base)
+  await field(page, "Team server address").fill("localhost:8443")
+  await expect(page.locator(".pt-destination")).toContainText("http://localhost:8443")
+  await field(page, "Team server address").fill("127.0.0.1:8443")
+  await expect(page.locator(".pt-destination")).toContainText("http://127.0.0.1:8443")
+  await field(page, "Team server address").fill("[::1]:8443")
+  await expect(page.locator(".pt-destination")).toContainText("http://[::1]:8443")
+  await field(page, "Team server address").fill("localhost")
+  await expect(page.locator(".pt-destination")).toContainText("http://localhost")
+  await field(page, "Team server address").fill("127.0.0.1")
+  await expect(page.locator(".pt-destination")).toContainText("http://127.0.0.1")
+  await field(page, "Team server address").fill("[::1]")
+  await expect(page.locator(".pt-destination")).toContainText("http://[::1]")
+  await field(page, "Team server address").fill("https://localhost:8443")
+  await expect(page.locator(".pt-destination")).toContainText("https://localhost:8443")
+  await field(page, "Team server address").fill("localhost.example:8443")
+  await expect(page.locator(".pt-destination")).toContainText("https://localhost.example:8443")
   await field(page, "Team server address").fill(a.base + "/?team=1&other=yes")
   await expect(field(page, "Team server address")).toHaveValue("")
   await field(page, "Team server address").fill(a.base + "/?team=1")
@@ -131,9 +147,17 @@ test("desktop administrator, phone member, enrollment, shared Pi turn, revocatio
   await expect(page.getByText(/Studio.*Online/)).toBeVisible()
   await button(page, "Members").click()
   const edit = async (permissions: string[]) => {
-    await page.getByRole("button", { name: /Rin/ }).first().click()
-    for (const label of permissions) await dialog(page).getByRole("checkbox", { name: label, exact: true }).click()
-    await confirm(page, "Review changes")
+    for (let attempt = 0; ; attempt++) {
+      await page.getByRole("button", { name: /Rin/ }).first().click()
+      for (const label of permissions) await dialog(page).getByRole("checkbox", { name: label, exact: true }).click()
+      // A live running count refresh can legitimately invalidate the snapshot while the dialog is open.
+      if (attempt < 2 && await dialog(page).getByText("The server changed.").isVisible()) {
+        await button(page, "Cancel").click()
+        continue
+      }
+      await confirm(page, "Review changes")
+      break
+    }
     await field(page, "Your member key").fill(f.owner.key)
     await confirm(page, "Apply changes")
     await expect(dialog(page)).toHaveCount(0)
@@ -392,4 +416,141 @@ test("a team file citation only opens a snapshot the server grants to that viewe
   await expect(refs).toHaveCount(0)
   await expect(page.locator(".pt-thread a")).toHaveCount(0)
   expect(reads).toHaveLength(4)
+})
+
+test("pagination never silently drops messages when more than 40 arrive and trims before 32 KB check", async ({ page, context }) => {
+  const f = await setup()
+  const project = await f.project("Busy")
+  const session = await f.owner.call("projects/" + project.id + "/sessions", { title: "Long" })
+  const worker = await f.connect(project.key, true)
+  const addBatch = async (start: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      const label = "msg-" + String(start + i).padStart(3, "0")
+      await f.owner.call("sessions/" + session.id + "/messages", { message: label, request: crypto.randomUUID() })
+      const offer = await worker.wait("offer")
+      worker.send({ type: "claim", id: offer.id })
+      await worker.wait("run")
+      worker.send({ type: "result", id: offer.id, state: "interrupted", text: "" })
+    }
+  }
+  await addBatch(1, 40)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Long").click()
+  await expect(page.getByText("msg-001")).toBeVisible()
+  await expect(page.getByText("msg-040")).toBeVisible()
+
+  // While scrolled up reading earlier messages, a burst of >40 new messages surfaces an explicit gap loader.
+  await page.locator(".pt-transcript").evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")) })
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await addBatch(41, 45)
+  await context.setOffline(false)
+  await expect(page.getByText("msg-085")).toBeVisible()
+  await expect(page.getByText("Earlier messages haven't loaded yet")).toBeVisible()
+  await expect(page.getByText("msg-042")).toHaveCount(0)
+  await button(page, "Load").click()
+  await expect(page.getByText("msg-042")).toBeVisible()
+  await expect(page.getByText("msg-045")).toBeVisible()
+  await expect(page.getByText("Earlier messages haven't loaded yet")).toHaveCount(0)
+
+  // Composer trims whitespace before checking the 32 KB UTF-8 byte limit.
+  const sent: string[] = []
+  page.on("request", req => {
+    if (req.method() === "POST" && req.url().endsWith("/messages")) {
+      sent.push((req.postDataJSON() as { message: string }).message)
+    }
+  })
+  const over = "  " + "a".repeat(32769) + "  "
+  await field(page, "Message").fill(over)
+  await button(page, "Send").click()
+  await expect(page.getByRole("alert")).toContainText("32 KB")
+  const overUtf8 = "  " + "中".repeat(10923) + "  "
+  await field(page, "Message").fill(overUtf8)
+  await button(page, "Send").click()
+  await expect(page.getByRole("alert")).toContainText("32 KB")
+  expect(sent).toEqual([])
+
+  const exact = "  " + "a".repeat(32768) + "  "
+  await field(page, "Message").fill(exact)
+  await button(page, "Send").click()
+  await expect(field(page, "Message")).toHaveValue("")
+  expect(sent).toHaveLength(1)
+  expect(sent[0].length).toBe(32768)
+})
+
+test("relative-path citations resolve unique shared snapshot basenames and disambiguate collisions", async ({ page }) => {
+  const f = await setup()
+  const registration = await f.owner.call("projects", { ...await f.owner.guard(), name: "Citations", device: "Desk" })
+  const { key } = await f.anonymous("host/enroll", {
+    code: registration.code, project: registration.id, approval: false, grant: { name: "Owner", bits: 127 },
+    files: [
+      { name: "notes.txt", content: "Unique line 1\nUnique line 2" },
+      { name: "Report.md", content: "Upper report" },
+      { name: "report.md", content: "Lower report" },
+    ],
+  })
+  const session = await f.owner.call("projects/" + registration.id + "/sessions", { title: "Refs" })
+  const worker = await f.connect(key, true)
+  const reads: string[] = []
+  page.on("request", req => { if (req.url().includes("/files/")) reads.push(req.url()) })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Citations/ }).click()
+  await button(page, "Refs").click()
+  await f.owner.call("sessions/" + session.id + "/messages", { message: "Check", request: crypto.randomUUID() })
+  const offer = await worker.wait("offer")
+  worker.send({ type: "claim", id: offer.id })
+  await worker.wait("run")
+  const body = "[Nested notes](./docs/notes.txt#L2) · [Ambiguous](./docs/REPORT.MD) · [Traversal](../notes.txt) · [Abs](/etc/notes.txt) · missing.txt"
+  worker.send({ type: "result", id: offer.id, state: "done", text: body })
+  await expect(page.locator("[data-pi-citation-pill]")).toHaveCount(2)
+  expect(reads).toEqual([])
+
+  // Relative path with unique basename resolves to the server-issued snapshot ID.
+  await page.getByRole("link", { name: "Nested notes" }).click()
+  await expect(dialog(page).locator("mark")).toHaveText("Unique line 2")
+  expect(reads).toHaveLength(1)
+  expect(reads[0]).toMatch(/\/files\/[0-9a-f]{32}$/)
+  await confirm(page, "Close")
+
+  // Ambiguous basename opens disambiguation without guessing or pre-fetching.
+  await page.getByRole("link", { name: "Ambiguous" }).click()
+  await expect(dialog(page).getByRole("alert")).toContainText("Multiple shared files match")
+  expect(reads).toHaveLength(1)
+  await dialog(page).getByRole("button", { name: "Report.md", exact: true }).click()
+  await expect(dialog(page).locator("pre")).toContainText("Upper report")
+  expect(reads).toHaveLength(2)
+  expect(reads[1]).toMatch(/\/files\/[0-9a-f]{32}$/)
+  await confirm(page, "Close")
+})
+
+test("disconnecting mid-stream preserves partial chunks as reconnecting and reconciles on finish", async ({ page, context }) => {
+  const f = await setup()
+  const project = await f.project("Stream")
+  const session = await f.owner.call("projects/" + project.id + "/sessions", { title: "Live" })
+  const worker = await f.connect(project.key, true)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Live").click()
+  await f.owner.call("sessions/" + session.id + "/messages", { message: "Go", request: crypto.randomUUID() })
+  const offer = await worker.wait("offer")
+  worker.send({ type: "claim", id: offer.id })
+  await worker.wait("run")
+  worker.send({ type: "delta", id: offer.id, text: "Partial chunk preserved" })
+  await expect(page.getByText("Partial chunk preserved")).toBeVisible()
+  await expect(page.getByText("Pi · Running")).toBeVisible()
+
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(page.getByText("Partial chunk preserved")).toBeVisible()
+  await expect(page.getByText("Pi · Reconnecting…")).toBeVisible()
+
+  worker.send({ type: "result", id: offer.id, state: "done", text: "Authoritative completed reply" })
+  await context.setOffline(false)
+  await expect(page.getByText("Authoritative completed reply")).toBeVisible({ timeout: 12000 })
+  await expect(page.getByText("Partial chunk preserved")).toHaveCount(0)
+  await expect(page.getByText(/Reconnecting…/)).toHaveCount(0)
 })

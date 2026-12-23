@@ -22,12 +22,43 @@
     <script>
       (function () {
         var SUPPORTED = ["en", "zh-CN", "ja", "ko", "es", "fr"];
+        function matchTag(tag) {
+          if (typeof tag !== "string") return null;
+          var primary = tag.trim().toLowerCase().replace(/_/g, "-").split("-")[0];
+          if (primary === "zh") return "zh-CN";
+          if (primary === "ja") return "ja";
+          if (primary === "ko") return "ko";
+          if (primary === "es") return "es";
+          if (primary === "fr") return "fr";
+          if (primary === "en") return "en";
+          return null;
+        }
+        function detectSystem() {
+          try {
+            var nav = typeof navigator !== "undefined" ? navigator : null;
+            if (!nav) return "en";
+            if (Array.isArray(nav.languages)) {
+              for (var i = 0; i < nav.languages.length; i++) {
+                var matched = matchTag(nav.languages[i]);
+                if (matched) return matched;
+              }
+            }
+            return matchTag(nav.language) || "en";
+          } catch (e) {
+            return "en";
+          }
+        }
         var stored = null;
         try {
-          var env = JSON.parse(window.localStorage.getItem("pi_remote_pi_settings_v2") || "null");
-          if (env && env.v === 1 && env.prefs) stored = env.prefs.language;
+          var raw = window.localStorage.getItem("pi_remote_pi_settings_v2");
+          if (raw !== null) {
+            var env = JSON.parse(raw);
+            if (env && env.v === 1 && env.prefs && typeof env.prefs === "object" && !Array.isArray(env.prefs)) {
+              stored = env.prefs.language;
+            }
+          }
         } catch (e) {}
-        document.documentElement.lang = SUPPORTED.indexOf(stored) !== -1 ? stored : "en";
+        document.documentElement.lang = typeof stored === "string" && SUPPORTED.indexOf(stored) !== -1 ? stored : detectSystem();
       })();
     </script>
     <title>pi</title>
@@ -117,7 +148,8 @@
         function showRecovery() {
           var splash = document.getElementById("pi-boot-splash");
           if (!splash || splash.dataset.failed) return;
-          var text = copy[document.documentElement.lang] || copy.en;
+          var lang = document.documentElement.lang;
+          var text = Object.prototype.hasOwnProperty.call(copy, lang) ? copy[lang] : copy.en;
           splash.dataset.failed = "true";
           splash.removeAttribute("aria-hidden");
           var issue = document.getElementById("pi-boot-issue");

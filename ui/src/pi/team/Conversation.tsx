@@ -61,9 +61,56 @@ export function Conversation({ client, project, channel, session, tasks, work, c
   )
 }
 
+type Msg = History["messages"][number]
+type Paging = { previous: Msg[]; bridged: Msg[]; gap: boolean; hasEarlier?: boolean }
+const PROMPT_BYTES = 32 * 1024
+const encoder = new TextEncoder()
+
+function mergeMessages(a: Msg[], b: Msg[]): Msg[] {
+  if (!a.length) return b
+  if (!b.length) return a
+  const map = new Map<number, Msg>()
+  for (const m of a) map.set(m.seq, m)
+  for (const m of b) map.set(m.seq, m)
+  return [...map.values()].sort((x, y) => x.seq - y.seq)
+}
+
+function reconcilePaging(state: Paging, prior: History, data: History, following: boolean): Paging {
+  if (prior === data) return state
+  if (!data.more) return state.previous.length || state.bridged.length || state.gap || state.hasEarlier !== false
+    ? { previous: [], bridged: [], gap: false, hasEarlier: false } : state
+  const newFirst = data.messages[0]?.seq
+  if (newFirst === undefined) return state
+  if (!state.gap) {
+    const priorLast = prior.messages.at(-1)?.seq
+    if (priorLast === undefined) return state
+    if (newFirst <= priorLast) {
+      const moved = prior.messages.filter(m => m.seq < newFirst)
+      return moved.length ? { ...state, previous: mergeMessages(state.previous, moved) } : state
+    }
+    if (!state.previous.length && following) {
+      return { previous: [], bridged: [], gap: false, hasEarlier: undefined }
+    }
+    return {
+      previous: mergeMessages(state.previous, prior.messages),
+      bridged: [],
+      gap: true,
+      hasEarlier: state.hasEarlier ?? prior.more,
+    }
+  }
+  const prevLast = state.previous.at(-1)?.seq
+  if (prevLast === undefined) return { ...state, bridged: [], gap: false }
+  if (newFirst <= prevLast) return { ...state, bridged: [], gap: false }
+  const tail = mergeMessages(state.bridged, prior.messages)
+  const tailLast = tail.at(-1)?.seq
+  if (tailLast !== undefined && newFirst <= tailLast) {
+    return { ...state, bridged: tail.filter(m => m.seq < newFirst) }
+  }
+  return state.bridged.length ? { ...state, bridged: [] } : state
+}
+
 function Transcript({ client, path, data, channel }: { client: TeamClient; path: string; data: History; channel: Channel }) {
-  const [previous, setPrevious] = useState<History["messages"]>([])
-  const [hasEarlier, setEarlier] = useState<boolean>()
+  const [paging, setPaging] = useState<Paging>({ previous: [], bridged: [], gap: false })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const list = useRef<HTMLDivElement>(null)
@@ -71,14 +118,12 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
   const last = useRef(data)
   const top = useRef<number | null>(null)
   const delta = data.running && channel.stream?.id === data.running ? channel.stream.text : ""
-  // A live tail may advance while the user reads an earlier page.
+  // Reconcile tail updates without silently dropping messages when >=40 arrive.
   useEffect(() => {
     const prior = last.current
     last.current = data
-    if (prior === data || !data.more) return
-    const first = data.messages[0]?.seq
-    const moved = prior.messages.filter(m => m.seq < first)
-    if (moved.length) setPrevious(old => [...old, ...moved])
+    if (prior === data) return
+    setPaging(old => reconcilePaging(old, prior, data, follow.current))
   }, [data])
   useLayoutEffect(() => {
     const el = list.current
@@ -87,39 +132,99 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
       el.scrollTop = el.scrollHeight - top.current
       top.current = null
     } else if (follow.current) el.scrollTop = el.scrollHeight
-  }, [previous, data, delta])
+  }, [paging, data, delta])
   const earlier = async () => {
-    const first = previous[0] || data.messages[0]
+    const first = paging.previous[0] || data.messages[0]
     if (loading || !first) return
     setLoading(true)
     try {
       const page = await client.call<History>(path + "?before=" + first.seq)
       const el = list.current
       if (el) top.current = el.scrollHeight - el.scrollTop
-      setPrevious(old => [...page.messages, ...old])
-      setEarlier(page.more)
+      setPaging(old => {
+        const latest = last.current
+        const latestFirst = latest.messages[0]?.seq
+        const gapOpened = !old.previous.length && latest.more && latestFirst !== undefined && first.seq < latestFirst
+        return {
+          ...old,
+          previous: mergeMessages(page.messages, old.previous),
+          gap: old.gap || gapOpened,
+          hasEarlier: page.more,
+        }
+      })
       setError("")
     } catch (err) { setError(describe(err)) }
     finally { setLoading(false) }
   }
-  const rows = [...previous, ...data.messages]
+  const loadGap = async () => {
+    const before = (paging.bridged[0] ?? data.messages[0])?.seq
+    if (loading || before === undefined) return
+    setLoading(true)
+    try {
+      const page = await client.call<History>(path + "?before=" + before)
+      const el = list.current
+      if (el) top.current = el.scrollHeight - el.scrollTop
+      setPaging(old => {
+        if (!old.gap) return old
+        const prevLast = old.previous.at(-1)?.seq
+        const currentGapBefore = (old.bridged[0] ?? last.current.messages[0])?.seq
+        if (prevLast === undefined || currentGapBefore === undefined) return { ...old, bridged: [], gap: false }
+        const nextFirst = page.messages[0]?.seq
+        const reached = !page.more || nextFirst === undefined || nextFirst <= prevLast
+        if (before !== currentGapBefore) {
+          if (before < currentGapBefore && reached && page.messages.length) {
+            return { ...old, previous: mergeMessages(old.previous, page.messages) }
+          }
+          return old
+        }
+        if (reached) {
+          return {
+            previous: mergeMessages(mergeMessages(old.previous, page.messages), old.bridged),
+            bridged: [],
+            gap: false,
+            hasEarlier: old.hasEarlier,
+          }
+        }
+        return { ...old, bridged: mergeMessages(page.messages, old.bridged) }
+      })
+      setError("")
+    } catch (err) { setError(describe(err)) }
+    finally { setLoading(false) }
+  }
+  const tailRows = paging.gap ? mergeMessages(paging.bridged, data.messages) : []
+  const rows = paging.gap ? paging.previous : mergeMessages(paging.previous, data.messages)
+  const renderRow = (item: Msg) => (
+    <article key={item.seq} data-sender={item.role}>
+      <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
+      {item.role === "user" ? <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
+        : <PiProse markdown={item.body} />}
+    </article>
+  )
   return (
     <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
       const el = event.currentTarget
       follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 56
     }}>
       <div className="pt-thread">
-        {(hasEarlier ?? data.more) && <button className="pt-link" onClick={() => void earlier()} disabled={loading}>{t("Earlier messages")}</button>}
+        {(paging.hasEarlier ?? data.more) && <button className="pt-link" onClick={() => void earlier()} disabled={loading}>{t("Earlier messages")}</button>}
         {error && <p className="pt-error" role="alert">{error}</p>}
-        {!rows.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
-        {rows.map(item => (
-          <article key={item.seq} data-sender={item.role}>
-            <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
-            {item.role === "user" ? <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
-              : <PiProse markdown={item.body} />}
+        {!rows.length && !tailRows.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
+        {rows.map(renderRow)}
+        {paging.gap && (
+          <div className="pt-gap" role="status">
+            <small>{t("Earlier messages haven't loaded yet")}</small>
+            <button type="button" className="pt-link" onClick={() => void loadGap()} disabled={loading}>
+              {loading ? t("Loading earlier messages…") : t("Load")}
+            </button>
+          </div>
+        )}
+        {tailRows.map(renderRow)}
+        {data.running && (
+          <article data-sender="assistant" data-reconnecting={channel.disconnected || undefined}>
+            <small>Pi · {channel.disconnected ? t("Reconnecting…") : t("Running")}</small>
+            <PiProse markdown={delta} streaming />
           </article>
-        ))}
-        {data.running && <article data-sender="assistant"><small>Pi · {t("Running")}</small><PiProse markdown={delta} streaming /></article>}
+        )}
       </div>
     </div>
   )
@@ -139,14 +244,19 @@ function Composer({ client, path, project, tasks, refresh }: {
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (drafts.get(path).busy || !message.trim()) return
+    const trimmed = message.trim()
+    if (drafts.get(path).busy || !trimmed) return
+    if (encoder.encode(trimmed).byteLength > PROMPT_BYTES) {
+      setError(t("Enter a message of up to 32 KB."))
+      return
+    }
     const date = scheduled ? new Date(due).getTime() : undefined
     if (scheduled && (!date || (date <= Date.now() && !draft.request))) { setError(t("Choose a time in the future.")); return }
     const request = draft.request || newCid()
     drafts.put(project.id, path, { ...draft, busy: true, request })
     setError("")
     try {
-      await client.call(path + "/messages", { message, due: date, request })
+      await client.call(path + "/messages", { message: trimmed, due: date, request })
       drafts.settle(path, request, true)
       refresh()
       if (input.current) input.current.style.height = ""

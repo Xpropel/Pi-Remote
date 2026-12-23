@@ -273,7 +273,8 @@ const HASH_LINE_ONLY = /^#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i
 const URL_PREFIX = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:mailto|tel|data|javascript|vbscript|blob|file):|www\.)/i
 const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i
 const WINDOWS_DRIVE_PREFIX = /^[a-z]:[/\\]/i
-const DOMAIN_FIRST_SEG = /^[a-z0-9-]+\.(?:com|net|org|io|dev|app|ai|cn|edu|gov|co|me|xyz|tv|gg)$/i
+const DOMAIN_FIRST_SEG =
+  /^(?:(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app|ai|cn|edu|gov|co|me|xyz|tv|gg|info|biz|pro|us|uk|de|fr|jp|eu|au|ca|ch|nl|se|no|fi|dk|pl|cz|ru|tw|hk|sg|kr|br|mx|tech|site|cloud|space|online|blog|page|link|run|build|tools|so|to|ly|fm|im|vc|am)|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)$/i
 const SHELL_META = /[|&;<>$`*?{}\[\]()=!\u0000-\u001f]/
 const DOTFILE = /^\.(?=[A-Za-z])[A-Za-z0-9._-]*$/
 
@@ -463,7 +464,30 @@ export function parseFileLinkTarget(href: string | undefined): FileTarget | null
 // separator, but letters in Chinese, Korean and Japanese names are not.
 const BARE_REF_SCAN = /(?:https?:\/\/|ftp:\/\/|ssh:\/\/|mailto:|git@)[^\s"'<>\u3000-\u303f\uff0c\uff1b]+|[^\s"'<>()[\]{},;!?`\u2018-\u201f\u3000-\u303f\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]+/giu
 const TRAILING_PUNCT = /[.:…]+$/
-const LIBRARY_NAME = /^(?:node|react|vue|next|nuxt|express|socket|three|d3|angular|alpine|nest|chart|electron|ember|backbone|p5|jquery|moment|deno|bun)\.(?:[cm]?[jt]sx?)$/i
+const LIBRARY_NAME =
+  /^(?:node|nodejs|react|reactjs|vue|vuejs|next|nextjs|nuxt|nuxtjs|express|socket|socketio|three|threejs|d3|angular|angularjs|alpine|nest|nestjs|chart|chartjs|electron|ember|backbone|p5|jquery|moment|deno|bun|preact|solid|svelte|sveltekit|astro|qwik|remix|gatsby|fastify|koa|hono|hapi|elysia|lodash|axios|rxjs|dayjs|luxon|echarts|plotly|leaflet|mapbox|mermaid|gsap|lottie|phaser|pixi|babylon|cesium|codemirror|monaco|tiptap|lexical|handlebars|mustache|nunjucks|cheerio|jsdom|puppeteer|cypress|selenium|htmx|mithril|inferno|redux|zustand|jotai|mobx|pinia|vuex|xstate|immer|ramda|mootools|knockout|dojo|zepto|underscore|modernizr|bootstrap|vuetify|quasar|mantine|chakra|highcharts|apexcharts|chartist|recharts|datatables|fullcalendar|tabulator|handsontable|flatpickr|sweetalert|swal|toastr|nprogress|sortable|dropzone|dompurify|i18next|howler|webgl|tensorflow|onnx|opencv|tesseract|ffmpeg|dexie|pouchdb|rxdb|localforage|workbox|algolia|meilisearch|typesense|mathjax|katex|docusaurus|vitepress|vuepress|nextra|starlight|supertest|sequelize|mongoose|typeorm|drizzle|apollo|graphql|trpc|swiper|flickity|waypoints|scrollmagic|wavesurfer|papaparse|cytoscape|showdown|nodemailer|passport|keycloak|auth0|supabase|firebase|strapi|videojs|pdfjs|highlightjs|prismjs)\.(?:[cm]?[jt]sx?)$/i
+const CAPITALIZED_LIBRARY_JS =
+  /^(?:Auth|PDF|Pdf|Video|SQL|Sql|Highlight|Prism|Reveal|Marked|Anime|Paper|Matter|Hammer|Tween|Tone|Day|Big|Decimal|Require|Ext|System|Parcel|Playwright|Vitest|Rollup|Webpack|Babel|Storybook|Tailwind|TypeScript|JavaScript|CoffeeScript|ActionScript|LiveScript|PureScript|ReScript|AssemblyScript|Emscripten)\.js$/
+const KNOWN_SH_DOMAIN = /^(?:bun|brew|deno|fly|ngrok|esm|ray|mise|omz|ohmyz|rustup|tldraw|pkg|atuin|starship|volta|fnm|asdf)\.sh$/i
+const CODE_MEMBER_EXPR =
+  /^(?:process\.env|import\.meta\.env|meta\.env|window\.env|global\.env|deno\.env|bun\.env|console\.log|Math\.log|window\.log|res\.json|req\.json|resp\.json|res\.text|req\.text|resp\.text|res\.xml|req\.xml|res\.html)$/i
+const SHORT_ABBREV = /^[A-Za-z]\.[A-Za-z]$/
+const VERSION_LIKE = /^v?\d+(?:\.\d+)+\.[A-Za-z]$/i
+
+function isBareNonFileToken(path: string): boolean {
+  // Plain "changes", package names, dot-only suffixes, abbreviations, known
+  // .sh domains, and common member expressions in prose should not become
+  // clickable file citations. A typed directory makes the intent clear.
+  return (
+    path.lastIndexOf(".") < 1 ||
+    LIBRARY_NAME.test(path) ||
+    CAPITALIZED_LIBRARY_JS.test(path) ||
+    KNOWN_SH_DOMAIN.test(path) ||
+    CODE_MEMBER_EXPR.test(path) ||
+    SHORT_ABBREV.test(path) ||
+    VERSION_LIKE.test(path)
+  )
+}
 
 /** Local paths and clear file names, including CJK names without a directory.
  * Quoted inline code and explicit Markdown links are handled separately. */
@@ -485,11 +509,7 @@ export function splitBareFileRefs(text: string): BareFileRefSegment[] {
       if (!target || !looksLikeFilePath(target.path)) continue
       const path = target.path
       if (SCHEME_PREFIX.test(path) && !WINDOWS_DRIVE_PREFIX.test(path)) continue
-      if (!/[\\/]/.test(path)) {
-        // Plain "changes", package names and dot-only suffixes in explanations
-        // should not become links. A typed directory makes the intent clear.
-        if (path.lastIndexOf(".") < 1 || LIBRARY_NAME.test(path) || /^(?:process|import\.meta)\.env$/i.test(path)) continue
-      }
+      if (!/[\\/]/.test(path) && isBareNonFileToken(path)) continue
     }
     if (!target) continue
     const start = match.index

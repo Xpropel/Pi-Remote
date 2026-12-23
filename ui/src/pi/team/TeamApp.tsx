@@ -62,8 +62,10 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const [projectId, setProject] = useState("")
   const [thread, setThread] = useState("")
   const [admin, manage] = useState(false)
+  const [lastSelf, setLastSelf] = useState<Self>()
   const channel = useTeamChannel(client, thread)
-  const { data, error } = useTeamData<Self>(client, channel.connected ? "self" : "", channel.policy + channel.revision, self => {
+  const selfState = useTeamData<Self>(client, channel.connected ? "self" : "", channel.policy + channel.revision, self => {
+    setLastSelf(self)
     const writable = new Set(self.projects.filter(p => has(p.bits, "prompt")).map(p => p.id))
     client.drafts.prune(id => writable.has(id))
     if (projectId && !self.projects.some(p => p.id === projectId)) {
@@ -71,6 +73,10 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
       setThread("")
     }
   }, channel.connection)
+  // Keep the active workspace and partial stream mounted during transient disconnects.
+  // Auth failures (4001 / unauthorized) unmount Workspace via sign-out.
+  const data = selfState.data ?? lastSelf
+  const error = selfState.error
   const project = data?.projects.find(p => p.id === projectId)
   const managing = data?.member.role === "admin" && admin
   const backRef = useRef<() => boolean>(() => false)
@@ -102,6 +108,12 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
         </div>
         <button className="pt-link" onClick={signOut}><LogOut size={16} />{t("Sign out")}</button>
       </header>
+      {data && (channel.disconnected || error) && (
+        <div className="pt-banner" role="alert">
+          <span>{error || t("Connection lost. Reconnecting to your team…")}</span>
+          <button type="button" className="pt-link" onClick={channel.retry}>{t("Retry")}</button>
+        </div>
+      )}
       {!data ? (
         <div className="pt-empty">
           {error || channel.disconnected ? (

@@ -211,13 +211,22 @@ function safeHref(href: string | undefined): string | null {
   }
 }
 
+function isInlineCodeFileTarget(children: ReactNode): boolean {
+  const text = String(children ?? "")
+  const target = parseFileTarget(text)
+  return Boolean(target && (/^file:/i.test(text.trim()) || looksLikeFilePath(target.path)))
+}
+
+function isLocalFileLink(href: string | undefined): boolean {
+  return !safeHref(href) && parseFileLinkTarget(href) != null
+}
+
 /** Inline code: file-like paths (shell/filePreview check, matching legacy UI) -> blue FileChip, else CodeChip */
 function MdInlineCode({ children }: { children?: ReactNode }) {
   const insideFileLink = useContext(InsideFileLinkContext)
   if (insideFileLink) return <>{children}</>
-  const text = String(children ?? "")
-  const target = parseFileTarget(text)
-  if (target && (/^file:/i.test(text.trim()) || looksLikeFilePath(target.path))) {
+  if (isInlineCodeFileTarget(children)) {
+    const target = parseFileTarget(String(children ?? ""))!
     return <PiFileChip path={target.path} line={target.line} endLine={target.endLine} />
   }
   return <CodeChip>{children}</CodeChip>
@@ -255,6 +264,39 @@ function MdLink({ href, className, allowFile, children }: { href?: string; class
   return <InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>
 }
 
+const MdCode: NonNullable<Components["code"]> = ({ children }) => <MdInlineCode>{children}</MdInlineCode>
+const MdAnchor: NonNullable<Components["a"]> = ({ href, children }) => (
+  <MdLink href={href} allowFile>
+    {children}
+  </MdLink>
+)
+const MdStrong: NonNullable<Components["strong"]> = ({ children }) => <strong>{linkifyBareFileChildren(children)}</strong>
+const MdEm: NonNullable<Components["em"]> = ({ children }) => <em>{linkifyBareFileChildren(children)}</em>
+const MdDel: NonNullable<Components["del"]> = ({ children }) => <del>{linkifyBareFileChildren(children)}</del>
+
+const TRAILING_CITATION_PUNCT = /^[.,;:!?)\]\u2019\u201d\u2026\u3001\u3002\u3009\u300b\u300d\u300f\u3011\uff01\uff09\uff0c\uff1b\uff1a\uff1f\uff3d]+/u
+
+// Match rendered citation elements directly without relying on react-markdown's
+// internal `node` prop (which MdCode / MdAnchor intentionally do not forward to DOM).
+function isCitationElement(node: ReactNode): boolean {
+  if (!isValidElement<{ children?: ReactNode; href?: string }>(node)) return false
+  if (node.type === PiFileChip) return true
+  if (node.type === MdCode) return isInlineCodeFileTarget(node.props.children)
+  if (node.type === MdAnchor) return isLocalFileLink(node.props.href)
+  if (node.type === MdStrong || node.type === MdEm || node.type === MdDel) {
+    return isCitationOnlyNode(node.props.children)
+  }
+  return false
+}
+
+function isCitationOnlyNode(node: ReactNode): boolean {
+  if (typeof node === "string") {
+    const parts = splitBareFileRefs(node)
+    return parts.length === 1 && parts[0].kind === "file"
+  }
+  return isCitationElement(node)
+}
+
 // An inline-flex link is a single atomic box. Browsers can otherwise
 // break immediately after it, leaving a comma or period alone at line start.
 // Keep punctuation outside the anchor and out of the file request.
@@ -273,9 +315,8 @@ function linkifyBareFileChildren(children: ReactNode): ReactNode {
         continue
       }
       const last = output.at(-1)
-      const punctuation = /^[.,;:!?\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]+/u.exec(part.text)?.[0]
-      if (punctuation && isValidElement<{ node?: HastNode }>(last) &&
-          (last.type === PiFileChip || last.props.node?.tagName === "code" || last.props.node?.tagName === "a")) {
+      const punctuation = TRAILING_CITATION_PUNCT.exec(part.text)?.[0]
+      if (punctuation && isCitationElement(last)) {
         changed = true
         output[output.length - 1] = <span key={output.length - 1} className="pi-citation-tail">{last}{punctuation}</span>
         if (part.text.length > punctuation.length) output.push(part.text.slice(punctuation.length))
@@ -297,21 +338,17 @@ const MD_COMPONENTS: Components = {
   h4: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
   h5: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
   h6: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
-  strong: ({ children }) => <strong>{linkifyBareFileChildren(children)}</strong>,
-  em: ({ children }) => <em>{linkifyBareFileChildren(children)}</em>,
-  del: ({ children }) => <del>{linkifyBareFileChildren(children)}</del>,
+  strong: MdStrong,
+  em: MdEm,
+  del: MdDel,
   // Fenced code is handled wholesale inside <pre> (PiCodeBlock draws frame/highlight/copy); remaining <code> elements are inline
   pre: ({ node }) => {
     const code = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "code") as HastNode | undefined
     const text = hastText(code).replace(/\n$/, "")
     return <PiCodeBlock code={text} lang={fenceLang(code?.properties?.className)} />
   },
-  code: ({ children }) => <MdInlineCode>{children}</MdInlineCode>,
-  a: ({ href, children }) => (
-    <MdLink href={href} allowFile>
-      {children}
-    </MdLink>
-  ),
+  code: MdCode,
+  a: MdAnchor,
   table: ({ children }) => (
     <div data-pi-part="table" className={TABLE_WRAP}>
       <table

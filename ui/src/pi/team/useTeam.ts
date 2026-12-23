@@ -71,6 +71,7 @@ export function useTeamChannel(client: TeamClient, thread: string) {
             setConnection(n => n + 1)
             setConnected(true)
             setPolicy(n => n + 1)
+            refresh()
           } else if (phase === "ready" && frame.type === "delta" && frame.thread === activeThread.current) {
             setStream(prev => ({
               id: frame.id, thread: frame.thread, text: (prev?.id === frame.id ? prev!.text : "") + frame.text,
@@ -86,8 +87,10 @@ export function useTeamChannel(client: TeamClient, thread: string) {
         if (stopped || current.current !== socket || !client.active) return
         setConnected(false)
         setDisconnected(true)
-        setStream(undefined)
-        if (event.code === 4001) return client.onExpired?.()
+        if (event.code === 4001) {
+          setStream(undefined)
+          return client.onExpired?.()
+        }
         timer = window.setTimeout(connect, retry)
         retry = Math.min(12000, retry * 2)
       }

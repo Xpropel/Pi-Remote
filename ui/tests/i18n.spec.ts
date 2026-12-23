@@ -97,23 +97,58 @@ for (const layout of ["desktop", "phone"] as const) {
 test.describe("Chinese browser without an interface language preference", () => {
   test.use({ locale: "zh-CN" })
   for (const layout of ["desktop", "phone"] as const) {
-    test(`${layout}: first launch and clearing the language preference use English`, async ({ page }) => {
+    test(`${layout}: first launch auto-detects zh-CN, explicit English overrides, clearing re-detects zh-CN`, async ({ page }) => {
       await page.setViewportSize(layout === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 960 })
       await page.goto("/")
       expect(await page.evaluate(() => navigator.language)).toBe("zh-CN")
-      const heading = page.getByRole("heading", { name: "Connect to Pi-Remote" })
-      await expect(heading).toBeVisible()
-      await expect(page.locator("html")).toHaveAttribute("lang", "en")
-      await page.getByLabel("Interface language", { exact: true }).selectOption("zh-CN")
-      await expect(page.getByRole("heading", { name: ZH_CONNECT_HEADING })).toBeVisible()
-      await page.reload()
+      const zhHeading = page.getByRole("heading", { name: ZH_CONNECT_HEADING, exact: true })
+      await expect(zhHeading).toBeVisible()
       await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+      await expect(page.getByLabel(ZH_LANG_LABEL, { exact: true })).toHaveValue("zh-CN")
+      await page.getByLabel(ZH_LANG_LABEL, { exact: true }).selectOption("en")
+      await expect(page.getByRole("heading", { name: "Connect to Pi-Remote", exact: true })).toBeVisible()
+      await page.reload()
+      await expect(page.locator("html")).toHaveAttribute("lang", "en")
+      expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).prefs.language, SETTINGS)).toBe("en")
       await page.evaluate((key) => localStorage.removeItem(key), SETTINGS)
       await page.reload()
-      await expect(heading).toBeVisible()
-      await expect(page.getByLabel("Interface language", { exact: true })).toHaveValue("en")
+      await expect(zhHeading).toBeVisible()
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+      await expect(page.getByLabel(ZH_LANG_LABEL, { exact: true })).toHaveValue("zh-CN")
     })
   }
+})
+
+test.describe("Traditional Chinese browser maps to Simplified Chinese", () => {
+  test.use({ locale: "zh-TW" })
+  test("zh-TW auto-detects zh-CN on first launch", async ({ page }) => {
+    await page.goto("/")
+    expect(await page.evaluate(() => navigator.language)).toBe("zh-TW")
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+    await expect(page.getByRole("heading", { name: ZH_CONNECT_HEADING, exact: true })).toBeVisible()
+    await expect(page.getByLabel(ZH_LANG_LABEL, { exact: true })).toHaveValue("zh-CN")
+  })
+})
+
+test.describe("Unsupported browser language falls back to English", () => {
+  test.use({ locale: "de-DE" })
+  test("de-DE falls back to en on first launch", async ({ page }) => {
+    await page.goto("/")
+    expect(await page.evaluate(() => navigator.language)).toBe("de-DE")
+    await expect(page.locator("html")).toHaveAttribute("lang", "en")
+    await expect(page.getByRole("heading", { name: "Connect to Pi-Remote", exact: true })).toBeVisible()
+    await expect(page.getByLabel("Interface language", { exact: true })).toHaveValue("en")
+  })
+
+  test("skips unsupported leading entries in navigator.languages", async ({ page }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "languages", { get: () => ["de-DE", "fr-FR"], configurable: true })
+    })
+    await page.goto("/")
+    await expect(page.locator("html")).toHaveAttribute("lang", "fr")
+    await expect(page.getByRole("heading", { name: "Se connecter \u00e0 Pi-Remote", exact: true })).toBeVisible()
+    await expect(page.getByLabel("Langue de l'interface", { exact: true })).toHaveValue("fr")
+  })
 })
 
 test("phone language menu tolerates a pending scroll and dismisses when its trigger moves", async ({ page }) => {

@@ -11,7 +11,33 @@ import { taskNames } from "./labels"
 import { Conversation } from "./Conversation"
 import { useTeamData, type Channel } from "./useTeam"
 
-type FilePreview = { file: string; line?: number; endLine?: number }
+type FileItem = Overview["files"][number]
+type FilePreview = { kind: "file"; file: string; line?: number; endLine?: number }
+type FilePanel =
+  | FilePreview
+  | { kind: "ambiguous"; name: string; files: FileItem[]; line?: number; endLine?: number }
+  | { kind: "missing"; name: string }
+type SnapshotMatch =
+  | { kind: "match"; file: FileItem }
+  | { kind: "ambiguous"; files: FileItem[] }
+  | { kind: "missing" }
+
+function normalizeSnapshotPath(raw: string) {
+  return raw.replace(/^\.[/\\]/, "").normalize("NFC")
+}
+function snapshotBasename(raw: string): string | null {
+  const normalized = raw.replace(/\\/g, "/").normalize("NFC")
+  if (!normalized || normalized.startsWith("/") || /^[a-z]:/i.test(normalized) || normalized.includes("\0")) return null
+  const parts = normalized.split("/")
+  if (parts.some(part => !part || part === "..")) return null
+  const base = parts.at(-1)!
+  return base === "." || base.startsWith(".") ? null : base
+}
+function pushFile(map: Map<string, FileItem[]>, key: string, file: FileItem) {
+  const list = map.get(key)
+  if (list) list.push(file)
+  else map.set(key, [file])
+}
 
 type Props = {
   client: TeamClient; project: Granted; channel: Channel; phone: boolean
@@ -23,22 +49,53 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
     const visible = new Set(snapshot.threads.map(item => "sessions/" + item.id))
     client.drafts.prune((id, target) => id !== project.id || visible.has(target))
   })
-  const [panel, show] = useState<"create" | "work" | FilePreview>()
+  const [panel, show] = useState<"create" | "work" | FilePanel>()
   const [title, setTitle] = useState("")
   const [failure, setFailure] = useState("")
   const [busy, setBusy] = useState(false)
-  const preview = useTeamData<{ name: string; content: string }>(client, typeof panel === "object" ? path + "/files/" + panel.file : "", channel.policy)
-  // A model cannot supply a path to the host. Only a name from this
-  // project's current snapshot list can resolve to a server-issued file ID.
+  const preview = useTeamData<{ name: string; content: string }>(
+    client,
+    typeof panel === "object" && panel.kind === "file" ? path + "/files/" + panel.file : "",
+    channel.policy,
+  )
+  // A model cannot supply a path to the host. Only a name or relative path whose
+  // basename uniquely matches this project's current snapshot list resolves to a
+  // server-issued file ID; traversal and absolute paths are always rejected.
   const actions = useMemo<PiTranscriptActions>(() => {
-    const files = new Map(data?.files.map(file => [file.name, file.id]))
-    const fileId = (path: string) => files.get(path.replace(/^\.[/\\]/, "").normalize("NFC"))
+    const byExact = new Map<string, FileItem[]>()
+    const byBase = new Map<string, FileItem[]>()
+    const byBaseLower = new Map<string, FileItem[]>()
+    for (const file of data?.files ?? []) {
+      pushFile(byExact, normalizeSnapshotPath(file.name), file)
+      const base = snapshotBasename(file.name)
+      if (base) {
+        pushFile(byBase, base, file)
+        pushFile(byBaseLower, base.toLowerCase(), file)
+      }
+    }
+    const resolve = (raw: string): SnapshotMatch => {
+      const base = snapshotBasename(raw)
+      if (!base) return { kind: "missing" }
+      const exact = byExact.get(normalizeSnapshotPath(raw))
+      if (exact?.length === 1) return { kind: "match", file: exact[0] }
+      if (exact && exact.length > 1) return { kind: "ambiguous", files: exact }
+      const sameCase = byBase.get(base)
+      if (sameCase?.length === 1) return { kind: "match", file: sameCase[0] }
+      if (sameCase && sameCase.length > 1) return { kind: "ambiguous", files: sameCase }
+      const anyCase = byBaseLower.get(base.toLowerCase())
+      if (anyCase?.length === 1) return { kind: "match", file: anyCase[0] }
+      if (anyCase && anyCase.length > 1) return { kind: "ambiguous", files: anyCase }
+      return { kind: "missing" }
+    }
     return {
-      canOpenFile: name => !!fileId(name),
+      canOpenFile: name => resolve(name).kind !== "missing",
       openFile: target => {
         const ref = parseFileTarget(target)
-        const file = ref && fileId(ref.path)
-        if (file && ref) show({ file, line: ref.line, endLine: ref.endLine })
+        if (!ref) { show({ kind: "missing", name: target }); return }
+        const match = resolve(ref.path)
+        if (match.kind === "match") show({ kind: "file", file: match.file.id, line: ref.line, endLine: ref.endLine })
+        else if (match.kind === "ambiguous") show({ kind: "ambiguous", name: ref.path, files: match.files, line: ref.line, endLine: ref.endLine })
+        else show({ kind: "missing", name: ref.path })
       },
     }
   }, [data?.files])
@@ -91,7 +148,7 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
               <div className="pt-stack compact">
                 <h3>{t("Shared files")}</h3>
                 {data.files.map(file => (
-                  <button className="pt-nav" key={file.id} onClick={() => show({ file: file.id })}>
+                  <button className="pt-nav" key={file.id} onClick={() => show({ kind: "file", file: file.id })}>
                     <FileTypeIcon kind={fileKindOf(file.name)} /><span>{file.name}</span>
                   </button>
                 ))}
@@ -123,10 +180,46 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
           </form>
         </Dialog>
       )}
-      {typeof panel === "object" && (
+      {typeof panel === "object" && panel.kind === "file" && (
         <Dialog title={preview.data?.name || t("Shared files")} close={close}>
           {preview.error && <p role="alert">{preview.error}</p>}
           {preview.data && <Snapshot preview={panel} content={preview.data.content} />}
+        </Dialog>
+      )}
+      {typeof panel === "object" && panel.kind === "ambiguous" && (() => {
+        const current = panel.files.filter(item => data?.files.some(file => file.id === item.id))
+        return (
+          <Dialog title={t("Shared files")} close={close}>
+            <div className="pt-stack">
+              {current.length > 0 ? (
+                <>
+                  <p role="alert">{t("Multiple shared files match this name. Choose one below.")}</p>
+                  <small><bdi>{panel.name}</bdi></small>
+                  <div className="pt-stack compact">
+                    {current.map(file => (
+                      <button key={file.id} type="button" className="pt-nav"
+                        onClick={() => show({ kind: "file", file: file.id, line: panel.line, endLine: panel.endLine })}>
+                        <FileTypeIcon kind={fileKindOf(file.name)} /><span>{file.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p role="alert">{t("No matching files")}</p>
+                  <small><bdi>{panel.name}</bdi></small>
+                </>
+              )}
+            </div>
+          </Dialog>
+        )
+      })()}
+      {typeof panel === "object" && panel.kind === "missing" && (
+        <Dialog title={t("Shared files")} close={close}>
+          <div className="pt-stack">
+            <p role="alert">{t("No matching files")}</p>
+            <small><bdi>{panel.name}</bdi></small>
+          </div>
         </Dialog>
       )}
       {panel === "work" && (

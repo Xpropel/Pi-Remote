@@ -50,15 +50,23 @@ export function addressFromTeamPage(value: string) {
   const trimmed = value.trim()
   return /^https?:\/\/[^/?#]+\/?\?team=1$/i.test(trimmed) ? trimmed.replace(/\/?\?team=1$/i, "") : value
 }
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"])
 export function teamOrigin(value: string) {
   const raw = addressFromTeamPage(value).trim()
   if (!raw || /[\s\\@?#%]/.test(raw) || hasTeamCredential(raw)) return ""
-  const full = /^https?:\/\//i.test(raw) ? raw : "https://" + raw
+  const explicit = /^https?:\/\//i.test(raw)
+  if (!explicit && !/^(?:\[[0-9a-f:]+\]|[^/:[\]]+)(?::[0-9]{1,5})?\/?$/i.test(raw)) return ""
+  let full = explicit ? raw : "https://" + raw
+  if (!explicit) {
+    try {
+      if (loopbackHosts.has(new URL("http://" + raw).hostname)) full = "http://" + raw
+    } catch { return "" }
+  }
   if (!/^https?:\/\/(?:\[[0-9a-f:]+\]|[^/:[\]]+)(?::[0-9]{1,5})?\/?$/i.test(full)) return ""
   try {
     const url = new URL(full)
     if (!url.hostname || url.port === "0") return ""
-    if (url.protocol === "http:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) return ""
+    if (url.protocol === "http:" && !loopbackHosts.has(url.hostname)) return ""
     return url.origin
   } catch { return "" }
 }

@@ -38,6 +38,7 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike
 
+import { DEFAULT_LANGUAGE, matchLanguageTag, readLanguage, type Language } from "../i18n/locale.ts"
 import { isAndroidNative, isIosNative } from "../relay/relayEndpoint.ts"
 
 interface PiWavStopResult {
@@ -101,16 +102,24 @@ function getSpeechCtor(): SpeechRecognitionCtor | null {
   return w.SpeechRecognition || w.webkitSpeechRecognition || null
 }
 
+const SPEECH_LOCALE_BY_LANGUAGE: Record<Language, string> = {
+  en: "en-US",
+  "zh-CN": "zh-CN",
+  ja: "ja-JP",
+  ko: "ko-KR",
+  es: "es-ES",
+  fr: "fr-FR",
+}
+
 /** Map app / browser short lang tag to BCP-47 speech recognition locale. */
 export function resolveSpeechLocale(lang?: string): string {
-  const selected = lang?.trim() || (typeof document !== "undefined" ? document.documentElement.lang : "")
-  const raw = selected.toLowerCase()
-  if (raw.startsWith("zh")) return "zh-CN"
-  if (raw.startsWith("ja")) return "ja-JP"
-  if (raw.startsWith("ko")) return "ko-KR"
-  if (raw.startsWith("fr")) return "fr-FR"
-  if (raw.startsWith("es")) return "es-ES"
-  return "en-US"
+  const explicit = lang?.trim()
+  const selected =
+    explicit ||
+    (typeof document !== "undefined" ? document.documentElement?.lang?.trim() : "") ||
+    readLanguage()
+  const matched = matchLanguageTag(selected)
+  return matched ? SPEECH_LOCALE_BY_LANGUAGE[matched] : SPEECH_LOCALE_BY_LANGUAGE[DEFAULT_LANGUAGE]
 }
 
 export function isVoiceInputSupported(): boolean {

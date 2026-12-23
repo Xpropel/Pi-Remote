@@ -2140,7 +2140,9 @@
    item is an SVG or a small text badge. The punctuation wrapper is the
    inline box when present, so it needs the same alignment as a bare link. */
 [data-pi-root] .pi-citation-pill,
-[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill) {
+[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill),
+[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> .pi-citation-pill) {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
@@ -2166,10 +2168,15 @@
   min-height: 13px;
   user-select: none;
 }
-[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill) {
+[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill),
+[data-pi-root] .pi-citation-tail:has(> :is(strong, em, del) > .pi-citation-pill) {
   white-space: nowrap;
 }
-[data-pi-root] .pi-citation-tail > .pi-citation-pill { min-width: 0; }
+[data-pi-root] .pi-citation-tail > .pi-citation-pill,
+[data-pi-root] .pi-citation-tail > :is(strong, em, del):has(> .pi-citation-pill),
+[data-pi-root] .pi-citation-tail > :is(strong, em, del) > .pi-citation-pill {
+  min-width: 0;
+}
 [data-pi-root] .pi-citation-pill:is(:hover, :focus-visible) {
   text-decoration: underline;
   text-underline-offset: 0.16em;
