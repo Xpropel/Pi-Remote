@@ -12,6 +12,6 @@ It is not the wire contract itself — the contract is defined in `protocol/` an
 | `50-protocol-delta.md` | Protocol delta: frames and state machines for devices / connection window / session manifest (merged into data-interface v3.1; kept for design background) |
 | `71-protocol-v4.md` | Protocol v4: handshake, error codes, message IDs, device tokens |
 | `76-settings-write-bridge.md` | Design and implementation notes for the `settings_set` settings write bridge |
-| [Private teams](90-private-team-mode.md) | Proposed separate private team service, member and project permissions, revocation and rollback. Design only. |
+| [Private teams](90-private-team-mode.md) | Set up a separate team service, issue member keys, enroll a device and manage access. [简体中文](90-private-team-mode.zh-CN.md) |
 | `device-harness.md` | Overall design for multi-device support and launching pi remotely |
 | `session-registry.md` | Session registry: server-side index layer design |

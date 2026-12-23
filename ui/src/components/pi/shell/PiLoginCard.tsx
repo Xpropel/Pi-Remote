@@ -1,4 +1,4 @@
-import { useId } from "react"
+import { useId, type ReactNode } from "react"
 import { Camera, ClipboardPaste, Server, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
@@ -10,6 +10,7 @@ import { APrimaryButton, ATokenInput } from "./parts"
 import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiLoginCardProps {
+  modePicker?: ReactNode
   variant: "desktop" | "phone"
   /** Relay URL (footnote) */
   relayHost: string
@@ -53,6 +54,7 @@ const DEFAULT_ERROR = t("Incorrect token. The token saved in this browser has be
  */
 export function PiLoginCard({
   variant,
+  modePicker,
   relayHost,
   state = "empty",
   value = "",
@@ -123,6 +125,8 @@ export function PiLoginCard({
           </p>
         </div>
       </div>
+
+      {live && modePicker}
 
       {live && serverEditable && (
         <div className="mt-6 flex flex-col gap-2.5" data-cw-id="pi-login-server-section">

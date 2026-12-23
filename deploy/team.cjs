@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { parseArgs } = require("node:util");
+const { createInterface } = require("node:readline/promises");
+const { check, TeamError } = require("../team/access");
+
+const usage = `Pi Remote · private team
+  npm run team -- init    --name NAME --admin NAME [--out NEW_FILE]
+  npm run team -- serve   [--listen 127.0.0.1] [--port 8443] [--cert CERT --key KEY]
+                          [--public-origin URL] [--allow-origin URL ...]
+  npm run team -- recover --admin NAME [--out NEW_FILE]
+  npm run team -- backup  --out NEW_FILE
+  npm run team -- restore --from BACKUP --admin NAME --data NEW_DIR [--out NEW_FILE]
+  npm run team -- enroll  --server URL --code-file FILE --root FOLDER --host-dir NEW_DIR
+                          [--share RELATIVE_FILE ...] [--require-approval] [--grant-owner]
+                          [--confirm PROJECT_ID]
+  npm run team -- host    --host-dir DIR [--model PROVIDER/ID] [--check]
+
+Use --data DIR to override ~/.pi-remote-team for server commands.
+--grant-owner gives the requesting administrator all permissions in this project.
+Use a separate host directory and Pi profile for every project. See DOC/90-private-team-mode.md.`;
+
+const allowed = {
+  init: "data name admin out",
+  serve: "data listen port cert key public-origin allow-origin",
+  recover: "data admin out",
+  backup: "data out",
+  restore: "data admin out from",
+  enroll: "server code-file root host-dir share require-approval grant-owner confirm",
+  host: "host-dir model check",
+};
+
+function options(command, args) {
+  check(Object.hasOwn(allowed, command), "usage");
+  const names = allowed[command].split(" ");
+  try {
+    const { values } = parseArgs({ args, options: Object.fromEntries(names.map(name => [name, {
+      type: ["require-approval","grant-owner","check"].includes(name) ? "boolean" : "string",
+      multiple: ["share","allow-origin"].includes(name),
+    }])) });
+    check(Object.values(values).every(v => v !== ""), "usage");
+    return values;
+  } catch { throw new TeamError("usage"); }
+}
+
+async function oneTimeKey(out, operation) {
+  if (!out) {
+    check(process.stdout.isTTY, "output_required");
+    const key = await operation();
+    process.stdout.write("Save this member key now. It will not be displayed again.\n" + key + "\n");
+    return;
+  }
+  require("../team/database").outsideWeb(fs.realpathSync(path.dirname(out)));
+  const fd = fs.openSync(out, "wx", 0o600);
+  let key;
+  try {
+    key = await operation();
+    fs.writeFileSync(fd, key + "\n");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+    if (!key) fs.unlinkSync(out);
+  }
+  console.log("Member key written to the requested private file. Keep it offline.");
+}
+
+function stopOnSignal(instance) {
+  const stop = () => {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    instance.close().catch(() => { process.exitCode = 1; });
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+}
+
+async function main([command, ...args]) {
+  if (!command || ["help","--help","-h"].includes(command)) return console.log(usage);
+  const o = options(command, args);
+  const dir = o.data || path.join(os.homedir(), ".pi-remote-team");
+  const { createTeam, openTeam, backupTeam, restoreTeam, privateDir } = require("../team/database");
+  if (command === "enroll") {
+    check(o.server && o["code-file"] && o.root && o["host-dir"], "usage");
+    const { enrollHost, readPrivate } = require("../team/host");
+    const details = await enrollHost({
+      server: o.server, dir: o["host-dir"], root: o.root, share: o.share,
+      code: readPrivate(o["code-file"]), approval: o["require-approval"], grantOwner: o["grant-owner"],
+      async confirm({ team, server, files, project, approval, grantOwner }) {
+        console.log(JSON.stringify({
+          team, server, device: project.device, project: project.name, id: project.id, administrator: project.operator,
+          sharedSnapshots: files, requireApproval: approval, grantAdministratorFullAccess: grantOwner,
+        }, null, 2));
+        if (o.confirm) return o.confirm === project.id;
+        check(process.stdin.isTTY && process.stdout.isTTY, "confirmation_required");
+        const consoleInput = createInterface({ input: process.stdin, output: process.stdout });
+        try { return (await consoleInput.question("Enroll exactly this project? Type yes to confirm. ")).trim() === "yes"; }
+        finally { consoleInput.close(); }
+      },
+    });
+    console.log("Enrolled. Configure the dedicated Pi profile in " + JSON.stringify(details.agent) + " before starting the host.");
+    return;
+  }
+  if (command === "host") {
+    check(o["host-dir"], "usage");
+    if (o.check) {
+      const { readPrivate } = require("../team/host");
+      readPrivate(path.join(o["host-dir"], "host.json"));
+      require("../team/pi").preparePi(privateDir(o["host-dir"]), o.model);
+      console.log("Pi found the configured team model locally. No test prompt was sent.");
+      return;
+    }
+    const { startHost } = require("../team/host");
+    stopOnSignal(startHost({
+      dir: o["host-dir"], model: o.model,
+      log: state => console.log("Team host " + state),
+      onStop: reason => { console.error("Team host stopped · " + reason); process.exitCode = 1; },
+    }));
+    return;
+  }
+  if (command === "backup") {
+    check(o.out, "usage");
+    await backupTeam(dir, o.out);
+    console.log("Team database backed up. Keep this file private.");
+    return;
+  }
+  if (command === "serve") {
+    const { startTeamServer } = require("../team/server");
+    const port = Number(o.port || 8443);
+    const host = o.listen || "127.0.0.1";
+    check(Number.isInteger(port) && port >= 1 && port <= 65535 && !!o.cert === !!o.key, "usage");
+    const tls = o.cert ? { cert: fs.readFileSync(o.cert), key: fs.readFileSync(o.key) } : undefined;
+    const app = await startTeamServer({ dir, host, port, tls, publicOrigin: o["public-origin"], allowedOrigins: o["allow-origin"] });
+    stopOnSignal(app);
+    console.log("Team service listening on " + (tls ? "https://" : "http://") + (host.includes(":") ? "[" + host + "]" : host) + ":" + app.port);
+    if (!fs.existsSync(path.join(__dirname, "../web/index.html"))) {
+      console.warn("Web assets missing. Run npm --prefix ui ci and npm --prefix ui run build.");
+    }
+    return;
+  }
+  check(o.admin, "usage");
+  if (command === "init") {
+    check(o.name, "usage");
+    return oneTimeKey(o.out, () => createTeam(dir, o.name, o.admin).key);
+  }
+  if (command === "restore") {
+    check(o.from && o.data, "usage");
+    return oneTimeKey(o.out, async () => (await restoreTeam(dir, o.from, o.admin)).key);
+  }
+  if (command === "recover") {
+    const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
+    const { TeamStore } = require("../team/jobs");
+    return oneTimeKey(o.out, () => {
+      const lock = acquireDataDirLock(privateDir(dir));
+      try {
+        const db = openTeam(dir);
+        try { return new TeamStore(db).recover(o.admin); }
+        finally { db.close(); }
+      } finally { releaseDataDirLock(lock); }
+    });
+  }
+}
+
+if (require.main === module) {
+  process.umask(0o077);
+  main(process.argv.slice(2)).catch(error => {
+    const code = error instanceof TeamError || /^(?:E[A-Z]+|LOCK_BUSY)$/.test(error.code) ? error.code : "operation_failed";
+    const help = {
+      usage, output_required: "Use an interactive terminal or --out NEW_FILE.",
+      tls_required: "Use --cert and --key off loopback, or reverse proxy the loopback port with HTTPS.",
+      confirmation_required: "Use an interactive terminal or --confirm PROJECT_ID.",
+      private_directory_required: "Use a private directory owned by this user with mode 0700.",
+      private_file_required: "Use a private file owned by this user with mode 0600.",
+      model_required: "Set --model PROVIDER/ID or select a model in the dedicated Pi profile.",
+      model_unavailable: "Check the model ID and credentials in the host's pi directory. Personal credentials are not inherited.",
+      pi_check_failed: "Could not read Pi's offline model catalog. Check the team Pi profile.",
+      pi_required: "Install Pi 1.10.0 or newer via npm on the host.",
+      node_upgrade: "Use a Node.js release supported by the installed Pi version.",
+      LOCK_BUSY: "Stop the team service before offline recovery.",
+      not_initialized: "Run npm run team -- init with your team and administrator names.",
+      wrong_team: "Check the team address and project enrollment code.",
+    };
+    console.error("Team setup failed · " + code + (help[code] ? "\n" + help[code] : ""));
+    process.exitCode = 1;
+  });
+}

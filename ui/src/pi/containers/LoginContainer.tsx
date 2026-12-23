@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react"
+import { ModePicker } from "../team/ModeGate"
+import { useFromTeam } from "../team/mode"
 import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard, PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell"
 import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
@@ -9,6 +11,8 @@ import { wsUrl } from "@/relay/relayHelpers"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import {
+  hasTeamCredential,
+  teamCredentialHint,
   isIosNative,
   isNativeApp,
   parseRelayInput,
@@ -31,8 +35,9 @@ export function LoginContainer(props: PiContainerProps) {
   const isStatic = usePiStatic()
   const native = isNativeApp()
   const activeUrl = relay.customRelayUrl ?? relay.relayUrl ?? ""
-  const initialAddress = wsUrl(activeUrl)
-  const [serverEditable, setServerEditable] = useState(() => native || !!activeUrl)
+  const fromTeam = useFromTeam()
+  const initialAddress = fromTeam && !activeUrl ? "" : wsUrl(activeUrl)
+  const [serverEditable, setServerEditable] = useState(() => native || fromTeam || !!activeUrl)
   const [serverValue, setServerValue] = useState(initialAddress)
   const selected = serverEditable ? addressKey(serverValue) : initialAddress
   const host = selected ? relayDisplayHostFromUrl(selected) : ""
@@ -241,6 +246,11 @@ export function LoginContainer(props: PiContainerProps) {
 
   const handleSubmit = () => {
     let effectiveToken = value.trim()
+    if (hasTeamCredential(effectiveToken)) {
+      setValue("")
+      setServerError(teamCredentialHint())
+      return
+    }
     if (serverEditable) {
       const parsed = parseRelayInput(serverValue)
       if ("error" in parsed) {
@@ -269,8 +279,9 @@ export function LoginContainer(props: PiContainerProps) {
   const card = (
     <PiLoginCard
       variant={variant}
+      modePicker={<ModePicker />}
       relayHost={host}
-      state={value.trim() ? "typing" : relay.authError ? "error" : "empty"}
+      state={value.trim() ? "typing" : relay.authError || (!serverEditable && serverError) ? "error" : "empty"}
       value={value}
       onValueChange={(next) => {
         if (next.includes("://")) applyScannedOrPasted(next)
@@ -286,9 +297,9 @@ export function LoginContainer(props: PiContainerProps) {
       onPasteLink={handlePasteLink}
       onScanQr={() => setQrChoiceOpen(true)}
       scanningQr={qrDecoding}
-      onToggleServerEdit={native ? undefined : toggleEditor}
+      onToggleServerEdit={native || (fromTeam && !activeUrl) ? undefined : toggleEditor}
       onSubmit={handleSubmit}
-      errorText={relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
+      errorText={!serverEditable && serverError ? serverError : relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
     />
   )
   const qrChoiceSheet = (
@@ -348,7 +359,7 @@ export function LoginContainer(props: PiContainerProps) {
     )
   }
   return (
-    <div className="pi-hub-surface absolute inset-0 flex items-center justify-center pb-20">
+    <div className="pi-hub-surface absolute inset-0 flex flex-col items-center overflow-y-auto pt-16 pb-14 [&>form]:my-auto [&>form]:shrink-0">
       <LanguagePicker />
       {card}
       {qrChoiceSheet}

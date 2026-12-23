@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { LoginSession, SIGN_OUT_KEY } from "./loginSession"
 import {
-  RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
+  hasTeamCredential, RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
 } from "./relayEndpoint"
 import { wsUrl } from "./relayHelpers"
 
@@ -20,6 +20,7 @@ export function useRelayLogin(landing?: RelayLanding) {
   const [adminToken, setAdminTokenValue] = useState(session.admin)
   const [savedServers, setSavedServers] = useState(() => loadSavedServers())
   const setAdminToken = useCallback((next: string) => {
+    if (hasTeamCredential(next)) return
     setAdminTokenValue(next)
     session.setAdmin(next)
   }, [session])

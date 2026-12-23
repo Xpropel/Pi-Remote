@@ -1,3 +1,4 @@
+import { hasTeamCredential } from "./credentials.ts"
 import { sessionTime } from "../i18n/relative.ts"
 /** Pure logic for device roster / session manifest (no React). Contract in DOC/50 and DOC/40. */
 // test/*.test.mjs runs .ts sources directly in Node, so relative imports must include extensions
@@ -68,7 +69,7 @@ export function isViaTunnelHostname(hostname: string): boolean {
 
 /** Enable admin actions when input is non-empty; local check only -- relay admin_required is authoritative. */
 export function adminTokenReady(token: string): boolean {
-  return token.trim().length > 0
+  return token.trim().length > 0 && !hasTeamCredential(token)
 }
 
 const CODE_COPY: Record<string, string> = {

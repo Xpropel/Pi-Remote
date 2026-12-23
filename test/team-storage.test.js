@@ -1,0 +1,117 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { randomUUID } = require("node:crypto");
+const { fixture, service, cleanup } = require("./helpers/team");
+const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/database");
+const { TeamStore } = require("../team/jobs");
+const { startTeamServer } = require("../team/server");
+const { permits, checkedMask } = require("../team/access");
+
+test("all seven grants require their prerequisites across all 128 masks", () => {
+  const combinations = { view: [1], prompt: [1,2], launch: [1,2,4], files: [1,8], schedule: [1,2,16], approve: [1,2,32], delete: [1,64] };
+  for (let bits = 0; bits < 128; bits++) {
+    let legal = true;
+    for (const [action, required] of Object.entries(combinations)) {
+      const enabled = required.every(bit => !!(bits & bit));
+      assert.equal(permits(bits, action), enabled);
+      if (bits & required.at(-1) && !enabled) legal = false;
+    }
+    if (legal) assert.equal(checkedMask(bits), bits);
+    else assert.throws(() => checkedMask(bits), { code: "prerequisite" });
+  }
+  assert.equal(permits(127,"shell"), false);
+  for (const n of [-1,128,1.1,null,"1",{}]) assert.throws(() => checkedMask(n));
+});
+
+test("an audit failure rolls back the sensitive operation and the previous version is usable", t => {
+  const { first, dir } = fixture(t);
+  const db = openTeam(dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const owner = store.session(store.login({ key: first.key }).session);
+  const body = { version: 1, proof: first.key, name: "New user" };
+  db.db.exec("CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'full'); END");
+  assert.throws(() => store.invite(owner, body));
+  assert.equal(store.roster(owner).members.length, 1);
+  assert.equal(db.team().version, 1);
+  db.db.exec("DROP TRIGGER broken");
+  const invitation = store.invite(owner, body);
+  db.run("UPDATE invitations SET expires=0");
+  assert.throws(() => store.join({ name: body.name, code: invitation.code }), { code: "bad_invite" });
+});
+
+test("the live writer is exclusive and a second initialization never replaces the database", async t => {
+  const { dir, first, owner } = await service(t);
+  assert.throws(() => createTeam(dir, "Other", "Other"), { code: "already_initialized" });
+  await assert.rejects(() => startTeamServer({ dir, port: 0 }), /in use/);
+  assert.equal((await owner.call("self")).team.id, first.id);
+  if (process.platform !== "win32") {
+    for (const file of fs.readdirSync(dir)) assert.equal(fs.statSync(join(dir, file)).mode & 0o077, 0);
+  }
+});
+
+test("online backup and staged restoration preserve history, rotate identities and quarantine old jobs", async t => {
+  const f = await service(t);
+  const { owner, first, root } = f;
+  const member = await f.member("Member");
+  const p = await f.project("Desktop");
+  const thread = await owner.call("projects/" + p.id + "/sessions", { title: "Archive" });
+  const h = await f.connect(p.key, true);
+  const send = data => owner.call("sessions/" + thread.id + "/messages", { message: "stored message", request: randomUUID(), ...data });
+  const job = await send({});
+  await h.wait("offer");
+  h.send({ type: "claim", id: job.id });
+  await h.wait("run");
+  const queued = await send({ due: Date.now() + 100000 });
+  const invite = await owner.call("invites", { ...await owner.guard(), name: "New" });
+  const copy = join(root, "copy.sqlite"), dir = join(root, "restored");
+  await backupTeam(f.dir, copy);
+  await assert.rejects(backupTeam(f.dir, copy), { code: "output_exists" });
+  const bytes = fs.readFileSync(copy);
+  for (const raw of [member.key, first.key, owner.session, p.key, invite.code]) assert(!bytes.includes(raw));
+  await assert.rejects(restoreTeam(dir, copy, "Member"), { code: "missing" });
+  assert.equal(fs.existsSync(join(dir, "team.sqlite")), false);
+  const restored = await restoreTeam(dir, copy, "Owner");
+  assert.notEqual(restored.id, first.id);
+  const db = openTeam(dir);
+  try {
+    const store = new TeamStore(db);
+    assert(!store.session(owner.session));
+    for (const key of [member.key, first.key]) assert.throws(() => store.login({ key }), { code: "bad_key" });
+    assert.throws(() => store.host(p.key), { code: "bad_key" });
+    assert.throws(() => store.join({ name: invite.name, code: invite.code }), { code: "bad_invite" });
+    const actor = store.session(store.login({ key: restored.key }).session);
+    assert.deepEqual(store.self(actor).projects, []);
+    for (const id of [queued.id, job.id]) assert.equal(db.one("SELECT state FROM jobs WHERE id=?", id).state, "blocked");
+    const ticket = store.renewProject(actor, p.id, { version: db.team().version, proof: restored.key });
+    const enrolled = store.enroll({ project: p.id, code: ticket.code, approval: true, grant: { name: "Owner", bits: 127 } });
+    assert(!store.candidate(store.host(enrolled.key)));
+    assert.deepEqual(store.overview(actor, p.id).files, []);
+    assert.equal(store.history(actor, thread.id).messages[0].body, "stored message");
+  } finally { db.close(); }
+  assert.equal((await owner.call("self")).team.id, first.id);
+});
+
+test("startup refuses remote cleartext and rejects untrusted browser origins", async t => {
+  const setup = fixture(t);
+  await assert.rejects(startTeamServer({ dir: setup.dir, host: "0.0.0.0", port: 0 }), { code: "tls_required" });
+  const f = await service(t, setup, { allowedOrigins: ["https://personal.example"] });
+  for (const origin of ["null","http://personal.example","https://personal.example.invalid"]) {
+    const response = await fetch(f.api + "info", { headers: { Origin: origin } });
+    assert.equal(response.status, 403);
+    assert(!response.headers.has("access-control-allow-origin"));
+  }
+  for (const origin of ["http://localhost","capacitor://localhost","https://personal.example", f.base]) {
+    const res = await fetch(f.api + "login", { method: "OPTIONS", headers: { Origin: origin } });
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get("access-control-allow-origin"), origin);
+  }
+  const form = await fetch(f.api + "login", { method: "POST", body: "a=b" });
+  assert.equal(form.status, 415);
+  await f.anonymous("info?secret=test", undefined, 400);
+  await f.anonymous("login", { key: "x".repeat(205000) }, 413);
+});

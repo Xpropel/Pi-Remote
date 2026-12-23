@@ -1,0 +1,156 @@
+"use strict";
+const { Membership, projectInfo } = require("./members");
+const { check, exact, text, identity, checkedMask, opaqueId, digest, issue, secretHash } = require("./access");
+
+const FILE_LIMIT = 96 * 1024;
+const TOTAL_LIMIT = 384 * 1024;
+
+function sharedFiles(files) {
+  check(Array.isArray(files) && files.length <= 16, "file_limit");
+  let bytes = 0;
+  const names = new Set();
+  return files.map(f => {
+    exact(f, ["name","content"]);
+    const name = text(f.name, 150);
+    check(!/[\\/]/.test(name) && !name.startsWith(".") && !names.has(name), "file_name");
+    names.add(name);
+    check(typeof f.content === "string" && !f.content.includes("\0"), "file_type");
+    const size = Buffer.byteLength(f.content);
+    bytes += size;
+    check(size <= FILE_LIMIT && bytes <= TOTAL_LIMIT, "file_limit");
+    return { name, content: f.content };
+  });
+}
+
+class Projects extends Membership {
+  propose(actor, body) {
+    exact(body, ["version","proof","device","name"]);
+    return this.db.write(() => {
+      this.guard(actor, body);
+      const device = text(body.device), name = text(body.name);
+      const previous = this.db.one("SELECT * FROM projects WHERE device=? AND name=? AND active=1", device, name);
+      check(!previous?.active, "duplicate_project", 409);
+      const id = opaqueId();
+      // A re-enrolled workspace always gets a new opaque identity.
+      this.db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,?,?,1,1)", id, device, name);
+      this.bump();
+      this.db.audit(actor.id, "register_project", id);
+      return { id, name, device, ...this.issueCode(actor.id, id, "enrollment") };
+    });
+  }
+  renewProject(actor, id, body) {
+    exact(body, ["version","proof"]);
+    return this.db.write(() => {
+      this.guard(actor, body);
+      const p = this.db.one("SELECT * FROM projects WHERE id=? AND active=1 AND host_hash IS NULL", id);
+      check(p, "missing", 404);
+      this.bump();
+      this.db.audit(actor.id, "renew_registration", id);
+      return { id, name: p.name, device: p.device, ...this.issueCode(actor.id, id, "enrollment") };
+    });
+  }
+  removeProject(actor, id, body) {
+    exact(body, ["version","proof"]);
+    return this.db.write(() => {
+      this.guard(actor, body);
+      check(this.db.run("UPDATE projects SET host_hash=NULL,active=0,revision=revision+1 WHERE id=? AND active=1", id).changes, "missing", 404);
+      this.db.run("DELETE FROM invitations WHERE subject=?", id);
+      this.db.run("DELETE FROM grants WHERE project=?", id);
+      this.db.run("DELETE FROM files WHERE project=?", id);
+      this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'interrupted' ELSE 'blocked' END,prompt=''
+        WHERE project=? AND state IN ('queued','approval','running')`, id);
+      this.bump();
+      this.db.audit(actor.id, "revoke_project", id);
+      return {};
+    });
+  }
+  findRegistration(code) {
+    const hash = secretHash("enrollment", this.id, code);
+    const p = hash && this.db.one(`SELECT p.*, m.name AS operator FROM invitations i JOIN projects p ON i.subject=p.id
+      JOIN members m ON m.id=i.issuer WHERE i.hash=? AND i.kind='enrollment' AND i.expires>?
+      AND p.active=1 AND p.host_hash IS NULL AND m.active=1 AND m.role='admin' AND m.key_hash IS NOT NULL`, hash, Date.now());
+    check(p, "bad_invite", 401);
+    return { ...projectInfo(p), operator: p.operator };
+  }
+  enroll(body) {
+    exact(body, ["code","project","approval","files","grant"]);
+    check(typeof body.approval === "boolean");
+    return this.db.write(() => {
+      const ticket = this.redeem("enrollment", body.code);
+      check(ticket.subject === body.project, "bad_invite", 401);
+      const project = this.db.one("SELECT * FROM projects WHERE id=? AND active=1 AND host_hash IS NULL", ticket.subject);
+      check(project, "bad_invite", 401);
+      const files = sharedFiles(body.files ?? []);
+      const key = issue("host", this.id);
+      this.db.run("UPDATE projects SET host_hash=?,approval=? WHERE id=?", digest(key), Number(body.approval), project.id);
+      for (const file of files) {
+        this.db.run("INSERT INTO files VALUES(?,?,?,?)", opaqueId(), project.id, file.name, file.content);
+      }
+      // This choice belongs to the operator enrolling the host, not to the
+      // web administrator who requested enrollment.
+      if (body.grant !== undefined) {
+        exact(body.grant, ["name","bits"]);
+        const member = this.db.one("SELECT * FROM members WHERE login=? AND active=1 AND key_hash IS NOT NULL", identity(body.grant.name));
+        check(member && checkedMask(body.grant.bits), "unknown_member");
+        this.db.run("INSERT INTO grants VALUES(?,?,?)", member.id, project.id, body.grant.bits);
+        this.db.audit(null, "host_grant", member.id);
+      }
+      this.bump();
+      this.db.audit(null, "enroll", project.id);
+      return { key, project: { ...projectInfo(project), approval: body.approval } };
+    });
+  }
+  host(key) {
+    const hash = secretHash("host", this.id, key);
+    const p = hash && this.db.one("SELECT * FROM projects WHERE host_hash=? AND active=1", hash);
+    check(p, "bad_key", 401);
+    return { ...projectInfo(p), hash };
+  }
+  validHost(host) {
+    return !!this.db.one("SELECT 1 FROM projects WHERE id=? AND active=1 AND revision=? AND host_hash=?", host.id, host.revision, host.hash);
+  }
+  overview(actor, id) {
+    const p = this.project(actor, id);
+    const threads = this.db.all("SELECT id,title,updated FROM threads WHERE project=? AND deleted IS NULL ORDER BY updated DESC,id", id);
+    const files = p.bits & 8 ? this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", id) : [];
+    return { threads, files };
+  }
+  file(actor, project, id) {
+    this.project(actor, project, "files");
+    const file = this.db.one("SELECT name,content FROM files WHERE id=? AND project=?", id, project);
+    check(file, "missing", 404);
+    return file;
+  }
+
+  start(actor, project, body) {
+    exact(body, ["title"]);
+    const id = opaqueId(), title = text(body.title, 120);
+    return this.db.write(() => {
+      this.project(actor, project, "launch");
+      const now = Date.now();
+      this.db.run("INSERT INTO threads(id,project,title,created,updated) VALUES(?,?,?,?,?)", id, project, title, now, now);
+      this.db.audit(actor.id, "create_session", id);
+      return { id, title };
+    });
+  }
+  thread(actor, id, action = "view") {
+    const thread = this.db.one("SELECT * FROM threads WHERE id=? AND deleted IS NULL", id);
+    check(thread, "missing", 404);
+    const project = this.project(actor, thread.project, action);
+    return { thread, project };
+  }
+  removeThread(actor, id, body) {
+    exact(body, ["proof"]);
+    return this.db.write(() => {
+      this.verify(actor, body.proof);
+      this.thread(actor, id, "delete");
+      this.db.run("UPDATE threads SET deleted=?,title='' WHERE id=?", Date.now(), id);
+      this.db.run("DELETE FROM messages WHERE thread=?", id);
+      // Keep only IDs for deduplication and auditing. Never redispatch.
+      this.db.run("UPDATE jobs SET state='deleted',prompt='' WHERE thread=?", id);
+      this.db.audit(actor.id, "delete_session", id);
+      return {};
+    });
+  }
+}
+module.exports = { Projects, sharedFiles, FILE_LIMIT, TOTAL_LIMIT };

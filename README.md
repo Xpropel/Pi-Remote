@@ -142,6 +142,8 @@ npm install -g @earendil-works/pi-coding-agent
 pi --version
 ```
 
+**Using Pi Remote with a private group?** Choose **Team** on the sign-in screen and enter the team server address and your own member key. First-time members can redeem an invitation there. See [Set up a private team](DOC/90-private-team-mode.md) for the separate service, first administrator, project grants and recovery. Personal setup remains independent.
+
 ### Personal setup on this computer
 
 1. In the Pi-Remote directory run `npm run personal`. It checks Pi, installs locked dependencies, builds the web app, creates local credentials and installs the extension. A new installation listens on this computer only.
@@ -346,6 +348,8 @@ The [Docker template](deploy/docker/README.md) keeps both ports on this computer
 ---
 
 ## Security Model
+
+The following settings cover the personal relay. The [team service](DOC/90-private-team-mode.md) uses separate credentials, storage and text-only Pi workers. Its shared history and selected file snapshots are readable by the server operator.
 
 - **Delivery receipts.** Even with transcript storage off, the relay keeps up to 200 recent message IDs, outcomes and timestamps per account, device and session in `data/accounts/<account>/receipts/`. Before forwarding a message with a client ID it stores a digest of the scoped ID and a timestamp in a separate `.sends` file. The check covers the last ten minutes and holds up to 4,096 IDs per session. A full table or a write error prevents new forwards. These files omit message text. Old files are swept at startup and every minute. Deleting the session clears both kinds of records.
 - **Separated credentials**: Local extension channel (7001) and viewer channel (7002) use distinct tokens (plus optional Ed25519 device key auth & QR pairing). Secrets and `.env` files are gitignored.

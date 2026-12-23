@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "test:team": "npm run build && playwright test -c playwright.team.config.ts",
     "test:queue": "playwright test -c playwright.queue.config.ts",
     "test:i18n": "playwright test -c playwright.i18n.config.ts"
   },

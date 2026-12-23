@@ -1,4 +1,4 @@
-import { parseRelayInput } from "./relayEndpoint.ts"
+import { hasTeamCredential, parseRelayInput } from "./relayEndpoint.ts"
 import { t } from "../i18n/index.ts"
 
 export function addressKey(raw: string): string {
@@ -14,7 +14,7 @@ export function looksLikeViewerToken(text: string): boolean {
 
 export function changeRelayAddress(previous: string, token: string, next: string) {
   const parsed = parseRelayInput(next)
-  const secret = /[?#@]/.test(next) || /^pi-remote:/i.test(next.trim())
+  const secret = hasTeamCredential(next) || /[?#@]/.test(next) || /^pi-remote:/i.test(next.trim())
   if ("error" in parsed) {
     return { address: secret ? "" : next, token: "", error: secret ? parsed.error : "" }
   }

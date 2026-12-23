@@ -9,6 +9,10 @@
 import { normalizePairCodeInput } from "./pairLink.ts"
 import { t } from "../i18n/index.ts"
 
+import { hasTeamCredential } from "./credentials.ts"
+export { hasTeamCredential }
+export const teamCredentialHint = () => t("Choose Team to use a member key or invitation.")
+
 export const RELAY_SERVERS_STORAGE_KEY = "pi_remote_relay_servers_v1"
 export const RELAY_ACTIVE_URL_KEY = "pi_remote_relay_active_url_v1"
 export const MAX_SAVED_SERVERS = 12
@@ -153,6 +157,7 @@ function extractParamFromQueryOrHash(url: URL, keys: readonly string[]): string 
  */
 export function parseRelayInput(raw: string): ParsedRelayInput | { error: string } {
   const trimmed = String(raw || "").trim()
+  if (hasTeamCredential(trimmed)) return { error: teamCredentialHint() }
   if (!trimmed) return { error: t("Enter a relay server address") }
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
     return { error: t("Server address cannot contain spaces or line breaks") }
@@ -314,7 +319,7 @@ export function loadSavedServers(storage: StorageLike | null = defaultStorage())
         name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : parsed.host,
         url: parsed.wsUrl,
         host: parsed.host,
-        ...(typeof rec.token === "string" && rec.token.trim() ? { token: rec.token.trim() } : {}),
+        ...(typeof rec.token === "string" && rec.token.trim() && !hasTeamCredential(rec.token) ? { token: rec.token.trim() } : {}),
         lastUsedAt: typeof rec.lastUsedAt === "number" && Number.isFinite(rec.lastUsedAt) ? rec.lastUsedAt : 0,
       })
       if (out.length >= MAX_SAVED_SERVERS) break
@@ -330,6 +335,7 @@ export function saveServerProfile(
   input: { url: string; name?: string; token?: string },
   storage: StorageLike | null = defaultStorage(),
 ): RelayServerProfile[] {
+  if ((input.token && hasTeamCredential(input.token)) || (input.name && hasTeamCredential(input.name))) return loadSavedServers(storage)
   const parsed = parseRelayInput(input.url)
   if ("error" in parsed) return loadSavedServers(storage)
   const existing = loadSavedServers(storage)

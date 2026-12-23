@@ -5,7 +5,7 @@
  * Uses the TypeScript compiler installed in ui/node_modules/typescript with
  * allowJs + checkJs to catch runtime ReferenceErrors (TS2304 / TS2552),
  * TDZ use-before-declaration (TS2448), duplicate block declarations (TS2451),
- * and syntax errors across relay/, deploy/, protocol/, and scripts/.
+ * and syntax errors across relay/, team/, deploy/, protocol/, and scripts/.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
-const SCAN_DIRS = ["relay", "deploy", "protocol", "scripts"];
+const SCAN_DIRS = ["relay", "team", "deploy", "protocol", "scripts"];
 const EXTENSIONS = new Set([".js", ".cjs", ".mjs"]);
 const IGNORE_REL = new Set([
   "deploy/qrcode.js",

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { ModeGate } from "./team/ModeGate"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
@@ -34,6 +35,18 @@ import { t } from "../i18n/index.ts"
  * Single presentation tree: CursorApp (PiRoot + PiAppBody), wrapped in PiVariantBoundary to catch render errors.
  */
 export default function PiApp() {
+  const formFactorState = useFormFactor()
+  useLayoutEffect(() => {
+    if (!isIosNative() || typeof document === "undefined") return
+    document.documentElement.dataset.piPlatform = "ios"
+    return () => {
+      delete document.documentElement.dataset.piPlatform
+    }
+  }, [])
+  return <ModeGate><PersonalApp formFactorState={formFactorState} /></ModeGate>
+}
+
+function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof useFormFactor> }) {
   // Consume both fragments before useRelay can restore another server's
   // credentials. Browser join and pair links belong to the serving origin.
   const [hashJoinToken, setHashJoinToken] = useState(() => takeViewerTokenFromLocation())
@@ -41,7 +54,6 @@ export default function PiApp() {
   const origin = resolveRelayWsUrl("", location, null)
   const relay = useRelay(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined)
   const device = usePiDevice()
-  const formFactorState = useFormFactor()
   const [ui, act] = usePiUiState({
     onPersistError: () => relay.pushNotice({
       level: "warning", dedupeKey: "local-prefs-save",
@@ -116,13 +128,6 @@ export default function PiApp() {
     }
   }, [ui.view, relay.roomId, relay.notices, relay])
   const theme = usePiTheme(ui.prefs.theme, act)
-  useLayoutEffect(() => {
-    if (!isIosNative() || typeof document === "undefined") return
-    document.documentElement.dataset.piPlatform = "ios"
-    return () => {
-      delete document.documentElement.dataset.piPlatform
-    }
-  }, [])
   // Native callbacks should observe only committed state, including after a session switch.
   const nativeState = { ui, pairEntry, isPhone: device.viewport === "phone", formFactor: formFactorState.formFactor, snapshot: formFactorState.snapshot, relay }
   const androidStateRef = useRef(nativeState)

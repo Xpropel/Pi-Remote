@@ -1,0 +1,34 @@
+.pi-mode-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--cw-pi-hairline);
+  border-radius: 14px;
+  background: var(--pi-nested-bg);
+  padding: 4px;
+  margin-top: 22px;
+  gap: 4px;
+}
+.pi-mode-picker button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  border-radius: 10px;
+  min-height: 39px;
+  border: 1px solid transparent;
+  gap: 7px;
+  color: var(--cw-pi-text-secondary);
+  font-size: 14px;
+  font-weight: 550;
+  background: transparent;
+}
+.pi-mode-picker button[aria-pressed="true"] {
+  color: var(--cw-text);
+  background: var(--cw-surface);
+  border-color: var(--cw-pi-hairline-strong);
+  box-shadow: var(--cw-shadow-card);
+}
+.pi-mode-picker button:hover { color: var(--cw-text); }
+.pi-mode-loading { display: grid; height: 100dvh; place-content: center; }
+@media (max-width: 767px) {
+  .pi-mode-picker button { min-height: 44px; }
+}

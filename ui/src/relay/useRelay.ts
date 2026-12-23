@@ -286,6 +286,7 @@ import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
 import { localizeServerMessage } from "../i18n/serverMessages"
 import { parseRelayInput, relayDisplayHostFromUrl, type RelayServerProfile } from "./relayEndpoint"
+import { hasTeamCredential, teamCredentialHint } from "./relayEndpoint"
 import { useRelayLogin, usePeerLogout, type RelayLanding } from "./useRelayLogin"
 import { t, tpl } from "../i18n/index.ts"
 
@@ -766,6 +767,7 @@ export function useRelay(landing?: RelayLanding) {
   useEffect(() => {
     setViewerIdentityTransport({
       sendAdminCommand: (frame, registrationToken) => {
+        if (registrationToken && hasTeamCredential(registrationToken)) return Promise.reject(new RelayError("admin_required", teamCredentialHint()))
         if (loginId !== loginSession.id || !authedRef.current) return Promise.reject(new RelayError("offline", t("Connection closed")))
         const signed = frameWithAdminToken(frame, registrationToken || adminTokenRef.current)
         return channel.raw(signed, t("No response received; result unknown. Please check again later"))
@@ -3279,6 +3281,7 @@ export function useRelay(landing?: RelayLanding) {
 
   const login = useCallback((value: string) => {
     const next = value.trim()
+    if (hasTeamCredential(next)) { setAuthError(teamCredentialHint()); return }
     if (!next) { setAuthError(t("Enter viewerToken")); return }
     tokenRef.current = next
     setEverConnected(false)
@@ -3292,6 +3295,7 @@ export function useRelay(landing?: RelayLanding) {
       const parsed = parseRelayInput(rawUrl)
       if ("error" in parsed) return { ok: false, error: parsed.error }
       const next = (opts?.token ?? parsed.token ?? "").trim()
+      if (hasTeamCredential(next)) return { ok: false, error: teamCredentialHint() }
       if (targetUrl === parsed.wsUrl && next && tokenRef.current === next) {
         return { ok: true, url: parsed.wsUrl, host: parsed.host }
       }

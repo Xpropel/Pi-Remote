@@ -1,0 +1,138 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn, spawnSync } = require("node:child_process");
+const { createInterface } = require("node:readline");
+const { findPiPackageDir, findOnPath, piUpgradeAvailable } = require("../deploy/lib/attach-sysops.cjs");
+const { privateDir } = require("./database");
+const { check } = require("./access");
+const { RESPONSE_BYTES } = require("./jobs");
+
+function piEntry() {
+  const win = process.platform === "win32";
+  const binary = findOnPath(win ? ["pi.cmd","pi"] : ["pi"], process.platform);
+  const pkg = binary && (findPiPackageDir(binary) || findPiPackageDir(path.join(path.dirname(binary), "node_modules/@earendil-works/pi-coding-agent")));
+  check(pkg?.version && !piUpgradeAvailable(pkg.version, "1.10.0"), "pi_required");
+  check(!pkg.minimumNode || !piUpgradeAvailable(process.versions.node, pkg.minimumNode), "node_upgrade");
+  const { bin } = JSON.parse(fs.readFileSync(path.join(pkg.packageDir, "package.json"), "utf8"));
+  return fs.realpathSync(path.resolve(pkg.packageDir, bin.pi));
+}
+
+// The operator provisions a dedicated profile. Do not forward environment
+// secrets, the personal Pi configuration, the workspace, or the host key.
+function piOptions(dir) {
+  const agent = privateDir(path.join(dir, "pi"));
+  const home = privateDir(path.join(dir, "home"));
+  const cwd = privateDir(path.join(dir, "empty"));
+  const env = {
+    PATH: process.env.PATH, LANG: "C.UTF-8", HOME: home, USERPROFILE: home,
+    PI_CODING_AGENT_DIR: agent, PI_SKIP_VERSION_CHECK: "1", PI_OFFLINE: "1", DO_NOT_TRACK: "1",
+    PI_REMOTE_DISABLE_SHELL: "1", PI_REMOTE_ALLOW_BASH: "0",
+  };
+  if (process.platform === "win32") Object.assign(env, { SystemRoot: process.env.SystemRoot, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home });
+  return { env, cwd, windowsHide: true, stdio: ["pipe","pipe","ignore"] };
+}
+
+const flags = [
+  "--offline", "--no-approve", "--no-tools", "--no-mcp", "--no-extensions",
+  "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-session",
+  "--system-prompt", "You are Pi, a text-only assistant in a private team conversation. No tools or files are available. Use the supplied conversation for context and answer the latest message.",
+  "--mode", "rpc",
+];
+
+// Pi can exit successfully with an "unknown" model or substitute a custom
+// model for a typo. Compare against its configured catalog before accepting
+// work. This offline check does not contact a model or verify account credit.
+function preparePi(dir, selected) {
+  const entry = piEntry();
+  const options = piOptions(dir);
+  if (!selected) {
+    const file = path.join(options.env.PI_CODING_AGENT_DIR, "settings.json");
+    const prefs = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+    if (prefs.defaultProvider && prefs.defaultModel) selected = prefs.defaultProvider + "/" + prefs.defaultModel;
+  }
+  const parts = /^([a-zA-Z0-9_.-]+)\/([^\s]+)$/.exec(selected || "");
+  check(parts && !parts[1].startsWith("-") && !parts[2].startsWith("-"), "model_required");
+  const [, provider, model] = parts;
+  const args = [entry, ...flags, "--provider", provider, "--model", model];
+  const probe = spawnSync(process.execPath, args, {
+    ...options, stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: 12 * 1024 * 1024, encoding: "utf8",
+    input: JSON.stringify({ type: "get_available_models", id: "models" }) + "\n",
+  });
+  check(probe.status === 0 && !probe.error, "pi_check_failed");
+  const found = probe.stdout.split("\n").some(line => {
+    try {
+      const reply = JSON.parse(line);
+      return reply.id === "models" && reply.success && reply.data.models.some(m => m.provider === provider && m.id === model);
+    } catch { return false; }
+  });
+  check(found, "model_unavailable");
+  return (job, onText, signal) => runPi({ args, dir, provider, model }, job, onText, signal);
+}
+
+function runPi({ args, dir, provider, model }, job, onText, signal) {
+  return new Promise(resolve => {
+    const proc = spawn(process.execPath, args, piOptions(dir));
+    let answer, result, stopTimer, size = 0;
+    const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
+    const finish = (state, text) => {
+      if (result) return;
+      result = { state, text };
+      if (state !== "done") {
+        if (proc.stdin.writable) rpc({ type: "abort" });
+        proc.kill("SIGTERM");
+      }
+      proc.stdin.end();
+      stopTimer = setTimeout(() => proc.kill("SIGKILL"), 3000);
+    };
+    const abort = () => finish("interrupted");
+    proc.stdin.on("error", () => finish("failed"));
+    proc.on("error", () => finish("failed"));
+    proc.on("close", () => {
+      signal.removeEventListener("abort", abort);
+      clearTimeout(stopTimer);
+      resolve(result || { state: "failed" });
+    });
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) return abort();
+    const lines = createInterface({ input: proc.stdout });
+    lines.on("line", line => {
+      if (result) return;
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      if (event.type === "response") {
+        if (!event.success || event.data?.disposition === "handled") return finish("failed");
+        if (event.id === "check") {
+          if (event.data?.model?.provider !== provider || event.data?.model?.id !== model) return finish("failed");
+          rpc({ id: "init", type: "set_auto_retry", enabled: false });
+        }
+        if (event.id === "init") {
+          // A constant non-command prefix also protects prompts beginning
+          // with slash and bash syntax. Only this code emits RPC commands.
+          const message = "Recent conversation (JSON)\n" + JSON.stringify(job.history) + "\n\nLatest message\n" + job.message;
+          rpc({ id: "turn", type: "prompt", message });
+        }
+      }
+      if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
+        const text = event.assistantMessageEvent.delta;
+        if (typeof text !== "string" || !text) return;
+        size += Buffer.byteLength(text);
+        if (size > RESPONSE_BYTES) return finish("failed");
+        onText(text);
+      }
+      if (event.type === "message_end" && event.message?.role === "assistant") {
+        const { stopReason, content } = event.message;
+        if (!["stop","length"].includes(stopReason) || !Array.isArray(content)) return finish("failed");
+        answer = content.filter(c => c.type === "text").map(c => c.text).join("");
+      }
+      if (event.type === "agent_settled") {
+        if (event.aborted || !answer?.trim() || Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed");
+        finish("done", answer);
+      }
+    });
+    rpc({ id: "check", type: "get_state" });
+  });
+}
+
+module.exports = { preparePi, piEntry, piOptions };

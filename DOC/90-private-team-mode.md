@@ -1,70 +1,119 @@
-# Private teams
+# Private team setup
 
-**Design proposal.** This release runs in personal mode. It has no team listener, team account database, role editor or shared project switch. The interfaces below describe a future deployment.
+[简体中文](90-private-team-mode.zh-CN.md)
 
-## 1. Preserve the personal installation
+One private group can share a set of projects. Everyone uses the same web or mobile app. **Personal** remains the default on a fresh installation. **Team** has its own server, database, login keys and Pi workers. A personal relay can run on its own.
 
-The current relay binds sessions to the configured account in `relay/config.js` and `relay/local.js`. A viewer signs in through the existing v4 channel. Administration of that installation has its own credentials in `relay/viewer.js`. The account name `admin` is a data namespace. It confers no team role.
+Use this only with a trusted server operator, administrators and device owners. Team messages, queued text and shared file snapshots are readable on the team server. HTTPS protects transport. Personal encrypted rooms remain in the personal service. Keep sensitive or end-to-end encrypted work there.
 
-Keep one client application for web and mobile. A saved server profile selects either the existing personal adapter or a future team adapter on a separate origin. Both feed the same conversation list, composer, history and settings screens. Each adapter owns its login, connection, feature flags and local data. A mode mismatch closes the connection before the client sends a credential. A failed team login never tries personal tokens.
+## Sign in as a member
 
-Run the team relay under its own OS account with separate listeners, storage, Pi profiles, host enrollment and recovery credentials. Leave the personal installation, LAN settings, English default and unlimited personal connection duration unchanged. A personal setup runs without a team service.
+1. Open **Team** on the sign-in screen. If already in a personal account, use **Settings → General → Switch server** to return to sign-in. The web page served by the team server opens in Team mode.
+2. Enter the team's address, such as `192.168.1.20:8443` or `https://group.example.net`. A bare address uses HTTPS. Check the displayed destination with the administrator.
+3. The first time, choose **Claim a key with an invitation**. Enter your invited name and single-use invitation code. Save your member key in a password manager while it is displayed. Choose **I saved my key**, then **Sign in to team**.
+4. On later visits enter the address and **Member login key**. The server identifies the account and determines the role. You do not select a user or role. A new member has no access until an administrator grants it.
+5. **Sign out** returns to the two sign-in modes. Select a different address or enter another member's key to change accounts. The recent team list saves addresses only. Signing out of one device leaves other devices signed in.
 
-## 2. Who can do what
+An invitation and the matching name let the holder claim a key. Send these privately and verify who received them. Codes expire after 24 hours or their first successful use. The administrator can replace a lost invitation or reset a lost key. The server stores high-entropy credential digests. It cannot display the old key.
 
-The intended deployment is one invitation-only group on a private network. The operator creates the first administrator at the local console. Every person has an individual account. An administrator may invite or disable members, revoke their logins, assign roles, enroll devices with local confirmation and change project grants. A new member sees no projects until granted access.
+## Start a team server
 
-Administration alone does not include reading conversations, opening files or running Pi. An administrator uses the same explicit project grants as any other member. The member editor cannot elevate its own caller. On a single-admin installation the device owner can grant that administrator project access during local enrollment. Log this action. Preserve a confirmed recovery option at the console.
+Use a separate OS account and data directory. Use Node.js 24 LTS, or a release supported by both the project and Pi. Use the same code revision for the server, web app and worker. Run the following in a full checkout on the server.
 
-A grant names one active member, one enrolled device and one workspace on that device. Choose permissions using the following controls. Each row lists the entire required set, so removing a prerequisite disables dependent actions too.
+```sh
+npm ci
+npm --prefix ui ci
+npm --prefix ui run build
+npm run team -- init --name Studio --admin Lin
+npm run team -- serve
+```
 
-| UI control | Required grants | Allowed operations |
+Save the initial administrator's member key when printed in the interactive terminal. For noninteractive initialization, add `--out /private/owner.ptkey` to write a **new** private file. Put secrets and backups outside both the checkout and any served directory. Sign in on the same computer at `http://127.0.0.1:8443`. The default data directory is `~/.pi-remote-team`. Use the same `--data DIR` on each server command if you change it. The directory must be private to the service account (0700 on Unix).
+
+### Phone or another computer
+
+Loopback addresses on a phone point back to the phone. Use a private network address or a private DNS name reachable from that phone. Choose one of the following.
+
+- For direct access, use a certificate trusted by all clients that covers the IP or DNS name. Bind to the intended private interface and limit the firewall to trusted devices.
+
+```sh
+npm run team -- serve --listen 192.168.1.20 --port 8443 \
+  --cert /private/fullchain.pem --key /private/privkey.pem
+```
+
+- With a TLS reverse proxy, run `npm run team -- serve --public-origin https://group.example.net` and proxy that dedicated origin to `http://127.0.0.1:8443`. Forward the original `Origin` and `Authorization` headers. Enable WebSocket upgrades for `/team/v1/events` and `/team/v1/host`. Preserve paths, disable API caching and avoid logging request bodies or credentials.
+
+Open the team origin in a browser or enter its address in the app. The server accepts its own web origin and bundled mobile clients. If a separate trusted Pi Remote web app serves the login page, add `--allow-origin https://viewer.example.net` to the team server command. Repeat for each trusted origin. Use the team site directly when no separate origin is needed. Never disable certificate verification. For a private CA, install trust on each client and set `NODE_EXTRA_CA_CERTS` for the Node worker as appropriate.
+
+## Add the first project
+
+1. As an administrator, open **Manage members → Projects → Register project**. Choose a device label and project name. Confirm using your own member key. Send the one-time **enrollment code** to the device owner. It cannot be used for member login.
+2. On the device, use a dedicated restricted OS account. In a separate checkout run `npm ci` and install Pi with `npm install -g @earendil-works/pi-coding-agent`. The worker requires Pi 1.10.0 or newer installed by npm on PATH. Pi 1.10.0 requires at least Node 22.19. Save the enrollment code in a private file outside the project. On Unix use mode 0600.
+3. Register the directory. Check the team, requester, device, project and snapshots shown on the local terminal before typing `yes`. Use a fresh host directory per project. Keep this directory private. The example uses the requesting administrator as the initial project owner.
+
+```sh
+npm run team -- enroll --server https://group.example.net \
+  --root "$HOME/work/atlas" --host-dir "$HOME/team-hosts/atlas" \
+  --code-file "$HOME/atlas.ptcode" --grant-owner
+```
+
+- `--grant-owner` gives the **requesting administrator** all seven rights on this project. Omit it to start with no grants. If you are the only administrator you cannot grant yourself access in the editor. The local device owner can grant it at enrollment.
+- `--share README.md` optionally shares that text file as a snapshot. Repeat for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. This is not a secret scanner. Changes after enrollment do not update the snapshots.
+- Add `--require-approval` to require a different authorized reviewer for every message, including scheduled ones. Have at least two members with the right grants before enabling it.
+- If a code is lost or expires, choose **New enrollment code**. In a noninteractive setup `--confirm PROJECT_ID` must match the verified registration. Delete the spent code file after enrollment.
+
+### Configure Pi on that device
+
+Use only the dedicated Pi profile created inside the host directory. From a trusted folder, choose a provider you use. The following POSIX shell example uses a provider's interactive API key prompt. Replace `PROVIDER` and `MODEL_ID` with the provider name and exact model ID. For custom endpoints use Pi's `models.json` in the same dedicated profile. Do not store credentials in the command line or an application screen.
+
+```sh
+PI_CODING_AGENT_DIR="$HOME/team-hosts/atlas/pi" pi auth login PROVIDER --api-key
+npm run team -- host --host-dir "$HOME/team-hosts/atlas" --model PROVIDER/MODEL_ID --check
+npm run team -- host --host-dir "$HOME/team-hosts/atlas" --model PROVIDER/MODEL_ID
+```
+
+On PowerShell set `$env:PI_CODING_AGENT_DIR` in a dedicated shell for the login command and close that shell afterward. The host command also accepts the dedicated profile's `defaultProvider` and `defaultModel` when `--model` is omitted. Its offline check verifies the configured model ID without sending a message. It cannot verify a provider's balance or availability.
+
+Leave the team server and worker running. The worker starts a fresh, text-only Pi process per turn with an empty working directory. It forwards the current prompt and up to 24 recent messages within a 96 KiB history budget. It does not automatically send file snapshots to Pi. Tools, extensions, MCP, skills, context files, terminal access and personal credentials are disabled or excluded. Use a dedicated OS account for filesystem isolation.
+
+The first real prompt may consume model credit. In **Shared projects** check the device and project names, create a session and send a short message. If the project is absent, check the grant and enrollment. If it is offline, check the worker's connection and certificate. If a turn fails, verify the dedicated provider account and exact model, then review the task before sending again.
+
+## Invite and manage members
+
+Use **Manage members → Invite member** and privately share the server address, invited name and code. Confirm administrative changes with your own member key. Select a member, edit the role and permissions for each enrolled project, then choose **Review changes → Apply changes**. Check the count of affected work, including approvals. If another administrator made changes, close and reopen the updated entry before confirming again.
+
+| Permission | Required permissions | Scope |
 | --- | --- | --- |
-| View conversations | `view` | Project label, listed sessions, messages, updates and visible results |
-| Send prompts | `view`, `prompt` | Send a prompt or steer a turn, inspect and cancel one's own pending prompts |
-| Start sessions | `view`, `prompt`, `launch` | Start Pi in this registered workspace |
-| Open files | `view`, `files` | Read an explicitly shared file within the workspace, including cached previews |
-| Schedule prompts | `view`, `prompt`, `schedule` | Create, inspect or cancel one's own scheduled prompts |
-| Answer approvals | `view`, `prompt`, `approve` | Resolve an eligible pending prompt belonging to this project and turn |
-| Delete a session | `view`, `delete` | Delete the selected team session after fresh authentication and confirmation |
+| View conversations | View | See shared sessions, messages and results on one project |
+| Send messages | View, send | Submit text and cancel one's own pending work |
+| Start sessions | View, send, start | Create a new shared conversation |
+| Open shared files | View, files | Read only the snapshots shared at enrollment |
+| Schedule messages | View, send, schedule | Schedule a single message using the client's local time |
+| Approve requests | View, send, approve | Approve or reject another member's request |
+| Delete sessions | View, delete | Confirm deletion of shared history with a fresh key check |
 
-Keep shell access, edits to provider credentials, global host settings, full device directory browsing, arbitrary command passthrough and user-defined notification destinations unavailable in the first team version. Deny unrecognized actions. An approval grant cannot override local tool policy or authorize the requester's own high-risk action. Restrict each worker to the approved root and credentials using an OS-level isolation boundary. A prompt can cause tool use, and conversation text can contain source code or tool output. Explain this when granting access. Only place content suitable for all authorized project readers in that project.
+The editor includes prerequisites and removes dependent actions automatically. The server enforces them independently. The administrator role allows membership changes, registration and access to **Activity**. It gives no automatic project grant. Keep at least one enabled administrator with an activated key.
 
-**Example.** A member with view access on laptop A can read a shared project there. Giving that member prompt access on laptop B does not let them send messages on A. To allow scheduled prompts on B, include view, prompt and schedule for that specific device and workspace.
+- **Permission or role change** signs the affected member out on all devices. They can use the same key to sign in again. Their queued tasks and approvals stop. A later grant cannot revive an earlier request.
+- **Reset login key** revokes the previous key, open logins and outstanding invitations issued by that member. Send the replacement invitation privately. Disabling an account also revokes its key. Re-enabling requires a new invitation.
+- **Revoke project** disconnects the worker, removes grants and snapshots and blocks outstanding work. Reusing its old labels creates a separate project. Previously viewed content and work that reached Pi cannot be taken back.
+- **Tasks** shows pending messages, approval requests and failed or interrupted work. The server checks access at dispatch and before delivering output. A scheduled message over 15 minutes late is marked missed. If a dispatched turn loses its worker, review the outcome before retrying. It will not be automatically dispatched again.
 
-## 3. Shared screens and separate services
+## Storage and recovery
 
-Use the same rendering components after sign-in. The team adapter has an explicit account and team selector. Show the active mode, server, team and signed-in member before any message can be sent. Filter the project list at the server. For a visible read-only project, replace the send button with a short explanation. Only administrators see the member editor. It should show effective permissions and affected running or scheduled work before saving.
+Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 
-| Proposed team interface | Contract |
-| --- | --- |
-| `GET /team/v1/self` | Current authenticated member, team, role, policy revision, visible projects and effective actions |
-| `POST /team/v1/invites` | Single-use invitation bound to an intended identity and the issuing team |
-| `GET /team/v1/members` | Administrator-only list of member status, roles and grants, with a revision |
-| `PATCH /team/v1/members/{member}` | Change role, status or explicit grants atomically, requiring a matching revision |
-| `POST /team/v1/devices` | Begin enrollment, requiring confirmation on the destination host |
-| `GET /team/v1/audit` | Administrator-only paginated, filtered records of changes and denials |
-| `/team/v1/events` | Authenticated WebSocket for scoped subscriptions, commands, receipts and invalidations |
+```sh
+npm run team -- backup --out /private/studio-backup.sqlite
+npm run team -- restore --from /private/studio-backup.sqlite \
+  --data /private/restored --admin Lin --out /private/restored-owner.ptkey
+npm run team -- serve --data /private/restored
+```
 
-Use an established identity provider or passkey library with revocable server sessions. Require a fresh proof of identity for administrator actions, sensitive deletion and recovery. Bind the member and team from the authenticated server session. Ignore client-supplied authority claims. Keep enrollment credentials separate from member sign-in. Use authenticated transport, same-origin checks and the framework's request forgery protection. Do not put credentials in links, logs or client cache keys.
+An online backup is a consistent snapshot of the database. Protect worker credentials and provider profiles separately. Restore a trusted backup into a fresh directory, naming an activated administrator from the backup. Stop the previous service and workers before switching over. Recovery rotates the team ID, clears outstanding invitations, credentials, grants and file snapshots, disables other members, and quarantines pending work. Review the restored project names, generate new enrollment codes and register workers in fresh host directories. Re-enable members, reissue invitations and explicitly grant access. Historical conversations in active projects remain available after authorization.
 
-## 4. Enforce access at delivery
+If the administrator loses the key, stop the team service and run `npm run team -- recover --admin Lin` with the original data directory. Restart the same service. To return to personal use, stop the worker and team service, and choose **Personal** in the existing app.
 
-1. Resolve an opaque workspace identifier to a registered device and root. A path, a label or a session ID alone cannot select a project. Validate the host's membership in that project and the session's owning workspace. Deny a missing or ambiguous binding.
-2. Evaluate an allowlist of operations against active membership, the exact resource, effective grants and the host's own restrictions. Apply it to history, search, counts, notifications, cached responses, file previews, live subscriptions and attachment downloads. Return the same absence result for missing and inaccessible resources.
-3. Record the initiating member, team incarnation, membership revision, workspace revision, exact target, operation and idempotency ID with queued work. Record an independently authenticated device principal for host traffic. Reject reuse of the same ID for a different payload. Check authorization before returning an earlier result.
-4. Revalidate immediately before each dispatch, scheduled occurrence, approval and recipient delivery. Serialize the final dispatch decision with policy changes. The host checks the same revisions before starting work. If current policy cannot be confirmed, block the operation. A stale revision requires review. An old queued item cannot become valid again after regrant.
-5. When membership or a grant changes, atomically update the roster and affected revisions. Maintain at least one enabled administrator, including under concurrent edits. Reject stale edits and show the current state to the second administrator. Persist an invalidation alongside the change, close affected subscriptions, invalidate downloads and stop unstarted work. For a disabled member, revoke all sessions.
-6. Work already sent to Pi can have irreversible effects. Request a safe stop where supported, record its actual outcome or uncertainty, and prevent automatic retries. Never claim that a revocation erased data already read or rolled back an action already taken.
+## Verification
 
-Only a logged-in member may recover their own work in the original project. Key browser storage by mode, relay identity, team incarnation, member, device, workspace, session and generation. On account or mode change, close pending operations and clear the old view before showing the next one. Offline drafts remain separated. Require fresh authorization and user review after a policy change. Keep team history out of the offline cache by default. Clear revoked local data on the next contact.
-
-## 5. Storage, recovery and rollout
-
-For a small group, use a dedicated local transactional database with separate tables for principals, memberships, invitations, sessions, devices, workspaces, grants, pending jobs, receipts, invalidations and audit events. Store the team and resource identifiers explicitly in every scoped record. Make the last-admin check, revision check, affected-work transition and audit insert one transaction. Deny sensitive changes if that transaction cannot commit. Keep message bodies, prompts, passwords, bearer credentials, raw file paths and access keys out of the audit log.
-
-Start with an empty team store. Do not reuse personal identity files or infer a project grant from a personal device name. A future import requires the owner's explicit selection, local review, a backup, new IDs and new permissions. Never carry over pending commands, schedules, tokens or personal encryption keys. Keep existing encrypted personal rooms in their original installation. A team deployment requiring end-to-end encryption must keep shared content disabled until an independently reviewed group-key and revocation design is available.
-
-Back up the team database and associated files from a consistent snapshot. A restore must rotate the team incarnation, invalidate old sessions, rebind devices and keep pending work quarantined until reviewed. To roll back, stop team ingress and workers, retain the isolated backup and reconnect the untouched personal profile. Never merge queue files or reuse a credential across modes.
-
-Before activation, verify both adapters against identical UI workflows. Include two accounts with the same session label, two devices with the same folder name, competing administrator edits, mid-stream revocation, a stale phone after regrant, a pending approval, a due schedule, a retry after restart, restoration from backup and a new personal installation with no team dependency. The policy examples alone cannot prove production authentication, storage isolation or network enforcement.
+Run `node --test test/team-server.test.js test/team-storage.test.js test/team-host.test.js test/team-cli.test.js` for the service, persistence, worker and CLI tests. After installing Playwright Chromium, run `npm --prefix ui run test:team`. Set `PI_TEAM_TEST_LOCAL_PI=1` to exercise an installed Pi using a disposable profile and a loopback model fixture. These tests do not require a personal model account.

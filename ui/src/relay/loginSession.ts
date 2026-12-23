@@ -7,7 +7,7 @@ import { ADMIN_TOKEN_STORAGE_KEY } from "./devices.ts"
 import { newCid } from "./protocol.ts"
 import {
   RELAY_ACTIVE_URL_KEY,
-  forgetServerToken, loadSavedServers, readActiveRelayUrl, saveServerProfile, writeActiveRelayUrl,
+  hasTeamCredential, forgetServerToken, loadSavedServers, readActiveRelayUrl, saveServerProfile, writeActiveRelayUrl,
   type StorageLike,
 } from "./relayEndpoint.ts"
 
@@ -93,8 +93,8 @@ export class LoginSession {
   confirmEntry() { this.entryChecked = true }
 
   get id() { return this.record.id }
-  get viewer() { return this.record.viewer || "" }
-  get admin() { return this.record.admin || "" }
+  get viewer() { return this.record.viewer && !hasTeamCredential(this.record.viewer) ? this.record.viewer : "" }
+  get admin() { return this.record.admin && !hasTeamCredential(this.record.admin) ? this.record.admin : "" }
   get url() { return this.record.url }
 
   private ownsLogin(): boolean {
@@ -131,7 +131,7 @@ export class LoginSession {
 
   /** Only a successful token handshake can persist a newly entered token. */
   accept(url: string, token: string, name?: string) {
-    if (!url || url !== this.url || !token || !this.pending) return
+    if (!url || url !== this.url || !token || !this.pending || hasTeamCredential(token)) return
     this.pending = false
     if (!this.ownsLogin() || readActiveRelayUrl(this.storage) !== this.custom) return
     this.record = { ...this.record, viewer: token }
@@ -141,6 +141,7 @@ export class LoginSession {
   }
 
   setAdmin(secret: string) {
+    if (hasTeamCredential(secret)) return
     this.record = { ...this.record, admin: secret || undefined }
     if (!this.viewer || this.pending || !this.ownsLogin()) return
     this.write(this.record)
