@@ -61,15 +61,15 @@ function nextFrame(ws, pred, timeoutMs = 4000) {
   });
 }
 
-test("relay config keeps convenient personal defaults and supports tailscale mode + explicit overrides", () => {
+test("relay config uses hardened defaults and supports tailscale mode + explicit overrides", () => {
   assert.equal(DEFAULT_CONFIG.deploymentMode, "direct");
-  assert.equal(DEFAULT_CONFIG.viewerHost, "0.0.0.0");
+  assert.equal(DEFAULT_CONFIG.viewerHost, "127.0.0.1");
   assert.equal(DEFAULT_CONFIG.localHost, "127.0.0.1");
-  assert.equal(DEFAULT_CONFIG.allowLegacyLocal, true);
-  assert.equal(DEFAULT_CONFIG.requireAdminForCommands, false);
-  assert.equal(DEFAULT_CONFIG.requireAdminForStt, false);
-  assert.equal(DEFAULT_CONFIG.allowRemoteBash, true);
-  assert.equal(DEFAULT_CONFIG.allowRemoteShell, true);
+  assert.equal(DEFAULT_CONFIG.allowLegacyLocal, false);
+  assert.equal(DEFAULT_CONFIG.requireAdminForCommands, true);
+  assert.equal(DEFAULT_CONFIG.requireAdminForStt, true);
+  assert.equal(DEFAULT_CONFIG.allowRemoteBash, false);
+  assert.equal(DEFAULT_CONFIG.allowRemoteShell, false);
   assert.equal(DEFAULT_CONFIG.securityHeaders, true);
   assert.deepEqual(DEFAULT_CONFIG.cspExtraConnectSrc, []);
 
@@ -98,8 +98,10 @@ test("relay config keeps convenient personal defaults and supports tailscale mod
     assert.equal(tsCfg.localHost, "127.0.0.1");
     assert.equal(tsCfg.viewerHost, "127.0.0.1");
     assert.equal(tsCfg.allowLegacyLocal, false);
-    assert.equal(tsCfg.requireAdminForCommands, false);
-    assert.equal(tsCfg.requireAdminForStt, false);
+    assert.equal(tsCfg.requireAdminForCommands, true);
+    assert.equal(tsCfg.requireAdminForStt, true);
+    assert.equal(tsCfg.allowRemoteBash, false);
+    assert.equal(tsCfg.allowRemoteShell, false);
     assert.deepEqual(tsCfg.cspExtraConnectSrc, []);
 
     const envCfg = withEnv({
@@ -152,6 +154,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     requireAdminForCommands: true,
@@ -258,7 +261,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
   }
 });
 
-test("relay default personal mode allows settings_set and STT PUT with viewerToken alone", async () => {
+test("relay default hardened mode requires adminToken for settings_set and STT PUT", async () => {
   const dataDir = tmpDir("pi-srv-def-");
   const accountsDir = tmpDir("pi-srv-def-acct-");
   const relay = await startRelay({
@@ -269,6 +272,7 @@ test("relay default personal mode allows settings_set and STT PUT with viewerTok
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
   });
@@ -280,7 +284,8 @@ test("relay default personal mode allows settings_set and STT PUT with viewerTok
       headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
       body: JSON.stringify({ activeProviderId: "dashscope" }),
     });
-    assert.equal(sttPut.status, 200);
+    assert.equal(sttPut.status, 403);
+    assert.equal((await sttPut.json()).code, "admin_required");
 
     localWs = await openWs(`ws://127.0.0.1:${relay.localPort}`);
     localWs.send(JSON.stringify({
@@ -298,10 +303,16 @@ test("relay default personal mode allows settings_set and STT PUT with viewerTok
     viewerWs.send(JSON.stringify({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4"] }));
     assert.equal((await nextFrame(viewerWs, (m) => m.type === "auth_result")).ok, true);
 
+    viewerWs.send(JSON.stringify({ type: "command", id: "p0", room: "room-1", command: "settings_set", args: { key: "k", value: "v" } }));
+    const denied = await nextFrame(viewerWs, (m) => m.type === "ack" && m.id === "p0");
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, "admin_required");
+
     const forwardedPromise = nextFrame(localWs, (m) => m.type === "command" && m.command === "settings_set");
-    viewerWs.send(JSON.stringify({ type: "command", id: "p1", room: "room-1", command: "settings_set", args: { key: "k", value: "v" } }));
+    viewerWs.send(JSON.stringify({ type: "command", id: "p1", room: "room-1", command: "settings_set", args: { key: "k", value: "v" }, adminToken: ADMIN_TOKEN }));
     const forwarded = await forwardedPromise;
     assert.equal(forwarded.command, "settings_set");
+    assert.equal(Object.hasOwn(forwarded, "adminToken"), false);
   } finally {
     localWs?.close();
     viewerWs?.close();
@@ -351,19 +362,26 @@ test("team config defaults, file loading, env precedence, and optional requireAd
   await strict.owner.call("invites", { ...await strict.owner.guard(), name: "HasProof" }, 200);
 });
 
-test("setup buildLocalRelayConfig supports tailscale preset without altering default direct config", () => {
+test("setup buildLocalRelayConfig generates hardened loopback config in direct and tailscale modes", () => {
   const direct = buildLocalRelayConfig({ root: "/tmp/pi-demo" });
   assert.equal(direct.deploymentMode, "direct");
-  assert.equal(direct.viewerHost, "0.0.0.0");
-  assert.equal(direct.allowLegacyLocal, true);
-  assert.equal(direct.requireAdminForCommands, false);
-  assert.equal(direct.requireAdminForStt, false);
+  assert.equal(direct.viewerHost, "127.0.0.1");
+  assert.equal(direct.localHost, "127.0.0.1");
+  assert.equal(direct.allowLegacyLocal, false);
+  assert.equal(direct.requireAdminForCommands, true);
+  assert.equal(direct.requireAdminForStt, true);
+  assert.equal(direct.allowRemoteBash, false);
+  assert.equal(direct.allowRemoteShell, false);
 
   const ts = buildLocalRelayConfig({ root: "/tmp/pi-demo", tailscale: true, publicUrl: "https://node.tailnet.ts.net" });
   assert.equal(ts.deploymentMode, "tailscale");
   assert.equal(ts.viewerHost, "127.0.0.1");
   assert.equal(ts.localHost, "127.0.0.1");
   assert.equal(ts.allowLegacyLocal, false);
+  assert.equal(ts.requireAdminForCommands, true);
+  assert.equal(ts.requireAdminForStt, true);
+  assert.equal(ts.allowRemoteBash, false);
+  assert.equal(ts.allowRemoteShell, false);
   assert.equal(ts.publicUrl, "https://node.tailnet.ts.net");
 });
 

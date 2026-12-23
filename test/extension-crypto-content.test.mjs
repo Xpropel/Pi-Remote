@@ -500,7 +500,7 @@ for (const legacy of [false, true]) {
     const { bridge, sent, roomId } = migrationBridge()
     const relay = await startRelay({
       localHost: "127.0.0.1", viewerHost: "127.0.0.1", localPort: 0, viewerPort: 0,
-      localToken: crypto.randomUUID(), viewerToken: crypto.randomUUID(),
+      localToken: crypto.randomUUID(), allowLegacyLocal: true, viewerToken: crypto.randomUUID(),
       dataDir: fs.mkdtempSync(path.join(TMP, "wire-")), persistTranscripts: true, quiet: true,
     })
     const ws = new WebSocket("ws://127.0.0.1:" + relay.localPort)

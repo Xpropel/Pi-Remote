@@ -62,8 +62,8 @@ WantedBy=multi-user.target
 PI_REMOTE_LOCAL_TOKEN=<real localToken>
 PI_REMOTE_VIEWER_TOKEN=<real viewerToken>
 # PI_REMOTE_PERSIST_TRANSCRIPTS unset = stop persisting transcripts (default)
-# PI_REMOTE_ALLOW_LEGACY_LOCAL unset = still accept shared localToken on 7001 during migration;
-#   once every device is paired (all auth values in the web roster are "token"), set to 0 so 7001 accepts device tokens only
+# PI_REMOTE_ALLOW_LEGACY_LOCAL unset = shared localToken login is off (paired device tokens/keys only);
+#   set to 1 only for legacy deployments during migration, and 0 (or unset) once every device is paired
 ```
 
 - **Critical prerequisite** for this change: once the extension shifts from "always connected" to "window-gated", the server must already load tokens from env (as designed here), otherwise everything disconnects the moment step 1 ships.

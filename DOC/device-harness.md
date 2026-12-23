@@ -153,7 +153,7 @@ When an offline device is selected, its manifest is readable but cannot be opene
 ## 10. Non-Goals
 
 - Never move pi or model API calls to the cloud server.
-- Never use remote bash to launch pi. Bash remains disabled by `PI_REMOTE_ALLOW_BASH` and is unrelated to this feature.
+- Never use remote bash to launch pi. Bash (`PI_REMOTE_ALLOW_BASH`) and interactive shell (`PI_REMOTE_ALLOW_SHELL`) are off by default and unrelated to this feature.
 - Only enable automatic startup on a computer you control. Pause sharing before leaving the computer permanently offline.
 - See [session removal](../README.md#preview-hide-or-delete-a-session) for the difference between hiding history and moving a session to Trash. Device revocation is separate.
 - Pairing a device or viewer does not create a second user account.

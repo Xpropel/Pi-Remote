@@ -25,6 +25,7 @@ async function bootRelay(dataDir, extra = {}) {
   return startRelay({
     localPort: 0, viewerPort: 0, dataDir, quiet: true, exitOnListenError: false,
     localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN, adminToken: ADMIN_TOKEN,
+    allowLegacyLocal: true,
     flushIntervalMs: 10, perMessageDeflate: false, ...extra,
   })
 }

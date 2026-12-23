@@ -28,11 +28,12 @@ const DEFAULT_CONFIG = {
   deploymentMode: "direct",
   localPort: 7001,
   viewerPort: 7002,
-  // Listen addresses: local defaults to loopback (extension/attach connect locally or via tunnel);
-  // set PI_REMOTE_LOCAL_HOST=0.0.0.0 explicitly to expose publicly. Viewer defaults to all interfaces
-  // for mobile access and can be narrowed via PI_REMOTE_VIEWER_HOST.
+  // Listen addresses: both channels default to loopback. Remote access goes via Tailscale
+  // (tailscale serve or an explicit Tailscale-IP bind) or a TLS reverse proxy; opening them on
+  // all interfaces requires explicitly setting PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST
+  // plus TLS and access controls.
   localHost: "127.0.0.1",
-  viewerHost: "0.0.0.0",
+  viewerHost: "127.0.0.1",
   // Default tokens are empty placeholders and must be configured explicitly via
   // PI_REMOTE_LOCAL_TOKEN / PI_REMOTE_VIEWER_TOKEN (> relay/config.json > default; config.json is gitignored).
   localToken: "",
@@ -41,15 +42,16 @@ const DEFAULT_CONFIG = {
   // and managing viewer identity keys. Distinct from viewerToken. When unset (or shorter than MIN_TOKEN_LENGTH),
   // those identity-management actions stay disabled while normal viewing/messaging works.
   adminToken: "",
-  // Optional server-only privilege separation (default false in personal mode for convenience).
-  // Set true to require adminToken / adminSig for host-mutating commands (settings_set, model/MCP writes,
-  // set_prevent_sleep, harness_restart, update_pi, restart_host, update_components) or STT config/test writes.
-  requireAdminForCommands: false,
-  requireAdminForStt: false,
-  // Optional server-only remote execution switches (default true in personal mode for convenience).
-  // Set false (or PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1) to block centrally at the relay.
-  allowRemoteBash: true,
-  allowRemoteShell: true,
+  // Server-only privilege separation: adminToken / adminSig is required for host-mutating commands
+  // (settings_set, model/MCP writes, set_prevent_sleep, harness_restart, update_pi, restart_host,
+  // update_components) and STT config/test writes by default. Set false only for trusted single-user setups.
+  requireAdminForCommands: true,
+  requireAdminForStt: true,
+  // Server-only remote execution switches: remote bash and interactive PTY shell are blocked at the
+  // relay by default; enable explicitly with true / PI_REMOTE_ALLOW_BASH=1 / PI_REMOTE_ALLOW_SHELL=1.
+  // PI_REMOTE_DISABLE_SHELL=1 always blocks both.
+  allowRemoteBash: false,
+  allowRemoteShell: false,
   // Optional LAN & IPv6 policy (server-only; frontends cannot override):
   //   lanPolicy: "" (legacy: honor personalAccess if present, else viewerHost), "off" (loopback only),
   //              "pinned" (single IPv4 via personalAccess), or "private-subnet" (survives DHCP/Wi-Fi changes
@@ -125,8 +127,9 @@ const DEFAULT_CONFIG = {
   // used under Devices > Add controller to generate a QR code for mobile onboarding
   publicUrl: "",
   // -- device tokens (device.token) --
-  // During the compatibility period, shared localToken is still accepted (tagged legacy); PI_REMOTE_ALLOW_LEGACY_LOCAL=0 allows paired device tokens only
-  allowLegacyLocal: true,
+  // Shared localToken login is off by default: only paired device tokens/keys are accepted; legacy
+  // deployments explicitly set PI_REMOTE_ALLOW_LEGACY_LOCAL=1 or config.json allowLegacyLocal=true.
+  allowLegacyLocal: false,
   pairCodeTtlMs: PROTOCOL.limits.pairCodeTtlMs,
   // -- out-of-page notifications (R2-2 / P2-4b, orchestrator in relay/notify.js) --
   // Fixed fields (P4-1 preferences UI must bind to these exact fields):

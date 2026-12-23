@@ -32,6 +32,7 @@ function boot(dataDir = tmpDir(), extra = {}) {
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,
@@ -193,7 +194,7 @@ test("device.ops routing without an active session: the whole group reaches atta
   // the fire-and-track acceptance reply passes through untouched.
   for (const [index, command] of MUTATING_OPS.entries()) {
     const id = "op" + index;
-    v.send({ type: "command", id, deviceId: DEV, command, args: {} });
+    v.send({ type: "command", id, deviceId: DEV, command, args: {}, adminToken: ADMIN_TOKEN });
     const accepted = await v.type("command_accepted", (f) => f.id === id);
     assert.equal(accepted.timeoutMs, 15000, command);
     const forwarded = await win.type("command", (f) => f.command === command);
@@ -205,7 +206,7 @@ test("device.ops routing without an active session: the whole group reaches atta
   }
 
   // An attach-side validation error passes through with its code intact.
-  v.send({ type: "command", id: "opx", deviceId: DEV, command: "update_pi", args: {} });
+  v.send({ type: "command", id: "opx", deviceId: DEV, command: "update_pi", args: {}, adminToken: ADMIN_TOKEN });
   await v.type("command_accepted", (f) => f.id === "opx");
   const deniedForwarded = await win.type("command", (f) => f.command === "update_pi");
   win.send({ type: "command_result", id: deniedForwarded.id, ok: false, error: "pi is not an npm global install", code: "unsupported_install_method" });
@@ -225,7 +226,7 @@ test("device.ops routing with an active session: still attach, never the room", 
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  v.send({ type: "command", id: "r1", deviceId: DEV, command: "harness_restart", args: {} });
+  v.send({ type: "command", id: "r1", deviceId: DEV, command: "harness_restart", args: {}, adminToken: ADMIN_TOKEN });
   await v.type("command_accepted", (f) => f.id === "r1");
   const forwarded = await win.type("command", (f) => f.command === "harness_restart");
   win.send({ type: "command_result", id: forwarded.id, ok: true, data: { accepted: true, operationId: "op-r1" } });
@@ -247,8 +248,8 @@ test("device.ops routing with an active session: still attach, never the room", 
   assert.equal(ext.frames.some((f) => f.type === "command"), false, "extension room connection must not receive device operations");
 });
 
-test("admin-only commands: when requireAdminForCommands is enabled, viewer token alone is rejected (admin_required); adminToken passes", async (t) => {
-  const relay = await boot(tmpDir(), { requireAdminForCommands: true });
+test("admin-only commands: viewer token alone is rejected (admin_required); adminToken passes", async (t) => {
+  const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-admin-gate";
   const win = await attachWindow(relay, deviceOf(DEV), ["err.v4"]);

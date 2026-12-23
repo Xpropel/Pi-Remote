@@ -15,6 +15,8 @@ const LOG_PATH = path.join(TMP, "ext.log");
 process.env.PI_REMOTE_LOG = LOG_PATH;
 process.env.PI_REMOTE_ATTACH_FILE = path.join(TMP, "missing-attach.json");
 process.env.PI_REMOTE_TOKEN = "";
+// Remote shells are off by default; these tests exercise the PTY shell surface.
+process.env.PI_REMOTE_ALLOW_SHELL = "1";
 
 after(() => {
   fs.rmSync(TMP, { recursive: true, force: true });

@@ -7697,10 +7697,11 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
 
 export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (!bridge.roomId) throw new RemoteError("not_ready", "No active session room");
-  // Interactive PTY shell is enabled by default for convenience; disable with PI_REMOTE_ALLOW_SHELL=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
+  // Interactive PTY shell is off by default (secure default): the host must explicitly set
+  // PI_REMOTE_ALLOW_SHELL=1/true/on/yes; PI_REMOTE_DISABLE_SHELL=1 always disables it.
   const allowShellRaw = String(process.env.PI_REMOTE_ALLOW_SHELL || "").trim();
-  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowShellRaw)) {
-    throw new RemoteError("unsupported", "Interactive shell is disabled on this host (remove PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
+  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || !/^(1|true|on|yes)$/i.test(allowShellRaw)) {
+    throw new RemoteError("unsupported", "Interactive shell is off by default (to enable it, set PI_REMOTE_ALLOW_SHELL=1 on this host and restart pi; PI_REMOTE_DISABLE_SHELL=1 disables it entirely)");
   }
   const roomEncrypted = bridge.isRoomEncrypted(bridge.roomId);
   let enc: any = null;
@@ -13320,10 +13321,11 @@ export function bridgeBashCwdAllowed(bridge: any, want: any): boolean {
 }
 
 export async function bridgeCmdBash(bridge: any, args: any) {
-  // Remote bash is enabled by default for authenticated users; disable explicitly with PI_REMOTE_ALLOW_BASH=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
+  // Remote bash is off by default (secure default): the host must explicitly set
+  // PI_REMOTE_ALLOW_BASH=1/true/on/yes; PI_REMOTE_DISABLE_SHELL=1 always disables it.
   const allowBashRaw = String(process.env.PI_REMOTE_ALLOW_BASH || "").trim();
-  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowBashRaw)) {
-    throw new RemoteError("unsupported", "bash interface is disabled on this host (remove PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
+  if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || !/^(1|true|on|yes)$/i.test(allowBashRaw)) {
+    throw new RemoteError("unsupported", "Remote bash is off by default (to enable it, set PI_REMOTE_ALLOW_BASH=1 on this host and restart pi; PI_REMOTE_DISABLE_SHELL=1 disables it entirely)");
   }
   if (!args.command) throw new RemoteError("bad_args", "bash requires command");
   if (!bridge.pi || typeof bridge.pi.exec !== "function") throw new RemoteError("unsupported", "Current pi does not support exec");

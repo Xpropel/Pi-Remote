@@ -296,6 +296,7 @@ function bootRelay() {
     dataDir: fs.mkdtempSync(path.join(TMP, "relay-")),
     quiet: true, exitOnListenError: false,
     localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN,
+    allowLegacyLocal: true,
     flushIntervalMs: 10, perMessageDeflate: false, persistTranscripts: true,
   })
 }
