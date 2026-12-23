@@ -334,7 +334,7 @@ function CursorMobileShell({
     <>
       <div className="relative h-full" style={MOBILE_HOST_VARS}>
         <MobileNavShell
-          mode={ui.prefs.mobileNav}
+          mode={isStatic ? ui.prefs.mobileNav : "list"}
           data={mobileSide.data}
           actions={mobileActions}
           page={page === "chat" ? "session" : "list"}
