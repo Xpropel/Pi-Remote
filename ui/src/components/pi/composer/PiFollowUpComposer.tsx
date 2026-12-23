@@ -670,10 +670,9 @@ export function PiFollowUpComposer({
       <ProviderIcon provider={model.provider} model={model.modelId || model.name} size={16} className="shrink-0" />
       <span
         data-slot="pi-composer-model-label"
-        className="flex min-w-0 flex-1 flex-col text-left text-[12.5px] leading-[14px] font-medium text-(--cw-text-2)"
+        className="min-w-0 flex-1 truncate text-left text-[12.5px] leading-[16px] font-medium text-(--cw-text-2)"
       >
-        <span className="truncate">{model.name}</span>
-        {model.thinking && <span className="truncate text-[11px] leading-[12px]">{model.thinking}</span>}
+        {model.name}
       </span>
       <ChevronDown aria-hidden size={12} strokeWidth={2} className="shrink-0 text-(--cw-text-3)" />
     </button>
