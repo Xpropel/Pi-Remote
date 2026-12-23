@@ -106,15 +106,14 @@ async function main([command, ...args]) {
   }
   if (command === "host") {
     check(o["host-dir"], "usage");
+    const worker = require("../team/host");
     if (o.check) {
-      const { readPrivate } = require("../team/host");
-      readPrivate(path.join(o["host-dir"], "host.json"));
+      worker.readPrivate(path.join(o["host-dir"], "host.json"));
       require("../team/pi").preparePi(privateDir(o["host-dir"]), o.model);
       console.log("Pi found the configured team model locally. No test prompt was sent.");
       return;
     }
-    const { startHost } = require("../team/host");
-    stopOnSignal(startHost({
+    stopOnSignal(worker.startHost({
       dir: o["host-dir"], model: o.model,
       log: state => console.log("Team host " + state),
       onStop: reason => { console.error("Team host stopped · " + reason); process.exitCode = 1; },
