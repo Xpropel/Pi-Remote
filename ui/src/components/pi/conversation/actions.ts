@@ -20,6 +20,8 @@ export type PiImageLoad = {
 export interface PiTranscriptActions {
   /** File reference inside prose (FileChip / path-like inline code): open file pane. */
   openFile?: (path: string) => void
+  /** A scoped viewer can restrict references to its explicitly shared files. */
+  canOpenFile?: (path: string) => boolean
   /** User card "Send failed · Retry". */
   retrySend?: (item: PiUserItem) => void
   /** Queued-bubble actions (F4): the item is a remote-queue entry still

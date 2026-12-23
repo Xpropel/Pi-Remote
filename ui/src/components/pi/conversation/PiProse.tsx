@@ -1,9 +1,11 @@
-import { createContext, Fragment, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import ReactMarkdown, { type Components } from "react-markdown"
+import { createContext, Fragment, isValidElement, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown"
 import remarkBreaks from "remark-breaks"
 import remarkGfm from "remark-gfm"
-import { AgentProse, CodeChip, FileChip, InlineLink } from "@/components/kit"
-import { FileText, Square, SquareCheck } from "@/components/kit/icons"
+import { AgentProse, CodeChip, FileChip, FileTypeIcon, InlineLink } from "@/components/kit"
+import { fileKindOf } from "@/components/kit/diff/shared"
+import { usePiStatic } from "@/components/pi/shared/layers"
+import { Square, SquareCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
 import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
@@ -40,15 +42,26 @@ function formatCitationLineBadge(line?: number, endLine?: number): string {
 /** File citation pill (opens file pane): leading vector file icon + compact filename + subtle line-number badge, full path in title */
 function PiFileChip({ path, line, endLine, label }: { path: string; line?: number; endLine?: number; label?: ReactNode }) {
   const actions = usePiTranscriptActions()
+  const nested = useContext(InsideFileLinkContext)
+  const isStatic = usePiStatic()
   const open = actions?.openFile
   const target = formatFileTarget(path, line, endLine)
   const lineSuffix = formatChipLineSuffix(line, endLine)
   const lineBadge = formatCitationLineBadge(line, endLine)
+  // Keep inaccessible references readable. Never turn a nested link label
+  // into a second anchor or give a disabled control an actionable appearance.
+  if (nested || (!open && !isStatic) || actions?.canOpenFile?.(path) === false) {
+    return <>{label ?? (path + lineSuffix)}</>
+  }
+  const name = piBaseName(path)
+  const compact = middleTruncateText(name, 32)
+  const ext = compact.lastIndexOf(".")
   const title = lineSuffix ? `${path}${lineSuffix}` : path
   return (
     <FileChip
       tone="blue"
       title={title}
+      aria-label={label == null ? name + lineSuffix : undefined}
       data-pi-citation-pill=""
       className={cn("pi-citation-pill", FILE_CHIP_HIT)}
       onClick={
@@ -60,8 +73,13 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
           : undefined
       }
     >
-      <FileText size={12} strokeWidth={1.7} aria-hidden className="shrink-0 opacity-80" />
-      <span className="truncate">{label ?? middleTruncateText(piBaseName(path), 32)}</span>
+      <FileTypeIcon kind={fileKindOf(path)} />
+      {label == null && ext > 0 && compact.length - ext <= 10 ? (
+        <span className="inline-flex min-w-0">
+          <span className="truncate">{compact.slice(0, ext)}</span>
+          <span className="shrink-0">{compact.slice(ext)}</span>
+        </span>
+      ) : <span className="truncate">{label ?? compact}</span>}
       {lineBadge && <span className="pi-citation-line">{lineBadge}</span>}
     </FileChip>
   )
@@ -216,7 +234,7 @@ function MdLink({ href, className, allowFile, children }: { href?: string; class
         className={className}
         onClick={() => window.open(safe, "_blank", "noopener,noreferrer")}
       >
-        {children}
+        <InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>
       </InlineLink>
     )
   }
@@ -228,42 +246,43 @@ function MdLink({ href, className, allowFile, children }: { href?: string; class
           path={fileTarget.path}
           line={fileTarget.line}
           endLine={fileTarget.endLine}
-          label={<InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>}
+          label={children === piBaseName(fileTarget.path) ? undefined
+            : <InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>}
         />
       )
     }
   }
-  return <>{children}</>
+  return <InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>
 }
 
-function linkifyBareFileText(text: string): ReactNode {
-  const parts = splitBareFileRefs(text)
-  if (parts.length === 1 && parts[0].kind === "text") return text
-  return parts.map((part, i) =>
-    part.kind === "text" ? (
-      <Fragment key={i}>{part.text}</Fragment>
-    ) : (
-      <PiFileChip key={i} path={part.target.path} line={part.target.line} endLine={part.target.endLine} />
-    ),
-  )
-}
-
+// An inline-flex link is a single atomic box. Browsers can otherwise
+// break immediately after it, leaving a comma or period alone at line start.
+// Keep punctuation outside the anchor and out of the file request.
 function linkifyBareFileChildren(children: ReactNode): ReactNode {
-  if (typeof children === "string") return linkifyBareFileText(children)
-  if (Array.isArray(children)) {
-    let changed = false
-    const next = children.map((child, i) => {
-      if (typeof child !== "string") return child
-      const linked = linkifyBareFileText(child)
-      if (linked !== child) {
+  const output: ReactNode[] = []
+  let changed = false
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (typeof child !== "string") {
+      output.push(child)
+      continue
+    }
+    for (const part of splitBareFileRefs(child)) {
+      if (part.kind === "file") {
         changed = true
-        return <Fragment key={i}>{linked}</Fragment>
+        output.push(<PiFileChip key={output.length} {...part.target} />)
+        continue
       }
-      return child
-    })
-    return changed ? next : children
+      const last = output.at(-1)
+      const punctuation = /^[.,;:!?\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]+/u.exec(part.text)?.[0]
+      if (punctuation && isValidElement<{ node?: HastNode }>(last) &&
+          (last.type === PiFileChip || last.props.node?.tagName === "code" || last.props.node?.tagName === "a")) {
+        changed = true
+        output[output.length - 1] = <span key={output.length - 1} className="pi-citation-tail">{last}{punctuation}</span>
+        if (part.text.length > punctuation.length) output.push(part.text.slice(punctuation.length))
+      } else output.push(part.text)
+    }
   }
-  return children
+  return changed ? output : children
 }
 
 /**
@@ -272,12 +291,12 @@ function linkifyBareFileChildren(children: ReactNode): ReactNode {
  */
 const MD_COMPONENTS: Components = {
   p: ({ children }) => <p>{linkifyBareFileChildren(children)}</p>,
-  h1: ({ children }) => <h3>{children}</h3>,
-  h2: ({ children }) => <h3>{children}</h3>,
-  h3: ({ children }) => <h4>{children}</h4>,
-  h4: ({ children }) => <h4>{children}</h4>,
-  h5: ({ children }) => <h4>{children}</h4>,
-  h6: ({ children }) => <h4>{children}</h4>,
+  h1: ({ children }) => <h3>{linkifyBareFileChildren(children)}</h3>,
+  h2: ({ children }) => <h3>{linkifyBareFileChildren(children)}</h3>,
+  h3: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
+  h4: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
+  h5: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
+  h6: ({ children }) => <h4>{linkifyBareFileChildren(children)}</h4>,
   strong: ({ children }) => <strong>{linkifyBareFileChildren(children)}</strong>,
   em: ({ children }) => <em>{linkifyBareFileChildren(children)}</em>,
   del: ({ children }) => <del>{linkifyBareFileChildren(children)}</del>,
@@ -476,11 +495,18 @@ const THINKING_LOOK: MarkdownLook = { components: THINKING_COMPONENTS, openCode:
 /** Shared MarkdownBlock / StreamingMarkdown appearance for replies and thinking (defaults to reply) */
 const LookContext = createContext<MarkdownLook>(REPLY_LOOK)
 
+// react-markdown normally strips file: and drive-letter protocols before
+// MdLink sees them. Only a validated local href can reach the file handler.
+// Keep the library's default filtering for every other URL and attribute.
+function markdownUrl(url: string, key: string): string {
+  return key === "href" && parseFileLinkTarget(url) ? url : defaultUrlTransform(url)
+}
+
 /** Single Markdown block (memoized so the stable prefix is not re-parsed while streaming) */
 const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
   const { components } = useContext(LookContext)
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components} urlTransform={markdownUrl}>
       {content}
     </ReactMarkdown>
   )

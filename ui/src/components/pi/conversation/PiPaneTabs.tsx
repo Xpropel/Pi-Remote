@@ -58,15 +58,7 @@ export function PiPaneTabs({ active, changes, terminalRunning, showShell, file, 
     },
     {
       id: "file",
-      // File type icon (kit-requests pi b5: PaneTab.iconNode); colors match kit tab icons: active --cw-text-2, else --cw-icon-fg.
-      // Lettered type badges ("TS"/"JSON", 9px bold) also use --cw-text-2 when inactive: --cw-icon-fg is only 4.18 on pane bg (P4 ui-a11y),
-      // text needs 4.5; generic file icon ("File" tab with no file open) stays as before
-      iconNode: (
-        <FileTypeIcon
-          kind={file?.kind ?? "file"}
-          className={cn("size-3.5", active === "file" || (file != null && file.kind !== "file") ? "text-(--cw-text-2)" : "text-(--cw-icon-fg)")}
-        />
-      ),
+      iconNode: <FileTypeIcon kind={file?.kind ?? "file"} />,
       label: file?.name ?? t("Files"),
       labelMaxWidth: 150,
       title: file?.name,
@@ -117,7 +109,7 @@ function PaneTitleMenu({
         onSelect={() => onSelect("changes")}
       >{t("Changes")}</MenuItem>
       <MenuItem
-        icon={<FileTypeIcon kind={file?.kind ?? "file"} className="size-4 text-(--cw-icon-fg)" />}
+        icon={<FileTypeIcon kind={file?.kind ?? "file"} className="size-4" />}
         checked={active === "file"}
         onSelect={() => onSelect("file")}
       >

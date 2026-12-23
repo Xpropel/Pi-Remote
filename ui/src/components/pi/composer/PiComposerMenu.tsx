@@ -1,6 +1,7 @@
 import { useId, type ComponentProps, type KeyboardEvent, type ReactNode } from "react"
 import { DropdownMenu } from "radix-ui"
-import { FileTypeIcon, MENU_DIVIDER_BORDER, MENU_ROW_HL, MENU_ROW_HL_DATA, MENU_ROW_HL_HOVER, MenuLabel, MenuSeparator, MenuSurface, type FileKind } from "@/components/kit"
+import { FileTypeIcon, MENU_DIVIDER_BORDER, MENU_ROW_HL, MENU_ROW_HL_DATA, MENU_ROW_HL_HOVER, MenuLabel, MenuSeparator, MenuSurface } from "@/components/kit"
+import { fileKindOf } from "@/components/kit/diff/shared"
 import { ChartColumn, FileText, Image as ImageIcon, SquareSlash } from "@/components/kit/icons"
 import { usePiMenuSurface } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
@@ -257,16 +258,6 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
 }
 
 /* ------------------------------------------------------------------- @ mentions */
-
-function fileKindOf(path: string): FileKind {
-  const ext = path.split(".").pop()?.toLowerCase() ?? ""
-  if (ext === "ts" || ext === "mts") return "ts"
-  if (ext === "tsx") return "tsx"
-  if (ext === "json") return "json"
-  if (ext === "html") return "html"
-  if (ext === "md" || ext === "txt") return "txt"
-  return "file"
-}
 
 /** Bold the matching substring in the filename (case-insensitive) */
 function Highlight({ text, query }: { text: string; query: string }) {

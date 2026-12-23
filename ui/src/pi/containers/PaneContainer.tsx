@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
-import type { DiffRow, FileKind } from "@/components/kit"
+import type { DiffRow } from "@/components/kit"
+import { fileKindOf } from "@/components/kit/diff/shared"
 import { InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
@@ -191,7 +192,7 @@ export function PaneContainer(props: PiContainerProps) {
   )
 
   const tabFilePath = file.status === "ready" ? (file.payload.resolvedPath || requestPath || ui.file) : requestPath
-  const tabFile = tabFilePath ? { name: piBaseName(tabFilePath), kind: fileKindOfPath(tabFilePath) } : undefined
+  const tabFile = tabFilePath ? { name: piBaseName(tabFilePath), kind: fileKindOf(tabFilePath) } : undefined
 
   if (phone) {
     const shellActive = view === "shell" && shellMounted
@@ -294,17 +295,6 @@ function kitRow(row: PiPaneDiffRow): DiffRow {
   return row.n == null ? { kind: row.kind, text: row.text } : { kind: row.kind, n: row.n, text: row.text }
 }
 
-/** File type icon on tab (same lookup as PiDiffCard) */
-function fileKindOfPath(path: string): FileKind {
-  const p = path.toLowerCase()
-  if (p.endsWith(".json")) return "json"
-  if (p.endsWith(".html")) return "html"
-  if (p.endsWith(".tsx") || p.endsWith(".jsx")) return "tsx"
-  if (/\.(ts|mts|cts)$/.test(p)) return "ts"
-  if (/\.(js|mjs|cjs)$/.test(p)) return "js"
-  if (/\.(txt|md|log|csv)$/.test(p)) return "txt"
-  return "file"
-}
 
 /**
  * Exit code matches stream terminal cards: when absent, parse "Command exited with code N" appended by pi on the last line (splitExitTrailer in tools.ts);

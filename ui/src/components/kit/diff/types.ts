@@ -62,7 +62,10 @@ export interface DiffFold {
 export type DiffRow = DiffLine | DiffFold
 
 /** File type icon (FileTypeIcon, specs/ch3 §1.8) */
-export type FileKind = "json" | "html" | "ts" | "js" | "tsx" | "txt" | "file"
+export type FileKind =
+  | "json" | "html" | "ts" | "js" | "tsx" | "txt" | "file"
+  | "markdown" | "spreadsheet" | "image" | "pdf" | "document" | "presentation"
+  | "config" | "css" | "shell" | "python" | "database" | "code" | "diff" | "archive" | "audio" | "video" | "font"
 
 /** PR status pill */
 export type PrStatus = "open" | "draft"

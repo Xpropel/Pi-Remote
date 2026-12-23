@@ -198,6 +198,9 @@ const FILE_EXTENSIONS = new Set([
   "docx",
   "xlsx",
   "pptx",
+  "mdown",
+  "mkd",
+  "geojson",
 ])
 
 /** Common extensionless filenames (lowercase comparison). */
@@ -455,56 +458,46 @@ export function parseFileLinkTarget(href: string | undefined): FileTarget | null
   return line != null ? { path: cleanPath, line, ...(endLine != null ? { endLine } : {}) } : { path: cleanPath }
 }
 
-const BARE_REF_SCAN =
-  /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git@)[^\s"'<>()[\]{}\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+|file:\/\/[^\s"'<>()[\]{}\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+|(?:[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\/|[A-Za-z0-9._-]+[\\/])[A-Za-z0-9._\\/#:@+-]+/gi
-const TRAILING_PUNCT = /[.,;:!?]+$/
+// Keep the complete token so a URL, email address or command cannot be
+// mistaken for the local file at its tail. CJK list punctuation is a
+// separator, but letters in Chinese, Korean and Japanese names are not.
+const BARE_REF_SCAN = /(?:https?:\/\/|ftp:\/\/|ssh:\/\/|mailto:|git@)[^\s"'<>\u3000-\u303f\uff0c\uff1b]+|[^\s"'<>()[\]{},;!?`\u2018-\u201f\u3000-\u303f\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]+/giu
+const TRAILING_PUNCT = /[.:…]+$/
+const LIBRARY_NAME = /^(?:node|react|vue|next|nuxt|express|socket|three|d3|angular|alpine|nest|chart|electron|ember|backbone|p5|jquery|moment|deno|bun)\.(?:[cm]?[jt]sx?)$/i
 
-/**
- * Split un-backticked bare file paths in prose (must include `/`, `\`, or `file://` to avoid matching `Node.js` / `v2.2.0`).
- * Skips URLs (http/https/mailto/git@) and strips trailing CJK/ASCII punctuation.
- */
+/** Local paths and clear file names, including CJK names without a directory.
+ * Quoted inline code and explicit Markdown links are handled separately. */
 export function splitBareFileRefs(text: string): BareFileRefSegment[] {
-  if (!text || (!text.includes("/") && !text.includes("\\"))) return [{ kind: "text", text }]
+  if (!text || !/[./\\]/.test(text)) return [{ kind: "text", text }]
   const segments: BareFileRefSegment[] = []
   let cursor = 0
-  BARE_REF_SCAN.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = BARE_REF_SCAN.exec(text)) !== null) {
-    const rawMatched = match[0]
-    const start = match.index
-    // Skip entire URL match without splitting its path tail.
-    if (/^(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git@)/i.test(rawMatched)) continue
-    // Do not split immediately after [A-Za-z0-9_@] (e.g. inside `foo/bar` or `user@host/file.ts`) or after `://`.
-    if (start > 0) {
-      const prev = text[start - 1]
-      if (/[A-Za-z0-9_@]/.test(prev)) continue
-      if (start >= 3 && text.slice(start - 3, start) === "://") continue
-    }
-    // Trim trailing periods/commas/colons while keeping valid line suffixes like `:12` / `:12-20`.
-    let candidate = rawMatched
-    while (candidate.length > 0 && TRAILING_PUNCT.test(candidate)) {
-      const next = candidate.replace(TRAILING_PUNCT, "")
-      if (next === candidate) break
-      candidate = next
-    }
+  for (const match of text.matchAll(BARE_REF_SCAN)) {
+    const raw = match[0]
+    if (raw.length > 1024 || !/[./\\]/.test(raw)) continue
+    const candidate = raw.replace(TRAILING_PUNCT, "")
     if (!candidate) continue
-
-    let target: FileTarget | null = null
-    if (/^file:/i.test(candidate)) {
+    let target: FileTarget | null
+    if (/^file:\/\//i.test(candidate)) {
       target = parseFileLinkTarget(candidate)
-    } else if (!/^[^/\\]+@/.test(candidate)) {
-      const parsed = parseFileTarget(candidate)
-      if (parsed && (parsed.path.includes("/") || parsed.path.includes("\\")) && looksLikeFilePath(parsed.path)) {
-        target = parsed
+    } else {
+      if (URL_PREFIX.test(candidate) || /^[^/\\]*@/.test(candidate) || candidate.startsWith("\\\\")) continue
+      target = parseFileTarget(candidate)
+      if (!target || !looksLikeFilePath(target.path)) continue
+      const path = target.path
+      if (SCHEME_PREFIX.test(path) && !WINDOWS_DRIVE_PREFIX.test(path)) continue
+      if (!/[\\/]/.test(path)) {
+        // Plain "changes", package names and dot-only suffixes in explanations
+        // should not become links. A typed directory makes the intent clear.
+        if (path.lastIndexOf(".") < 1 || LIBRARY_NAME.test(path) || /^(?:process|import\.meta)\.env$/i.test(path)) continue
       }
     }
     if (!target) continue
-
+    const start = match.index
     if (start > cursor) segments.push({ kind: "text", text: text.slice(cursor, start) })
     segments.push({ kind: "file", raw: candidate, target })
     cursor = start + candidate.length
   }
-  if (segments.length === 0) return [{ kind: "text", text }]
+  if (!segments.length) return [{ kind: "text", text }]
   if (cursor < text.length) segments.push({ kind: "text", text: text.slice(cursor) })
   return segments
 }

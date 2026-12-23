@@ -341,3 +341,55 @@ test("separate approval, author cancellation of a schedule and deletion with fre
   await expect(page.getByText("No sessions yet")).toBeVisible()
   await f.owner.call("sessions/" + session.id, null, 404)
 })
+
+test("a team file citation only opens a snapshot the server grants to that viewer", async ({ page }) => {
+  const f = await setup()
+  const names = ["复审结论.md", "13-审查发现与修复验收.csv", "79-剩余22字段触发与保护条件.csv"]
+  const registration = await f.owner.call("projects", { ...await f.owner.guard(), name: "Review", device: "Desk" })
+  const { key } = await f.anonymous("host/enroll", {
+    code: registration.code, project: registration.id, approval: false, grant: { name: "Owner", bits: 127 },
+    files: names.map((name, i) => ({ name, content: "Snapshot " + i + "\nTrusted second line\nLast line" })),
+  })
+  const session = await f.owner.call("projects/" + registration.id + "/sessions", { title: "Results" })
+  const worker = await f.connect(key, true)
+  const member = await f.member("Reader")
+  await f.owner.edit(member.member.id, { [registration.id]: 1 })
+  const reads: string[] = []
+  page.on("request", req => { if (req.url().includes("/files/")) reads.push(req.url()) })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  const open = async () => {
+    await page.getByRole("button", { name: /Review/ }).click()
+    await button(page, "Results").click()
+  }
+  await open()
+  await f.owner.call("sessions/" + session.id + "/messages", { message: "Files", request: crypto.randomUUID() })
+  const offer = await worker.wait("offer")
+  worker.send({ type: "claim", id: offer.id })
+  await worker.wait("run")
+  const body = names.join("、") + "。\n\n[Second line](./" + encodeURIComponent(names[1]) + "#L2) · hidden.csv · ../" + names[0]
+  worker.send({ type: "delta", id: offer.id, text: body })
+  const refs = page.locator("[data-pi-citation-pill]")
+  await expect(refs).toHaveCount(4)
+  worker.send({ type: "result", id: offer.id, state: "done", text: body })
+  await expect(page.locator(".pt-thread")).not.toContainText("Pi · Running")
+  await expect(refs).toHaveCount(4)
+  expect(reads).toEqual([])
+  for (const [i, name] of names.entries()) {
+    await page.getByRole("link", { name, exact: true }).click()
+    await expect(dialog(page).locator("pre")).toContainText("Snapshot " + i)
+    await confirm(page, "Close")
+  }
+  await page.getByRole("link", { name: "Second line" }).click()
+  await expect(dialog(page).locator("mark")).toHaveText("Trusted second line")
+  expect(reads).toHaveLength(4)
+  expect(reads.every(url => /\/files\/[0-9a-f]{32}$/.test(url))).toBe(true)
+  await confirm(page, "Close")
+  await button(page, "Sign out").click()
+  await login(page, member.key)
+  await open()
+  await expect(page.locator(".pt-thread")).toContainText(names[0])
+  await expect(refs).toHaveCount(0)
+  await expect(page.locator(".pt-thread a")).toHaveCount(0)
+  expect(reads).toHaveLength(4)
+})

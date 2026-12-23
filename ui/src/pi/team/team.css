@@ -265,6 +265,7 @@
 .pt-file, .pt-task p { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pt-file, .pt-task { padding: 15px; background: var(--cw-bg); border-radius: 12px; }
 .pt-file { font-size: 13px; }
+.pt-file mark { color: inherit; background: color-mix(in srgb, var(--pt-brand) 22%, transparent); }
 .pt-task p { color: var(--cw-text) !important; max-height: 25vh; }
 
 .pt-project { display: grid; grid-template-columns: clamp(240px,25%,330px) minmax(0,1fr); min-height: 0; }

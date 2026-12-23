@@ -134,6 +134,37 @@ describe("ui/src/shell/filePreview.ts: file reference parsing and bare path dete
     }
   })
 
+  test("CJK Markdown and CSV references round-trip through both personal file readers", t => {
+    const root = tmpDir()
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const files = ["复审结论.md", "13-审查发现与修复验收.csv", "79-剩余22字段触发与保护条件.csv"]
+    const text = "材料：" + files.join("、") + "。"
+    const parts = splitBareFileRefs(text)
+    assert.equal(parts.map(p => p.kind === "text" ? p.text : p.raw).join(""), text)
+    const targets = parts.filter(p => p.kind === "file").map(p => p.target)
+    assert.deepEqual(targets.map(f => f.path), files)
+    for (const [i, file] of files.entries()) {
+      const content = i === 0 ? "# 完成\n" : "字段,状态\n" + i + ",已核对\n"
+      fs.writeFileSync(path.join(root, file), content)
+      assert.equal(readFileCjs(root, targets[i].path).data, content)
+      assert.equal(ext.readFileInRoot(root, targets[i].path).data, content)
+    }
+  })
+
+  test("file references preserve international paths and line ranges without promoting URLs or code terms", () => {
+    const text = "目录/最终清单.CSV:12-20、D:\\资料\\复审结论.md#L2、Résumé.md，file:///home/notes%20v2.md#L1"
+    assert.deepEqual(splitBareFileRefs(text).filter(x => x.kind === "file").map(x => x.target), [
+      { path: "目录/最终清单.CSV", line: 12, endLine: 20 }, { path: "D:\\资料\\复审结论.md", line: 2 },
+      { path: "Résumé.md" }, { path: "/home/notes v2.md", line: 1 },
+    ])
+    for (const text of [
+      "Node.js React.tsx Next.js process.env .map .csv v2.3.4",
+      "https://example.net/reports/复审结论.md user@host/report.csv https://example.net/sample(books.csv)",
+      "ftp://example.net/name.txt file://remotehost/private.md \\\\server\\secret.txt",
+      "https://example.net/a.ts?token=foo.js user@example.md //cdn.example.net/report.md",
+    ]) assert.deepEqual(splitBareFileRefs(text), [{ kind: "text", text }])
+  })
+
   test("splitBareFileRefs extracts bare file paths from prose with punctuation without touching URLs/libraries/versions", () => {
     const segs = splitBareFileRefs("Updated extension/src/bridge.ts:160-170, and created D:/pi-myself/AGENTS.md (new).")
     const files = segs.filter((s) => s.kind === "file")

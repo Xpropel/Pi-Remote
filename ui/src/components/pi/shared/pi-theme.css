@@ -160,6 +160,12 @@
   --cw-role-explorer: #4f69bf;
   --cw-role-designer: #9051c2;
   --cw-link: #3f6297;
+  --cw-file-reference: #135ca5;
+  --cw-file-icon-blue: #2474bd;
+  --cw-file-icon-teal: #008573;
+  --cw-file-icon-red: #c44346;
+  --cw-file-icon-violet: #7851bb;
+  --cw-file-icon-orange: #ba581e;
   /*
    * P3 (carryover #9 R2-B-03, #10 R2-B-m1, #22 N1; implemented by p3-base, accepted by lane a): raise light-mode readable code colors, line numbers, and DiffStat green to 4.5.
    * Computed with WCAG formula on actual backgrounds (HSL lightness lowered only, hue unchanged):
@@ -278,6 +284,7 @@
   --cw-primary-pending: #6e6e73;
   --cw-blue: #3a9bd9;
   --cw-link: #7fa6e0;
+  --cw-file-reference: #8dc2ff;
   --cw-link-chip-bg: #22324a;
   --cw-green: #7dbf9e;
   --cw-green-solid: #2ea872;
@@ -328,6 +335,11 @@
   /* Additions from tokens.local.css (inferred) */
   --cw-sidebar-nav-fg: #b4b4b8;
   --cw-scrollbar-thumb: #3a3a3d;
+  --cw-file-icon-blue: #76bcff;
+  --cw-file-icon-teal: #48d9b9;
+  --cw-file-icon-red: #fe8d91;
+  --cw-file-icon-violet: #bc9cfa;
+  --cw-file-icon-orange: #ffac71;
   --cw-file-icon-json: #c9a96a;
   /* JS badge: separated from warm yellow json toward lemon yellow; 7.6 on --cw-code-chip-bg #2C2C2F, 9.1 on --cw-surface-pane #1E1E20 */
   --cw-file-icon-js: #d4c05a;
@@ -2124,41 +2136,62 @@
   display: inline;
 }
 
-/* Citation Pill */
+/* File citations flow like text. Only the link and its small glyph are
+   colored at rest, so adjacent file names do not form a row of buttons. */
 [data-pi-root] .pi-citation-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 0.28em;
   max-width: 100%;
-  vertical-align: -2px;
-  padding: 1.5px 7px 1.5px 6px;
-  border-radius: 9999px;
-  border: 1px solid var(--pi-tint-blue-border);
-  background: var(--pi-tint-blue);
-  color: var(--cw-link);
-  font-family: var(--cw-font-mono);
-  font-size: 0.92em;
-  line-height: 1.35;
+  vertical-align: -0.18em;
+  padding: 0 0.04em;
+  background: transparent;
+  color: var(--cw-file-reference, var(--cw-link));
+  font: inherit;
+  font-size: 1em;
+  font-weight: 500;
+  line-height: 1.32;
   text-decoration: none;
   cursor: pointer;
-  transition: transform 120ms var(--pi-spring-snappy), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  border-radius: 4px;
+  transition: background-color 130ms ease;
 }
-[data-pi-root] .pi-citation-pill:hover {
-  transform: translateY(-1px);
-  background: color-mix(in srgb, var(--cw-blue) 18%, transparent);
-  border-color: color-mix(in srgb, var(--cw-blue) 42%, transparent);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--cw-blue) 14%, transparent);
+[data-pi-root][data-pi-layout="phone"] .pi-citation-pill { font-size: 0.96em; }
+[data-pi-root] .pi-citation-pill [data-slot="file-type-icon"] {
+  width: 1em;
+  height: 1em;
+  min-width: 13px;
+  min-height: 13px;
+  user-select: none;
+}
+[data-pi-root] .pi-citation-tail:has(> .pi-citation-pill) {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  vertical-align: -0.18em;
+  white-space: nowrap;
+}
+[data-pi-root] .pi-citation-tail > .pi-citation-pill { min-width: 0; }
+[data-pi-root] .pi-citation-pill:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+  background-color: color-mix(in srgb, var(--cw-file-reference, var(--cw-link)) 8%, transparent);
+}
+[data-pi-root] .pi-citation-pill:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 [data-pi-root] .pi-citation-pill:active {
-  transform: scale(0.97);
+  background-color: color-mix(in srgb, var(--cw-file-reference, var(--cw-link)) 15%, transparent);
 }
 [data-pi-root] .pi-citation-line {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
   border-radius: 9999px;
   background: color-mix(in srgb, var(--cw-blue) 15%, var(--cw-surface));
-  color: var(--cw-link);
+  color: var(--cw-file-reference, var(--cw-link));
   font-size: 0.85em;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -2257,9 +2290,6 @@
   [data-pi-root] .pi-skeleton-bar::after,
   [data-pi-root] .pi-voice-wave > span {
     animation: none !important;
-  }
-  [data-pi-root] .pi-citation-pill:hover {
-    transform: none !important;
   }
 }
 

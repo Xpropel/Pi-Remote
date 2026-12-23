@@ -303,12 +303,13 @@ describe("real session polish", () => {
   test(".js/.mjs/.cjs show JS badge while ts/jsx remain unchanged", async () => {
     const { fileKindOf } = await import("../ui/src/components/kit/diff/shared.ts")
     assert.deepEqual(["format.js", "a.mjs", "b.cjs", "c.ts", "d.mts", "e.tsx", "f.jsx"].map(fileKindOf), ["js", "js", "js", "ts", "ts", "tsx", "tsx"])
-    for (const src of [diffCard, code(read("ui/src/pi/containers/PaneContainer.tsx"))]) {
-      assert.match(src, /if \(\/\\\.\(js\|mjs\|cjs\)\$\/\.test\(p\)\) return "js"/)
-      assert.match(src, /if \(\/\\\.\(ts\|mts\|cts\)\$\/\.test\(p\)\) return "ts"/)
+    assert.deepEqual(["a.cts", "config.jsonc", "NOTES.MD", "report.csv", "plot.svg"].map(fileKindOf), ["ts", "json", "markdown", "spreadsheet", "image"])
+    for (const src of [diffCard, code(read("ui/src/pi/containers/PaneContainer.tsx")), code(read(`${CONV}/PiProse.tsx`)), code(read("ui/src/components/pi/composer/PiComposerMenu.tsx"))]) {
+      assert.match(src, /import \{ fileKindOf \} from "@\/components\/kit\/diff\/shared"/)
+      assert.match(src, /fileKindOf\((path|tabFilePath)\)/)
     }
     const icon = code(read("ui/src/components/kit/diff/FileTypeIcon.tsx"))
-    assert.match(icon, /\{kind === "ts" \? "TS" : "JS"\}/)
+    assert.match(icon, /kind === "ts" \? "TS" : "JS"/)
     assert.match(icon, /js: "text-\[color:var\(--cw-file-icon-js,/)
   })
 })

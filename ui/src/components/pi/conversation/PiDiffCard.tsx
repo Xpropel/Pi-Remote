@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { DiffStat, FileTypeIcon, UnifiedDiff, type SyntaxLang } from "@/components/kit"
+import { fileKindOf } from "@/components/kit/diff/shared"
 import { Check, Copy, ExternalLink } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
@@ -81,7 +82,7 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
   return (
     <div data-pi-part="diff-card" data-state={open ? "open" : "closed"} title={path} className={cn(CARD, CARD_GAP, className)}>
       <div className={cn(CARD_HEAD, CARD_DIVIDER, phone ? CARD_HEAD_H_PHONE : CARD_HEAD_H)}>
-        <FileTypeIcon kind={kindOf(path)} />
+        <FileTypeIcon kind={fileKindOf(path)} />
         <span className="min-w-0 truncate text-(--cw-text)">{displayPath}</span>
         <DiffStat added={added} removed={removed > 0 || added === 0 ? removed : undefined} />
         {!isStatic && actions && !failed && !cancelled && (
@@ -145,15 +146,4 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
       {overflowing && <PiCardFoot open={open} onToggle={() => setOpen(!open)} label={open ? "Collapse diff" : "Expand diff"} />}
     </div>
   )
-}
-
-function kindOf(path: string) {
-  const p = path.toLowerCase()
-  if (p.endsWith(".json")) return "json" as const
-  if (p.endsWith(".html")) return "html" as const
-  if (p.endsWith(".tsx") || p.endsWith(".jsx")) return "tsx" as const
-  if (/\.(ts|mts|cts)$/.test(p)) return "ts" as const
-  if (/\.(js|mjs|cjs)$/.test(p)) return "js" as const
-  if (/\.(txt|md|log|csv)$/.test(p)) return "txt" as const
-  return "file" as const
 }
