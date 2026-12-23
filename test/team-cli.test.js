@@ -93,15 +93,17 @@ test("serve accepts --trust-proxy flag cleanly", async t => {
     if (output.includes("Team service listening on")) ready.resolve();
   });
   proc.stderr.on("data", buf => { output += buf; });
-  t.after(async () => {
+  try {
+    await Promise.race([
+      ready.promise,
+      once(proc, "close").then(([code]) => { throw new Error("serve exited early: " + code + " " + output); }),
+    ]);
+    assert.match(output, new RegExp(`Team service listening on http://127\\.0\\.0\\.1:${port}\\b`));
+  } finally {
+    // Shut down serve before fixture(t) cleanup runs (node:test executes t.after hooks FIFO).
     if (proc.exitCode === null) {
       proc.kill("SIGTERM");
       await once(proc, "close");
     }
-  });
-  await Promise.race([
-    ready.promise,
-    once(proc, "close").then(([code]) => { throw new Error("serve exited early: " + code + " " + output); }),
-  ]);
-  assert.match(output, new RegExp(`Team service listening on http://127\\.0\\.0\\.1:${port}\\b`));
+  }
 });

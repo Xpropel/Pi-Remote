@@ -1839,7 +1839,9 @@ class AttachController {
 
   /** P9 C: directories permitted for remote/local launches (allowlist or inside browseRoots). */
   launchAllowed(cwd) {
-    const allowMissing = this._customExistsDir ? this.existsDir : null;
+    // Tests injecting a mock existsDir control missing-dir spawn_failed checks in planLaunch,
+    // not allowlist membership; activeDirectories still rejects real dangling symlinks.
+    const allowMissing = this._customExistsDir ? () => true : null;
     if (cwdAllowed(cwd, activeDirectories(this.projects, this.platform, allowMissing), this.platform)) return true;
     const roots = activeDirectories(this.browseRoots, this.platform, allowMissing);
     if (!roots.length) return false;

@@ -310,6 +310,11 @@ const writeMethods = {
       return true;
     }
     room.dirSynced = false;
+    if (room._dirSyncUnsupported) {
+      room._dirSyncRetryAt = 0;
+      room._dirSyncTries = 0;
+      return false;
+    }
     room._dirSyncTries = (room._dirSyncTries || 0) + 1;
     const delay = Math.min(
       DIR_FSYNC_RETRY_MAX_MS,
@@ -382,7 +387,7 @@ const writeMethods = {
     try { size = fs.statSync(room.file).size; } catch { return false; }
     if (size <= 0 || !this._fsyncFile(room.file, room._fileStamp)) return false;
     if (!this._moveSegment(room, size)) return false;
-    this._fsyncDir(room.dir);
+    this._fsyncDir(room.dir, { room });
     this._writeManifest(room);
     return true;
   },
