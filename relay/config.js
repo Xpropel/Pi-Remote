@@ -50,6 +50,15 @@ const DEFAULT_CONFIG = {
   // Set false (or PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1) to block centrally at the relay.
   allowRemoteBash: true,
   allowRemoteShell: true,
+  // Optional LAN & IPv6 policy (server-only; frontends cannot override):
+  //   lanPolicy: "" (legacy: honor personalAccess if present, else viewerHost), "off" (loopback only),
+  //              "pinned" (single IPv4 via personalAccess), or "private-subnet" (survives DHCP/Wi-Fi changes
+  //              by filtering accepted sockets to loopback, RFC1918, Tailscale, and optional same-/64 IPv6).
+  //   allowLanLocal: false (default). Set true to permit private-subnet hosts to reach device port 7001.
+  //   allowIpv6Lan: false (default). Set true to opt into same-/64 IPv6 LAN candidates & source filtering.
+  lanPolicy: "",
+  allowLanLocal: false,
+  allowIpv6Lan: false,
   // HTTP response security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, CSP).
   // cspConnectSrc (optional) replaces the default connect-src allowlist to strictly restrict outbound origins;
   // cspExtraConnectSrc appends extra connect-src entries (e.g. a custom proxy or private domain).
@@ -192,7 +201,7 @@ function validConfigInt(value, { min, max }) {
  * numeric tokens silently look unset, object paths crash startup).
  */
 const STRING_CONFIG_FIELDS = [
-  "deploymentMode", "localHost", "viewerHost", "dataDir", "accountsDir", "accountId", "serverName", "publicUrl",
+  "deploymentMode", "lanPolicy", "localHost", "viewerHost", "dataDir", "accountsDir", "accountId", "serverName", "publicUrl",
   "localToken", "viewerToken", "adminToken", "notifyWebhookUrl", "webRoot",
 ];
 /**
@@ -201,7 +210,8 @@ const STRING_CONFIG_FIELDS = [
  */
 const BOOLEAN_CONFIG_FIELDS = [
   "quiet", "persistTranscripts", "allowLegacyLocal", "perMessageDeflate", "exitOnListenError",
-  "requireAdminForCommands", "requireAdminForStt", "allowRemoteBash", "allowRemoteShell", "securityHeaders",
+  "requireAdminForCommands", "requireAdminForStt", "allowRemoteBash", "allowRemoteShell",
+  "allowLanLocal", "allowIpv6Lan", "securityHeaders",
 ];
 
 function describeValue(value) {
@@ -406,6 +416,30 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   if (process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL != null) config.notifyWebhookUrl = String(process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL).trim();
   else config.notifyWebhookUrl = typeof config.notifyWebhookUrl === "string" ? config.notifyWebhookUrl.trim() : "";
   config.notifyEvents = sanitizeNotifyEvents(config.notifyEvents);
+  const lanPolicyEnv = process.env.PI_REMOTE_LAN_POLICY;
+  if (lanPolicyEnv != null && String(lanPolicyEnv).trim() !== "") config.lanPolicy = String(lanPolicyEnv).trim().toLowerCase();
+  else config.lanPolicy = typeof config.lanPolicy === "string" ? config.lanPolicy.trim().toLowerCase() : "";
+  if (config.lanPolicy && !["off", "pinned", "private-subnet"].includes(config.lanPolicy)) {
+    console.warn(`[config] invalid lanPolicy value (expected "", "off", "pinned", or "private-subnet"): falling back to ""`);
+    config.lanPolicy = "";
+  }
+  config.allowLanLocal = parseBoolEnv(process.env.PI_REMOTE_ALLOW_LAN_LOCAL, config.allowLanLocal === true);
+  config.allowIpv6Lan = parseBoolEnv(process.env.PI_REMOTE_ALLOW_IPV6_LAN, config.allowIpv6Lan === true);
+  if (config.lanPolicy === "off") {
+    if (!process.env.PI_REMOTE_LOCAL_HOST) config.localHost = "127.0.0.1";
+    if (!process.env.PI_REMOTE_VIEWER_HOST) config.viewerHost = "127.0.0.1";
+  } else if (config.lanPolicy === "private-subnet") {
+    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
+    if (!hasExplicitViewer && !process.env.PI_REMOTE_VIEWER_HOST) {
+      config.viewerHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
+    }
+    if (config.allowLanLocal) {
+      const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
+      if (!hasExplicitLocal && !process.env.PI_REMOTE_LOCAL_HOST) {
+        config.localHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
+      }
+    }
+  }
   // Only the three documented values survive; anything else warns and falls
   // back to "allow" (same sanitize pattern as the rest of this loader).
   if (config.cryptoPlaintextRooms !== "allow" && config.cryptoPlaintextRooms !== "readonly" && config.cryptoPlaintextRooms !== "deny") {

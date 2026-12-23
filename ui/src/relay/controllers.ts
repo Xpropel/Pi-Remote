@@ -35,6 +35,9 @@ export interface RemoteControllersCounts {
 export interface DeploymentAccessInfo {
   publicUrl: string
   lanUrls: string[]
+  tailscaleUrl?: string
+  tailscaleUrls?: string[]
+  ipv6Urls?: string[]
   viewerPort: number
   serverName: string
 }
@@ -222,9 +225,13 @@ export function normalizeControllersPayload(msg: Record<string, unknown>): Remot
   }
   const rawAccess = msg.access && typeof msg.access === "object" ? (msg.access as Record<string, unknown>) : {}
   const publicUrl = typeof rawAccess.publicUrl === "string" ? rawAccess.publicUrl.trim() : ""
-  const lanUrls = Array.isArray(rawAccess.lanUrls)
-    ? rawAccess.lanUrls.filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u.trim())).map((u) => u.trim())
+  const urlList = (raw: unknown) => Array.isArray(raw)
+    ? raw.filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u.trim())).map((u) => u.trim())
     : []
+  const lanUrls = urlList(rawAccess.lanUrls)
+  const tailscaleUrl = typeof rawAccess.tailscaleUrl === "string" ? rawAccess.tailscaleUrl.trim() : ""
+  const tailscaleUrls = urlList(rawAccess.tailscaleUrls)
+  const ipv6Urls = urlList(rawAccess.ipv6Urls)
   const viewerPort = typeof rawAccess.viewerPort === "number" && Number.isFinite(rawAccess.viewerPort) ? rawAccess.viewerPort : 7002
   const serverName = typeof rawAccess.serverName === "string" ? rawAccess.serverName.trim() : ""
   return {
@@ -232,7 +239,15 @@ export function normalizeControllersPayload(msg: Record<string, unknown>): Remot
     loaded: true,
     controllers,
     counts,
-    access: { publicUrl, lanUrls, viewerPort, serverName },
+    access: {
+      publicUrl,
+      lanUrls,
+      ...(tailscaleUrl ? { tailscaleUrl } : {}),
+      ...(tailscaleUrls.length ? { tailscaleUrls } : {}),
+      ...(ipv6Urls.length ? { ipv6Urls } : {}),
+      viewerPort,
+      serverName,
+    },
   }
 }
 
@@ -290,7 +305,7 @@ export function isLoopbackOrigin(url: string): boolean {
 
 export interface ControllerAccessOption {
   url: string
-  kind: "public" | "current" | "lan" | "loopback"
+  kind: "public" | "tailscale" | "current" | "lan" | "ipv6" | "loopback"
   title: string
   badge: string
 }
@@ -333,6 +348,19 @@ export function buildControllerAccessOptions(
   // 3. Deployment-detected LAN IPv4 addresses (same Wi-Fi scan when desktop is on 127.0.0.1)
   for (const lan of access?.lanUrls ?? []) {
     push(lan, "lan", t("LAN URL (same Wi-Fi)"), t("LAN"))
+  }
+
+  // 3b. Tailscale Serve HTTPS URL & direct tailnet IPv4 URLs (separate from plain LAN candidates)
+  if (access?.tailscaleUrl) {
+    push(access.tailscaleUrl, "tailscale", "Tailscale Serve (HTTPS)", "Tailscale")
+  }
+  for (const ts of access?.tailscaleUrls ?? []) {
+    push(ts, "tailscale", "Tailscale", "Tailscale")
+  }
+
+  // 3c. Opt-in same-/64 IPv6 LAN addresses
+  for (const v6 of access?.ipv6Urls ?? []) {
+    push(v6, "ipv6", "IPv6 LAN", "IPv6")
   }
 
   // 4. Last-resort loopback fallback (UI displays a warning when only loopback is available)

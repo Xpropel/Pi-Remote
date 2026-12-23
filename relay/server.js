@@ -202,7 +202,23 @@ function startRelay(overrides = {}, onFatalChannel) {
       maxBytes: config.fileCacheMaxBytes,
       maxItems: config.fileCacheMaxItems,
     });
+    let relayId = "";
+    try {
+      const idFile = path.join(config.accountsDir, ".relay-id");
+      if (fs.existsSync(idFile)) {
+        const raw = fs.readFileSync(idFile, "utf8").trim();
+        if (/^[a-f0-9]{32}$/.test(raw)) relayId = raw;
+      }
+      if (!relayId) {
+        relayId = require("node:crypto").randomBytes(16).toString("hex");
+        fs.mkdirSync(config.accountsDir, { recursive: true });
+        fs.writeFileSync(idFile, relayId + "\n", { encoding: "utf8", mode: 0o600 });
+      }
+    } catch {
+      relayId = require("node:crypto").randomBytes(16).toString("hex");
+    }
     const relayContext = {
+      relayId,
       index,
       devices,
       viewerPressure: () => recentViewerPressure(rooms.viewerBudget),

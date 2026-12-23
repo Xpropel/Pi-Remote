@@ -24,6 +24,10 @@ export interface RelayServerProfile {
   url: string
   host: string
   token?: string
+  /** Non-secret persistent relay instance ID from /healthz (binds fallbackUrls to the same server). */
+  relayId?: string
+  /** Discovered alternate ws:// or wss:// URLs for the same relay instance (LAN / IPv6 / Tailscale / public). */
+  fallbackUrls?: string[]
   lastUsedAt: number
 }
 
@@ -39,6 +43,11 @@ export interface StorageLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
   removeItem(key: string): void
+}
+
+/** Adapt `{ get, set, remove }` storage wrappers (such as `safeStore`) to `StorageLike`. */
+export function adaptStorage(store: { get(k: string): string | null; set(k: string, v: string): unknown; remove(k: string): unknown }): StorageLike {
+  return { getItem: (k) => store.get(k), setItem: (k, v) => { store.set(k, v) }, removeItem: (k) => { store.remove(k) } }
 }
 
 interface CapacitorGlobal {
@@ -314,12 +323,24 @@ export function loadSavedServers(storage: StorageLike | null = defaultStorage())
       if ("error" in parsed) continue
       if (seen.has(parsed.wsUrl)) continue
       seen.add(parsed.wsUrl)
+      const rawFallbacks = Array.isArray(rec.fallbackUrls) ? rec.fallbackUrls : []
+      const fallbackUrls: string[] = []
+      for (const f of rawFallbacks) {
+        if (typeof f !== "string") continue
+        const fp = parseRelayInput(f)
+        if ("error" in fp || fp.wsUrl === parsed.wsUrl || fallbackUrls.includes(fp.wsUrl)) continue
+        fallbackUrls.push(fp.wsUrl)
+        if (fallbackUrls.length >= 8) break
+      }
+      const relayId = typeof rec.relayId === "string" && /^[a-f0-9]{32}$/.test(rec.relayId) ? rec.relayId : undefined
       out.push({
         id: typeof rec.id === "string" && rec.id ? rec.id : parsed.wsUrl,
         name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : parsed.host,
         url: parsed.wsUrl,
         host: parsed.host,
         ...(typeof rec.token === "string" && rec.token.trim() && !hasTeamCredential(rec.token) ? { token: rec.token.trim() } : {}),
+        ...(relayId ? { relayId } : {}),
+        ...(fallbackUrls.length ? { fallbackUrls } : {}),
         lastUsedAt: typeof rec.lastUsedAt === "number" && Number.isFinite(rec.lastUsedAt) ? rec.lastUsedAt : 0,
       })
       if (out.length >= MAX_SAVED_SERVERS) break
@@ -350,6 +371,8 @@ export function saveServerProfile(
       : prev?.token
         ? { token: prev.token }
         : {}),
+    ...(prev?.relayId ? { relayId: prev.relayId } : {}),
+    ...(prev?.fallbackUrls?.length ? { fallbackUrls: prev.fallbackUrls } : {}),
     lastUsedAt: Date.now(),
   }
   const merged = [nextProfile, ...existing.filter((s) => s.url !== parsed.wsUrl)].slice(0, MAX_SAVED_SERVERS)
@@ -396,6 +419,189 @@ export function removeServerProfile(
     }
   }
   return next
+}
+
+/** Update verified relayId and/or alternate endpoint URLs for an existing saved server profile. */
+export function updateServerProfileCandidates(
+  primaryUrl: string,
+  update: { relayId?: string; fallbackUrls?: string[] },
+  storage: StorageLike | null = defaultStorage(),
+): RelayServerProfile[] {
+  const parsedPrimary = parseRelayInput(primaryUrl)
+  if ("error" in parsedPrimary) return loadSavedServers(storage)
+  const list = loadSavedServers(storage)
+  const target = list.find((s) => s.url === parsedPrimary.wsUrl)
+  if (!target) return list
+  if (typeof update.relayId === "string" && /^[a-f0-9]{32}$/.test(update.relayId)) {
+    target.relayId = update.relayId
+  }
+  if (Array.isArray(update.fallbackUrls)) {
+    const cleaned: string[] = []
+    for (const raw of update.fallbackUrls) {
+      const p = parseRelayInput(raw)
+      if ("error" in p || p.wsUrl === target.url || cleaned.includes(p.wsUrl)) continue
+      try {
+        const h = new URL(p.wsUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "")
+        if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h.startsWith("127.")) continue
+      } catch {
+        continue
+      }
+      cleaned.push(p.wsUrl)
+      if (cleaned.length >= 8) break
+    }
+    target.fallbackUrls = cleaned
+    if (cleaned.length === 0) delete target.fallbackUrls
+  }
+  if (storage) {
+    try {
+      storage.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(list))
+    } catch {
+      /* ignore */
+    }
+  }
+  return list
+}
+
+/**
+ * Priority tier for multi-endpoint racing (lower is preferred):
+ *   0 = private LAN IPv4 / ULA IPv6 / .local mDNS
+ *   1 = direct global IPv6 literal (e.g. campus same-/64)
+ *   2 = Tailscale (100.64.0.0/10, fd7a:115c:a1e0::, *.ts.net)
+ *   3 = public domain / tunnel / other
+ */
+export function classifyEndpointTier(wsUrl: string): number {
+  let host = ""
+  try {
+    host = new URL(wsUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  } catch {
+    return 3
+  }
+  if (/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host)) return 0
+  if (/^f[cd][0-9a-f]{2}:/.test(host) && !/^fd7a:115c:a1e0:/i.test(host)) return 0
+  if (host.endsWith(".local")) return 0
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) || /^fd7a:115c:a1e0:/i.test(host) || host.endsWith(".ts.net")) return 2
+  if (host.includes(":")) return 1
+  return 3
+}
+
+/**
+ * Race `/healthz` across candidate endpoints belonging to the SAME relay instance
+ * (`expectedRelayId` must match before switching), preferring LAN > IPv6 > Tailscale > Public
+ * and breaking ties by latency. Skips insecure ws:// candidates on HTTPS browser pages.
+ */
+export async function probeFastestRelayEndpoint(options: {
+  primaryUrl: string
+  candidates?: string[]
+  expectedRelayId?: string
+  pageProtocol?: string
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+}): Promise<{ url: string; latencyMs: number | null; relayId: string }> {
+  const {
+    primaryUrl,
+    candidates = [],
+    expectedRelayId = "",
+    pageProtocol = typeof window !== "undefined" ? window.location?.protocol || "" : "",
+    timeoutMs = 700,
+    fetchImpl = typeof fetch === "function" ? fetch : undefined,
+  } = options
+  if (!fetchImpl || !candidates.length) {
+    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+  }
+  const unique: string[] = []
+  for (const raw of [primaryUrl, ...candidates]) {
+    const parsed = parseRelayInput(raw)
+    if ("error" in parsed) continue
+    if (pageProtocol === "https:" && parsed.wsUrl.startsWith("ws://")) continue
+    if (!unique.includes(parsed.wsUrl)) unique.push(parsed.wsUrl)
+  }
+  if (unique.length <= 1) {
+    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+  }
+
+  const results = await Promise.all(unique.map(async (wsUrl) => {
+    const base = relayHttpBaseFromUrl(wsUrl)
+    if (!base) return null
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    const started = Date.now()
+    try {
+      const res = await fetchImpl(`${base}/healthz`, { method: "GET", cache: "no-store", signal: ctrl.signal })
+      if (!res.ok) return null
+      const data = await res.json() as Record<string, unknown>
+      if (!data || data.ok !== true) return null
+      const id = typeof data.relayId === "string" ? data.relayId : ""
+      if (expectedRelayId && id !== expectedRelayId) return null
+      return { url: wsUrl, tier: classifyEndpointTier(wsUrl), latencyMs: Date.now() - started, relayId: id }
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }))
+
+  const valid = results.filter((r): r is NonNullable<typeof r> => r !== null)
+  if (!valid.length) return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+  valid.sort((a, b) => a.tier - b.tier || a.latencyMs - b.latencyMs)
+  return { url: valid[0].url, latencyMs: valid[0].latencyMs, relayId: valid[0].relayId }
+}
+
+/** Collect candidate URLs from a controllers access snapshot and persist them under the verified /healthz relayId. */
+export function recordDiscoveredRelayEndpoints(params: {
+  primaryUrl: string
+  access: { lanUrls?: string[]; tailscaleUrl?: string; tailscaleUrls?: string[]; ipv6Urls?: string[]; publicUrl?: string }
+  cachedRelayId: string
+  storage: StorageLike
+  onRelayId: (id: string) => void
+}): void {
+  const { primaryUrl, access, cachedRelayId, storage, onRelayId } = params
+  if (!primaryUrl || typeof fetch !== "function") return
+  const urls: string[] = [
+    ...(access.lanUrls || []),
+    ...(access.tailscaleUrl ? [access.tailscaleUrl] : []),
+    ...(access.tailscaleUrls || []),
+    ...(access.ipv6Urls || []),
+    ...(access.publicUrl ? [access.publicUrl] : []),
+  ]
+  if (!urls.length) return
+  if (cachedRelayId) {
+    updateServerProfileCandidates(primaryUrl, { relayId: cachedRelayId, fallbackUrls: urls }, storage)
+    return
+  }
+  const base = relayHttpBaseFromUrl(primaryUrl)
+  if (!base) return
+  void fetch(`${base}/healthz`, { method: "GET", cache: "no-store" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d: Record<string, unknown> | null) => {
+      const id = d && typeof d.relayId === "string" && /^[a-f0-9]{32}$/.test(d.relayId) ? d.relayId : ""
+      if (id) {
+        onRelayId(id)
+        updateServerProfileCandidates(primaryUrl, { relayId: id, fallbackUrls: urls }, storage)
+      }
+    })
+    .catch(() => {})
+}
+
+/** Race saved same-instance alternate endpoints in the background and report a faster/higher-priority URL. */
+export function scheduleEndpointProbe(params: {
+  primaryUrl: string
+  activeWsUrl: string
+  storage: StorageLike
+  isActive: () => boolean
+  onBetterUrl: (url: string) => void
+}): void {
+  const { primaryUrl, activeWsUrl, storage, isActive, onBetterUrl } = params
+  if (!primaryUrl || typeof fetch !== "function") return
+  const saved = loadSavedServers(storage).find((s) => s.url === primaryUrl)
+  if (!saved?.relayId || !saved.fallbackUrls?.length) return
+  void probeFastestRelayEndpoint({
+    primaryUrl,
+    candidates: saved.fallbackUrls,
+    expectedRelayId: saved.relayId,
+  }).then((best) => {
+    if (!isActive() || !best.url || best.url === activeWsUrl) return
+    onBetterUrl(best.url)
+  }).catch(() => {})
 }
 
 /**

@@ -285,7 +285,7 @@ import { useRelayOutbox } from "./useRelayOutbox"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
 import { localizeServerMessage } from "../i18n/serverMessages"
-import { parseRelayInput, relayDisplayHostFromUrl, type RelayServerProfile } from "./relayEndpoint"
+import { parseRelayInput, relayDisplayHostFromUrl, adaptStorage, recordDiscoveredRelayEndpoints, scheduleEndpointProbe, type RelayServerProfile } from "./relayEndpoint"
 import { hasTeamCredential, teamCredentialHint } from "./relayEndpoint"
 import { useRelayLogin, usePeerLogout, type RelayLanding } from "./useRelayLogin"
 import { t, tpl } from "../i18n/index.ts"
@@ -714,6 +714,9 @@ export function useRelay(landing?: RelayLanding) {
   const receivedRef = useRef(0)
   const stopRef = useRef(false)
   const genRef = useRef(0)
+  const preferredEndpointRef = useRef<{ primaryUrl: string; url: string } | null>(null)
+  const relayInstanceIdRef = useRef<{ primaryUrl: string; id: string } | null>(null)
+  const profileStore = useMemo(() => adaptStorage(safeStore), [])
   const roomsRef = useRef<RoomInfo[]>([])
   const commandTarget = useCallback((id: string) => roomTarget(roomsRef.current.find(item => item.id === id), ""), [])
   const [channel] = useState(() => new CommandChannel({ getAdminToken: () => adminTokenRef.current }))
@@ -1745,8 +1748,11 @@ export function useRelay(landing?: RelayLanding) {
     let check = localViewerCheck(targetUrl, safeStore)
     let verifying = false
     let ws: WebSocket
+    const activeWsUrl = (preferredEndpointRef.current && preferredEndpointRef.current.primaryUrl === targetUrl)
+      ? preferredEndpointRef.current.url
+      : targetUrl
     try {
-      ws = new WebSocket(check?.url || targetUrl)
+      ws = new WebSocket(check?.url || activeWsUrl)
     } catch {
       // A browser can refuse a mixed-content URL before creating a socket.
       // Keep saved credentials intact and let the user correct the address.
@@ -1758,6 +1764,21 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     wsRef.current = ws
+    if (safeStore && targetUrl && !check) {
+      const currentSocket = ws
+      scheduleEndpointProbe({
+        primaryUrl: targetUrl,
+        activeWsUrl,
+        storage: profileStore,
+        isActive: () => genRef.current === gen && !stopRef.current,
+        onBetterUrl: (url) => {
+          preferredEndpointRef.current = { primaryUrl: targetUrl, url }
+          if (!authedRef.current && wsRef.current === currentSocket) {
+            try { currentSocket.close() } catch {}
+          }
+        },
+      })
+    }
     if (check) { authedRef.current = false; channel.attach(null) }
     else channel.attach(ws, commandTarget)
     const authenticate = (requireKey = false) => {
@@ -2495,7 +2516,20 @@ export function useRelay(landing?: RelayLanding) {
         if (rid && queriesRef.current.has(rid)) settleQuery(rid, msg, null)
         return
       }
-      if (type === "controllers_state" || type === "controllers_update") { setRemoteControllers(normalizeControllersPayload(msg)); return }
+      if (type === "controllers_state" || type === "controllers_update") {
+        const normalized = normalizeControllersPayload(msg)
+        setRemoteControllers(normalized)
+        if (safeStore && targetUrl) {
+          recordDiscoveredRelayEndpoints({
+            primaryUrl: targetUrl,
+            access: normalized.access,
+            cachedRelayId: relayInstanceIdRef.current?.primaryUrl === targetUrl ? relayInstanceIdRef.current.id : "",
+            storage: profileStore,
+            onRelayId: (id) => { relayInstanceIdRef.current = { primaryUrl: targetUrl, id } },
+          })
+        }
+        return
+      }
       // ack / command_accepted are room-independent and must run **before** room filtering:
       // session may have swapped rooms (roomRef updated while ack still carries old room id).
       if (type === "ack") {

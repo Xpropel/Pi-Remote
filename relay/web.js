@@ -275,8 +275,8 @@ function makeServeWeb(webRoot, options = {}) {
   };
 }
 
-/** GET /healthz body: counts and version only, never room names, paths, or device names */
-function healthBody(rooms, startedAt, serverName) {
+/** GET /healthz body: counts, version, and non-secret relayId only, never room names, paths, or device names */
+function healthBody(rooms, startedAt, serverName, relayId) {
   const roomList = rooms.list();
   let devices = [];
   try {
@@ -290,6 +290,7 @@ function healthBody(rooms, startedAt, serverName) {
     version: RELAY_VERSION,
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     ...(serverName ? { serverName } : null),
+    ...(relayId ? { relayId } : null),
     rooms: { online: roomList.filter((room) => room.online).length, total: roomList.length },
     devices: { online: devices.filter((device) => device.online).length, total: devices.length },
     viewers: rooms.viewers.size,
