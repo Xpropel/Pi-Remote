@@ -790,10 +790,18 @@ test("iPadOS & iPad mini upgrade: PiWindowMetricsPlugin, UIKeyCommand HUD, scope
   assert.match(plist, /NSSupportsLiveActivities/);
   assert.match(plist, /UISupportedInterfaceOrientations~ipad[\s\S]{0,120}UIInterfaceOrientationLandscapeLeft/, "iPad prefers Landscape first");
   assert.equal(/UIApplicationSupportsMultipleScenes[\s\S]{0,60}<true\/>/.test(plist), false, "Multiple Scenes deferred to M4");
+  assert.match(plist, /<key>UIApplicationSceneManifest<\/key>/, "iOS 27 SDK requires UIApplicationSceneManifest");
+  assert.match(plist, /<key>UISceneDelegateClassName<\/key>\s*<string>\$\(PRODUCT_MODULE_NAME\)\.SceneDelegate<\/string>/);
+
+  const appDelegateScene = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "AppDelegate.swift"), "utf8");
+  assert.match(appDelegateScene, /class SceneDelegate:\s*UIResponder,\s*UIWindowSceneDelegate/);
+  assert.match(appDelegateScene, /configurationForConnecting/);
 
   const pbx = fs.readFileSync(path.join(ROOT, "ios", "App", "App.xcodeproj", "project.pbxproj"), "utf8");
   assert.match(pbx, /PiWindowMetricsPlugin\.swift in Sources/);
   assert.match(pbx, /TARGETED_DEVICE_FAMILY = "1,2"/);
+  assert.equal(/IPHONEOS_DEPLOYMENT_TARGET = 14\.0;/.test(pbx), false, "Xcode 27.3 rejects deployment target below 15.0");
+  assert.match(pbx, /IPHONEOS_DEPLOYMENT_TARGET = 15\.0;/);
 
   const metricsSwift = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiWindowMetricsPlugin.swift"), "utf8");
   assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(metricsSwift), false, "PiWindowMetricsPlugin.swift must be pure ASCII");
