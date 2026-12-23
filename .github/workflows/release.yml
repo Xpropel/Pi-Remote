@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify all release assets without publishing a GitHub Release"
+        type: boolean
+        required: false
+        default: true
+      tag:
+        description: "Optional release tag (defaults to v<package.json version>)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate tag matches package.json version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const version = String(pkg.version || "").trim();
+          if (!version) {
+            throw new Error("package.json version is empty");
+          }
+          const expectedTag = `v${version}`;
+          const eventName = process.env.EVENT_NAME;
+          const requestedTag =
+            eventName === "push"
+              ? String(process.env.REF_NAME || "").trim()
+              : String(process.env.INPUT_TAG || "").trim() || expectedTag;
+
+          if (!/^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(requestedTag)) {
+            throw new Error(`Invalid release tag format: ${requestedTag}`);
+          }
+          if (requestedTag !== expectedTag) {
+            throw new Error(
+              `Release tag (${requestedTag}) does not match package.json version (${expectedTag})`,
+            );
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${requestedTag}\n`);
+          console.log(`Validated release tag: ${requestedTag}`);
+          EOF
+
+  packages:
+    name: Build device & relay zips
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix ui ci
+
+      - name: Run quality checks
+        run: |
+          npm run check:extension
+          npm run check:tests
+          npm run check:js
+
+      - name: Build web bundle
+        working-directory: ui
+        run: npx tsc -b && npm run build
+
+      - name: Package device & relay archives
+        run: |
+          mkdir -p dist/release-packages
+          BASE_ITEMS=(
+            .env.example
+            LICENSE
+            README.md
+            README.zh-CN.md
+            package.json
+            package-lock.json
+            protocol/v4.json
+            relay
+            team
+            deploy
+            web
+          )
+          EXCLUDES=(
+            -x "relay/config.json"
+            -x "team/config.json"
+            -x "relay/data/*"
+            -x "team/data/*"
+            -x "node_modules/*"
+            -x "*/node_modules/*"
+            -x ".env"
+            -x "*/.env"
+            -x "*.DS_Store"
+            -x "._*"
+            -x "*/._*"
+          )
+
+          RELAY_ZIP="dist/release-packages/Pi-Remote-relay-${TAG}.zip"
+          zip -qry "$RELAY_ZIP" "${BASE_ITEMS[@]}" "${EXCLUDES[@]}"
+
+          DEVICE_BASE="dist/release-packages/Pi-Remote-device-linux-${TAG}.zip"
+          zip -qry "$DEVICE_BASE" "${BASE_ITEMS[@]}" extension/pi-remote-sync.ts "${EXCLUDES[@]}"
+          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-macos-${TAG}.zip"
+          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-windows-${TAG}.zip"
+
+          ls -lh dist/release-packages/
+
+      - name: Verify archive contents & hygiene
+        run: |
+          for z in dist/release-packages/Pi-Remote-*.zip; do
+            echo "Checking $z"
+            LIST="$(unzip -Z1 "$z")"
+            for required in \
+              "web/index.html" \
+              "relay/server.js" \
+              "relay/config.example.json" \
+              "team/config.example.json" \
+              "team/config.js" \
+              "README.md" \
+              "README.zh-CN.md" \
+              ".env.example"; do
+              grep -qxF "$required" <<<"$LIST" || { echo "Missing $required in $z"; exit 1; }
+            done
+            if [[ "$z" == *"-device-"* ]]; then
+              grep -qxF "extension/pi-remote-sync.ts" <<<"$LIST" || { echo "Missing extension/pi-remote-sync.ts in $z"; exit 1; }
+            fi
+            if grep -qE '(^|/)\.env$|(^|/)relay/config\.json$|(^|/)team/config\.json$|(^|/)node_modules/|(^|/)pelican' <<<"$LIST"; then
+              echo "Hygiene check failed for $z"
+              grep -E '(^|/)\.env$|(^|/)relay/config\.json$|(^|/)team/config\.json$|(^|/)node_modules/|(^|/)pelican' <<<"$LIST"
+              exit 1
+            fi
+          done
+          echo "All package archives passed hygiene checks."
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: dist/release-packages/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Build Android debug APK
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 25
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK platform 36 is available
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK root not found on runner"
+            exit 1
+          fi
+          echo "Using ANDROID_HOME=$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "$SDK_ROOT/platforms/android-36" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
+          fi
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix ui ci
+
+      - name: Build Android debug APK
+        run: |
+          chmod +x android/gradlew
+          npm run build:android
+          APK="dist/Pi-Remote-${TAG}-android-debug.apk"
+          test -f "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/Pi-Remote-*-android-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  ios:
+    name: Build iOS unsigned IPA
+    runs-on: macos-latest
+    needs: validate
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix ui ci
+
+      - name: Build iOS unsigned IPA
+        run: |
+          npm run build:ios
+          IPA="dist/Pi-Remote-${TAG}-ios-unsigned.ipa"
+          test -f "$IPA"
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA"
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/Pi-Remote-*-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [validate, packages, android, ios]
+    if: github.event_name == 'push' || inputs.dry_run == false
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected assets and generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          EXPECTED=(
+            "Pi-Remote-device-linux-${TAG}.zip"
+            "Pi-Remote-device-macos-${TAG}.zip"
+            "Pi-Remote-device-windows-${TAG}.zip"
+            "Pi-Remote-relay-${TAG}.zip"
+            "Pi-Remote-${TAG}-android-debug.apk"
+            "Pi-Remote-${TAG}-ios-unsigned.ipa"
+          )
+          for f in "${EXPECTED[@]}"; do
+            test -f "$f" || { echo "Missing expected asset: $f"; exit 1; }
+          done
+          sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        working-directory: release-assets
+        run: |
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite existing release assets."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            -R "$GH_REPO" \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes \
+            "Pi-Remote-device-linux-${TAG}.zip" \
+            "Pi-Remote-device-macos-${TAG}.zip" \
+            "Pi-Remote-device-windows-${TAG}.zip" \
+            "Pi-Remote-relay-${TAG}.zip" \
+            "Pi-Remote-${TAG}-android-debug.apk" \
+            "Pi-Remote-${TAG}-ios-unsigned.ipa" \
+            "SHA256SUMS.txt"
