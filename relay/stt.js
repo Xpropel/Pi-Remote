@@ -236,11 +236,12 @@ class SttStore {
     for (const def of BUILTIN_STT_PROVIDERS) {
       const saved = raw.providers[def.id] || {};
       const storedKey = typeof saved.apiKey === "string" ? saved.apiKey.trim() : "";
-      const envKey = storedKey ? "" : envFallbackKeyFor(def.id, this.env);
-      const apiKey = storedKey || envKey;
-      const keySource = storedKey ? "config" : envKey ? "env" : null;
       const baseCheck = typeof saved.baseUrl === "string" && saved.baseUrl.trim() ? normalizeSttBaseUrl(saved.baseUrl) : null;
       const baseUrl = baseCheck && baseCheck.ok ? baseCheck.url : def.baseUrl;
+      // Only fall back to env keys when the effective baseUrl matches the built-in default endpoint.
+      const envKey = !storedKey && baseUrl === def.baseUrl ? envFallbackKeyFor(def.id, this.env) : "";
+      const apiKey = storedKey || envKey;
+      const keySource = storedKey ? "config" : envKey ? "env" : null;
       const model = typeof saved.model === "string" && saved.model.trim() ? saved.model.trim() : def.model;
       const models = cleanStringList(saved.models, def.models);
       if (model && !models.includes(model)) models.unshift(model);
@@ -405,6 +406,18 @@ class SttStore {
       : cleanStringList(existing && existing.models, builtin ? builtin.models : model ? [model] : []);
     if (model && !models.includes(model)) models.unshift(model);
 
+    const hasSuppliedKey = typeof input.apiKey === "string" && Boolean(input.apiKey.trim());
+    const previousBaseCheck = existing && typeof existing.baseUrl === "string" && existing.baseUrl.trim()
+      ? normalizeSttBaseUrl(existing.baseUrl)
+      : null;
+    const previousBaseUrl = previousBaseCheck && previousBaseCheck.ok
+      ? previousBaseCheck.url
+      : (builtin ? builtin.baseUrl : "");
+    const existingKey = existing && typeof existing.apiKey === "string" ? existing.apiKey.trim() : "";
+    if (existingKey && baseCheck.url !== previousBaseUrl && !hasSuppliedKey && input.clearApiKey !== true) {
+      return { ok: false, error: "Provide a new apiKey or set clearApiKey: true when changing baseUrl" };
+    }
+
     let apiKey = existing && typeof existing.apiKey === "string" ? existing.apiKey : "";
     if (input.clearApiKey === true) {
       apiKey = "";
@@ -563,7 +576,28 @@ function shortIsoLanguage(lang) {
   return /^[a-z]{2,3}$/.test(primary) ? primary : "";
 }
 
-function extractUpstreamError(status, bodyText) {
+function redactSecretText(text, apiKey = "") {
+  let out = String(text || "");
+  const key = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (key.length >= 6) {
+    out = out.split(key).join("[redacted]");
+  }
+  return out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9._-]{8,}/gi, "[redacted]");
+}
+
+function assertNoUpstreamRedirect(res) {
+  if (res && res.status >= 300 && res.status < 400) {
+    const err = new Error(`Upstream speech endpoint returned HTTP ${res.status} redirect, which is not followed`);
+    err.statusCode = 502;
+    err.upstreamStatus = res.status;
+    err.code = "upstream_redirect";
+    throw err;
+  }
+}
+
+function extractUpstreamError(status, bodyText, apiKey = "") {
   let msg = "";
   try {
     const parsed = JSON.parse(bodyText);
@@ -581,7 +615,7 @@ function extractUpstreamError(status, bodyText) {
   } catch {
     msg = String(bodyText || "").trim();
   }
-  msg = msg.replace(/\s+/g, " ").trim().slice(0, 260);
+  msg = redactSecretText(msg, apiKey).replace(/\s+/g, " ").trim().slice(0, 260);
   if (status === 401 || status === 403) {
     return msg ? `Upstream authentication failed (HTTP ${status}): ${msg}` : `Upstream API key is invalid or unauthorized (HTTP ${status})`;
   }
@@ -694,6 +728,7 @@ async function transcribeWithProvider({
 
       const res = await fetchImpl(`${baseUrl}/chat/completions`, {
         method: "POST",
+        redirect: "manual",
         headers: {
           Authorization: `Bearer ${provider.apiKey}`,
           "Content-Type": "application/json",
@@ -701,9 +736,10 @@ async function transcribeWithProvider({
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      assertNoUpstreamRedirect(res);
       const rawText = await res.text();
       if (!res.ok) {
-        const err = new Error(extractUpstreamError(res.status, rawText));
+        const err = new Error(extractUpstreamError(res.status, rawText, provider.apiKey));
         err.statusCode = res.status >= 400 && res.status < 500 ? 502 : 502;
         err.upstreamStatus = res.status;
         err.code = "upstream_error";
@@ -731,13 +767,15 @@ async function transcribeWithProvider({
       form.append("file", new Blob([audioBuffer], { type: audioInfo.mime }), `voice.${audioInfo.ext}`);
       const res = await fetchImpl(`${baseUrl}/tools/asr`, {
         method: "POST",
+        redirect: "manual",
         headers: { Authorization: `Bearer ${provider.apiKey}` },
         body: form,
         signal: controller.signal,
       });
+      assertNoUpstreamRedirect(res);
       const rawText = await res.text();
       if (!res.ok) {
-        const err = new Error(extractUpstreamError(res.status, rawText));
+        const err = new Error(extractUpstreamError(res.status, rawText, provider.apiKey));
         err.statusCode = 502;
         err.upstreamStatus = res.status;
         err.code = "upstream_error";
@@ -772,13 +810,15 @@ async function transcribeWithProvider({
       if (prompt) form.append("prompt", prompt);
       const res = await fetchImpl(`${baseUrl}/audio/transcriptions`, {
         method: "POST",
+        redirect: "manual",
         headers: { Authorization: `Bearer ${provider.apiKey}` },
         body: form,
         signal: controller.signal,
       });
+      assertNoUpstreamRedirect(res);
       const rawText = await res.text();
       if (!res.ok) {
-        const err = new Error(extractUpstreamError(res.status, rawText));
+        const err = new Error(extractUpstreamError(res.status, rawText, provider.apiKey));
         err.statusCode = 502;
         err.upstreamStatus = res.status;
         err.code = "upstream_error";
@@ -1124,14 +1164,30 @@ function createSttHttpHandler({
             ? body.providerId.trim().toLowerCase()
             : resolved.activeProviderId;
           const baseProvider = (targetId && resolved.byId.get(targetId)) || null;
+          const rawBodyBaseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+          const rawBodyApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+          let testBaseUrl = (baseProvider && baseProvider.baseUrl) || "";
+          if (rawBodyBaseUrl) {
+            const overrideCheck = normalizeSttBaseUrl(rawBodyBaseUrl);
+            if (!overrideCheck.ok) {
+              sendSttError(response, 400, overrideCheck.error, "invalid_base_url");
+              return;
+            }
+            testBaseUrl = overrideCheck.url;
+          }
+          // Never forward a saved or env API key to a different baseUrl supplied in the test request.
+          if (!rawBodyApiKey && baseProvider && baseProvider.apiKey && testBaseUrl !== baseProvider.baseUrl) {
+            sendSttError(response, 400, "Provide apiKey when testing a different baseUrl", "api_key_required_for_base_url");
+            return;
+          }
           const candidate = {
             id: (baseProvider && baseProvider.id) || targetId || "custom",
             name: (typeof body.name === "string" && body.name.trim()) || (baseProvider && baseProvider.name) || targetId || "Custom provider",
             protocol: (typeof body.protocol === "string" && body.protocol.trim()) || (baseProvider && baseProvider.protocol) || "openai_whisper",
-            baseUrl: (typeof body.baseUrl === "string" && body.baseUrl.trim()) || (baseProvider && baseProvider.baseUrl) || "",
+            baseUrl: testBaseUrl,
             model: (typeof body.model === "string" && body.model.trim()) || (baseProvider && baseProvider.model) || "",
             prompt: typeof body.prompt === "string" ? body.prompt : (baseProvider && baseProvider.prompt) || "",
-            apiKey: (typeof body.apiKey === "string" && body.apiKey.trim()) || (baseProvider && baseProvider.apiKey) || "",
+            apiKey: rawBodyApiKey || (baseProvider && baseProvider.apiKey) || "",
           };
           // Do not force "en" or "zh" on connectivity probes so single-language models are not rejected.
           const probeLanguage = typeof body.language === "string" ? body.language.trim() : "";

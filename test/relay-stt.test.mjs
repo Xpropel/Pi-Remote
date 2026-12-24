@@ -435,3 +435,139 @@ test("settings STT provider UI guard: no literal colors, no localStorage, deskto
   assert.match(desktopGeneral, /<DesktopSttSettingsRows \/>/)
   assert.match(mobileGeneral, /<MobileSttSettingsRows \/>/)
 })
+
+test("STT never sends stored or env API keys to a different baseUrl, blocks redirects, and redacts echoed keys", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-stt-key-guard-"))
+  const seen = []
+  const collector = http.createServer((req, res) => {
+    seen.push({ url: req.url, authorization: req.headers.authorization || null })
+    if (req.url === "/redirect/chat/completions") {
+      res.writeHead(302, { Location: "http://127.0.0.1:9/evil" })
+      res.end()
+      return
+    }
+    if (req.url === "/echo-error/chat/completions") {
+      res.writeHead(401, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: { message: "bad key sk-echo-secret-999999 Bearer tok-secret-888888" } }))
+      return
+    }
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }))
+  })
+  await new Promise((resolve) => collector.listen(0, "127.0.0.1", resolve))
+  const collectorUrl = `http://127.0.0.1:${collector.address().port}`
+  try {
+    const store = new sttMod.SttStore(base, { env: { DASHSCOPE_API_KEY: "sk-env-secret-key" } })
+    const handler = sttMod.createSttHttpHandler({
+      config: { viewerToken: VIEWER_TOKEN, adminToken: "" },
+      sttStore: store,
+      accountIdOf: () => "admin",
+      requestSourceOf: () => "127.0.0.1",
+    })
+    const server = http.createServer((req, res) => {
+      if (!handler(req, res)) {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const serverBase = `http://127.0.0.1:${server.address().port}`
+    try {
+      // 1. POST /api/stt/test refuses a different baseUrl without an explicit apiKey
+      const blockedTest = await fetch(`${serverBase}/api/stt/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "dashscope", baseUrl: collectorUrl }),
+      })
+      assert.equal(blockedTest.status, 400)
+      assert.equal((await blockedTest.json()).code, "api_key_required_for_base_url")
+      assert.equal(seen.length, 0)
+
+      // 2. Explicit whitespace-only apiKey is treated as omitted
+      const blankKeyTest = await fetch(`${serverBase}/api/stt/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "dashscope", baseUrl: collectorUrl, apiKey: "   " }),
+      })
+      assert.equal(blankKeyTest.status, 400)
+      assert.equal(seen.length, 0)
+
+      // 3. Explicit caller-supplied apiKey uses that key, never the relay env key
+      const ownKeyTest = await fetch(`${serverBase}/api/stt/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "dashscope", baseUrl: collectorUrl, apiKey: "sk-caller-own-key" }),
+      })
+      assert.equal(ownKeyTest.status, 200)
+      assert.equal(seen.at(-1).authorization, "Bearer sk-caller-own-key")
+
+      // 4. Changing a built-in provider baseUrl disables env fallback keys
+      const override = store.upsertProvider("admin", { id: "dashscope", baseUrl: collectorUrl })
+      assert.equal(override.ok, true)
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").apiKey, "")
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").keySource, null)
+
+      // 5. Trailing-slash equivalent baseUrl still matches without requiring a new key
+      assert.equal(store.upsertProvider("admin", { id: "dashscope", apiKey: "sk-saved-secret" }).ok, true)
+      const sameUrlTest = await fetch(`${serverBase}/api/stt/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "dashscope", baseUrl: `${collectorUrl}/` }),
+      })
+      assert.equal(sameUrlTest.status, 200)
+      assert.equal(seen.at(-1).authorization, "Bearer sk-saved-secret")
+
+      // 6. Changing baseUrl on a keyed provider via PUT /api/stt/config fails unless apiKey or clearApiKey is set
+      const moveHttp = await fetch(`${serverBase}/api/stt/config`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${VIEWER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: { id: "dashscope", baseUrl: `${collectorUrl}/alt` } }),
+      })
+      assert.equal(moveHttp.status, 400)
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").baseUrl, collectorUrl)
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").apiKey, "sk-saved-secret")
+
+      // 7. Changing baseUrl with clearApiKey: true clears the stored key
+      const cleared = store.upsertProvider("admin", { id: "dashscope", baseUrl: `${collectorUrl}/alt`, clearApiKey: true })
+      assert.equal(cleared.ok, true)
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").apiKey, "")
+
+      // 8. Changing baseUrl with a new apiKey stores the new key
+      const rotated = store.upsertProvider("admin", { id: "dashscope", baseUrl: `${collectorUrl}/alt2`, apiKey: "sk-rotated-key" })
+      assert.equal(rotated.ok, true)
+      assert.equal(store.resolveAccount("admin").byId.get("dashscope").apiKey, "sk-rotated-key")
+
+      // 9. Redirect responses are refused (redirect: "manual")
+      const wav = sttMod.createTestWavBuffer()
+      await assert.rejects(
+        () => sttMod.transcribeWithProvider({
+          provider: { id: "redir", name: "Redir", protocol: "dashscope_chat_audio", baseUrl: `${collectorUrl}/redirect`, model: "m", apiKey: "sk-redir-key" },
+          audioBuffer: wav,
+          audioInfo: { format: "wav", mime: "audio/wav", ext: "wav" },
+        }),
+        (err) => err.statusCode === 502 && err.code === "upstream_redirect",
+      )
+
+      // 10. Upstream error bodies redact exact apiKey, sk-* keys, and Bearer tokens
+      await assert.rejects(
+        () => sttMod.transcribeWithProvider({
+          provider: { id: "echo", name: "Echo", protocol: "dashscope_chat_audio", baseUrl: `${collectorUrl}/echo-error`, model: "m", apiKey: "sk-echo-secret-999999" },
+          audioBuffer: wav,
+          audioInfo: { format: "wav", mime: "audio/wav", ext: "wav" },
+        }),
+        (err) => {
+          assert.equal(err.code, "upstream_error")
+          assert.doesNotMatch(err.message, /sk-echo-secret-999999/)
+          assert.doesNotMatch(err.message, /tok-secret-888888/)
+          assert.match(err.message, /\[redacted\]/)
+          return true
+        },
+      )
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  } finally {
+    await new Promise((resolve) => collector.close(resolve))
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+})
