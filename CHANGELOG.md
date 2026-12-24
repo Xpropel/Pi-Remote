@@ -4,20 +4,78 @@ All notable changes to this project are documented here in reverse chronological
 
 ## Unreleased
 
+- **Encryption state is visible** — The session title shows a lock when the conversation is encrypted and an open lock when it is not. Session info names the reason. README and settings copy now state that end-to-end encryption depends on device keys, relay support and content-key delivery.
+- **Safer defaults for new setups** — `node deploy/setup.cjs --local` now listens on this computer only. `--lan` opens the viewer port, with remote bash and shell disabled unless `--allow-remote-exec` is also given. `relay/config.example.json` uses a loopback `viewerHost`. Existing `relay/config.json` files and relay runtime defaults are unchanged.
+- **Quality gates** — CI type-checks `extension/src`. The release workflow runs the full test suite before packaging. Dependabot checks npm packages and GitHub Actions weekly.
+- **Dependencies** — Removed the unused `shadcn` package from the UI and updated Vite and transitive packages with published advisories.
+
+## 2.5.3 — 2026-12-24
+
+- **Speech-to-text key protection** — Stored and environment API keys are no longer sent to a changed `baseUrl`. Changing the URL of a provider that has a key requires a new key or `clearApiKey`. Environment keys only apply to built-in endpoints, upstream redirects are disabled and secrets are redacted from upstream errors. Reported by Ugur Celik (@ucsurf).
+- **Security policy** — Added `SECURITY.md` with private vulnerability reporting.
+- **Release automation** — Added a GitHub Actions workflow that builds release assets.
+
+## 2.5.2 — 2026-12-23
+
+- **Multiple relay endpoints (PR #6)** — The UI can race several relay addresses and fall back between them.
+- **LAN policy** — Added `lanPolicy` (`off`, `pinned`, `private-subnet`), `allowLanLocal` and opt-in IPv6 LAN access through `allowIpv6Lan`.
+- **Documentation** — Documented Tailscale mode, the server-side config templates and the 2.5.1 security options.
+
+## 2.5.1 — 2026-12-23
+
+- **Server-side configuration** — Added config templates for the personal relay and team service. Clients cannot override these settings.
+- **Tailscale mode** — `deploymentMode: "tailscale"` keeps the listeners on loopback for use with `tailscale serve`.
+- **Security headers** — Added a content security policy and common HTTP security headers.
+- **Optional restrictions** — Operators can require admin authorization for host-changing commands and speech settings, and disable remote bash or shell at the relay.
+
+## 2.5.0 — 2026-12-23
+
+- **Private team mode** — Added a separate team service with per-member key login and scoped Pi projects.
+- **Personal setup** — Added `npm run personal` for guided installation, network access and diagnostics.
+- **Account isolation** — The relay enforces isolation between accounts.
+- **Unloaded sessions (PR #4)** — Session history loads on demand.
+- **Mobile** — iOS adopts the UIScene lifecycle. Android live updates, speech teardown and backup rules were hardened.
 - **Relay restarts** — The relay records a short-lived message ID digest before forwarding, requests fresh session metadata after storage errors and protects each personal profile's timers and transcript directory. Shutdown reports unsaved changes. Retention yields between batches and preserves records with uncertain file status.
 - **Message review** — Queues count a pending device copy once. A missing acknowledgement now prompts a review before a new send. Late receipts and actions in other tabs close obsolete retry controls.
-
 - **Default interface language** — Pi-Remote and the deployment verification page open in English when no valid language preference is saved. Existing language choices are preserved.
-
 - **Message delivery** — Reconnecting viewers can look up a pending write without submitting it again. Short-lived receipts reconcile sends after a restart. The offline queue handles reordered replies across tabs and retries receipt storage after temporary failures.
 - **Scheduled messages** — Repeating the same creation request after a lost reply returns the original task. Recurring tasks pause while a run awaits delivery. The relay checks device identity and the current plaintext policy before forwarding.
 - **Session changes** — Drafts, attachments and queued edits stay with their original target. Late replies from a previous session no longer replace a newer selection or redirect a stop request. Stopping Pi also settles pending queue items.
 - **Recovery** — The relay preserves unreadable preferences, schedule and inbox files, reports unavailable data, and retries after storage recovers.
 
-Added one-command Docker deployment for the relay (deployment option only; no runtime behavior changes):
+## 2.4.0 — 2026-12-19
 
-- **One-command Docker Compose startup** — Added `deploy/docker/`: Dockerfile (`node:22-bookworm-slim`, production dependencies only, non-root user, containing only the relay and prebuilt web assets), `docker-compose.yml` (data stored in a named volume, `restart: unless-stopped`, `/healthz` health check; port 7001 published to host loopback only by default), and `.env.example` (tokens injected via `.env`; compose refuses to start when required tokens are missing). See `deploy/docker/README.md`, indexed in Section 3.1 of the ops manual.
-- **Read-only pre-upgrade self-check** — Added `deploy/docker/pre-upgrade-check.cjs`: before swapping images during an upgrade, verifies account index and room files are readable, JSONL index lines parse cleanly, and directories are writable. Read-only (modifies nothing); exits 1 so upgrades stop when failing. Individual corrupt lines emit warnings only, matching the relay's skip-bad-line load behavior.
+- **Tablets and foldables** — Added layouts for tablet and foldable devices.
+- **Automatic connection** — Running `pi` directly loads the saved configuration and starts the background connection. Set `PI_REMOTE_AUTO_ATTACH=0` to turn this off.
+- **Hidden launch and retry** — Added hidden launch settings and live retry status. Removed the default 12-hour connection limit.
+- **Mobile design** — Added an iOS glass theme, Android system bar sync and a new mobile home page.
+- **English source language** — UI copy and documentation use English as the source, with Simplified Chinese as a catalog.
+- **Windows** — Fixed file sync, truncation and extension-check problems.
+
+## 2.3.0 — 2026-12-03
+
+- **Cloud speech-to-text** — The relay offers one speech API with built-in and custom providers. API keys are stored with mode 0600 and audio stays in memory.
+- **Model picker** — Redesigned the picker with context and thinking levels, and an inline edit panel.
+
+## 2.2.2 — 2026-12-01
+
+- **Devices page** — Split into Pi hosts and remote controllers, with a live list of online controllers and a QR share panel.
+
+## 2.2.1 — 2026-12-01
+
+- **Mobile apps** — Added Android and iOS apps with live updates, native file export and QR join, including scanning from the photo album.
+- **Remote file viewer** — Files open through a five-minute in-memory relay cache.
+- **Questions** — `ask_user` accepts custom text inline.
+- **Window cleanup** — Idle shell windows on Windows and macOS close automatically, and background helper consoles stay hidden.
+
+## 2.2.0 — 2026-11-30
+
+- **Modular code** — Split the relay store, device launcher, extension and UI relay hook into smaller modules.
+- **Model discovery** — The host can fetch provider model lists and import them in batches. API requests always leave from the host.
+- **New session model** — The model and thinking level can be chosen before the first message.
+- **Restart Pi** — Added restart support for Pi started in Windows console and macOS Terminal windows.
+- **Encrypted shell** — Added an end-to-end encrypted interactive shell for encrypted sessions, and a touch key bar on mobile.
+- **macOS and Android** — Added launchd install commands and the first Android shell with multi-server QR login.
 
 ## 2.1.29 — 2026-11-23
 
@@ -198,6 +256,11 @@ UI polish after full live-device audit (3 skins x desktop/mobile, all Settings p
 - **Quieter Claude right sidebar** — Unwired capabilities (artifacts, connected extensions) now show a muted "Not connected" line instead of internal notes and doc anchors.
 - **Codex sidebar footer no longer clips text** — Removed a redundant scope note duplicating the mode hint and summary line, keeping the final line fully visible.
 - **Consistency tweaks** — Unified Settings radio selected state to dot + brighter text; replaced leftover English "Add content" in Claude composer with localized copy.
+
+Added one-command Docker deployment for the relay (deployment option only; no runtime behavior changes):
+
+- **One-command Docker Compose startup** — Added `deploy/docker/`: Dockerfile (`node:22-bookworm-slim`, production dependencies only, non-root user, containing only the relay and prebuilt web assets), `docker-compose.yml` (data stored in a named volume, `restart: unless-stopped`, `/healthz` health check; port 7001 published to host loopback only by default), and `.env.example` (tokens injected via `.env`; compose refuses to start when required tokens are missing). See `deploy/docker/README.md`, indexed in Section 3.1 of the ops manual.
+- **Read-only pre-upgrade self-check** — Added `deploy/docker/pre-upgrade-check.cjs`: before swapping images during an upgrade, verifies account index and room files are readable, JSONL index lines parse cleanly, and directories are writable. Read-only (modifies nothing); exits 1 so upgrades stop when failing. Individual corrupt lines emit warnings only, matching the relay's skip-bad-line load behavior.
 
 ## 2.1.12 — 2026-11-02
 
