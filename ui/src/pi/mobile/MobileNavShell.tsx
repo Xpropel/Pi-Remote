@@ -26,6 +26,7 @@ export function MobileNavShell({
   onDrawerOpenChange,
   sessionTitle,
   sessionSubtitle,
+  sessionBadge,
   sessionAttentionCount,
   onSessionInfo,
   onSessionPane,
@@ -36,7 +37,7 @@ export function MobileNavShell({
   archiveView,
   archivedCount,
   children,
-}: PiMobileNavProps & { children?: ReactNode }) {
+}: PiMobileNavProps & { children?: ReactNode; sessionBadge?: ReactNode }) {
   const [innerDrawer, setInnerDrawer] = useState(false)
   const open = drawerOpen ?? innerDrawer
   const setOpen = (next: boolean) => {
@@ -105,6 +106,7 @@ export function MobileNavShell({
         variant="chat"
         title={sessionTitle || data.serverName}
         subtitle={sessionTitle ? sessionSubtitle : undefined}
+        titleBadge={sessionTitle ? sessionBadge : undefined}
         attentionCount={sessionAttentionCount}
         onTitleClick={onSessionInfo}
         onOpenDrawer={mode === "drawer" ? () => setOpen(true) : undefined}

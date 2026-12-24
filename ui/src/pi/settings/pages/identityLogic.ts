@@ -53,7 +53,7 @@ export const VIEWER_REVOKE_ACK_NOTICE =
 
 /** Phase-3 note: identity plus body encryption, with the tier-b caveats. */
 export const IDENTITY_PHASE_NOTE =
-  t("Devices and viewers prove their identities using keys, and conversation messages are end-to-end encrypted: the relay service can only forward and store ciphertext, not decrypt the messages. To be clear, at this stage encryption covers message contents only—session metadata (such as titles and times) and the text in question-and-answer pop-ups still pass through the relay service in plaintext.")
+  t("Devices and viewers prove their identities using keys. In sessions marked Encrypted, conversation messages are end-to-end encrypted: the relay service can only forward and store ciphertext. Sessions marked Unencrypted pass through the relay in plaintext, for example when the device has no key or has not received the content key. Encryption covers message contents only—session metadata (such as titles and times) and some question-and-answer text can still pass through the relay in plaintext.")
 
 /**
  * Error copy for keys that exist locally but are NOT registered with the

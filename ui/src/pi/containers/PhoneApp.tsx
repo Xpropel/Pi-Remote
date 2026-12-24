@@ -12,6 +12,7 @@ import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inbox
 import {
   PiButton,
   PiCenteredState,
+  PiEncryptionIcon,
   PiHomeIndicator,
   PiMark,
   PiPhonePage,
@@ -341,6 +342,7 @@ function CursorMobileShell({
           onOpenSession={selectSession}
           onBackToList={() => (nav?.back ? nav.back() : act.setPhonePage("list"))}
           sessionTitle={head.title}
+          sessionBadge={head.encryption ? <PiEncryptionIcon state={head.encryption} size={14} /> : undefined}
           onSessionInfo={roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
           onSessionPane={showPaneTrigger ? () => act.openSheet({ id: A_PHONE_PANE_SHEET }) : undefined}
           onSessionMenu={roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: roomId }) : undefined}

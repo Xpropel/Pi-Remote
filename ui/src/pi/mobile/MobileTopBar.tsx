@@ -15,6 +15,7 @@ export function MobileTopBar({
   variant = "home",
   title,
   subtitle,
+  titleBadge,
   attentionCount = 0,
   onTitleClick,
   onOpenDrawer,
@@ -26,6 +27,8 @@ export function MobileTopBar({
   variant?: MobileTopBarVariant
   title?: ReactNode
   subtitle?: string
+  /** Small icon after the title; stays visible when the title is truncated */
+  titleBadge?: ReactNode
   attentionCount?: number
   /** Click title (chat page: session info); title is plain text when omitted */
   onTitleClick?: () => void
@@ -41,9 +44,17 @@ export function MobileTopBar({
       {count}
     </span>
   ) : null
+  const titleText = <span className={variant === "chat" ? "pm-topbar-title pm-topbar-title-chat" : "pm-topbar-title"}>{title}</span>
   const heading = (
     <>
-      <span className={variant === "chat" ? "pm-topbar-title pm-topbar-title-chat" : "pm-topbar-title"}>{title}</span>
+      {titleBadge ? (
+        <span className="pm-topbar-title-row">
+          {titleText}
+          {titleBadge}
+        </span>
+      ) : (
+        titleText
+      )}
       {subtitle ? <span className="pm-topbar-sub">{subtitle}</span> : null}
     </>
   )

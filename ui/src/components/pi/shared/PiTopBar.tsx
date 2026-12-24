@@ -2,8 +2,10 @@ import type { FocusEvent, ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { GhostIconButton, TitleBar } from "@/components/kit"
 import { ChevronLeft, Ellipsis, PanelRight, Plus, Search, SquareTerminal } from "@/components/kit/icons"
+import { PiEncryptionIcon } from "./PiEncryptionIcon"
 import { PiIconButton, PiMark, PiPlatformIcon } from "./PiMark"
 import { usePiControllableOpen, usePiLayer, usePiStatic } from "./layers"
+import type { SessionEncryption } from "@/relay/devices"
 import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiTopBarProps {
@@ -16,6 +18,8 @@ export interface PiTopBarProps {
   title?: ReactNode
   /** Small device icon after title (Device.platform) */
   platform?: string
+  /** desktop / phone-chat: encryption state of the open session; null or omitted = not known, nothing shown */
+  encryption?: SessionEncryption | null
   /** phone-chat: blue count beside back button (other sessions needing attention); 0 or omitted = hidden */
   backCount?: number
   /** desktop: title hover card (PiSessionInfoCard) */
@@ -95,6 +99,7 @@ export function PiTopBar({
   variant,
   title,
   platform,
+  encryption,
   backCount,
   hoverCard,
   hoverCardOpen,
@@ -123,6 +128,7 @@ export function PiTopBar({
         <span className="inline-flex min-w-0 items-center" {...fallbackProps(interactive)}>
           <span className="min-w-0 truncate">{title}</span>
           {platform && <PiPlatformIcon platform={platform} size={14} className="ml-[9px]" />}
+          {encryption && <PiEncryptionIcon state={encryption} className="ml-[7px]" />}
         </span>
       ) : undefined
     return (
@@ -211,6 +217,7 @@ export function PiTopBar({
             </span>
           )}
           {platform && <PiPlatformIcon platform={platform} size={15} className="ml-1.5 text-(--cw-pi-text-secondary)" />}
+          {encryption && <PiEncryptionIcon state={encryption} size={15} className="ml-1.5" />}
         </span>
         <span className="flex items-center justify-end">
           {actions ?? (

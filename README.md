@@ -19,7 +19,7 @@
   <a href="#mobile-apps-android--ios"><img src="https://img.shields.io/badge/Android-Live%20Updates%20%C2%B7%20Fluid%20Cloud-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android App"></a>
   <a href="#mobile-apps-android--ios"><img src="https://img.shields.io/badge/iOS-Dynamic%20Island%20%C2%B7%20SwiftPM-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS App"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Host-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-475569?style=flat-square&logo=gnubash&logoColor=white" alt="Host OS"></a>
-  <a href="#security-model"><img src="https://img.shields.io/badge/Security-E2EE%20%C2%B7%205m%20RAM%20Cache-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="Security"></a>
+  <a href="#security-model"><img src="https://img.shields.io/badge/Security-Optional%20E2EE%20%C2%B7%205m%20RAM%20Cache-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="Security"></a>
   <a href="#core-features"><img src="https://img.shields.io/badge/i18n-6%20Languages-0284C7?style=flat-square&logo=googletranslate&logoColor=white" alt="6 Languages"></a>
 </p>
 
@@ -371,6 +371,7 @@ tailscale serve --bg https / http://127.0.0.1:7002
 The following settings cover the personal relay. The [team service](DOC/90-private-team-mode.md) uses separate credentials, storage and text-only Pi workers. Its shared history and selected file snapshots are readable by the server operator.
 
 - **Delivery receipts.** Even with transcript storage off, the relay keeps up to 200 recent message IDs, outcomes and timestamps per account, device and session in `data/accounts/<account>/receipts/`. Before forwarding a message with a client ID it stores a digest of the scoped ID and a timestamp in a separate `.sends` file. The check covers the last ten minutes and holds up to 4,096 IDs per session. A full table or a write error prevents new forwards. These files omit message text. Old files are swept at startup and every minute. Deleting the session clears both kinds of records.
+- **End-to-end encryption is conditional.** Message contents are encrypted only when the device uses a device key, the relay supports encryption and the account content key has reached the device. Otherwise the session runs in plaintext and the relay operator can read it. The lock beside the session title shows which applies. Session metadata such as titles and times stays readable by the relay. `cryptoPlaintextRooms` in `relay/config.json` defaults to `allow`. Set it to `readonly` or `deny` to restrict plaintext sessions.
 - **Separated credentials**: Local extension channel (7001) and viewer channel (7002) use distinct tokens (plus optional Ed25519 device key auth & QR pairing). Secrets and `.env` files are gitignored.
 - **Strict path jail & ephemeral-only file relay**: `get_file` is strictly confined to the session's `cwd` (blocking `..` traversal and symlink escapes). The relay's 5-minute file cache stays strictly in memory, is never written to disk, expires automatically after 5 minutes, and is completely bypassed for E2EE encrypted rooms.
 - **Connection gating**: A device is only reachable while its attach window / extension is running.

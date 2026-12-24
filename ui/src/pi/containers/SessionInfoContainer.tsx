@@ -8,7 +8,7 @@ import { PI_SHORTCUT_KEYS, piPlatformOf } from "@/pi/model/shortcuts"
 import { otherAttentionCount, sidebarDataOf } from "@/pi/model/sidebarSource"
 import { useNow } from "@/pi/hooks/useNow"
 import { attentionRoomTitle } from "@/relay/attention"
-import { roomActivityAt } from "@/relay/devices"
+import { roomActivityAt, sessionEncryptionOf } from "@/relay/devices"
 import { roomStatusLine } from "@/relay/roomStatus"
 import { A_SESSION_MENU, SessionRowMenu } from "./SessionMenuContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
@@ -58,7 +58,16 @@ export function useSessionHead(p: PiContainerProps) {
   const deviceId = row?.deviceId ?? room?.deviceId ?? selectedDevice?.id ?? null
   const device = data.devices.find((d) => d.id === deviceId) ?? null
   const title = roomId ? (row?.title ?? attentionRoomTitle(room)) : ""
-  return { data, room, row, device, title, cwd: row?.cwd || room?.cwd || "" }
+  const encryption = roomId
+    ? sessionEncryptionOf({
+        enc: room?.enc,
+        encReason: room?.encReason,
+        cryptoStatus: p.relay.roomCryptoStatus,
+        live: p.relay.authed && p.relay.online && !p.relay.lazySession,
+        hasTranscript: p.relay.transcript.items.length > 0,
+      })
+    : null
+  return { data, encryption, room, row, device, title, cwd: row?.cwd || room?.cwd || "" }
 }
 
 /** Session info card (rows inside desktop hover card / phone sheet). */
@@ -94,6 +103,7 @@ function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: Ret
       // In relay, room id equals session id.
       sessionId={relay.roomId}
       statusLine={statusLine}
+      encryption={head.encryption}
       onUsage={() => openPiDialog(p, { id: PI_UI_IDS.usage })}
     />
   )
@@ -120,6 +130,7 @@ export function SessionInfoContainer(props: PiContainerProps) {
         variant="phone-chat"
         title={head.title}
         platform={head.device?.platform}
+        encryption={head.encryption}
         backCount={otherAttentionCount(head.data.attention, relay.roomId, head.device?.id ?? null)}
         onBack={() => act.setPhonePage("list")}
         onTitleClick={relay.roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
@@ -142,6 +153,7 @@ export function SessionInfoContainer(props: PiContainerProps) {
       variant="desktop"
       title={head.title}
       platform={head.device?.platform}
+      encryption={head.encryption}
       hoverCard={<InfoCard p={props} head={head} branch={branch} variant="desktop" />}
       // Static mode: session-info screen pins hover card open; interactive uses Radix HoverCard on hover.
       {...(isStatic ? { hoverCardOpen: ui.menu?.id === A_SESSION_INFO } : {})}

@@ -171,6 +171,27 @@ export function encBadgeLabelOf(enc: boolean | undefined, encReason: RoomEncReas
   return ENC_FALLBACK_LABEL
 }
 
+export type SessionEncryption = { encrypted: boolean; label: string }
+
+/**
+ * Encryption state of the OPEN session. Extends encBadgeLabelOf with what the
+ * viewer itself can observe: a crypto status means the room is encrypted, and
+ * a transcript delivered without one arrived as plaintext (viewers without an
+ * identity never receive the roster's enc field). null = not known yet.
+ */
+export function sessionEncryptionOf(state: {
+  enc: boolean | undefined
+  encReason: RoomEncReason | undefined
+  cryptoStatus: string | null
+  live: boolean
+  hasTranscript: boolean
+}): SessionEncryption | null {
+  if (state.enc === true || state.cryptoStatus != null) return { encrypted: true, label: ENC_REASON_LABELS.sealed }
+  const label = encBadgeLabelOf(state.enc, state.encReason)
+  if (label) return { encrypted: false, label }
+  return state.live && state.hasTranscript ? { encrypted: false, label: t("Unencrypted") } : null
+}
+
 export type RoomInfo = {
   launchId?: string
   clearedAt?: number

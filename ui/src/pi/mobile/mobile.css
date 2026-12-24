@@ -248,6 +248,16 @@
   line-height: calc(22px + var(--pm-lh));
   letter-spacing: -0.015em;
 }
+.pm-topbar-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.pm-topbar-title-row .pm-topbar-title {
+  min-width: 0;
+}
 .pm-topbar-sub {
   overflow: hidden;
   color: var(--pm-text-4);

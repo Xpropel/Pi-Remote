@@ -19,7 +19,7 @@
   <a href="#手机端-appandroid--ios"><img src="https://img.shields.io/badge/Android-Live%20Updates%20%C2%B7%20%E6%B5%81%E4%BD%93%E4%BA%91-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android App"></a>
   <a href="#手机端-appandroid--ios"><img src="https://img.shields.io/badge/iOS-%E7%81%B5%E5%8A%A8%E5%B2%9B%20%C2%B7%20SwiftPM-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS App"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/%E4%B8%BB%E6%9C%BA%E7%AB%AF-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-475569?style=flat-square&logo=gnubash&logoColor=white" alt="主机端平台"></a>
-  <a href="#安全模型"><img src="https://img.shields.io/badge/%E5%AE%89%E5%85%A8-E2EE%20%C2%B7%205m%20%E5%86%85%E5%AD%98%E7%BC%93%E5%AD%98-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="安全模型"></a>
+  <a href="#安全模型"><img src="https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AF%E9%80%89%20E2EE%20%C2%B7%205m%20%E5%86%85%E5%AD%98%E7%BC%93%E5%AD%98-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="安全模型"></a>
   <a href="#核心特性"><img src="https://img.shields.io/badge/i18n-6%20%E5%9B%BD%E8%AF%AD%E8%A8%80-0284C7?style=flat-square&logo=googletranslate&logoColor=white" alt="6 国语言"></a>
 </p>
 
@@ -371,6 +371,7 @@ tailscale serve --bg https / http://127.0.0.1:7002
 以下配置适用于个人中继。[团队服务](DOC/90-private-team-mode.zh-CN.md)使用独立的凭据、数据库和纯文本 Pi 工作进程。服务端可以读取共享对话及明确共享的文件快照。
 
 - **投递回执**。即使未开启聊天记录持久化，中继也在 `data/accounts/<account>/receipts/` 中按账号、设备和会话保存最近 200 条消息编号、结果和时间。转发带客户端编号的消息前，另将该范围内的编号摘要和时间写入 `.sends` 文件。检查覆盖最近 10 分钟，每个会话最多 4,096 个编号。表满或写入失败时暂缓转发。两种文件都不含消息正文，启动时及每分钟清理过期文件。删除会话会清理对应记录。
+- **端到端加密有前提条件**：只有设备使用设备密钥、中继支持加密，且设备已收到账号内容密钥时，消息正文才会加密。否则会话以明文传输，中继的运营者可以读取。会话标题旁的锁形图标显示当前状态。标题、时间等元数据始终对中继可见。`relay/config.json` 中的 `cryptoPlaintextRooms` 默认为 `allow`，可改为 `readonly` 或 `deny` 来限制明文会话。
 - **双通道令牌隔离**：扩展通道（7001）与观看端通道（7002）使用独立令牌，并支持 Ed25519 设备密钥鉴权与扫码配对；敏感配置与 `.env` 均已加入 `.gitignore`。
 - **严格路径监狱与零落盘文件缓存**：`get_file` 严格限制在当前会话 `cwd` 内（拦截 `..` 穿越与符号链接逃逸）；中转端 5 分钟临时缓存仅驻留内存、绝不写盘、到期自动清除，且端到端加密房间（E2EE）绝不缓存明文文件。
 - **连接门控**：设备仅在连接窗口 / 扩展运行期间在线，关闭即立即断开。
