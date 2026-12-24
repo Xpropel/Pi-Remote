@@ -349,11 +349,11 @@ Without a cloud server, use one-step local setup + mobile QR join so you **never
 ```bash
 # 1) One-time setup (generates relay/config.json with 3 random tokens + local .env at mode 0600)
 npm install
-node deploy/setup.cjs --local
+node deploy/setup.cjs --local          # add --lan to accept phones on the same Wi-Fi
 
 # 2) Start and print one-tap mobile join QR codes (pick one):
 deploy/attach.sh --tunnel      # Recommended: starts local relay + Cloudflare temp domain, prints terminal & 127.0.0.1 QR page
-deploy/attach.sh --qr          # LAN only (same Wi-Fi): prints terminal QR & opens local 127.0.0.1 QR page
+deploy/attach.sh --qr          # LAN only (same Wi-Fi, needs --lan at setup): prints terminal QR & opens local 127.0.0.1 QR page
 # Windows PowerShell:
 #   deploy\attach.cmd --tunnel
 #   deploy\attach.cmd --qr
@@ -516,6 +516,7 @@ Use pi-remote with no cloud server: the relay runs on your own computer and `att
 ```bash
 # 1) One-time setup: generates local relay config (relay/config.json with 3 random tokens)
 #    and device .env pointing at ws://127.0.0.1:7001. Refuses to overwrite unless --force (rotates tokens).
+#    Add --lan for step 3. Remote bash/shell then start disabled; --allow-remote-exec enables them.
 node deploy/setup.cjs --local
 
 # 2) Open the attach window (Windows: deploy\attach.cmd; macOS/Linux: deploy/attach.sh)
@@ -529,7 +530,7 @@ deploy/attach.sh
 #    Each start generates a fresh public URL and QR code.
 ```
 
-The LAN address affects only which URL is displayed; the viewer port already listens on all interfaces. If relay logs warn about missing `web/` assets, API calls still work while mobile pages return 404 -- reinstall the full bundle.
+New setups accept this computer only. `--lan` at setup opens the viewer port on all interfaces; an existing setup can use `npm run personal -- --lan` to open one trusted address. Existing `relay/config.json` files keep their settings. If relay logs warn about missing `web/` assets, API calls still work while mobile pages return 404 -- reinstall the full bundle.
 
 **Security Notes (Read First)**
 

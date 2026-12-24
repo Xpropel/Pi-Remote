@@ -25,11 +25,11 @@
   "allowLanLocal": false,
   "allowIpv6Lan": false,
 
-  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost or viewerHost to \"tailscale\" binds only to the detected Tailscale IPv4 address (100.64.0.0/10). Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
+  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access when the key is absent (kept for existing installs); this template narrows viewerHost to 127.0.0.1, so set 0.0.0.0 to accept other computers directly; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost or viewerHost to \"tailscale\" binds only to the detected Tailscale IPv4 address (100.64.0.0/10). Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
   "localPort": 7001,
   "viewerPort": 7002,
   "localHost": "127.0.0.1",
-  "viewerHost": "0.0.0.0",
+  "viewerHost": "127.0.0.1",
 
   "_payload": "Frame limits and rate limiting. Viewer frames must be <= maxPayloadBytes (default 256KB) or the socket closes. The local channel allows up to localMaxPayloadBytes (full snapshots and large command_result frames can reach several MB). Viewers default to 20 msg/s with burst 60; authenticated local connections are unlimited. maxViewersPerRoom caps concurrent viewers per room.",
   "maxPayloadBytes": 262144,

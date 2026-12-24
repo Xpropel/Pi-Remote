@@ -299,8 +299,10 @@ For a separate fresh installation that accepts phones on your trusted LAN, follo
 npm install
 npm --prefix ui install
 npm --prefix ui run build
-node deploy/setup.cjs --local   # generates relay/config.json (3 random tokens) + local .env (mode 0600)
+node deploy/setup.cjs --local --lan   # generates relay/config.json (3 random tokens) + local .env (mode 0600)
 ```
+
+Without `--lan` the viewer accepts this computer only. With `--lan`, remote bash and shell start disabled. Add `--allow-remote-exec` to enable them. Anyone holding `viewerToken` can then run commands on this computer. Existing `relay/config.json` files keep their settings.
 
 **2. Sync the extension once — then just run `pi` directly anywhere:**
 

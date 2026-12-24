@@ -101,24 +101,32 @@ function randomToken(randomBytes = crypto.randomBytes) {
   return randomBytes(32).toString("base64url");
 }
 
-/** Build local relay config.json contents (three distinct tokens; tunnel field reserved for named tunnels, only quick is written here). */
-function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes, tailscale = false, publicUrl = "" } = {}) {
+/**
+ * Build local relay config.json contents.
+ * Fresh configs listen on loopback. lan:true binds the viewer to all interfaces; a reachable viewer has
+ * remote bash/shell off unless allowRemoteExec:true, because its token crosses plain HTTP.
+ * Existing config.json files never pass through here, and relay/config.js runtime defaults are unchanged.
+ * The three tokens are distinct; the tunnel field is reserved for named tunnels, only quick is written here.
+ */
+function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes, tailscale = false, lan = false, allowRemoteExec = false, publicUrl = "" } = {}) {
   const tokens = new Set();
   while (tokens.size < 3) tokens.add(randomToken(randomBytes));
   const [localToken, viewerToken, adminToken] = [...tokens];
+  const exposed = lan && !tailscale;
+  const remoteExec = !exposed || allowRemoteExec;
   const cfg = {
     deploymentMode: tailscale ? "tailscale" : "direct",
     localPort: 7001,
     viewerPort: 7002,
     localHost: "127.0.0.1",
-    viewerHost: tailscale ? "127.0.0.1" : "0.0.0.0",
+    viewerHost: exposed ? "0.0.0.0" : "127.0.0.1",
     localToken,
     viewerToken,
     adminToken,
     requireAdminForCommands: false,
     requireAdminForStt: false,
-    allowRemoteBash: true,
-    allowRemoteShell: true,
+    allowRemoteBash: remoteExec,
+    allowRemoteShell: remoteExec,
     allowLegacyLocal: tailscale ? false : true,
     securityHeaders: true,
     cspExtraConnectSrc: [],
@@ -156,7 +164,7 @@ function setupLocal(options = {}) {
     writeError("Warning: --force rebuild rotates all three relay tokens. Existing pairing/login tokens become invalid immediately; devices must re-pair via attach --link.");
   }
 
-  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, publicUrl: options.publicUrl || "" });
+  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, lan: options.lan === true, allowRemoteExec: options.allowRemoteExec === true, publicUrl: options.publicUrl || "" });
   if (options.localOnly) {
     config.viewerHost = "127.0.0.1";
     config.personalAccess = "local";
@@ -183,9 +191,16 @@ function setupLocal(options = {}) {
   out("Serverless (local) mode initialized:");
   out("  relay config = " + configPath + " (mode 600; distinct random localToken / viewerToken / adminToken generated, not printed)");
   out("  device .env  = " + localEnvPath + " (PI_REMOTE_RELAY=ws://127.0.0.1:7001, PI_REMOTE_TOKEN filled with local token)");
+  if (config.viewerHost === "0.0.0.0") {
+    out("  Viewer port 7002 accepts other computers on your network over plain HTTP.");
+    out(config.allowRemoteBash ? "  Remote bash and shell are ON: anyone holding viewerToken can run commands on this computer."
+      : "  Remote bash and shell are off. To enable them set allowRemoteBash / allowRemoteShell in relay/config.json.");
+  } else if (!options.tailscale) {
+    out("  Viewer port 7002 accepts this computer only. To admit phones on trusted Wi-Fi: npm run personal -- --lan");
+  }
   out("Next steps:");
   out("  1) deploy/attach.sh --link           Scan to exchange this device for a proper device token (same flow as server mode)");
-  out("  2) deploy/attach.sh --qr             Open the attach window and show a one-scan mobile QR code (same LAN Wi-Fi)");
+  out("  2) deploy/attach.sh --qr             Open the attach window and show a one-scan mobile QR code (same Wi-Fi; needs LAN access)");
   out("  3) deploy/attach.sh --tunnel         Open the attach window with a temporary Cloudflare public domain and print its QR code");
   if (options.tailscale) {
     out("  Tailscale mode enabled: both relay channels bind 127.0.0.1 and allowLegacyLocal is false.");
@@ -230,7 +245,19 @@ function main(argv) {
         }
       }
     }
+    const lan = cliArgs.includes("--lan");
+    const allowRemoteExec = cliArgs.includes("--allow-remote-exec");
+    if (lan && (cliArgs.includes("--local-only") || cliArgs.includes("--tailscale"))) {
+      console.error("--lan cannot be combined with --local-only or --tailscale.");
+      return 2;
+    }
+    if (allowRemoteExec && !lan) {
+      console.error("--allow-remote-exec only applies together with --lan (remote bash and shell are already on for this-computer-only setups).");
+      return 2;
+    }
     const res = setupLocal({
+      lan,
+      allowRemoteExec,
       force: cliArgs.includes("--force"),
       tailscale: cliArgs.includes("--tailscale"),
       localOnly: cliArgs.includes("--local-only"),

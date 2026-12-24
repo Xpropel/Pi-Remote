@@ -351,13 +351,24 @@ test("team config defaults, file loading, env precedence, and optional requireAd
   await strict.owner.call("invites", { ...await strict.owner.guard(), name: "HasProof" }, 200);
 });
 
-test("setup buildLocalRelayConfig supports tailscale preset without altering default direct config", () => {
+test("setup buildLocalRelayConfig defaults to loopback, gates remote exec on --lan, and supports the tailscale preset", () => {
   const direct = buildLocalRelayConfig({ root: "/tmp/pi-demo" });
   assert.equal(direct.deploymentMode, "direct");
-  assert.equal(direct.viewerHost, "0.0.0.0");
+  assert.equal(direct.viewerHost, "127.0.0.1");
+  assert.equal(direct.allowRemoteBash, true);
+  assert.equal(direct.allowRemoteShell, true);
   assert.equal(direct.allowLegacyLocal, true);
   assert.equal(direct.requireAdminForCommands, false);
   assert.equal(direct.requireAdminForStt, false);
+
+  const lan = buildLocalRelayConfig({ root: "/tmp/pi-demo", lan: true });
+  assert.equal(lan.viewerHost, "0.0.0.0");
+  assert.equal(lan.localHost, "127.0.0.1");
+  assert.equal(lan.allowRemoteBash, false);
+  assert.equal(lan.allowRemoteShell, false);
+  const lanExec = buildLocalRelayConfig({ root: "/tmp/pi-demo", lan: true, allowRemoteExec: true });
+  assert.equal(lanExec.allowRemoteBash, true);
+  assert.equal(lanExec.allowRemoteShell, true);
 
   const ts = buildLocalRelayConfig({ root: "/tmp/pi-demo", tailscale: true, publicUrl: "https://node.tailnet.ts.net" });
   assert.equal(ts.deploymentMode, "tailscale");
@@ -654,5 +665,8 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
 
   // setup.cjs rejects --public-url followed by another flag.
   const { main: setupMain } = require("../deploy/setup.cjs");
+  assert.equal(setupMain(["--local", "--lan", "--tailscale"]), 2);
+  assert.equal(setupMain(["--local", "--lan", "--local-only"]), 2);
+  assert.equal(setupMain(["--local", "--allow-remote-exec"]), 2);
   assert.equal(setupMain(["--local", "--public-url", "--tailscale"]), 2);
 });

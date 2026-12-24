@@ -299,8 +299,10 @@ Pi 在电脑上保留自己的会话文件。中继默认只在内存中缓存�
 npm install
 npm --prefix ui install
 npm --prefix ui run build
-node deploy/setup.cjs --local   # 自动生成 relay/config.json（三枚随机令牌）与本机 .env（权限 0600）
+node deploy/setup.cjs --local --lan   # 自动生成 relay/config.json（三枚随机令牌）与本机 .env（权限 0600）
 ```
+
+不加 `--lan` 时，网页端只接受本机连接。加上 `--lan` 后，远程 bash 和 shell 默认关闭，需要时再加 `--allow-remote-exec` 开启。开启后，持有 `viewerToken` 的人都能在这台电脑上执行命令。已有的 `relay/config.json` 保持原设置。
 
 **2. 同步一次扩展，之后在任意终端直接输入 `pi` 即可自动上线：**
 
