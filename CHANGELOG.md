@@ -6,6 +6,7 @@ All notable changes to this project are documented here in reverse chronological
 
 - **Encryption state is visible** — The session title shows a lock when the conversation is encrypted and an open lock when it is not. Session info names the reason. README and settings copy now state that end-to-end encryption depends on device keys, relay support and content-key delivery.
 - **Safer defaults for new setups** — `node deploy/setup.cjs --local` now listens on this computer only. `--lan` opens the viewer port, with remote bash and shell disabled unless `--allow-remote-exec` is also given. `relay/config.example.json` uses a loopback `viewerHost`. Existing `relay/config.json` files and relay runtime defaults are unchanged.
+- **LAN warning** — `npm run personal -- --lan` keeps the current remote bash and shell settings and now warns when either is enabled.
 - **Quality gates** — CI type-checks `extension/src`. The release workflow runs the full test suite before packaging. Dependabot checks npm packages and GitHub Actions weekly.
 - **Dependencies** — Removed the unused `shadcn` package from the UI and updated Vite and transitive packages with published advisories.
 

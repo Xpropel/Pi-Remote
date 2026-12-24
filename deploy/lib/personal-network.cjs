@@ -78,6 +78,9 @@ function reportNetwork(config, write, getInterfaces) {
     } else {
       write("Phone address when running on this trusted network is http://" + config.personalAccess + ":" + config.viewerPort + "/.");
       write("LAN uses plain HTTP. To close LAN access, run npm run personal -- --local-only.");
+      if (config.allowRemoteBash !== false || config.allowRemoteShell !== false) {
+        write("Anyone with viewerToken can run commands on this computer. To prevent this, set allowRemoteBash and allowRemoteShell to false in relay/config.json and restart the relay.");
+      }
     }
   } else {
     write("This computer only. For a trusted private network, stop the relay and run npm run personal -- --lan.");
