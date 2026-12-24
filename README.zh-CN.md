@@ -390,6 +390,7 @@ npm --prefix ui install
 
 npm run build:extension    # 从 extension/src/*.ts 组装 extension/pi-remote-sync.ts
 npm run check:extension    # 校验扩展产物同步状态
+npm run check:types        # 检查 extension/src 类型
 npm run check:js           # 检查 relay/deploy/scripts 的静态语法与引用
 npm run check:tests        # 校验全部测试文件已纳入清单
 npm --prefix ui run test:queue  # 用 Playwright Chromium 复测正式网页离线队列

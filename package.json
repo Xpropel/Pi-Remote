@@ -19,6 +19,7 @@
     "build:android": "node scripts/build-android.mjs",
     "build:ios": "node scripts/build-ios.mjs",
     "check:extension": "node scripts/build-extension.mjs --check",
+    "check:types": "node ui/node_modules/typescript/bin/tsc -p extension/tsconfig.json",
     "check:js": "node scripts/check-js-refs.mjs",
     "check:tests": "node scripts/check-tests-listed.mjs",
     "sync:protocol": "node protocol/sync.cjs",

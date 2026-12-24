@@ -10,7 +10,7 @@ import * as crypto from "node:crypto";
 
 const PROFILE_FILE_LIMIT = 1024 * 1024;
 
-function profileIoError(ErrorType, message, error = null) {
+function profileIoError(ErrorType, message, error = { code: "" }) {
   const code = error && typeof error.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : "";
   return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
 }
@@ -135,7 +135,7 @@ function syncProfileDirectory(file, io) {
 
 function publishProfileFiles(originals, updates, locks, io, ErrorType) {
   const staged = new Map();
-  const published = [];
+  const published = Array(0);
   const verify = (file, expected) => {
     if (!ownsProfileLock(locks.get(file), io)) throw profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
     const bytes = profileBytes(file, "configuration file", io, ErrorType);
@@ -241,8 +241,7 @@ export function checkRuntimePatch(flat, env, ErrorType) {
  * which project the user's terminal was in when it started Pi. */
 export function profileDirectories(raw, platform, home, base) {
   const api = platform === "win32" ? path.win32 : path.posix;
-  const seen = new Set();
-  const directories = [];
+  const directories = new Map();
   for (const part of String(raw || "").split(";")) {
     const item = part.trim();
     if (!item || /[\x00-\x1f\x7f]/.test(item)) continue;
@@ -252,9 +251,7 @@ export function profileDirectories(raw, platform, home, base) {
     // value. Never turn a literal semicolon in the base into two roots.
     if (!absolute || absolute.includes(";")) continue;
     const key = platform === "win32" || platform === "darwin" ? absolute.toLowerCase() : absolute;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    directories.push(absolute);
+    if (!directories.has(key)) directories.set(key, absolute);
   }
-  return directories;
+  return [...directories.values()];
 }

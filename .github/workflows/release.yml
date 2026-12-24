@@ -101,6 +101,7 @@ jobs:
       - name: Run quality checks
         run: |
           npm run check:extension
+          npm run check:types
           npm run check:tests
           npm run check:js
 

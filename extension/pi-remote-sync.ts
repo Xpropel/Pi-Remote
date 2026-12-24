@@ -3333,7 +3333,7 @@ function addressProjectedMessage(message: any, rawContent: any[], entryId: strin
     if (!raw || typeof raw !== "object" || raw.type !== "image") return message;
     if (typeof raw.data !== "string" || !raw.data) continue;
     if (shown.entryId === entryId && shown.blockIndex === i) continue;
-    if (!out) out = message.content.slice();
+    out ??= message.content.slice() as any[];
     out[i] = { ...shown, entryId, blockIndex: i };
   }
   return out ? { ...message, content: out } : message;
@@ -4276,7 +4276,7 @@ export function installContentKeyInKeyFile(
 /** Persist one room key wrap into the device key file (read-modify-write,
  *  atomic tmp+rename at 0600, same discipline as storeAckInKeyFile). Only
  *  the ACK-wrapped RCK (rckWrap) is stored -- never the RCK itself. */
-export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string, fsImpl: any = fs): boolean {
+export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string | null, fsImpl: any = fs): boolean {
   let data: any;
   try {
     data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
@@ -5225,7 +5225,8 @@ export function checkProfileShape(data, label, ErrorType) {
   const entries = data[key];
   const invalid = () => new ErrorType("internal", "Unexpected configuration format. Check the file on the computer before editing.");
   if (!profileDictionary(entries)) throw invalid();
-  for (const entry of Object.values(entries)) {
+  for (const name of Object.keys(entries)) {
+    const entry = entries[name];
     if (!profileDictionary(entry)) throw invalid();
     if (key !== "providers" || entry.models === undefined) continue;
     if (!Array.isArray(entry.models)) throw invalid();
@@ -5398,7 +5399,7 @@ export async function fetchProfileList(fetcher, candidate, signal, ErrorType) {
 
 const PROFILE_FILE_LIMIT = 1024 * 1024;
 
-function profileIoError(ErrorType, message, error = null) {
+function profileIoError(ErrorType, message, error = { code: "" }) {
   const code = error && typeof error.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : "";
   return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
 }
@@ -5523,7 +5524,7 @@ function syncProfileDirectory(file, io) {
 
 function publishProfileFiles(originals, updates, locks, io, ErrorType) {
   const staged = new Map();
-  const published = [];
+  const published = Array(0);
   const verify = (file, expected) => {
     if (!ownsProfileLock(locks.get(file), io)) throw profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
     const bytes = profileBytes(file, "configuration file", io, ErrorType);
@@ -5629,8 +5630,7 @@ export function checkRuntimePatch(flat, env, ErrorType) {
  * which project the user's terminal was in when it started Pi. */
 export function profileDirectories(raw, platform, home, base) {
   const api = platform === "win32" ? path.win32 : path.posix;
-  const seen = new Set();
-  const directories = [];
+  const directories = new Map();
   for (const part of String(raw || "").split(";")) {
     const item = part.trim();
     if (!item || /[\x00-\x1f\x7f]/.test(item)) continue;
@@ -5640,11 +5640,9 @@ export function profileDirectories(raw, platform, home, base) {
     // value. Never turn a literal semicolon in the base into two roots.
     if (!absolute || absolute.includes(";")) continue;
     const key = platform === "win32" || platform === "darwin" ? absolute.toLowerCase() : absolute;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    directories.push(absolute);
+    if (!directories.has(key)) directories.set(key, absolute);
   }
-  return directories;
+  return [...directories.values()];
 }
 
 // ================ [source: extension/src/config-bridge.ts] ================
@@ -9487,7 +9485,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
   if (!candidates.length) return null;
   const key = bridge.deviceKey;
   let rck: Buffer | null = null;
-  let rckWrap = "";
+  let rckWrap: string | null = "";
   let rckFp = "";
   const stored = key && key.roomKeys ? key.roomKeys[roomId] : "";
   if (stored) {
@@ -12848,8 +12846,8 @@ export function bridgeCmdGetModels(bridge: any, args: any = {}) {
     const modelsPath = path.join(agentDir, "models.json");
     if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
     const raw = safeReadJsonObjectFile(modelsPath, "models.json").data;
-    const out = [];
-    const providers = (raw && raw.providers) || {};
+    const out: any[] = [];
+    const providers: Record<string, any> = (raw && raw.providers) || {};
     for (const [provider, cfg] of Object.entries(providers)) {
       const models = (cfg && cfg.models) || [];
       for (const m of models) out.push(toModel({ provider, ...m }));
@@ -14099,8 +14097,8 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
       .map((e: any) => {
         try { return { name: e.name, mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }; } catch { return null; }
       })
-      .filter(Boolean)
-      .sort((a: any, b: any) => b.mtimeMs - a.mtimeMs);
+      .filter((entry): entry is { name: string; mtimeMs: number } => entry !== null)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
   } catch { ents = []; }
   const totalFiles = ents.length;
   const deadline = Date.now() + L.bodySearchDeadlineMs;

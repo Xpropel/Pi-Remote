@@ -390,6 +390,7 @@ npm --prefix ui install
 
 npm run build:extension    # assemble extension/pi-remote-sync.ts from extension/src/*.ts
 npm run check:extension    # verify extension bundle is up to date
+npm run check:types        # typecheck extension/src
 npm run check:js           # static syntax & reference guard for relay/deploy/scripts
 npm run check:tests        # verify all test files are registered
 npm run test:i18n          # verify 6-language i18n parity

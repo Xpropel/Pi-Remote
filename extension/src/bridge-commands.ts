@@ -437,8 +437,8 @@ export function bridgeCmdGetModels(bridge: any, args: any = {}) {
     const modelsPath = path.join(agentDir, "models.json");
     if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
     const raw = safeReadJsonObjectFile(modelsPath, "models.json").data;
-    const out = [];
-    const providers = (raw && raw.providers) || {};
+    const out: any[] = [];
+    const providers: Record<string, any> = (raw && raw.providers) || {};
     for (const [provider, cfg] of Object.entries(providers)) {
       const models = (cfg && cfg.models) || [];
       for (const m of models) out.push(toModel({ provider, ...m }));

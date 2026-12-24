@@ -239,7 +239,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
   if (!candidates.length) return null;
   const key = bridge.deviceKey;
   let rck: Buffer | null = null;
-  let rckWrap = "";
+  let rckWrap: string | null = "";
   let rckFp = "";
   const stored = key && key.roomKeys ? key.roomKeys[roomId] : "";
   if (stored) {

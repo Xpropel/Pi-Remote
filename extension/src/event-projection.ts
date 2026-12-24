@@ -416,7 +416,7 @@ function addressProjectedMessage(message: any, rawContent: any[], entryId: strin
     if (!raw || typeof raw !== "object" || raw.type !== "image") return message;
     if (typeof raw.data !== "string" || !raw.data) continue;
     if (shown.entryId === entryId && shown.blockIndex === i) continue;
-    if (!out) out = message.content.slice();
+    out ??= message.content.slice() as any[];
     out[i] = { ...shown, entryId, blockIndex: i };
   }
   return out ? { ...message, content: out } : message;

@@ -492,8 +492,8 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
       .map((e: any) => {
         try { return { name: e.name, mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }; } catch { return null; }
       })
-      .filter(Boolean)
-      .sort((a: any, b: any) => b.mtimeMs - a.mtimeMs);
+      .filter((entry): entry is { name: string; mtimeMs: number } => entry !== null)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
   } catch { ents = []; }
   const totalFiles = ents.length;
   const deadline = Date.now() + L.bodySearchDeadlineMs;

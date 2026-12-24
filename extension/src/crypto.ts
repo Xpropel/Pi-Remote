@@ -446,7 +446,7 @@ export function installContentKeyInKeyFile(
 /** Persist one room key wrap into the device key file (read-modify-write,
  *  atomic tmp+rename at 0600, same discipline as storeAckInKeyFile). Only
  *  the ACK-wrapped RCK (rckWrap) is stored -- never the RCK itself. */
-export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string, fsImpl: any = fs): boolean {
+export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string | null, fsImpl: any = fs): boolean {
   let data: any;
   try {
     data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));

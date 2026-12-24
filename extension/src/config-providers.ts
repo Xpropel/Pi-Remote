@@ -10,7 +10,8 @@ export function checkProfileShape(data, label, ErrorType) {
   const entries = data[key];
   const invalid = () => new ErrorType("internal", "Unexpected configuration format. Check the file on the computer before editing.");
   if (!profileDictionary(entries)) throw invalid();
-  for (const entry of Object.values(entries)) {
+  for (const name of Object.keys(entries)) {
+    const entry = entries[name];
     if (!profileDictionary(entry)) throw invalid();
     if (key !== "providers" || entry.models === undefined) continue;
     if (!Array.isArray(entry.models)) throw invalid();

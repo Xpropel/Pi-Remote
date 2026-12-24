@@ -44,6 +44,9 @@ jobs:
       - name: Check standalone extension build is up to date
         run: npm run check:extension
 
+      - name: Typecheck the extension
+        run: npm run check:types
+
       - name: Check all test files are registered in package.json
         run: npm run check:tests
 
