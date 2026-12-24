@@ -109,6 +109,12 @@ jobs:
         working-directory: ui
         run: npx tsc -b && npm run build
 
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Run full test suite
+        run: npm test
+
       - name: Package device & relay archives
         run: |
           mkdir -p dist/release-packages
