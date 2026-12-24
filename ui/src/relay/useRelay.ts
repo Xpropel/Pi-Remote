@@ -21,14 +21,12 @@ import {
   withoutRemovedSessions,
 } from "./sessionRemoved"
 import {
-  ADMIN_TOKEN_COPY,
   COPY,
   DEVICE_COMMAND_TIMEOUT_MS,
   HARNESS_START_TIMEOUT_MS,
   RelayError,
   SESSION_ONLINE_WATCH_MS,
   UNREGISTERED_DEVICE_ID,
-  adminTokenReady,
   composerGate,
   deviceErrorText,
   devicePlatformOf,
@@ -103,22 +101,11 @@ import { parseScheduleEntries, type ScheduleEntry } from "@/relay/schedule"
 import { useAskGatePrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
 import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
 import {
-  TERMINAL_UPDATE_FLUSH_MS,
   TOOL_END_META_MAX,
-  applyToolEndMeta,
   isTerminalToolName,
   mergeTerminalHistoryItems,
-  parseToolEndMetaFrame,
-  reduceTerminalEvent,
-  reduceTerminalEvents,
-  settleTerminalItems,
-  shiftTerminalEvent,
-  shiftToolEndMeta,
-  terminalClockOffset,
   terminalHistoryItems,
   type TerminalEvent,
-  type TerminalItem,
-  type ToolEndMeta,
 } from "@/chat/capsules/terminalModel"
 import { agentIsActive, agentStateAfterEvent, type AgentEntry } from "@/chat/capsules/workingModel"
 import { useComposerUi } from "@/chat/composer/useComposerUi"
@@ -141,7 +128,7 @@ import {
 import { prepareInitialPrompt, expectedChoice, type InitialPrompt } from "./initialPrompt"
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
-import { V3_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, deviceRevokeFrame, frameWithAdminToken, hasCap, isCid, newCid, pairApproveFrame, pairCreateFrame, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
+import { V3_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
 import type { PairLookupInfo } from "./pairLink"
 import { setViewerIdentityTransport, viewerIdentity as viewerIdentityFacade } from "./viewerIdentity"
 import { useViewerIdentityBinding } from "./useViewerIdentityBinding"
@@ -251,7 +238,6 @@ import {
   isSealedArchiveSession,
   normalizeExtNotifyLevel,
   parseKeyMismatchFps,
-  parsePairCreateReply,
   parseRemovedTurnKeys,
   parseSwitchCommandReply,
   patchRoomOffline,
@@ -281,7 +267,9 @@ import { useRelayRoomTransition } from "./useRelayRoomTransition"
 import { useRelaySessionOps } from "./useRelaySessionOps"
 import { useRelayConnectionOps } from "./useRelayConnectionOps"
 import { useRelayPendingFiles, useRelayPendingImages } from "./useRelayAttachments"
+import { useRelayDeviceAdmin } from "./useRelayDeviceAdmin"
 import { useRelayOutbox } from "./useRelayOutbox"
+import { useRelayTerminals } from "./useRelayTerminals"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
 import { localizeServerMessage } from "../i18n/serverMessages"
@@ -613,91 +601,11 @@ export function useRelay(landing?: RelayLanding) {
   const [lastFailure, setLastFailure] = useState<{ retryable: boolean; text: string; at: number } | null>(null)
   const [failurePulse, setFailurePulse] = useState(false)
   const { transcript, dispatch } = useRelayTranscriptBatch()
-  const [terminalItems, setTerminalItems] = useState<TerminalItem[]>([])
-  const [activeToolCalls, setActiveToolCalls] = useState<Array<{ id: string; name: string; command?: string }>>([])
-  const [terminalMetaRevision, setTerminalMetaRevision] = useState(0)
-  const terminalPendingRef = useRef<TerminalEvent[]>([])
-  const terminalTimerRef = useRef<number | null>(null)
-  const terminalIdsRef = useRef(new Set<string>())
-  const terminalOffsetRef = useRef<number | null>(null)
-  const terminalEndMetaRef = useRef(new Map<string, ToolEndMeta>())
-  const terminalHistoryIdsRef = useRef(new Set<string>())
-  const terminalHistoryPendingRef = useRef(false)
-  const flushTerminalUpdates = useCallback(() => {
-    if (terminalTimerRef.current !== null) { window.clearTimeout(terminalTimerRef.current); terminalTimerRef.current = null }
-    const pending = terminalPendingRef.current
-    if (!pending.length) return
-    terminalPendingRef.current = []
-    const now = Date.now()
-    const offset = terminalOffsetRef.current ?? 0
-    setTerminalItems((cur) => reduceTerminalEvents(cur, offset ? pending.map((e) => shiftTerminalEvent(e, offset)) : pending, now))
-  }, [])
-  const applyTerminalEventNow = useCallback((event: TerminalEvent) => {
-    flushTerminalUpdates()
-    const now = Date.now()
-    let offset = terminalOffsetRef.current
-    if (offset === null) {
-      const next = terminalClockOffset(event, now)
-      if (next !== null) { offset = next; terminalOffsetRef.current = next }
-    }
-    const aligned = shiftTerminalEvent(event, offset ?? 0)
-    const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
-    setTerminalItems((current) => {
-      let next = reduceTerminalEvent(current, aligned, now)
-      const meta = id ? terminalEndMetaRef.current.get(id) : undefined
-      if (meta) next = applyToolEndMeta(next, [meta], now)
-      return next
-    })
-    if (!id) return
-    if (event.type === "tool_execution_end") terminalIdsRef.current.delete(id)
-    else if (isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
-  }, [flushTerminalUpdates])
-  const scheduleTerminalUpdate = useCallback((event: TerminalEvent) => {
-    const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
-    if (id && isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
-    terminalPendingRef.current.push(event)
-    if (terminalPendingRef.current.length >= 64) { flushTerminalUpdates(); return }
-    if (terminalTimerRef.current !== null) return
-    terminalTimerRef.current = window.setTimeout(() => { terminalTimerRef.current = null; flushTerminalUpdates() }, TERMINAL_UPDATE_FLUSH_MS)
-  }, [flushTerminalUpdates])
-  const consumeToolEndMeta = useCallback((frame: TerminalEvent) => {
-    const parsed = parseToolEndMetaFrame(frame)
-    if (!parsed?.length) return
-    const now = Date.now()
-    let offset = terminalOffsetRef.current
-    if (offset === null) {
-      const next = terminalClockOffset(frame, now)
-      if (next !== null) { offset = next; terminalOffsetRef.current = next }
-    }
-    const metas = parsed.map((meta) => shiftToolEndMeta(meta, offset ?? 0))
-    for (const meta of metas) terminalEndMetaRef.current.set(meta.toolCallId, meta)
-    while (terminalEndMetaRef.current.size > TOOL_END_META_MAX) {
-      const oldest = terminalEndMetaRef.current.keys().next().value
-      if (typeof oldest !== "string") break
-      terminalEndMetaRef.current.delete(oldest)
-    }
-    const applicable = metas.filter((m) => m.exitCode !== undefined || m.termStatus != null || m.isError !== undefined)
-    if (applicable.length) setTerminalItems((cur) => applyToolEndMeta(cur, applicable, now))
-    terminalHistoryPendingRef.current = true
-    setTerminalMetaRevision((n) => n + 1)
-  }, [])
-  const settleTerminalsNow = useCallback(() => {
-    flushTerminalUpdates()
-    setTerminalItems((cur) => settleTerminalItems(cur, Date.now()))
-    setActiveToolCalls([])
-  }, [flushTerminalUpdates])
-  const resetTerminals = useCallback(() => {
-    if (terminalTimerRef.current !== null) { window.clearTimeout(terminalTimerRef.current); terminalTimerRef.current = null }
-    terminalPendingRef.current = []
-    terminalIdsRef.current.clear()
-    terminalOffsetRef.current = null
-    terminalEndMetaRef.current.clear()
-    terminalHistoryIdsRef.current.clear()
-    terminalHistoryPendingRef.current = false
-    setTerminalItems([])
-    setActiveToolCalls([])
-  }, [])
-  useEffect(() => () => { if (terminalTimerRef.current !== null) window.clearTimeout(terminalTimerRef.current); terminalPendingRef.current = [] }, [])
+  const {
+    terminalItems, setTerminalItems, activeToolCalls, setActiveToolCalls, terminalMetaRevision,
+    terminalIdsRef, terminalEndMetaRef, terminalHistoryIdsRef, terminalHistoryPendingRef,
+    applyTerminalEventNow, scheduleTerminalUpdate, consumeToolEndMeta, settleTerminalsNow, resetTerminals,
+  } = useRelayTerminals()
 
   const serverRef = useRef<ServerInfo>(V3_SERVER)
   const tokenRef = useRef(token)
@@ -1201,7 +1109,7 @@ export function useRelay(landing?: RelayLanding) {
     // will never emit history entries again, so dropping oldest ids will not resurrect old entries.
     capGrowingSet(terminalHistoryIdsRef.current, TERMINAL_HISTORY_IDS_MAX)
     setTerminalItems((current) => mergeTerminalHistoryItems(current, fresh, now))
-  }, [transcript, terminalMetaRevision])
+  }, [transcript, terminalMetaRevision, terminalEndMetaRef, terminalHistoryIdsRef, terminalHistoryPendingRef, setTerminalItems])
 
   const setLazySelection = useCallback((selection: LazySelection | null) => {
     lazySessionRef.current = selection
@@ -1597,6 +1505,8 @@ export function useRelay(landing?: RelayLanding) {
       scheduleTerminalUpdate,
       settleTerminalsNow,
       consumeToolEndMeta,
+      terminalIdsRef,
+      setActiveToolCalls,
       pushNotice,
       hasLocalQueueCid,
       messageStartSeen,
@@ -2946,7 +2856,7 @@ export function useRelay(landing?: RelayLanding) {
     commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectQueries,
     clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleQuery, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     decryptAndStoreArchive, deferSessionCheck, noteCleanup, refreshSessionsSoon, ensureIdentityReady, noteRoomsCrypto, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
-    noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask,
+    noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,
   ])
 
   useEffect(() => {
@@ -4693,59 +4603,10 @@ export function useRelay(landing?: RelayLanding) {
     return beginHarness("cwd", cwd, { cwd })
   }, [beginHarness, setLazySelection])
 
-  const adminRequest = useCallback(async (frame: Record<string, unknown>, lost: string) => {
-    if (!authedRef.current || loginSession.id !== loginId) throw new RelayError("offline", t("Connection closed"))
-    try { return await channel.raw(frame, lost) }
-    catch (error) {
-      if (errorCode(error) === "admin_required" && loginSession.id === loginId && frame.adminToken === adminTokenRef.current) {
-        setAdminToken("")
-      }
-      throw error
-    }
-  }, [loginId, loginSession, channel, setAdminToken])
-
-  /** Create one-time pairing code (DOC/71 §4.1): requires admin token; relay replies ack{data:{code, expiresAt}}, stored in relay memory only */
-  const createPairCode = useCallback(async (adminToken: string, replacePairRef?: string): Promise<{ code: string; expiresAt: number; pairRef?: string }> => {
-    if (!hasCap(serverRef.current, "device.token")) throw new RelayError("unsupported", t("The current server does not support device pairing"))
-    const secret = adminToken.trim()
-    if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
-    const frame = pairCreateFrame(secret)
-    const request = replacePairRef && hasCap(serverRef.current, "device.pair-status") ? { ...frame, replacePairRef } : frame
-    const data = await adminRequest(request, t("No pairing code received. Please try again."))
-    const parsed = parsePairCreateReply(data)
-    if (!parsed) throw new RelayError("server_error", t("The server did not provide a pairing code"))
-    return parsed
-  }, [adminRequest])
-
-  /** Revoke device: requires admin token; invalidates all its tokens, relay drops its sockets, roster updates via room_list */
-  const revokeDevice = useCallback(async (deviceId: string, adminToken: string) => {
-    if (!hasCap(serverRef.current, "device.token")) throw new RelayError("unsupported", t("The current server does not support device revocation"))
-    const secret = adminToken.trim()
-    if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
-    await adminRequest(deviceRevokeFrame(deviceId, secret), t("No response received. Revocation status is unknown; check the device list to confirm."))
-  }, [adminRequest])
-
-  /**
-   * Step 2 of QR device link: only after admin confirms does relay consume the code, issue a device token, and push it down to the pending pi runtime.
-   * Same gate as pair_create: requires admin token (returns admin_required locally without sending if missing/short).
-   * Crypto Phase 2: when the lookup was a keyed pairing and this viewer holds
-   * the ACK, a locally computed contentKeyGrant (the ACK wrapped to the new
-   * device's box key) rides along for the relay to pass through untouched.
-   * When any precondition is missing the frame is unchanged, and the device
-   * can still fetch the ACK later via content_key_request.
-   */
-  const approvePairLink = useCallback(async (code: string, adminToken: string) => {
-    const secret = adminToken.trim()
-    if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
-    let grant: { to: string; nonce: string; ct: string } | undefined
-    const core = identityCoreRef.current ?? (await ensureIdentityReady())
-    const stash = pairLookupStashRef.current
-    if (core && stash && stash.code === code && stash.info.keyFp && stash.info.boxPub) {
-      grant = (await core.wrapAckGrant(core.accountId(), stash.info.keyFp, stash.info.boxPub)) ?? undefined
-    }
-    await adminRequest(pairApproveFrame(code, secret, grant), t("No response received. Linking status is unknown; check the device list to confirm."))
-    pairLookupStashRef.current = null
-  }, [adminRequest, ensureIdentityReady, identityCoreRef])
+  const { createPairCode, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
+    loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
+    pairLookupStashRef, identityCoreRef, ensureIdentityReady,
+  })
 
   // ACK delivery retry (A3-F3): the post-auth step asks the account's keyed
   // ends for a wrapped ACK exactly once per connection. If no holder was

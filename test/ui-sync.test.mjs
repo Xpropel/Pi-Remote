@@ -1240,7 +1240,7 @@ test("admin token: empty disables admin actions; admin_required maps to readable
 
 test("device management wiring: admin token stored locally only for the authenticated server; empty token blocks frames", async () => {
 
-  const useRelay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
+  const deviceAdmin = readFileSync(new URL("../ui/src/relay/useRelayDeviceAdmin.ts", import.meta.url), "utf8")
   const { LoginSession } = await import("../ui/src/relay/loginSession.ts")
   const map = new Map()
   const storage = { getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, v), removeItem: k => map.delete(k) }
@@ -1254,9 +1254,9 @@ test("device management wiring: admin token stored locally only for the authenti
   assert.equal(map.has(ADMIN_TOKEN_STORAGE_KEY), false, "no standalone admin credential is written")
   login.setAdmin("")
   assert.equal(new LoginSession(storage, endpoint).admin, "")
-  assert.match(useRelay, /pairCreateFrame\(secret\)/)
-  assert.match(useRelay, /deviceRevokeFrame\(deviceId, secret\)/)
-  assert.equal((useRelay.match(/if \(!adminTokenReady\(secret\)\) throw new RelayError\("admin_required"/g) || []).length, 3, "all three admin APIs reject empty token without sending")
+  assert.match(deviceAdmin, /pairCreateFrame\(secret\)/)
+  assert.match(deviceAdmin, /deviceRevokeFrame\(deviceId, secret\)/)
+  assert.equal((deviceAdmin.match(/if \(!adminTokenReady\(secret\)\) throw new RelayError\("admin_required"/g) || []).length, 3, "all three admin APIs reject empty token without sending")
 })
 
 test("link state: initial connect uses progress bar; disconnect counts down to reconnect or retry", () => {
@@ -2861,13 +2861,14 @@ test("terminal clock offset: calibrated on first frame startedAt/at, elapsed use
   assert.equal(shiftTerminalEvent(relayStart, 0), relayStart, "zero offset preserves reference")
 
   const relay = source("../ui/src/relay/useRelay.ts")
-  assert.match(relay, /terminalClockOffset\(event, now\)/)
-  assert.match(relay, /terminalClockOffset\(frame, now\)/, "metadata frame can also calibrate first frame")
-  assert.match(relay, /shiftTerminalEvent\(/)
-  assert.match(relay, /terminalOffsetRef\.current = null/, "recalibrates after room switch reset")
+  const terminals = source("../ui/src/relay/useRelayTerminals.ts")
+  assert.match(terminals, /terminalClockOffset\(event, now\)/)
+  assert.match(terminals, /terminalClockOffset\(frame, now\)/, "metadata frame can also calibrate first frame")
+  assert.match(terminals, /shiftTerminalEvent\(/)
+  assert.match(terminals, /terminalOffsetRef\.current = null/, "recalibrates after room switch reset")
   assert.match(relay, /case "tool_end_meta":[\s\S]{0,160}consumeToolEndMeta/)
-  assert.match(relay, /terminalEndMetaRef/, "metadata staged first")
-  assert.match(relay, /applyToolEndMeta\(next, \[meta\], now\)/, "merged after start/end")
+  assert.match(terminals, /terminalEndMetaRef/, "metadata staged first")
+  assert.match(terminals, /applyToolEndMeta\(next, \[meta\], now\)/, "merged after start/end")
   assert.match(relay, /terminalHistoryItems\(transcriptRef\.current\.items/)
   assert.match(
     relay,
@@ -2963,14 +2964,15 @@ test("Working capsule: queued+running count, ✓/✕ summary, done 30s, hidden w
 test("capsule wiring: useRelay consumes tool triple-frame and agent_state, ComposerCard mounts below task card/above textarea", () => {
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
+  const terminals = source("../ui/src/relay/useRelayTerminals.ts")
 
-  assert.match(relay, /const \[terminalItems, setTerminalItems\] = useState<TerminalItem\[\]>\(\[\]\)/)
+  assert.match(terminals, /const \[terminalItems, setTerminalItems\] = useState<TerminalItem\[\]>\(\[\]\)/)
   const startAt = relay.indexOf('case "tool_execution_start":')
   const updateAt = relay.indexOf('case "tool_execution_update":')
   assert.ok(startAt > 0 && updateAt > startAt, "tool frames split by start/update/end")
   assert.ok(relay.indexOf("applyTerminalEventNow(event as TerminalEvent)", startAt) > startAt, "start reduces immediately")
   assert.match(relay, /scheduleTerminalUpdate\(event as TerminalEvent\)/, "update uses coalescing queue")
-  assert.match(relay, /setTimeout\(\(\) => \{[\s\S]{0,200}?TERMINAL_UPDATE_FLUSH_MS\)/, "update flushes every 250ms")
+  assert.match(terminals, /setTimeout\(\(\) => \{[\s\S]{0,200}?TERMINAL_UPDATE_FLUSH_MS\)/, "update flushes every 250ms")
   assert.ok(relay.indexOf("applyTerminalEventNow(event as TerminalEvent)", updateAt) > updateAt, "end reduces immediately")
   assert.match(relay, /case "agent_settled"[\s\S]{0,500}settleTerminalsNow\(\)/, "settled fallback")
   assert.match(relay, /case "agent_state":[\s\S]{0,200}setAgentState\(\(current\) => agentStateAfterEvent\(current, event\)\)/)
