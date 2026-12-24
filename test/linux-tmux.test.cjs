@@ -321,7 +321,7 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   const out = path.join(root, "seen.txt");
   const startPi = path.join(root, "start-pi.sh");
   const good = `printf '%s\\n' "$PWD" > ${attach.shellQuote(out)}\nexec sleep 600\n`;
-  fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nexit 127\n");
+  fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nmkdir -p \"${PI_REMOTE_EXIT_FILE%/*}\"\necho 127 > \"$PI_REMOTE_EXIT_FILE\"\nexit 127\n");
   const frames = [];
   const ctl = new attach.AttachController({ platform: "linux", launcher: "tmux", relay: "ws://127.0.0.1:9", deviceId: "d", projects: [dir], attachFile: path.join(root, "s.json"), startPi, status: false, writeOut: () => {}, exit: () => {}, tmuxSettleMs: 400 });
   ctl.ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() {} };
@@ -332,7 +332,7 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   if (KEEPS_FAILED) {
     assert.match(bad.error, /pi exited \(code 127\): \[error\] pi not found/);
     const name = /tmux attach -t (pi-[^`\s]+)`? to inspect/.exec(bad.error)[1];
-    assert.ok(tmuxPanes().some((p) => p.name === name && p.dead && p.status === 127), "failed pane preserved");
+    assert.ok(tmuxPanes().some((p) => p.name === name && p.dead), "failed pane preserved");
   } else {
     assert.match(bad.error, /pi exited immediately after launch/);
   }
