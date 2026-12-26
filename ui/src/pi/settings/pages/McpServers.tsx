@@ -6,7 +6,7 @@ import type { McpEditIntent, McpTarget } from "../../../relay/data/computerMcp.t
 import { errorCode } from "../../../relay/devices.ts"
 import { useSettings } from "../SettingsContext.tsx"
 import { exposures, McpEditor, type McpSelection } from "./McpEditor.tsx"
-import { mcpError } from "./mcpEdits.ts"
+import { editsProcess, mcpError } from "./mcpEdits.ts"
 import { MCP_VISIBLE } from "./mcpWindow.ts"
 import { useMcpPage } from "./useMcpPage.ts"
 import { settingsTargetOf } from "./settingsWrite.ts"
@@ -82,7 +82,7 @@ function List({ target, subject }: { target: McpTarget; subject: string }) {
     } catch (error) {
       if (!current()) return
       if (errorCode(error) === "admin_required" && relay.adminAccess === "token") relay.setAdminToken("")
-      throw new Error(mcpError(error))
+      throw new Error(mcpError(error, editsProcess(change, page?.servers.find(row => row.name === name))))
     } finally {
       pending.current = false
       if (active.current) setBusy(false)

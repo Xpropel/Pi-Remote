@@ -112,6 +112,29 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   },
   summary: (data, c) => data.projectId === c.params.projectId && unique(data.pending) &&
     data.total === data.pending.length + data.reviews + data.history,
+  usage: (data, c) => {
+    const day = 86_400_000
+    const today = data.asOf - data.asOf % day
+    if (data.projectId !== c.params.projectId || data.scope !== (c.query.scope ?? "mine") ||
+      data.days !== Number(c.query.days ?? 7) || (data.scope === "project" && c.account?.role !== "admin") ||
+      data.from !== today - (data.days - 1) * day) return false
+    let end = today + day, replies = 0, tokens = 0, cost = 0
+    for (const row of data.items) {
+      if (row.day % day !== 0 || row.day < data.from || row.day >= end) return false
+      end = row.day
+      if (row.priced > row.reported || row.reported > row.replies ||
+        (row.estimatedUsdMicros === null) !== (row.priced === 0)) return false
+      const counts = [row.input, row.output, row.cacheRead, row.cacheWrite]
+      const sum = counts.reduce((n, part) => n + part, 0)
+      const amount = row.estimatedUsdMicros ?? 0
+      if (sum < row.reported || counts.some(part => part > row.reported * limits.tokensPerComponent) ||
+        amount < row.priced || amount > row.priced * limits.usdMicrosPerReply) return false
+      replies += row.replies
+      tokens += sum
+      cost += amount
+    }
+    return [replies, tokens, cost].every(Number.isSafeInteger)
+  },
   active: tasks("active"),
   reviews: tasks("reviews"),
   history: tasks("history"),
@@ -134,12 +157,14 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   grant: (data, c) => data.member.id === c.params.memberId && data.project.id === c.params.projectId &&
     grant(data.project, true) && (data.member.active || data.project.bits === 0),
   devices: (data, c) => pageValid(data, c) && unique(data.items) &&
-    data.items.every(row => (row.reviewers !== null) === (row.approval && row.enrolled)),
+    data.items.every(row => (!c.query.enrolled || row.enrolled) && (row.reviewers !== null) === (row.approval && row.enrolled)),
   projectMembers: (data, c) => data.projectId === c.params.projectId &&
     pageValid(data, c) && unique(data.items) && data.items.every(row => grant(row)),
   assignOwner: (data, c) => data.projectId === c.params.projectId && (data.owner?.id ?? null) === c.body?.ownerId,
   audit: (data, c) => pageValid(data, c) && descending(data.items),
-  invite: (data, c) => credential(data.code, credentialKinds.invite, c.team),
+  invite: (data, c) => credential(data.code, credentialKinds.invite, c.team) &&
+    data.grantCount === Object.keys(c.body?.initialGrants ?? {}).length &&
+    typeof c.body?.name === "string" && data.name === c.body.name.trim().normalize("NFC"),
   editMember: ({ invitation }, c) => !invitation || (invitation.id === c.params.memberId && credential(invitation.code, credentialKinds.invite, c.team)),
   resetMember: (data, c) => data.id === c.params.memberId && credential(data.code, credentialKinds.invite, c.team),
   registerProject: (data, c) => credential(data.code, credentialKinds.enrollment, c.team),

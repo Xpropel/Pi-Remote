@@ -23,7 +23,7 @@ async function connectToList(page: Page, theme: "light" | "dark", native: boolea
         send({
           ...viewerHello, caps: ["err.v5", "sync.v3", "device.token"],
           devices: [{ ...historyGrant, id: "home", name: "Laptop", online: true, platform: "linux" }],
-          rooms: [{ id: "weekly", busy: false, accountId: "admin", name: "Weekly report", label: "Weekly report", cwd: "/reports", online: true, deviceId: "home" }],
+          rooms: [{ enc: 0, id: "weekly", busy: false, accountId: "admin", name: "Weekly report", label: "Weekly report", cwd: "/reports", online: true, deviceId: "home" }],
         })
       } else if (type === "query") {
         send(emptyData(frame))

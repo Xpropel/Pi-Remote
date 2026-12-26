@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react"
 import { PiCommandPalette, type PiPaletteBodySection, type PiPaletteRun } from "@/components/pi/composer"
 import { PALETTE_RECENT, PI_PALETTE_COMMANDS, paletteOfflineReasonOf, paletteSessionsOf } from "@/pi/model/palette"
+import { openSessionRow } from "@/pi/model/sidebarSource"
+import { sidebarSessionKeyOf } from "@/pi/sidebar/model"
 import { bodyResults, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import { useOlderSessionSearch } from "@/pi/hooks/useOlderSessionSearch"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
@@ -47,12 +49,15 @@ export function CommandPaletteContainer(props: PiContainerProps) {
     })
     const matches = paletteSessionsOf({
       devices: relay.devices, rooms: relay.rooms, sessionsByDevice: older.sessionsByDevice, attention,
-      currentRoomId: relay.roomId, query: paletteQuery, limit: Infinity,
+      currentRoomId: relay.roomId, currentDeviceId: relay.selectedDeviceId, query: paletteQuery, limit: Infinity,
     })
     return filterSessionsByRetention(matches.map(item => ({ ...item, online: item.row.online, busy: item.row.busy })),
       retention, now, relay.roomId)
-  }, [open, relay.roomId, relay.rooms, relay.dialogs, relay.uiPrompt, relay.turnEnd, relay.roomTurnEnds, relay.inbox, relay.selectedDevice, relay.devices, older.sessionsByDevice, paletteQuery, retention, now])
+  }, [open, relay.roomId, relay.selectedDeviceId, relay.rooms, relay.dialogs, relay.uiPrompt, relay.turnEnd, relay.roomTurnEnds, relay.inbox, relay.selectedDevice, relay.devices, older.sessionsByDevice, paletteQuery, retention, now])
   const windowed = useSearchWindow(sessions, paletteQuery, relay.selectedDeviceId)
+  const choices = useMemo(() => windowed.rows.map(item => ({
+    ...item, id: sidebarSessionKeyOf(item.deviceId, item.id),
+  })), [windowed.rows])
   const { hits, body: section } = useMemo(() => {
     const listed = sessions.map(row => ({ id: row.id, path: row.row.path, deviceId: row.deviceId }))
     const retained = new Set(filterSessionsByRetention(
@@ -82,15 +87,8 @@ export function CommandPaletteContainer(props: PiContainerProps) {
       return
     }
     if (row.kind === "session") {
-      const hit = sessions.find((s) => s.id === row.id)
-      if (!hit) return
-      if (hit.row.openable) relay.selectRoom(hit.id, { ...hit.row, deviceId: hit.deviceId })
-      else {
-        // Unloaded / other-device session: switch to its device first, then open as listed row (loads on first send)
-        if (relay.selectedDeviceId !== hit.deviceId) relay.selectDevice(hit.deviceId)
-        relay.selectListedSession({ ...hit.row, deviceId: hit.deviceId })
-      }
-      act.openSession()
+      const hit = choices.find(item => item.id === row.id)
+      if (hit) openSessionRow(relay, { ...hit.row, deviceId: hit.deviceId }, act.openSession)
       return
     }
     if (row.key === "regenerate") {
@@ -108,7 +106,7 @@ export function CommandPaletteContainer(props: PiContainerProps) {
     <PiCommandPalette
       variant={variant}
       commands={[...PI_PALETTE_COMMANDS]}
-      sessions={windowed.rows}
+      sessions={choices}
       filtered
       searchTools={older.phase || section?.action ? (
         <SearchTools older={older.phase} body={section} onOlder={older.run} onContent={bodySearch.run} />

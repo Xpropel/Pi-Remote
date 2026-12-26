@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as crypto from "node:crypto";
 import { IMAGE_MAX_CHARS, PROTOCOL } from "./constants";
+import { b64ToBuffer, readIdentityDocument, contentKeyFingerprint, heldContentKey, heldPrevContentKey } from "./account-keys";
+export { ACK_WRAP_INFO, contentKeyFingerprint, heldContentKey, heldPrevContentKey, planContentKeyInstall, installContentKeyInKeyFile, unwrapAckGrant, wrapAckGrant, storeAckInKeyFile, storeRoomKeyInKeyFile } from "./account-keys";
 
 /* ---------------- Device keys & challenge-signature auth (encryption Phase 1, design A §3.1/§3.2/§3.3) ----------------
  * Key mode is an opt-in branch: enabled only when the key file pointed to by PI_REMOTE_DEVICE_KEY_FILE
@@ -28,8 +30,6 @@ export const DEVICE_KEY_FILE_ENV = "PI_REMOTE_DEVICE_KEY_FILE";
 
 export const AUTH_SIGN_DOMAIN = "pi-remote-auth-v1";
 
-export const ACK_WRAP_INFO = "pi-remote-ack-wrap-v1";
-
 /** auth frame clientNonce length (§3.3: 16B; relay nonce length uses protocol limit authNonceBytes=32). */
 export const CLIENT_NONCE_BYTES = 16;
 
@@ -38,21 +38,6 @@ export const CLIENT_NONCE_BYTES = 16;
 export function keyFingerprintHex(pub: any): string {
   const buf = Buffer.isBuffer(pub) ? pub : Buffer.from(String(pub), "base64");
   return crypto.createHash("sha256").update(buf).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
-}
-
-/** ACK fingerprint: same digest over raw ACK bytes (used for auth_result.ackFp reconciliation and status display, 16 hex chars). */
-export function contentKeyFingerprint(ack: Buffer): string {
-  return crypto.createHash("sha256").update(ack).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
-}
-
-function b64ToBuffer(v: any): Buffer | null {
-  if (typeof v !== "string" || !v) return null;
-  try {
-    const b = Buffer.from(v, "base64");
-    return b.length ? b : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Key file contents -> key state. An invalid identity cannot authorize a connection.
@@ -177,10 +162,8 @@ export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { statu
   });
   let data: any;
   try {
-    const info = fsImpl.lstatSync(file, { throwIfNoEntry: false });
-    if (!info) return { status: "missing", warning: "The configured identity file is missing. Check the Pi profile." };
-    if (!info.isFile()) return blocked("A regular key file is required");
-    data = JSON.parse(fsImpl.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    data = readIdentityDocument(file, fsImpl);
+    if (!data) return { status: "missing", warning: "The configured identity file is missing. Check the Pi profile." };
   } catch {
     return blocked("The key file is damaged or unreadable");
   }
@@ -190,22 +173,6 @@ export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { statu
   const envId = String((env && env.PI_REMOTE_DEVICE_ID) || "").trim();
   if (envId && envId !== parsed.key.deviceId) return blocked("The device ID does not match the selected profile");
   return { status: "ok", key: parsed.key };
-}
-
-/** Current ACK held locally for an account (only counts when contentKeys decodes to exactly 32 bytes). */
-export function heldContentKey(key: any, accountId: string): Buffer | null {
-  if (!key || !key.contentKeys) return null;
-  const buf = b64ToBuffer(key.contentKeys[accountId]);
-  return buf && buf.length === 32 ? buf : null;
-}
-
-/** The previous-slot ACK for an account (Phase 4 slice R-1 dual-key
- *  transition storage): the key the current slot displaced most recently.
- *  Same validity bar as heldContentKey -- only exactly 32 bytes counts. */
-export function heldPrevContentKey(key: any, accountId: string): Buffer | null {
-  if (!key || !key.contentKeysPrev) return null;
-  const buf = b64ToBuffer(key.contentKeysPrev[accountId]);
-  return buf && buf.length === 32 ? buf : null;
 }
 
 /** Ordered ACK candidates for opening a wrap (Phase 4 slice R-1,
@@ -228,30 +195,6 @@ export function contentKeyCandidates(key: any, accountId: string, ackFpHint?: st
     if (i > 0) out.unshift(out.splice(i, 1)[0]);
   }
   return out;
-}
-
-/** Deterministic install plan for an incoming ACK (Phase 4 slice R-1,
- *  ACK-rotation design section 1.3). Outcomes:
- *    "current" -- the new key takes the current slot; a displaced current
- *                 key with a different fingerprint is demoted into the
- *                 previous slot instead of vanishing.
- *    "noop"    -- the incoming key IS the held key (same fingerprint):
- *                 nothing changes, for legacy and rotation grants alike.
- *    "stash"   -- a rotation grant whose supersedes does not name the
- *                 locally held key (or names nothing usable): the
- *                 current slot is NOT switched; the new key is only
- *                 parked in the previous slot and the divergence is
- *                 surfaced for manual resolution.
- *  Legacy grants (no purpose) always take "current", subject to "noop".
- *  A rotation grant arriving while NO key is held also takes "current":
- *  there is no local key whose claim needs protecting. */
-export function planContentKeyInstall(currentFp: string | null, newFp: string, opts?: { purpose?: string | null; supersedes?: string | null }): "current" | "noop" | "stash" {
-  if (currentFp && currentFp === newFp) return "noop";
-  if (opts && opts.purpose === "rotation" && currentFp) {
-    const supersedes = typeof opts.supersedes === "string" ? opts.supersedes : "";
-    if (supersedes !== currentFp) return "stash";
-  }
-  return "current";
 }
 
 /** Challenge signature (§3.3): Ed25519 sign utf8(domain) || utf8(deviceId) || relayNonce || clientNonce.
@@ -284,195 +227,6 @@ export function verifyAuthSignature(signPubB64: any, deviceId: string, relayNonc
   } catch {
     return false;
   }
-}
-
-/** Unwrap an ACK grant (§3.2 wrapping format): blob = {nonce, ct}, ct = AES-256-GCM ciphertext || tag.
- *  Returns null if context mismatches (account/fingerprints/peer box pub) or ciphertext is tampered. */
-export function unwrapAckGrant(key: any, accountId: string, grant: any, granterFp: string, granterBoxPubB64: any): Buffer | null {
-  const nonce = b64ToBuffer(grant && grant.nonce);
-  const ct = b64ToBuffer(grant && grant.ct);
-  if (!nonce || nonce.length !== 12 || !ct || ct.length <= 16) return null;
-  const granterBoxPubDer = b64ToBuffer(granterBoxPubB64);
-  if (!granterBoxPubDer) return null;
-  let shared: Buffer;
-  try {
-    const pub = crypto.createPublicKey({ key: granterBoxPubDer, format: "der", type: "spki" });
-    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
-  } catch {
-    return null;
-  }
-  const salt = Buffer.from(String(accountId) + ":" + String(granterFp || "") + ":" + String(key.keyFp), "utf8");
-  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
-  try {
-    const decipher = crypto.createDecipheriv("aes-256-gcm", wrapKey, nonce);
-    decipher.setAuthTag(ct.subarray(ct.length - 16));
-    const ack = Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]);
-    return ack.length === 32 ? ack : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Wrap the account ACK for a requester (Phase 2: this bridge as grant deliverer).
- *  Exact mirror of unwrapAckGrant: ECDH(own box private key, requester box public
- *  key) -> HKDF-SHA256(ikm = shared secret, salt = utf8(accountId + ":" + own
- *  fingerprint + ":" + requester fingerprint), info = "pi-remote-ack-wrap-v1",
- *  32B) -> AES-256-GCM with a fresh 12B nonce, blob ct = ciphertext || tag (16B).
- *  Returns the {to, nonce, ct} grant fields (base64) or null on any bad input:
- *  the requester fingerprint must be the 16-hex roster shape and the requester
- *  box public key must import as P-256 (a viewer's VBK and a device's DBK are
- *  both P-256 SPKI, byte-identical in shape). */
-export function wrapAckGrant(key: any, accountId: string, ack: any, recipientFp: any, recipientBoxPubB64: any): { to: string; nonce: string; ct: string } | null {
-  if (!Buffer.isBuffer(ack) || ack.length !== 32) return null;
-  if (typeof recipientFp !== "string" || !/^[0-9a-f]{16}$/.test(recipientFp)) return null;
-  const recipientBoxPubDer = b64ToBuffer(recipientBoxPubB64);
-  if (!recipientBoxPubDer) return null;
-  let shared: Buffer;
-  try {
-    const pub = crypto.createPublicKey({ key: recipientBoxPubDer, format: "der", type: "spki" });
-    const details: any = pub.asymmetricKeyDetails || {};
-    if (pub.asymmetricKeyType !== "ec" || details.namedCurve !== "prime256v1") return null;
-    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
-  } catch {
-    return null;
-  }
-  const salt = Buffer.from(String(accountId) + ":" + String(key.keyFp) + ":" + recipientFp, "utf8");
-  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
-  try {
-    const nonce = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, nonce);
-    const ct = Buffer.concat([cipher.update(ack), cipher.final(), cipher.getAuthTag()]);
-    return { to: recipientFp, nonce: nonce.toString("base64"), ct: ct.toString("base64") };
-  } catch {
-    return null;
-  }
-}
-
-/** Persist ACK back into the key file: read-modify-write (re-read disk, modify only contentKeys, keep all other fields),
- *  using atomic tmp + 0600 + chmod + rename like attach writes .env. Updates in-memory state on success;
- *  returns false on failure (caller keeps in-memory state and warns). */
-export function storeAckInKeyFile(key: any, accountId: string, ack: Buffer, fsImpl: any = fs): boolean {
-  let data: any;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!data || typeof data !== "object") return false;
-  const existing = data.contentKeys && typeof data.contentKeys === "object" ? data.contentKeys : {};
-  data.contentKeys = { ...existing, [accountId]: ack.toString("base64") };
-  const tmp = `${key.filePath}.${process.pid}.tmp`;
-  try {
-    fsImpl.rmSync(tmp, { force: true });
-    fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, key.filePath);
-  } catch {
-    try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-    return false;
-  }
-  key.contentKeys[accountId] = ack.toString("base64");
-  return true;
-}
-
-/** Install an incoming ACK under the R-1 dual-key rules (see
- *  planContentKeyInstall) and persist it. Persistence follows the
- *  storeAckInKeyFile discipline (read-modify-write of the on-disk JSON,
- *  atomic tmp+rename at 0600) and touches only this account's entries in
- *  contentKeys / contentKeysPrev -- every other field and account passes
- *  through verbatim. The slot values themselves are computed from the
- *  in-memory key object, which every writer in this module keeps in sync
- *  with the file. The in-memory object is updated for every non-noop
- *  outcome, including a failed write: a multi-slot update cannot be
- *  half-applied by the caller the way storeAckInKeyFile's single field
- *  could, so a failed write reports saved:false and the caller warns
- *  that the keys live in memory only. Returns the plan outcome, the
- *  write status, the incoming key's fingerprint, and the fingerprint of
- *  a demoted key when one was displaced into the previous slot. */
-export function installContentKeyInKeyFile(
-  key: any,
-  accountId: string,
-  ack: Buffer,
-  opts?: { purpose?: string | null; supersedes?: string | null },
-  fsImpl: any = fs,
-): { action: "current" | "noop" | "stash"; saved: boolean; fp: string; demotedFp: string | null } {
-  const fp = contentKeyFingerprint(ack);
-  const current = heldContentKey(key, accountId);
-  const currentFp = current ? contentKeyFingerprint(current) : null;
-  const action = planContentKeyInstall(currentFp, fp, opts);
-  if (action === "noop") return { action, saved: true, fp, demotedFp: null };
-  const ackB64 = ack.toString("base64");
-  const demotedFp = action === "current" && current && currentFp !== fp ? currentFp : null;
-
-  let saved = false;
-  let data: any = null;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    data = null;
-  }
-  if (data && typeof data === "object") {
-    const cur = data.contentKeys && typeof data.contentKeys === "object" ? { ...data.contentKeys } : {};
-    const prev = data.contentKeysPrev && typeof data.contentKeysPrev === "object" ? { ...data.contentKeysPrev } : {};
-    if (action === "current") {
-      if (demotedFp && current) prev[accountId] = current.toString("base64");
-      cur[accountId] = ackB64;
-      data.contentKeys = cur;
-      if (demotedFp) data.contentKeysPrev = prev;
-    } else {
-      prev[accountId] = ackB64;
-      data.contentKeysPrev = prev;
-    }
-    const tmp = `${key.filePath}.${process.pid}.tmp`;
-    try {
-      fsImpl.rmSync(tmp, { force: true });
-      fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-      fsImpl.chmodSync(tmp, 0o600);
-      fsImpl.renameSync(tmp, key.filePath);
-      saved = true;
-    } catch {
-      try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-      saved = false;
-    }
-  }
-
-  if (!key.contentKeys || typeof key.contentKeys !== "object") key.contentKeys = {};
-  if (!key.contentKeysPrev || typeof key.contentKeysPrev !== "object") key.contentKeysPrev = {};
-  if (action === "current") {
-    if (demotedFp && current) key.contentKeysPrev[accountId] = current.toString("base64");
-    key.contentKeys[accountId] = ackB64;
-  } else {
-    key.contentKeysPrev[accountId] = ackB64;
-  }
-  return { action, saved, fp, demotedFp };
-}
-
-/** Persist one room key wrap into the device key file (read-modify-write,
- *  atomic tmp+rename at 0600, same discipline as storeAckInKeyFile). Only
- *  the ACK-wrapped RCK (rckWrap) is stored -- never the RCK itself. */
-export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string | null, fsImpl: any = fs): boolean {
-  let data: any;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!data || typeof data !== "object") return false;
-  const existing = data.roomKeys && typeof data.roomKeys === "object" ? data.roomKeys : {};
-  data.roomKeys = { ...existing, [roomId]: rckWrap };
-  const tmp = `${key.filePath}.${process.pid}.tmp`;
-  try {
-    fsImpl.rmSync(tmp, { force: true });
-    fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, key.filePath);
-  } catch {
-    try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-    return false;
-  }
-  if (!key.roomKeys || typeof key.roomKeys !== "object") key.roomKeys = {};
-  key.roomKeys[roomId] = rckWrap;
-  return true;
 }
 
 /* ---------------- Phase 3: content encryption (design section 4.1, tier b) ----------------
@@ -709,39 +463,4 @@ export function shrinkImagesWithBudget(root: any): any {
     return out;
   };
   return rebuild(root);
-}
-
-/** Seal every { type: "text", text } block inside a tool result structure
- *  (tool_execution_update partialResult / tool_execution_end result): each
- *  text becomes a string envelope under the room key and gains enc: 1.
- *  Non-text blocks (images) pass through untouched -- the relay still
- *  applies its image budget to these events since they are not enveloped
- *  whole. Depth-bounded; returns the input by reference when nothing hit. */
-export function encryptTextBlocksDeep(rck: Buffer, root: any, depth = 0): any {
-  if (!root || typeof root !== "object" || depth > 12) return root;
-  if (Array.isArray(root)) {
-    let out: any[] | null = null;
-    for (let i = 0; i < root.length; i++) {
-      const y = encryptTextBlocksDeep(rck, root[i], depth + 1);
-      if (y !== root[i]) {
-        if (!out) out = root.slice();
-        out[i] = y;
-      }
-    }
-    return out || root;
-  }
-  if (root.type === "text" && typeof root.text === "string") {
-    return { ...root, text: encryptTextCt(rck, root.text), enc: 1 };
-  }
-  let out: any = null;
-  for (const k of Object.keys(root)) {
-    const x = root[k];
-    if (!x || typeof x !== "object") continue;
-    const y = encryptTextBlocksDeep(rck, x, depth + 1);
-    if (y !== root[k]) {
-      if (!out) out = { ...root };
-      out[k] = y;
-    }
-  }
-  return out || root;
 }

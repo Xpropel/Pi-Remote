@@ -116,11 +116,9 @@ const version4 = `
   ALTER TABLE jobs ADD COLUMN updated INTEGER;
   ALTER TABLE jobs ADD COLUMN issue TEXT CHECK(issue IN (${taskIssues.map(issue => "'" + issue + "'").join(",")}));
   ALTER TABLE jobs ADD COLUMN review_id TEXT;
-  ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
   UPDATE jobs SET review_id=lower(hex(randomblob(16)))
     WHERE state='approval' AND length(CAST(prompt AS BLOB))>${limits.taskPreviewBytes};
   ALTER TABLE decision_requests ADD COLUMN task_rev INTEGER CHECK(task_rev>0);
-  ALTER TABLE decision_requests ADD COLUMN rejection_hash TEXT;
   CREATE TABLE deletion_requests(
     member TEXT NOT NULL REFERENCES members(id), request TEXT NOT NULL, member_rev INTEGER NOT NULL,
     project_rev INTEGER NOT NULL, thread TEXT NOT NULL UNIQUE REFERENCES threads(id),
@@ -131,8 +129,6 @@ const version4 = `
   CREATE INDEX immediate_queue ON jobs(project,created,seq) WHERE state='queued' AND due IS NULL;
   CREATE INDEX login_order ON logins(member);
   CREATE INDEX project_grants ON grants(project,member);
-  CREATE INDEX review_grants ON grants(project,member) WHERE (bits&${required.approve})=${required.approve};
-  CREATE INDEX approval_counts ON jobs(project,project_rev,member) WHERE state='approval';
   CREATE INDEX project_owners ON projects(owner) WHERE owner IS NOT NULL;
   CREATE INDEX audit_requests ON audit(request_id) WHERE request_id IS NOT NULL;
   CREATE INDEX audit_targets ON audit(target) WHERE target IS NOT NULL;
@@ -153,6 +149,43 @@ const version4 = `
   END;
   PRAGMA user_version=4;
 `;
+
+// A few development v4 databases already have review feedback. Do not
+// replace it. The remaining migration and the schema marker commit together.
+function upgradeToFive(db) {
+  if (!db.one("SELECT 1 FROM pragma_table_info('jobs') WHERE name='rejection_reason'")) {
+    db.db.exec("ALTER TABLE jobs ADD COLUMN rejection_reason TEXT");
+  }
+  if (!db.one("SELECT 1 FROM pragma_table_info('decision_requests') WHERE name='rejection_hash'")) {
+    db.db.exec("ALTER TABLE decision_requests ADD COLUMN rejection_hash TEXT");
+  }
+  db.db.exec(`
+    CREATE INDEX IF NOT EXISTS review_grants ON grants(project,member) WHERE (bits&${required.approve})=${required.approve};
+    CREATE INDEX IF NOT EXISTS approval_counts ON jobs(project,project_rev,member) WHERE state='approval';
+    CREATE TABLE usage_days(
+      project TEXT NOT NULL REFERENCES projects(id), project_rev INTEGER NOT NULL,
+      member TEXT NOT NULL REFERENCES members(id), member_rev INTEGER NOT NULL,
+      day INTEGER NOT NULL CHECK(day%86400000=0),
+      replies INTEGER NOT NULL CHECK(replies>0),
+      reported INTEGER NOT NULL DEFAULT 0 CHECK(reported BETWEEN 0 AND replies),
+      priced INTEGER NOT NULL DEFAULT 0 CHECK(priced BETWEEN 0 AND reported),
+      input INTEGER NOT NULL DEFAULT 0 CHECK(input>=0),
+      output INTEGER NOT NULL DEFAULT 0 CHECK(output>=0),
+      cache_read INTEGER NOT NULL DEFAULT 0 CHECK(cache_read>=0),
+      cache_write INTEGER NOT NULL DEFAULT 0 CHECK(cache_write>=0),
+      estimated_usd_micros INTEGER NOT NULL DEFAULT 0 CHECK(estimated_usd_micros>=0),
+      PRIMARY KEY(project,project_rev,member,member_rev,day)
+    ) STRICT, WITHOUT ROWID;
+    -- Earlier replies have a completion timestamp but no provider report.
+    -- Read no body and invent neither a price nor a token count.
+    INSERT INTO usage_days(project,project_rev,member,member_rev,day,replies)
+      SELECT j.project,j.project_rev,j.member,j.member_rev,m.created-(m.created%86400000) AS day,count(*)
+      FROM jobs j JOIN messages m ON m.job=j.id AND m.role='assistant' WHERE j.state='done'
+      GROUP BY j.project,j.project_rev,j.member,j.member_rev,day;
+    CREATE INDEX usage_window ON usage_days(project,project_rev,day);
+    PRAGMA user_version=5;
+  `);
+}
 
 function privateDir(folder) {
   const absolute = path.resolve(folder);
@@ -197,7 +230,7 @@ class TeamDatabase {
   }
   one(sql, ...args) { return this.statement(sql).get(...args); }
   all(sql, ...args) { return this.statement(sql).all(...args); }
-  iterate(sql, ...args) { return this.db.prepare(sql).iterate(...args); }
+  iterate(sql, ...args) { return this.statement(sql).iterate(...args); }
   run(sql, ...args) { return this.statement(sql).run(...args); }
   write(fn) {
     this.db.exec("BEGIN IMMEDIATE");
@@ -271,6 +304,7 @@ function createTeam(dir, name, adminName, saveKey) {
     try {
       db.write(() => {
         db.db.exec(schema + version2 + version3 + version4);
+        upgradeToFive(db);
         db.run("INSERT INTO team VALUES(1,?,?,1)", teamId, title);
         db.run("INSERT INTO members(id,name,login,role,active,revision,key_hash,created) VALUES(?,?,?,'admin',1,1,?,?)",
           member, owner, identity(owner), digest(key), Date.now());
@@ -292,12 +326,13 @@ function openTeam(dir, { migrate = true } = {}) {
   const db = new TeamDatabase(file);
   try {
     const version = () => db.one("PRAGMA user_version").user_version;
-    check([1, 2, 3, 4].includes(version()) && db.team(), "unsupported_database");
-    if (migrate && version() < 4) db.write(() => {
+    check([1, 2, 3, 4, 5].includes(version()) && db.team(), "unsupported_database");
+    if (migrate && version() < 5) db.write(() => {
       if (version() === 1) db.db.exec(version2);
       if (version() === 2) db.db.exec(version3);
       if (version() === 3) db.db.exec(version4);
-      check(version() === 4, "unsupported_database");
+      if (version() === 4) upgradeToFive(db);
+      check(version() === 5, "unsupported_database");
     });
     return db;
   } catch (error) {

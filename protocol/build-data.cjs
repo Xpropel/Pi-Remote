@@ -7,8 +7,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { dataSchema, DATA_PROTOCOL } = require("./personal.mts");
 
-const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").replaceAll("\r\n", "\n");
-const banner = "// Generated from protocol/personal.mts by protocol/build-data.cjs.\n";
+const { sealedRoomCommands } = require("./v5.json");
+const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").replaceAll("\r\n", "\n") +
+  "\nexport const SEALED_ROOM_COMMANDS = " + JSON.stringify(sealedRoomCommands, null, 2) + " as const\n";
+const banner = "// Generated from protocol/personal.mts and v5.json by protocol/build-data.cjs.\n";
 const generated = banner + source;
 // Load the TypeScript parser once at build time. Starting a local relay,
 // worker or attach process must never pay for a TypeScript compiler.

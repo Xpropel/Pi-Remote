@@ -12,11 +12,18 @@ const { startTeamServer } = require("../team/server");
 const { permits, checkedMask, issue } = require("../team/access");
 
 // Produce the original on-disk shape without opening a second live writer.
+function asVersion4(db, feedback = false) {
+  db.db.exec("DROP TABLE usage_days; PRAGMA user_version=4;");
+  if (feedback) return;
+  db.db.exec(`DROP INDEX approval_counts; DROP INDEX review_grants;
+    ALTER TABLE jobs DROP COLUMN rejection_reason;
+    ALTER TABLE decision_requests DROP COLUMN rejection_hash;`);
+}
 function asVersion3(db) {
+  asVersion4(db);
   db.db.exec(`DROP TRIGGER work_added; DROP TRIGGER work_changed; DROP TRIGGER task_revision;
     DROP INDEX member_page; DROP INDEX active_administrators; DROP INDEX immediate_queue;
     DROP INDEX login_order; DROP INDEX project_grants; DROP INDEX project_owners;
-    DROP INDEX approval_counts; DROP INDEX review_grants;
     DROP INDEX audit_requests; DROP INDEX audit_targets;
     DROP TABLE member_claims; DROP INDEX login_identity;
     ALTER TABLE logins DROP COLUMN public_id; ALTER TABLE logins DROP COLUMN platform;
@@ -24,10 +31,8 @@ function asVersion3(db) {
     ALTER TABLE audit DROP COLUMN related_member; ALTER TABLE audit DROP COLUMN request_id;
     DROP TABLE deletion_requests; ALTER TABLE members DROP COLUMN work_revision;
     ALTER TABLE jobs DROP COLUMN revision; ALTER TABLE jobs DROP COLUMN review_id;
-    ALTER TABLE jobs DROP COLUMN rejection_reason;
     ALTER TABLE jobs DROP COLUMN updated; ALTER TABLE jobs DROP COLUMN issue;
     ALTER TABLE decision_requests DROP COLUMN task_rev;
-    ALTER TABLE decision_requests DROP COLUMN rejection_hash;
     PRAGMA user_version=3;`);
 }
 
@@ -224,7 +229,7 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
   } finally { rolledBack.close(); }
   const upgraded = openTeam(dir);
   try {
-    assert.equal(upgraded.one("PRAGMA user_version").user_version,4);
+    assert.equal(upgraded.one("PRAGMA user_version").user_version,5);
     const store = new TeamStore(upgraded);
     const owner = store.session(store.login({key:f.first.key}).session);
     assert.deepEqual(store.history(owner,id).items.map(m=>m.body),["old message","old reply"]);
@@ -282,14 +287,14 @@ test("v2 backups remain unchanged while v3 receipts and pagination indexes migra
   for (const dir of [f.dir, restoredDir]) {
     const upgraded = openTeam(dir);
     try {
-      assert.equal(upgraded.one("PRAGMA user_version").user_version, 4);
+      assert.equal(upgraded.one("PRAGMA user_version").user_version, 5);
       assert.equal(upgraded.one("SELECT count(*) AS n FROM decision_requests").n, 0);
       assert.equal(upgraded.one("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('active_page','session_page')").n, 2);
     } finally { upgraded.close(); }
   }
 });
 
-test("a failed v3 upgrade changes no table, then v4 preserves grants, credentials, tasks and messages", async t => {
+test("a failed v3 upgrade changes no table, then v5 preserves grants, credentials, tasks and messages", async t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);
   const hostKey = issue("host", setup.first.id);
@@ -331,7 +336,7 @@ test("a failed v3 upgrade changes no table, then v4 preserves grants, credential
   } finally { failed.close(); }
   const migrated = openTeam(setup.dir);
   try {
-    assert.equal(migrated.one("PRAGMA user_version").user_version, 4);
+    assert.equal(migrated.one("PRAGMA user_version").user_version, 5);
     assert.equal(migrated.one("PRAGMA integrity_check").integrity_check, "ok");
     assert.equal(migrated.one("PRAGMA foreign_key_check"), undefined);
     const store = new TeamStore(migrated);
@@ -347,7 +352,7 @@ test("a failed v3 upgrade changes no table, then v4 preserves grants, credential
   const restored = await restoreTeam(restoredDir, copy, "Owner");
   const clean = openTeam(restoredDir);
   try {
-    assert.equal(clean.one("PRAGMA user_version").user_version, 4);
+    assert.equal(clean.one("PRAGMA user_version").user_version, 5);
     const store = new TeamStore(clean);
     const owner = store.session(store.login({ key: restored.key }).session);
     assert.equal(store.projects(owner).total, 0);
@@ -437,3 +442,92 @@ test("expired and interrupted first sign-ins never leave a half-activated member
   assert.equal(db.one("SELECT count(*) AS n FROM member_claims").n, 0);
   assert.equal(db.one("SELECT count(*) AS n FROM invitations WHERE subject=?", ticket.id).n, 0);
 });
+
+for (const feedback of [false, true]) {
+  test("schema v4 " + (feedback ? "with" : "without") + " review notes upgrades atomically and restores without granting old usage access", async t => {
+    const setup = fixture(t);
+    const f = await service(t, setup);
+    const project = await f.project("Migrating", true);
+    const peer = await f.member("Reviewer");
+    await f.owner.edit(peer.member.id, { [project.id]: 35 });
+    const review = await f.login(peer.key);
+    const thread = await f.owner.start(project.id, { title: "Kept" });
+    const job = await f.owner.submit(thread.id, { message: "Before migration" });
+    const worker = await f.connect(project.key, true);
+    await review.decide(job.id, { action: "approve" });
+    await worker.wait("offer");
+    worker.send({ type: "claim", taskId: job.id });
+    await worker.wait("run");
+    worker.send({ type: "result", taskId: job.id, state: "done", text: "Stored answer" });
+    assert.equal((await worker.wait("settled")).disposition, "committed");
+    const rejected = await f.owner.submit(thread.id, { message: "Try later" });
+    const body = {
+      action: "reject", operationId: randomUUID(), projectRevision: 1, taskRevision: 1,
+      ...(feedback ? { rejectionReason: "Resolve the date" } : {}),
+    };
+    await review.decide(rejected.id, body);
+    const pending = await f.owner.submit(thread.id, { message: "Retained submission" });
+    await f.app.close();
+    const old = openTeam(setup.dir);
+    try { asVersion4(old, feedback); } finally { old.close(); }
+    const backup = join(setup.root, "v4.sqlite");
+    await backupTeam(setup.dir, backup);
+    const source = openTeam(setup.dir, { migrate: false });
+    try {
+      assert.equal(source.one("PRAGMA user_version").user_version, 4);
+      source.db.exec("CREATE INDEX usage_window ON jobs(seq)");
+    } finally { source.close(); }
+    assert.throws(() => openTeam(setup.dir), /already exists/);
+    const rolledBack = openTeam(setup.dir, { migrate: false });
+    try {
+      assert.equal(rolledBack.one("PRAGMA user_version").user_version, 4);
+      assert(!rolledBack.one("SELECT 1 FROM sqlite_master WHERE name='usage_days'"));
+      assert.equal(!!rolledBack.one("SELECT 1 FROM pragma_table_info('jobs') WHERE name='rejection_reason'"), feedback);
+      assert.equal(!!rolledBack.one("SELECT 1 FROM pragma_table_info('decision_requests') WHERE name='rejection_hash'"), feedback);
+      assert.equal(rolledBack.one("SELECT count(*) AS n FROM messages").n, 2);
+      rolledBack.db.exec("DROP INDEX usage_window");
+    } finally { rolledBack.close(); }
+    const g = await service(t, setup);
+    const path = "projects/" + project.id;
+    assert.deepEqual((await g.owner.history(thread.id)).items.map(item => item.body), ["Before migration", "Stored answer"]);
+    const usage = await g.owner.call(path + "/usage");
+    assert.equal(usage.items.length, 1);
+    assert.equal(usage.items[0].replies, 1);
+    assert.equal(usage.items[0].reported, 0);
+    assert.equal(usage.items[0].priced, 0);
+    assert.equal(usage.items[0].estimatedUsdMicros, null);
+    const again = await g.login(peer.key);
+    assert.equal((await again.call(path)).project.bits, 35);
+    assert.equal((await again.exchange("tasks/" + rejected.id + "/decisions", body)).receipt.replayed, true);
+    const history = await g.owner.call(path + "/tasks/history");
+    assert.equal(history.items[0].rejectionReason, body.rejectionReason);
+    assert.equal((await g.owner.summary(project.id)).pending[0].id, pending.id);
+    await g.connect(project.key, true);
+    await g.app.close();
+    const updated = openTeam(setup.dir);
+    try {
+      assert.equal(updated.one("PRAGMA user_version").user_version, 5);
+      assert.equal(updated.one("SELECT sum(replies) AS n FROM usage_days").n, 1);
+      assert.equal(updated.one("PRAGMA integrity_check").integrity_check, "ok");
+      assert(!updated.one("PRAGMA foreign_key_check"));
+    } finally { updated.close(); }
+
+    const restoredDir = join(setup.root, "restored-v4");
+    const first = await restoreTeam(restoredDir, backup, "Owner");
+    const restored = await service(t, { ...setup, dir: restoredDir, first });
+    await restored.owner.call(path + "/usage?scope=project", undefined, 404);
+    const ticket = await restored.owner.call("admin/projects/" + project.id + "/enrollments", {
+      ...await restored.owner.guard(), projectRevision: 2,
+    });
+    await restored.enroll({ projectId: project.id, code: ticket.code, grantOwner: true, approval: true });
+    assert.deepEqual((await restored.owner.call(path + "/usage?scope=project")).items, []);
+    assert.equal((await restored.owner.history(thread.id)).items.length, 2);
+    assert.equal((await restored.owner.summary(project.id)).total, 0);
+    await restored.app.close();
+    const clean = openTeam(restoredDir);
+    try {
+      assert.equal(clean.one("PRAGMA user_version").user_version, 5);
+      assert.equal(clean.one("SELECT count(*) AS n FROM jobs WHERE rejection_reason IS NOT NULL").n, 0);
+    } finally { clean.close(); }
+  });
+}

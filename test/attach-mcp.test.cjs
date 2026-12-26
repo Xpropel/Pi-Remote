@@ -424,3 +424,27 @@ test("a concurrent local edit made while staging a project change is preserved, 
   assert.deepEqual(fs.readdirSync(path.dirname(f.project)), []);
   assert.deepEqual(fs.readdirSync(f.profile), ["mcp.json"]);
 });
+
+test("implicit Pi OAuth bindings remain on this computer even when mcp.json has no explicit oauth field", t => {
+  const f = fixture(t);
+  const loginFile = path.join(f.profile, "mcp-auth.json");
+  const url = "https://example.invalid/docs/" + f.marker;
+  const http = { kind: "edit", transport: "http" };
+  f.write(f.global, { mcpServers: { "cloud-docs": { url }, other: { url } } });
+  const first = f.list();
+  assert.equal(first.servers.some(row => row.hasManagedAuth), false);
+  f.write(loginFile, { ["mcp__cloud_docs|" + url]: { tokens: { access: f.marker } } });
+  const prior = fs.readFileSync(loginFile);
+  const current = f.list();
+  assert.equal(current.servers[0].hasManagedAuth, true);
+  assert.equal(current.servers[1].hasManagedAuth, false);
+  reject(f.settings("cloud-docs", first.revision, { enabled: false }), "revision_conflict");
+  reject(f.change("cloud-docs", current.revision, { ...http, newName: "renamed" }), "credential_locked");
+  reject(f.change("cloud-docs", current.revision, { ...http, headers: { Demo: "value" } }), "credential_locked");
+  reject(f.change("cloud-docs", current.revision, { ...http, url: "https://other.invalid" }), "credential_locked");
+  const removed = success(f.update("cloud-docs", current.revision, { kind: "remove" }));
+  reject(f.change("cloud-docs", removed.revision, { kind: "create", transport: "http", url, enabled: true }), "credential_locked");
+  assert.equal(fs.readFileSync(loginFile).equals(prior), true);
+  f.write(loginFile, { [url]: { tokens: { access: f.marker } } });
+  assert.equal(f.list().servers[0].hasManagedAuth, true);
+});

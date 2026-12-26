@@ -67,7 +67,7 @@ function transport(cfg, project) {
   return "unknown";
 }
 
-function catalog(global, project) {
+function catalog(global, project, logins = new Set()) {
   const inherited = global.mcpServers ?? {};
   const own = project ? project.mcpServers ?? {} : inherited;
   const names = new Set([...Object.keys(inherited), ...Object.keys(own)]);
@@ -76,7 +76,18 @@ function catalog(global, project) {
     const id = namespace(name);
     claimed.set(id, claimed.has(id) ? null : name);
   }
-  return { project: !!project, inherited, own, names, claimed };
+  return { project: !!project, inherited, own, names, claimed, logins };
+}
+
+// Pi can have an implicit OAuth login even when the server definition
+// contains no oauth field. Use only the existing index keys, including
+// Pi's URL-only records. Never transfer, delete or claim a login here.
+function hasLogin(list, name, raw) {
+  if (!list.logins.size || !text(raw)) return false;
+  const target = httpTarget(raw);
+  if (!target) return false;
+  const key = String(target);
+  return list.logins.has("mcp__" + namespace(name) + "|" + key) || list.logins.has(key);
 }
 
 /** Build only a bounded public projection. No URL parts, command lines,
@@ -102,7 +113,7 @@ function describe(list, name) {
     hasCommand: !!cfg?.command, hasArgs: Array.isArray(cfg?.args) && !!cfg.args.length,
     hasUrl: !!cfg?.url, hasCwd: !!cfg?.cwd, hasDescription: !!cfg?.description,
     envCount: count(cfg?.env), headerCount: count(cfg?.headers), toolExposureCount: count(cfg?.toolExposure),
-    hasManagedAuth: !!(cfg?.oauth || cfg?.auth),
+    hasManagedAuth: !!(cfg?.oauth || cfg?.auth) || hasLogin(list, name, cfg?.url),
   };
 }
 
@@ -147,7 +158,7 @@ function privateEdit(ctl, frame, workspace) {
 function literal(value) {
   // Pi will later interpret !command and environment references itself.
   // A remote edit may keep a local binding but never introduce one.
-  if (value.trimStart().startsWith("!") || /[$\x00-\x1f\x7f]/.test(value)) throw fail("bad_args");
+  if (value.trimStart().startsWith("!") || /[$\p{Cc}]/u.test(value)) throw fail("bad_args");
   return value;
 }
 
@@ -266,14 +277,19 @@ function plan(ctl, state, frame, edit) {
     if (override && !count(cfg)) removed = local;
   } else {
     if (!create && (!local || before.source === "override" || edit.transport !== before.transport)) throw fail("unsupported");
+    if (before?.hasManagedAuth && !create &&
+        (edit.newName || edit.url !== undefined || edit.headers !== undefined)) throw fail("credential_locked");
     applyPrivate(ctl, cfg, edit);
+    if ((create || edit.newName || edit.url !== undefined) && hasLogin(list, resultName, cfg.url)) {
+      throw fail("credential_locked");
+    }
   }
 
   if (removed || name !== resultName) delete servers[name];
   if (!removed && (local || create || count(cfg))) servers[resultName] = cfg;
   const changed = !isDeepStrictEqual(servers, list.own);
   const updated = { ...(project || global), mcpServers: servers };
-  const next = project ? catalog(global, updated) : catalog(updated, null);
+  const next = project ? catalog(global, updated, list.logins) : catalog(updated, null, list.logins);
   const after = next.names.has(resultName) ? describe(next, resultName) : null;
   if (!removed && !after?.editable) throw fail("bad_args");
   checkExecutionPolicy(ctl, before, after, edit, frame.allowProcess);
@@ -293,7 +309,7 @@ function checkResult(op, data) {
 
 // The revision covers both layers, including private or unsupported
 // fields. File identity detects an intervening edit followed by a restore.
-function snapshot(ctl, target, read) {
+function snapshot(ctl, target, read, addingHttp = false) {
   const { globalFile, file, workspace } = target;
   const marks = [];
   const inspect = source => {
@@ -311,8 +327,17 @@ function snapshot(ctl, target, read) {
   };
   const global = inspect(globalFile);
   const project = workspace ? inspect(file) : null;
-  const revision = signature([ctl.deviceId, workspace, marks, global, project]).digest("hex").slice(0, 32);
-  return { workspace, revision, global, project, list: catalog(global, project) };
+  const list = catalog(global, project);
+  const hasHttp = [...list.names].some(name => text(list.inherited[name]?.url) || text(list.own[name]?.url));
+  if (hasHttp || addingHttp) {
+    const metadata = read(target.authFile, "mcp-auth.json");
+    list.logins = new Set(Object.keys(metadata.data));
+  }
+  // A routine token refresh does not invalidate unrelated edits. A changed
+  // sign-in binding does, without including token data in the revision.
+  const registered = hasHttp ? [...list.logins].sort() : null;
+  const revision = signature([ctl.deviceId, workspace, marks, global, project, registered]).digest("hex").slice(0, 32);
+  return { workspace, revision, global, project, list };
 }
 
 function select(ctl, frame) {
@@ -321,15 +346,17 @@ function select(ctl, frame) {
   const dir = fs.lstatSync(profile, { throwIfNoEntry: false });
   if (dir && (!dir.isDirectory() || !samePinnedDir(profile, fs.realpathSync.native(profile), ctl.platform))) throw fail("fs_denied");
   const project = frame.workspace !== undefined ? projectLocation(ctl, frame.workspace, globalFile, "mcp.json") : null;
-  return { globalFile, workspace: project?.workspace ?? null, file: project?.file || globalFile };
+  return { globalFile, workspace: project?.workspace ?? null, file: project?.file || globalFile,
+    authFile: path.join(profile, "mcp-auth.json") };
 }
 
 function execute(ctl, frame) {
   const target = select(ctl, frame);
   const { globalFile, file, workspace } = target;
-  const current = () => snapshot(ctl, target, attachReadJsonObjectFile);
+  const edit = frame.op === "mcp.update" ? privateEdit(ctl, frame, workspace) : null;
+  const addingHttp = edit?.transport === "http";
+  const current = () => snapshot(ctl, target, attachReadJsonObjectFile, addingHttp);
   if (frame.op === "mcp.servers") return page(frame, current());
-  const edit = privateEdit(ctl, frame, workspace);
   const prepare = state => {
     if (frame.ifRevision !== state.revision) throw fail("revision_conflict");
     return plan(ctl, state, frame, edit);
@@ -338,7 +365,7 @@ function execute(ctl, frame) {
     const check = select(ctl, frame);
     if (check.file !== file || check.globalFile !== globalFile) throw fail("revision_conflict");
   };
-  const files = workspace ? [globalFile, file] : [globalFile];
+  const files = workspace ? [globalFile, file, target.authFile] : [globalFile, target.authFile];
   // A rejected first edit must not create a project configuration folder.
   if (files.some(source => !fs.existsSync(path.dirname(source)))) {
     const result = prepare(current());
@@ -346,7 +373,7 @@ function execute(ctl, frame) {
   }
   const result = editProfileFiles(files, fs, AttachCommandError, tx => {
     validate();
-    const planned = prepare(snapshot(ctl, target, tx.read));
+    const planned = prepare(snapshot(ctl, target, tx.read, addingHttp));
     if (planned.changed) tx.write(file, planned.updated);
     return planned;
   }, validate);

@@ -1,28 +1,6 @@
 "use strict";
-/**
- * Crypto Phase 4, slice R-0, gate B -- relay side (ACK-rotation design
- * section 1.2). A room's stored enc meta (ackFp + rckWrap) is the only key
- * pointer for its encrypted history; before this gate, a room_register or
- * snapshot declaration overwrote it unconditionally, so a device whose
- * ACK had been silently replaced could re-declare the room under the new
- * fingerprint and orphan every existing record. Gate B refuses ackFp
- * transitions on both declaration intakes (reply: crypto_required) and
- * inside store.setEncMeta itself. The legitimate transition channels are
- * exempt by construction: migration (store.migrateRoom applies the meta
- * after trailer verification) and the future room_key_rewrap frame.
- *
- * Covered here:
- *   store level -- first declaration lands; same-fp re-declaration (even
- *     with a different wrap) still lands; a different-fp declaration is
- *     refused and the stored meta is untouched, also across a cold
- *     reopen; an fp-less meta (the envelope-without-declaration safety
- *     net) can still be completed by a declaration.
- *   wire level -- register re-declaring another ackFp gets a
- *     crypto_required error frame while the registration itself proceeds
- *     and the stored meta stays authoritative; a snapshot declaration
- *     attempting the same transition is refused the same way; a verified
- *     migration may still move the ackFp (the exempt channel).
- */
+// A room key pointer is immutable under normal registration and
+// snapshots. Exercise the store and real key-authenticated sockets.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -40,7 +18,6 @@ const LOCAL_TOKEN = "phase4-r0-local-token";
 const VIEWER_TOKEN = "phase4-r0-viewer-token";
 const ADMIN_TOKEN = "phase4-r0-admin-token";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pi-crypto4r0-"));
 
 const FP_A = "0123456789abcdef";
@@ -67,30 +44,29 @@ function openStore(dir, opts = {}) {
   return new RoomStore(dir, { persist: true, prewarm: false, ...opts });
 }
 
-test("gate B (store): first declaration and same-fp re-declarations land; a different-fp declaration is refused and the meta survives a cold reopen", () => {
+test("gate B (store): only identical declarations land and the meta survives a cold reopen", () => {
   const dir = tmpDir();
   const s = openStore(dir);
   assert.equal(s.setEncMeta("r1", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }), true, "first declaration lands");
   assert.deepEqual(s.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A });
 
-  // Same ackFp with a fresh wrap (re-wrap under the same ACK) is not a
-  // transition and keeps the pre-gate behavior.
-  assert.equal(s.setEncMeta("r1", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A2 }), true, "same-fp re-declaration lands");
-  assert.deepEqual(s.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A2 });
+  assert.equal(s.setEncMeta("r1", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }), true);
+  assert.equal(s.setEncMeta("r1", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A2 }), false, "same account key does not imply same room key");
+  assert.deepEqual(s.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A });
 
   // A different ackFp is a transition: refused, stored meta untouched.
   assert.equal(s.setEncMeta("r1", { enc: 1, ackFp: FP_B, rckWrap: WRAP_B }), false, "different-fp declaration must be refused");
-  assert.deepEqual(s.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A2 }, "the stored meta must survive the refused transition");
+  assert.deepEqual(s.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }, "the stored meta must survive the refused transition");
 
   // The refusal is not an in-memory artifact: after a flush + cold
   // reopen the room still points at the original wrap.
   s.record("r1", { type: "message_end", message: envelope("user", "m0") });
   s.flushAll();
   const s2 = openStore(dir);
-  assert.deepEqual(s2.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A2 }, "cold reopen must still see the original meta");
+  assert.deepEqual(s2.encInfo("r1"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }, "cold reopen must still see the original meta");
 });
 
-test("gate B (store): an fp-less enc meta (envelope arrived without a declaration) can still be completed", () => {
+test("gate B (store): an incomplete key pointer cannot be replaced by an unverified declaration", () => {
   const dir = tmpDir();
   const s = openStore(dir);
   // The safety net: an envelope record with no prior declaration marks
@@ -99,9 +75,9 @@ test("gate B (store): an fp-less enc meta (envelope arrived without a declaratio
   const marked = s.encInfo("r2");
   assert.ok(marked && marked.enc === 1, "room is marked enc by the safety net");
   assert.equal(marked.ackFp, undefined, "the safety-net meta carries no ackFp");
-  // Completing it with a real declaration is not a transition.
-  assert.equal(s.setEncMeta("r2", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }), true, "completing an fp-less meta must be allowed");
-  assert.deepEqual(s.encInfo("r2"), { enc: 1, ackFp: FP_A, rckWrap: WRAP_A });
+  assert.equal(s.setEncMeta("r2", { enc: 1, ackFp: FP_A, rckWrap: WRAP_A }), false);
+  assert.deepEqual(s.encInfo("r2"), marked);
+  assert.equal(s.info("r2").msgCount, 1);
 });
 
 /* ------------------------------------------------------------------ */
@@ -288,6 +264,7 @@ test("gate B (wire): register re-declaring a different ackFp is refused with cry
   const dev = await keyAuthDevice(relay, "dev-r0-b", keys, ENC_CAPS);
   t.after(() => dev.close());
 
+  dev.send({ type: "ack_report", ackFp: FP_A });
   const roomId = "r0-gate-b";
   const declA = { ackFp: FP_A, rckWrap: WRAP_A };
   await registerRoom(dev, roomId, "dev-r0-b", declA);
@@ -297,12 +274,12 @@ test("gate B (wire): register re-declaring a different ackFp is refused with cry
     "the first declaration must not be refused",
   );
 
-  // The disaster move: the same device re-registers declaring another
-  // ackFp (its ACK was replaced elsewhere). Refused loudly...
-  await registerRoom(dev, roomId, "dev-r0-b", { ackFp: FP_B, rckWrap: WRAP_B });
-  const err = dev.frames.find((f) => f.type === "error" && f.code === "crypto_required" && f.room === roomId);
-  assert.ok(err, "re-declaring a different ackFp must be answered with crypto_required");
-  assert.equal(err.retryable, false);
+  for (const enc of [{ ackFp: FP_B, rckWrap: WRAP_B }, { ackFp: FP_A, rckWrap: WRAP_A2 }]) {
+    dev.send({ type: "room_register", room: { id: roomId, deviceId: "dev-r0-b", epoch: 2, enc } });
+    const err = await dev.type("error", f => f.code === "crypto_required" && f.room === roomId);
+    assert.equal(err.retryable, false);
+    assert.notEqual(relay.rooms.peek(roomId).epoch, 2);
+  }
 
   // ...and the stored meta is still the original one.
   const capViewer = await authedViewer(relay, ENC_CAPS);
@@ -314,7 +291,6 @@ test("gate B (wire): register re-declaring a different ackFp is refused with cry
   // Same-fp re-declaration afterwards is business as usual (no refusal).
   const errorsBefore = dev.frames.filter((f) => f.type === "error").length;
   await registerRoom(dev, roomId, "dev-r0-b", declA);
-  await sleep(200);
   assert.equal(
     dev.frames.filter((f) => f.type === "error").length,
     errorsBefore,
@@ -331,11 +307,14 @@ test("gate B (wire): a snapshot declaration attempting an ackFp transition is re
   const dev = await keyAuthDevice(relay, "dev-r0-snap", keys, ENC_CAPS);
   t.after(() => dev.close());
 
+  dev.send({ type: "ack_report", ackFp: FP_A });
   const roomId = "r0-gate-b-snap";
   await registerRoom(dev, roomId, "dev-r0-snap", { ackFp: FP_A, rckWrap: WRAP_A });
   const envsA = [envelope("user", "a1"), envelope("assistant", "a2")];
   dev.send({ type: "snapshot", room: roomId, messages: envsA, enc: { ackFp: FP_A, rckWrap: WRAP_A } });
-  await sleep(400);
+  assert.equal((await registerRoom(dev, roomId, "dev-r0-snap", { ackFp: FP_A, rckWrap: WRAP_A })).msgCount, 2);
+  dev.send({ type: "snapshot", room: roomId, messages: [envelope("user", "replacement")], enc: { ackFp: FP_A, rckWrap: WRAP_A2 } });
+  await dev.type("error", f => f.code === "crypto_required");
 
   // Snapshot declaration carrying a different ackFp: refused wholesale.
   dev.send({ type: "snapshot", room: roomId, messages: [envelope("user", "evil")], enc: { ackFp: FP_B, rckWrap: WRAP_B } });
@@ -349,6 +328,7 @@ test("gate B (wire): a snapshot declaration attempting an ackFp transition is re
 
   // The exempt channel: a verified migration declares the new ackFp and
   // the meta moves (migrateRoom applies it after trailer verification).
+  dev.send({ type: "ack_report", ackFp: FP_B });
   const envsB = [envelope("user", "b1"), envelope("assistant", "b2")];
   dev.send({
     type: "snapshot",

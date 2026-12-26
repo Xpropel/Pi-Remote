@@ -303,6 +303,14 @@ function encMetaOf(metaExtra) {
   return encMeta;
 }
 
+/** A wrap is the only pointer to a room key. Two different room keys
+ *  can be wrapped under the same account key. Never infer equality from
+ *  the account fingerprint alone or fill a missing pointer by guessing. */
+function sameEncMeta(stored, declaration) {
+  return !!stored?.ackFp && !!stored.rckWrap &&
+    stored.ackFp === declaration?.ackFp && stored.rckWrap === declaration.rckWrap;
+}
+
 /** Alignment anchor for a snapshot item: envelopes anchor on their keyed h,
  *  plaintext messages on hashOf (design section 4.1 — the relay compares the
  *  extension-supplied h for enc rooms, it can never recompute it). */
@@ -404,6 +412,7 @@ module.exports = {
   remoteEnvelopeOf,
   cleanEncMeta,
   encMetaOf,
+  sameEncMeta,
   anchorOf,
   newRev,
   entryBytes,

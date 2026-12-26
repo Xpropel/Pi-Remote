@@ -4,7 +4,7 @@ import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
 import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
 import { QueryClient } from "./data/queryClient.ts"
-import { historyRevision, retiredHistory } from "./data/sessionAccess.ts"
+import { historyRevision, replacedRoomIds, retiredHistory } from "./data/sessionAccess.ts"
 import { toEntry } from "./sessionPages.ts"
 import { SessionLibrary } from "./data/sessionLibrary.ts"
 import type { ContentRequest } from "./data/contentSearch.ts"
@@ -262,6 +262,8 @@ import { useRelayRoomTransition } from "./useRelayRoomTransition"
 import { useRelaySessionOps } from "./useRelaySessionOps"
 import { useRelayConnectionOps } from "./useRelayConnectionOps"
 import { useRelayPendingFiles, useRelayPendingImages } from "./useRelayAttachments"
+import { useRoomCommandKey } from "./useRoomCommandKey.ts"
+import { keyUnavailable } from "./data/roomCommands.ts"
 import { useRelayDeviceAdmin } from "./useRelayDeviceAdmin"
 import { useRelayOutbox } from "./useRelayOutbox"
 import { useRelayTerminals } from "./useRelayTerminals"
@@ -620,7 +622,6 @@ export function useRelay(landing?: RelayLanding) {
   const relayInstanceIdRef = useRef<{ primaryUrl: string; id: string } | null>(null)
   const profileStore = useMemo(() => adaptStorage(safeStore), [])
   const roomsRef = useRef<RoomInfo[]>([])
-  const commandTarget = useCallback((id: string) => roomTarget(roomsRef.current.find(item => item.id === id), ""), [])
   const [channel] = useState(() => new CommandChannel())
 
   /* ---------------- content decryption & E2EE shell crypto (Phase 3 + E2EE PTY) ---------------- */
@@ -652,14 +653,15 @@ export function useRelay(landing?: RelayLanding) {
     identityCoreRef,
     ensureIdentityReady,
     syncIdentityState,
-    wsRef,
-    authedRef,
     rooms,
     sessionsByDevice,
     inbox,
     viewerIdentity,
   })
   void _decryptedPreviews
+  const { commandTarget, roomCommandKey } = useRoomCommandKey({
+    loginSession, serverRef, identityCoreRef, roomsRef, roomCryptoRef, awaitRoomKey,
+  })
 
   const resolveShellKey = useCallback((id: string) => awaitRoomKey(id, false), [awaitRoomKey])
   const { encryptShellInput, decryptShellText } = useRelayShellCrypto(resolveShellKey)
@@ -1617,6 +1619,7 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     let signedIn = false
+    let reportedAck = ""
     let checkingEntry = false
     const connectingToken = tokenRef.current
     const activeWsUrl = endpointRotation.current.next(targetUrl)
@@ -1954,7 +1957,7 @@ export function useRelay(landing?: RelayLanding) {
       if (!current()) return
       noteDecryptFailures(roomId, shellDec.failures)
       if (shellDec.drop) return
-      const { event, failures, drop } = await decryptRoomEvent(key, shellDec.event)
+      const { event, failures, drop } = await decryptRoomEvent(key, shellDec.event, undefined, { room: roomId, encrypted: owner.enc })
       if (!current()) return
       noteDecryptFailures(roomId, failures)
       if (drop) return
@@ -1986,8 +1989,8 @@ export function useRelay(landing?: RelayLanding) {
         (old.clearedAt || 0) !== (after.clearedAt || 0)))
       const unverified = !!(id && !after && (limited || !historyRevision(devices.find(d => d.id === activeDevice))))
       const withdraw = ownerChanged || unverified || !!(activeDevice && retired.has(activeDevice))
-      const expired = new Set<string>()
-      if (retired.size || ownerChanged || unverified) {
+      const expired = replacedRoomIds(roomsRef.current, list)
+      if (expired.size || retired.size || ownerChanged || unverified) {
         for (const room of roomsRef.current) if (retired.has(roomDeviceId(room))) expired.add(room.id)
         if (withdraw && id) expired.add(id)
         for (const deviceId of retired) {
@@ -2018,6 +2021,7 @@ export function useRelay(landing?: RelayLanding) {
         retireRoomCrypto(expired, ciphertexts)
         let tracker = roomTurnTrackerRef.current
         for (const roomId of expired) {
+          channel.retireRoom(roomId)
           dialogSyncRef.current.delete(roomId)
           gateSyncRef.current.delete(roomId)
           askSyncRef.current.delete(roomId)
@@ -2459,6 +2463,7 @@ export function useRelay(landing?: RelayLanding) {
                 if (mine) {
                   try {
                     ws.send(JSON.stringify(ackReportFrame(mine)))
+                    reportedAck = mine
                   } catch {
                     /* the close path handles a dead socket */
                   }
@@ -2490,7 +2495,7 @@ export function useRelay(landing?: RelayLanding) {
           pendingResyncRef.current = null
           let resubscribed = false
           // Commands suspended while disconnected: resend with dedupeKey if relay process stayed up to retrieve result
-          channel.attach(ws, commandTarget, id => historyRevision(devicesRef.current.find(device => device.id === id)), syncRoster.withdraw)
+          channel.attach(ws, commandTarget, id => historyRevision(devicesRef.current.find(device => device.id === id)), syncRoster.withdraw, roomCommandKey)
           const authorize = authorizeWrites(
             info, () => currentConnection() && serverRef.current === info && authedRef.current,
             () => identityCoreRef.current, () => adminTokenRef.current,
@@ -2648,31 +2653,22 @@ export function useRelay(landing?: RelayLanding) {
         })
         return
       }
-      if (type === "content_key_grant") {
-        handleContentKeyGrantFrame({
-          ws,
-          wsRef,
-          authed: authedRef.current,
-          core: identityCoreRef.current,
-          msg,
-          syncIdentityState,
+      if (type === "content_key_grant" || type === "content_key_request") {
+        const core = identityCoreRef.current
+        const { accountId } = serverRef.current
+        const active = () => currentConnection() && authedRef.current && authModeRef.current === "key" &&
+          serverRef.current.auth === "key" && core === identityCoreRef.current && accountId === serverRef.current.accountId
+        const exchange = { ws, active, accountId, core, msg }
+        if (type === "content_key_request") void handleContentKeyRequestFrame(exchange)
+        else void handleContentKeyGrantFrame({
+          ...exchange, syncIdentityState, setNotice,
           drainAllDeferred: () => {
             for (const id of roomCryptoRef.current.keys()) drainDeferredCrypto(id)
           },
-          setNotice,
-          sendAckReport: (fp) => {
-            try { ws.send(JSON.stringify(ackReportFrame(fp))) } catch {}
+          sendAckReport: fp => {
+            if (fp === reportedAck || !active()) return
+            try { ws.send(JSON.stringify(ackReportFrame(fp))); reportedAck = fp } catch {}
           },
-        })
-        return
-      }
-      if (type === "content_key_request") {
-        handleContentKeyRequestFrame({
-          ws,
-          wsRef,
-          authed: authedRef.current,
-          core: identityCoreRef.current,
-          msg,
         })
         return
       }
@@ -2727,6 +2723,9 @@ export function useRelay(landing?: RelayLanding) {
         const code = typeof msg.code === "string" ? msg.code : ""
         const message = localizeServerMessage(String(msg.message || msg.code || t("Something went wrong")))
         const qid = typeof msg.id === "string" ? msg.id : typeof msg.requestId === "string" ? msg.requestId : ""
+        // The relay queues a missing key until an authenticated holder
+        // returns. This response refers to the key holder, not our socket.
+        if (qid === "content-key" && code === "offline") return
         if (qid && actionsRef.current.retired(qid)) return
         if (code === "payload_too_large" && msg.room && msg.room !== roomRef.current && !qid) return
         if (code === "payload_too_large" && msg.room === roomRef.current && msg.refresh === true) resync(false)
@@ -2758,7 +2757,8 @@ export function useRelay(landing?: RelayLanding) {
           return
         }
         if (code === "key_mismatch") {
-          identityCoreRef.current?.noteKeyMismatch(parseKeyMismatchFps(msg.ackFps))
+          const mismatched = parseKeyMismatchFps(msg.ackFps)
+          if (mismatched) identityCoreRef.current?.noteKeyMismatch(mismatched)
           syncIdentityState()
           setNotice({ text: t("Content key fingerprint mismatch: ACKs held by devices in the account don't match. Check each device's backup and import."), tone: "warn" })
           return
@@ -3013,7 +3013,7 @@ export function useRelay(landing?: RelayLanding) {
       setExtStatus(null)
     })
   }, [
-    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectActions,
     clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
@@ -3036,7 +3036,7 @@ export function useRelay(landing?: RelayLanding) {
     // Force resubscribe to the same room (reconnect) keeps queue intact.
     const queued = lazySendRef.current
     if (queued && (queued.sessionId !== id || (room && queued.deviceId !== roomDeviceId(room)))) cancelLazySendRef.current(false)
-    if (lazyPendingModelRef.current && lazyPendingModelRef.current.sessionId !== id) lazyPendingModelRef.current = null
+    if (lazyPendingModelRef.current && (lazyPendingModelRef.current.sessionId !== id || !sameOwner)) lazyPendingModelRef.current = null
     const lazySelected = lazySessionRef.current
     if (lazySelected) {
       // Subscribing to that exact unloaded session (started elsewhere): keep queue, clear synthetic entry only;
@@ -3059,12 +3059,6 @@ export function useRelay(landing?: RelayLanding) {
     if (roomRef.current && roomRef.current !== id) pendingSwitchRef.current = false
     if (id === expectedRoomId.current) expectedRoomId.current = null
     roomRef.current = id
-    // Opening an encrypted room re-arms the one-shot ACK request: if this
-    // viewer still holds no ACK, resolving this room's key asks the
-    // account's keyed ends for a fresh grant instead of relying on a
-    // request that may have gone out while no keyed end was online.
-    const cryptoEntry = roomCryptoRef.current.get(id)
-    if (cryptoEntry?.enc) cryptoEntry.ackRequested = false
     lastRoomRef.current = id
     setRoomId(id)
     // Persistence failure does not affect subscribe (safeStore silently no-ops in private mode)
@@ -3141,7 +3135,7 @@ export function useRelay(landing?: RelayLanding) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       subscribeSocket(ws, id, resume)
     }
-  }, [subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, roomCryptoRef, resetSendState, setLazySelection, relayId, loginSession])
+  }, [subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
 
   useEffect(() => {
     subscribeRef.current = subscribe
@@ -3406,7 +3400,11 @@ export function useRelay(landing?: RelayLanding) {
         (lazySessionRef.current?.deviceId ?? commandTarget(initial.roomId)?.deviceId) !== initial.deviceId)) return
     clearRetryFallback(false)
     const status = roomCryptoRef.current.get(roomRef.current)?.status
-    if (!lazySessionRef.current && status && status !== "ready") return
+    if (!lazySessionRef.current && roomRef.current && !sendOffline() &&
+        (status ? status !== "ready" : commandTarget(roomRef.current)?.enc !== false)) {
+      setNotice({ text: keyUnavailable().message, tone: "warn" })
+      return
+    }
     const text = (textOverride ?? draftRef.current).trim()
     const fromDraft = textOverride === undefined
     // P3-2: allow image-only send (empty text with pending images; delivered via content array);
@@ -3508,7 +3506,7 @@ export function useRelay(landing?: RelayLanding) {
     const cid = newCid()
     const plan = deliveryPlan(sendModeRef.current, busyRef.current)
     const wireCid = hasCap(serverRef.current, "msg.cid") ? cid : ""
-    if (!channel.acceptsMessage(roomRef.current, plan.command, wireText, wireCid, images)) {
+    if (!channel.acceptsMessage(roomRef.current, plan.command, wireText, wireCid, images, undefined, { expectedSelection: initial?.expected })) {
       setNotice({ text: payloadLimitMessage(), tone: "bad" })
       return
     }
@@ -3608,8 +3606,8 @@ export function useRelay(landing?: RelayLanding) {
         const roomId = roomRef.current
         if (!roomId || lazySessionRef.current || sendOffline()) return
         const access = roomCryptoRef.current.get(roomId)?.status
-        if (access && access !== "ready") return
         const target = targetOf(roomId)
+        if (access ? access !== "ready" : target?.enc !== false) return
         if (!target?.accessRevision || !await flushPurges()) return
         const owner = outboxOwnerRef.current
         const candidate: OutboxEntry | null = nextReplay(outboxRef.current, roomId, target)
@@ -3736,8 +3734,11 @@ export function useRelay(landing?: RelayLanding) {
     if (!roomId) return
     void cancelOutboxEntry(roomId, cid)
   }, [cancelOutboxEntry])
-  const outbox = useMemo(() => outboxOf(outboxState, roomId, roomTarget(rooms.find(room => room.id === roomId), relayId)),
-    [outboxState, roomId, rooms, relayId])
+  const outbox = useMemo(() => {
+    const selected = lazySession ?? rooms.find(room => room.id === roomId && roomDeviceId(room) === selectedDeviceId)
+    const target = roomTarget(selected, relayId)
+    return target ? outboxOf(outboxState, roomId, target) : []
+  }, [outboxState, roomId, lazySession, rooms, selectedDeviceId, relayId])
 
   const abort = useCallback(async () => {
     const room = roomRef.current
@@ -4346,7 +4347,14 @@ export function useRelay(landing?: RelayLanding) {
   const openLazyRoom = useCallback((roomId: string) => {
     const selection = lazySessionRef.current
     const send = lazySendRef.current
-    if (!selection || !send || selection.id !== roomId || send.sessionId !== roomId) return false
+    if (!selection || !send || selection.id !== roomId || send.sessionId !== roomId ||
+        selection.deviceId !== send.deviceId || selectedDeviceRef.current !== send.deviceId) return false
+    const room = roomsRef.current.find(room => room.id === roomId)
+    if (!room?.online || roomDeviceId(room) !== selection.deviceId || room.accessRevision !== selection.accessRevision ||
+        (room.clearedAt ?? 0) !== (selection.clearedAt ?? 0)) {
+      failLazySendRef.current(t("Session access changed. Review the list and try again."))
+      return false
+    }
     // Keep queue intact: subscribed/snapshot flushes send; just switch view to the real room
     setLazySelection(null)
     setSelectionNonce((n) => n + 1)
@@ -4379,8 +4387,11 @@ export function useRelay(landing?: RelayLanding) {
     // Prefer openLazyRoom for queued target (keeps queue); otherwise normal open
     const openStarted = (roomId: string) => {
       const target = lazySendRef.current
+      if (selectedDeviceRef.current !== deviceId ||
+          !roomsRef.current.some(room => room.id === roomId && roomDeviceId(room) === deviceId)) return
       if (target && target.deviceId === deviceId && target.sessionId === roomId) {
-        if (openLazyRoom(roomId)) return
+        openLazyRoom(roomId)
+        return
       }
       if (suppressStartedRoomsRef.current.has(`${deviceId}:${roomId}`)) {
         suppressStartedRoomsRef.current.delete(`${deviceId}:${roomId}`)
@@ -4587,6 +4598,10 @@ export function useRelay(landing?: RelayLanding) {
     const device = devicesRef.current.find((item) => item.id === selection.deviceId)
     if (!device?.online) { setNotice({ text: COPY.deviceOffline, tone: "bad" }); return false }
     if (lazySendRef.current || !selection.accessRevision || historyRevision(device) !== selection.accessRevision) return false
+    if (roomsRef.current.some(room => room.online && room.id === selection.id && roomDeviceId(room) !== selection.deviceId)) {
+      setNotice({ text: t("This session is running on another computer. Stop it there before sending here."), tone: "warn" })
+      return false
+    }
     const attachedPlan = planSendImages(fromDraft ? [...pendingImagesRef.current] : opts?.retryImages ?? [])
     if (attachedPlan.notice) {
       setNotice({ text: attachedPlan.notice, tone: "warn" })
@@ -4595,7 +4610,17 @@ export function useRelay(landing?: RelayLanding) {
     const images = attachedPlan.images
     const token = ++lazyTokenSeq.current
     const localCid = newCid()
-    if (!channel.acceptsMessage(selection.id, "follow_up", text, localCid, images)) {
+    if ((selection.enc || device.auth === "key") &&
+        (serverRef.current.auth !== "key" || !identityCoreRef.current?.hasAckFor(device.accountId))) {
+      setNotice({ text: keyUnavailable().message, tone: "warn" })
+      return false
+    }
+    const staged = lazyPendingModelRef.current
+    const expectedSelection = staged?.sessionId === selection.id ? expectedChoice(staged) : undefined
+    if (!channel.acceptsMessage(selection.id, "follow_up", text, localCid, images, undefined, {
+      target: { deviceId: device.id, accountId: device.accountId, accessRevision: selection.accessRevision,
+        clearedAt: selection.clearedAt, enc: !!selection.enc || device.auth === "key" }, expectedSelection,
+    })) {
       setNotice({ text: payloadLimitMessage(), tone: "bad" })
       return false
     }
@@ -4608,8 +4633,7 @@ export function useRelay(landing?: RelayLanding) {
     if (fromDraft) { draftRef.current = ""; setDraft(""); clearPendingImages() }
     if (opts?.retryKey) dispatch({ type: "drop", key: opts.retryKey })
     noteLocalEchoCid(localCid)
-    const staged = lazyPendingModelRef.current
-    dispatch({ type: "echo", text, images, cid: localCid, expectedSelection: staged?.sessionId === selection.id ? expectedChoice(staged) : undefined })
+    dispatch({ type: "echo", text, images, cid: localCid, expectedSelection })
     setNotice({ text: lazySendPhaseText("starting"), tone: "warn", codes: ["progress"] })
     lazySendTimerRef.current = window.setTimeout(() => {
       lazySendTimerRef.current = null
@@ -4629,7 +4653,7 @@ export function useRelay(landing?: RelayLanding) {
       // wait for subscribed/snapshot online confirmation before submitting (do not send early).
     })
     return true
-  }, [pendingImagesRef, channel, beginHarness, clearLazyTimers, clearPendingImages, failLazySend, noteLocalEchoCid, setLazySend, draftRef, setDraft, dispatch, setNotice])
+  }, [pendingImagesRef, channel, identityCoreRef, beginHarness, clearLazyTimers, clearPendingImages, failLazySend, noteLocalEchoCid, setLazySend, draftRef, setDraft, dispatch, setNotice])
 
   useEffect(() => {
     queueLazySendRef.current = queueLazySend
@@ -4660,45 +4684,8 @@ export function useRelay(landing?: RelayLanding) {
 
   const { createPairCode, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
     loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
-    pairLookupStashRef, identityCoreRef, ensureIdentityReady,
+    pairLookupStashRef, identityCoreRef,
   })
-
-  // ACK delivery retry (A3-F3): the post-auth step asks the account's keyed
-  // ends for a wrapped ACK exactly once per connection. If no holder was
-  // ready at that instant (bridge still starting, device came online
-  // later), nothing ever asked again until a room snapshot happened to
-  // trigger it -- the devices page sat at "waiting" for minutes with the
-  // holder online. While this viewer is registered and holds no ACK,
-  // re-ask whenever the set of online paired devices changes, plus a slow
-  // heartbeat re-ask, so delivery no longer depends on opening a room.
-  // Duplicate requests are harmless: holders wrap and send another grant,
-  // and accepting a grant for the ACK already held is a no-op re-store.
-  const ackAskAtRef = useRef(0)
-  const keyedOnlineSig = devices
-    .filter((device) => device.online && device.paired)
-    .map((device) => device.id)
-    .sort()
-    .join(",")
-  const waitingAck = viewerIdentity.hasIdentity && viewerIdentity.registered && !viewerIdentity.hasAck
-  useEffect(() => {
-    if (!waitingAck || !authed) return
-    const ask = () => {
-      if (authModeRef.current !== "key" || !authedRef.current) return
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN) return
-      ackAskAtRef.current = Date.now()
-      try {
-        ws.send(JSON.stringify(contentKeyRequestFrame()))
-      } catch {
-        /* the close path handles a dead socket */
-      }
-    }
-    ask()
-    const timer = window.setInterval(() => {
-      if (Date.now() - ackAskAtRef.current >= 30000) ask()
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [waitingAck, authed, keyedOnlineSig])
 
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId) ?? null
   const listedSessions = useMemo(
@@ -4755,8 +4742,11 @@ export function useRelay(landing?: RelayLanding) {
   )
   const composer = useComposerUi(composerFacts)
   /** "Retry" on failed bubble: available whenever link and room are ready, independent of current draft text. */
+  const needsRoomKey = authed && online && !lazySession && roomId && rooms.find(room => room.id === roomId)?.enc !== false
+  const roomCryptoStatus = !roomId || lazySession ? null : roomCryptoStatuses[roomId] ??
+    (needsRoomKey ? (server.auth === "key" ? viewerIdentity.hasAck ? "waiting-room-key" : "waiting-ack" : "crypto-required") : null)
   const retryReady =
-    (!roomCryptoStatuses[roomId] || roomCryptoStatuses[roomId] === "ready") &&
+    (!roomCryptoStatus || roomCryptoStatus === "ready") &&
     authed &&
     (online || !!lazySession) &&
     !!roomId &&
@@ -4812,8 +4802,8 @@ export function useRelay(landing?: RelayLanding) {
     // Content decryption (crypto Phase 3): honest per-room state for the
     // open room -- waiting for an ACK, a mismatched account key, or a
     // relay refusal -- plus the visible undecryptable-message count.
-    roomCryptoStatus: roomId ? roomCryptoStatuses[roomId] ?? null : null,
-    decryptFailureCount: roomId ? decryptFailures[roomId] ?? 0 : 0,
+    roomCryptoStatus,
+    decryptFailureCount: roomId && !lazySession ? decryptFailures[roomId] ?? 0 : 0,
     listedSessions,
     historyEpoch,
     lazySession: resolvedLazySession,
@@ -4855,7 +4845,7 @@ export function useRelay(landing?: RelayLanding) {
     inbox: previewInbox,
     dismissInbox,
     /** Schedules (D-§3): active room list / full bucketed map / create and cancel (relay-local commands). */
-    schedules: roomId ? (schedulesByRoom[roomId] ?? []) : [],
+    schedules: roomId && !lazySession ? (schedulesByRoom[roomId] ?? []) : [],
     schedulesByRoom,
     createSchedule,
     cancelSchedule,
@@ -5024,9 +5014,16 @@ export function useRelay(landing?: RelayLanding) {
     /** Raw ACK bytes for the passphrase-backup flow only (viewerIdentity.ts owns the rules). */
     exportViewerAck: () => viewerIdentityFacade.exportAck(),
     /** Store an ACK recovered from a passphrase backup. */
-    importViewerAck: async (ack: Uint8Array) => {
-      await viewerIdentityFacade.importAck(ack)
+    importViewerAck: async (ack: Uint8Array, expected?: string | null) => {
+      const core = identityCoreRef.current
+      if (!core || loginSession.id !== loginId || !core.snapshot().registered) throw new RelayError("closed", t("Connection closed"))
+      const previous = core.ackFpFor(core.accountId())
+      const next = await core.importAck(core.accountId(), ack, expected)
+      if (core !== identityCoreRef.current || loginSession.id !== loginId) return
       syncIdentityState()
+      // A manual replacement changes the local content authority. End
+      // the old key session and report the restored key at authentication.
+      if (next !== previous) retryViewerIdentityAuth()
     },
     /** Authorized-viewer roster via the identity admin channel. */
     listViewers: () => viewerIdentityFacade.listViewers(),

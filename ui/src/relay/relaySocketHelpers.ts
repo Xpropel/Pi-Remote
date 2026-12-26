@@ -62,52 +62,56 @@ export function handleAuthChallengeFrame(args: {
   })()
 }
 
-/** Handle `content_key_grant` addressed to this viewer. */
-export function handleContentKeyGrantFrame(args: {
+type KeyExchange = {
   ws: WebSocket
-  wsRef: MutableRefObject<WebSocket | null>
-  authed: boolean
+  active: () => boolean
+  accountId: string
   core: ViewerIdentityCore | null
   msg: Record<string, unknown>
+}
+
+/** An async unseal must not survive a sign-out, authority change or a
+ * replacement connection. A conflicting delivery never overwrites a slot. */
+export async function handleContentKeyGrantFrame(args: KeyExchange & {
   syncIdentityState: () => void
   drainAllDeferred: () => void
   setNotice: (next: Notice) => void
   sendAckReport: (fp: string) => void
-}): void {
-  const { ws, wsRef, authed, core, msg, syncIdentityState, drainAllDeferred, setNotice, sendAckReport } = args
-  if (!core || !authed) return
+}): Promise<void> {
+  const { active, accountId, core, msg, syncIdentityState, drainAllDeferred, setNotice, sendAckReport } = args
+  if (!active() || !core || core.accountId() !== accountId) return
   const grant = parseContentKeyGrantMsg(msg)
-  void core.acceptAckGrant(grant).then((accepted) => {
-    syncIdentityState()
-    if (!accepted) return
-    drainAllDeferred()
-    setNotice({ text: t("Account content key received (ACK): this device now holds the content key."), tone: "warn" })
-    const fp = core.ackFpFor(core.accountId())
-    if (fp && wsRef.current === ws) sendAckReport(fp)
-  })
+  if (!grant || grant.accountId !== accountId || grant.to !== core.snapshot().keyFp) return
+  const before = core.ackFpFor(accountId)
+  const accepted = await core.acceptAckGrant(grant, active)
+  if (!active() || core.accountId() !== accountId) return
+  syncIdentityState()
+  if (!accepted) {
+    const text = core.snapshot().keyMismatch
+      ? t("Content keys differ. Your saved keys are unchanged. Check the fingerprints in Settings.")
+      : t("Could not verify the content key. Reconnect or restore a backup in Settings.")
+    setNotice({ text, tone: "warn" })
+    return
+  }
+  const fp = core.ackFpFor(accountId)
+  if (!fp || fp === before) return
+  sendAckReport(fp)
+  drainAllDeferred()
+  setNotice({ text: t("Account content key received (ACK): this device now holds the content key."), tone: "warn" })
 }
 
-/** Handle `content_key_request` from another keyed endpoint. */
-export function handleContentKeyRequestFrame(args: {
-  ws: WebSocket
-  wsRef: MutableRefObject<WebSocket | null>
-  authed: boolean
-  core: ViewerIdentityCore | null
-  msg: Record<string, unknown>
-}): void {
-  const { ws, wsRef, authed, core, msg } = args
-  if (!core || !authed) return
-  const { fromFp, fromBoxPub, account } = parseContentKeyRequestMsg(msg, core.accountId())
-  if (!fromFp || !fromBoxPub || fromFp === core.snapshot().keyFp) return
-  void core.wrapAckGrant(account, fromFp, fromBoxPub).then((blob) => {
-    if (blob && wsRef.current === ws) {
-      try {
-        ws.send(JSON.stringify(contentKeyGrantFrame({ to: fromFp, blob })))
-      } catch {
-        /* the close path handles a dead socket */
-      }
-    }
-  })
+/** Normal requests are answered only by a key-authenticated holder in
+ * the same account. No credential or sender data is copied into the reply. */
+export async function handleContentKeyRequestFrame({ ws, active, accountId, core, msg }: KeyExchange): Promise<void> {
+  const target = parseContentKeyRequestMsg(msg)
+  if (!active() || !core || !target || !accountId || accountId !== core.accountId() || target.account !== accountId ||
+      target.fromFp === core.snapshot().keyFp || core.snapshot().keyMismatch || !core.hasAckFor(accountId)) return
+  try {
+    const blob = await core.wrapAckGrant(accountId, target.fromFp, target.fromBoxPub)
+    if (blob && active() && !core.snapshot().keyMismatch) ws.send(JSON.stringify(contentKeyGrantFrame({ to: target.fromFp, blob })))
+  } catch {
+    // Dropped sockets or invalid recipient keys never trigger a plaintext retry.
+  }
 }
 
 /** Enabling viewer identity reconnects with key authentication. A roster

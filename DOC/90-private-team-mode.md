@@ -91,7 +91,11 @@ The first real prompt may consume model credit. In **Shared projects** check the
 
 ## Invite and manage members
 
-Use **Manage members → Invite member** and privately share the server address, invited name and code. Confirm administrative changes with your own member key. Select a member, edit the role and permissions for each enrolled project, then choose **Review changes → Apply changes**. Check the count of affected work, including approvals. If another administrator made changes, close and reopen the updated entry before confirming again.
+Use **Manage members → Invite member**. Enter the name, then use **Choose projects** to assign permission templates across enrolled workspaces. Choose **Done**, review each project and its exact permissions, and confirm the invitation with your own member key. Leaving the selection empty creates a member with no project access. For one project, use **Project access → Grant access → Invite member** and choose a template. Privately share only the server address, invited name and invitation code. The member can open the assigned projects on first sign-in.
+
+An unclaimed invitation expires after 24 hours. If you change access after a member claims a key but before their first sign-in, they must claim again. Before using **New invitation** or **Reset login key**, review the retained role and grants. To withdraw all access, disable the account. If another administrator changes the directory or replaces a worker while you are preparing an invitation, reopen the form and verify the intended workspace.
+
+To change an existing account, select a member, edit the role and permissions for each enrolled project, then choose **Review changes → Apply changes**. Check the count of affected work, including approvals.
 
 | Permission | Required permissions | Scope |
 | --- | --- | --- |
@@ -107,6 +111,8 @@ Use **Permission template** for common combinations. The editor adds prerequisit
 
 Open **Projects → Project access** to see active members with a grant and assign a **Project owner**. This identifies a contact. Changing the contact leaves everyone’s permissions intact. Removing the contact’s access, resetting their key or replacing the worker clears the assignment. In **Activity**, search by member, action or request ID to trace a change. If the server rejects a change, use the request ID shown with the error to look up the reason. Each ID identifies a single HTTP attempt. Older activity may lack this field.
 
+To manage access from the project, choose **Grant access**, find the member and pick a permission template. Use **Edit access** beside an existing member to adjust just this project. The confirmation also shows any queued or running work in other projects that the account change would stop. Finish or cancel a pending owner change before editing permissions. On approval projects check the **Active reviewers** count. One reviewer can decide other members’ requests but cannot approve their own.
+
 The server asks for the acting member’s own key to confirm administrative writes and shared session deletion. An explicit `requireAdminProof: false` in the [server configuration](../team/config.example.json) relaxes these prompts. Server-side role, grant and version checks still apply. Replacing a worker or signing another device out always requires your key.
 
 - **Permission or role change** signs the affected member out on all devices. An activated member can sign in again with the same key. The server stops queued and running tasks authored or approved by this member, requests cancellation at the worker and rejects late results. A later grant cannot revive these requests.
@@ -116,18 +122,28 @@ The server asks for the acting member’s own key to confirm administrative writ
 
 ### During a conversation
 
-- Use **Older** and **Newer** to browse the project's sessions. Your selected conversation and unsent draft stay open as you page through the list. **Earlier messages** loads older parts of a long conversation.
+- Use **Older** and **Newer** to browse the project's sessions. Your selected conversation and unsent draft stay open as you page through the list. Returning to the list restores your previous position when possible. **Earlier messages** loads older parts of a long conversation.
 - If the live reply is interrupted, the app marks the gap and checks the saved conversation again. A missing fragment can change the meaning of a sentence. Check the completed reply before acting on it.
 - After a connection error, retry creation in the same dialog with the original title. The server returns the original session. Opening a fresh dialog can still create a separate session with the same title.
 - In **Tasks**, switch between **My tasks**, **Reviews** and **History** when several sections have work. Each has its own total and **Older** and **Newer** controls. Use **View full request** before deciding on a long prompt. **Open session** shows the shared context. Changing an approver's permissions refreshes affected team members' open task lists.
+- On **Shared projects**, choose **Reviews** to find requests you can decide across all project pages. Select a project to open its review queue. If nobody else can approve your messages, ask an administrator to assign another reviewer. You can cancel a waiting message from **My tasks**.
+- Use **Add a reason** before rejecting a request to explain what needs to change. Only the requester can read the saved reason in **History**. Dismissing the task clears the reason and the retained prompt. A key or permission change for the requester also clears the reason.
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
 - A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
 
+### Check usage
+
+On the project's session list, select **Usage** and choose **7 days** or **30 days**. Members who can send messages can view their own totals. An administrator with permission to read the project can also view combined totals for the project. The report contains no per-member ranking or conversation text. Select **Refresh** for a newer reading.
+
+The report covers completed replies, including replies that reached the output limit. Progress updates and retries of a saved receipt add nothing. Each date starts at 00:00 UTC. Deleting a session preserves daily totals. Permission changes and key resets start a new personal total. Replacing a worker starts a new project total. After an upgrade, earlier retained replies count as completed with no usage report.
+
+Check **Token reports** and **Priced replies** for coverage. Input, output and cache counts come from the worker. A missing or zero price leaves the estimate unavailable for that reply. Estimates use the worker's pricing in USD, rounded per reply to the nearest millionth of a dollar. Failed or interrupted work may still incur charges. Consult the provider for billing.
+
 ## Storage and recovery
 
-**Save a private backup before upgrading.** Team HTTP and WebSocket clients use only v2. Upgrade the server, web app, mobile app, workers and proxy routes together. Opening a v1, v2 or v3 SQLite database upgrades it to schema v4 in one transaction. The upgrade preserves team identity, activated keys, permissions, projects, conversations and previous receipts. Existing projects start without an assigned contact. The backup command preserves the source schema. Restore accepts schema versions 1 through 4.
+**Save a private backup before upgrading.** Team HTTP and WebSocket clients use only v2. Upgrade the server, web app, mobile app, workers and proxy routes together. Opening a v1 through v4 SQLite database upgrades it to schema v5 in one transaction. The upgrade preserves team identity, activated keys, permissions, projects, conversations and previous receipts. Projects without a contact remain unassigned. The backup command preserves the source schema. Restore accepts schema versions 1 through 5.
 
-Older services cannot open schema v4. Keep the pre-upgrade database and its matching software together if you need to roll back. A rollback loses changes made since that backup. See the [team data API](team-api.md) for the wire contract and recovery behavior.
+Older services cannot open schema v5. Keep the pre-upgrade database and its matching software together if you need to roll back. A rollback loses changes made since that backup. See the [team data API](team-api.md) for the wire contract and recovery behavior.
 
 Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 

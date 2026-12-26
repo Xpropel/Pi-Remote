@@ -514,6 +514,10 @@ function sendCachedExtStatus(socket, room, config) {
     requestExtStatus(room, config);
     return;
   }
+  if (room.extStatus.textEnc) {
+    if (hasCap(socket, "crypto.content")) send(socket, { type: "room_event", room: room.id, event: room.extStatus }, config);
+    return;
+  }
   let frame;
   try {
     frame = JSON.stringify({ type: "room_event", room: room.id, event: room.extStatus });
@@ -594,6 +598,13 @@ function sendCachedRemoteQueue(socket, room, config) {
   // Do not replay stale remote queues on offline rooms
   if (!room || !room.online || !room.remoteQueue) return;
   const cached = room.remoteQueue;
+  if (cached.enc === 1) {
+    if (hasCap(socket, "crypto.content")) send(socket, {
+      type: "room_event", room: room.id,
+      event: { type: "remote_queue_state", rev: cached.rev, enc: 1, ct: cached.ct, at: cached.at },
+    }, config);
+    return;
+  }
   const event = { type: "remote_queue_state", rev: cached.rev, items: cached.items };
   if (typeof cached.at === "number" && Number.isFinite(cached.at)) event.at = cached.at;
   let frame;
@@ -646,6 +657,33 @@ function snapshotBodyWithFinalFrames(body, room) {
   return `${body},"finalFrames":${JSON.stringify(finals)}`;
 }
 
+// A viewer may need to send its very first message before a slow
+// computer has supplied history. Even an empty or partial response
+// must tell it which key opens the room. Never invent a new anchor.
+function fallbackBody(store, room, roomId, truncated, snapshot) {
+  const value = { rev: null, seq: 0, items: [], truncated };
+  if (!truncated) value.snapshotPending = room.online !== false;
+  try {
+    const info = store?.info?.(roomId);
+    if (typeof info?.rev === "string") value.rev = info.rev;
+    if (Number.isSafeInteger(info?.seq) && info.seq >= 0) value.seq = info.seq;
+    if (info?.historyIncomplete || info?.indexFailed) value.historyIncomplete = true;
+  } catch (error) {
+    log("snapshot fallback anchor unavailable:", roomId, error.message);
+  }
+  try {
+    const meta = snapshot?.keyInfo || store?.encInfo?.(roomId);
+    if (meta) {
+      value.enc = 1;
+      value.keyInfo = { ackFp: meta.ackFp || null, rckWrap: meta.rckWrap || null };
+    }
+  } catch (error) {
+    log("snapshot fallback key unavailable:", roomId, error.message);
+    value.historyIncomplete = true;
+  }
+  return snapshotBodyWithFinalFrames(snapshotBodyFrom(value), room);
+}
+
 /** Only an online host can still supply a missing snapshot. Offline replies settle the wait. */
 function resendFallbackBody(config, transcriptStore, room) {
   let snapshot = null;
@@ -657,19 +695,7 @@ function resendFallbackBody(config, transcriptStore, room) {
   if (snapshot && Array.isArray(snapshot.items) && (snapshot.items.length || room.online === false)) {
     return snapshotBodyWithFinalFrames(snapshotBodyFrom(snapshot), room);
   }
-  // Carry real rev/seq so clients do not mistake rev:null for a generation change and resubscribe unnecessarily
-  let revision = null;
-  let sequence = 0;
-  try {
-    const storeInfo = transcriptStore.info(room.id);
-    if (storeInfo) {
-      if (typeof storeInfo.rev === "string") revision = storeInfo.rev;
-      if (Number.isInteger(storeInfo.seq) && storeInfo.seq >= 0) sequence = storeInfo.seq;
-    }
-  } catch (anchorError) {
-    log("resend fallback anchor read failed; sending rev:null empty frame:", room.id, anchorError.message);
-  }
-  return snapshotBodyWithFinalFrames(`"rev":${JSON.stringify(revision)},"seq":${sequence},"truncated":false,"snapshotPending":${room.online !== false},"messages":[]`, room);
+  return fallbackBody(transcriptStore, room, room.id, false, snapshot);
 }
 
 /** One timer per room. Complete the original subscription even when the host
@@ -936,9 +962,8 @@ function encReasonOf({ encMeta, host, accountAckKnown, now, orphanThresholdMs })
 
 function roomsViewFor(socket, roomList) {
   const key = roomListCapKey(socket);
-  // The enc flag rides its own cap (crypto.content), outside the ROOM_LIST_CAPS
-  // mask: even a full-mask viewer without it must not learn which rooms are
-  // encrypted (design section 7 version-gate rule).
+  // Every v5 viewer needs the encryption flag to choose the transport
+  // before sending. Reasons and private content still require support.
   const keepEnc = hasCap(socket, "crypto.content");
   // (b+) titleEnc in waiting entries rides its own cap (crypto.dialog), same
   // outside-the-mask pattern as enc: a connection without it must not learn
@@ -955,13 +980,6 @@ function roomsViewFor(socket, roomList) {
   return (roomList || []).map((roomEntry) => {
     if (!roomEntry) return roomEntry;
     let out = roomEntry;
-    if (!keepEnc && Object.prototype.hasOwnProperty.call(out, "enc")) {
-      out = { ...out };
-      delete out.enc;
-    }
-    // encReason rides the same crypto.content gate as enc (phase-4 design
-    // section 2.5): a connection that must not learn the enc flag must not
-    // learn the plaintext reason either.
     if (!keepEnc && Object.prototype.hasOwnProperty.call(out, "encReason")) {
       if (out === roomEntry) out = { ...roomEntry };
       delete out.encReason;
@@ -1359,7 +1377,7 @@ class Rooms {
   // or become read-only between creation and dispatch, including on restart.
   scheduleBlockReason(roomId) {
     if (this.cleanup?.holdsRoom(roomId)) return { code: "cleanup_pending", error: "The session was removed on the host. Relay cleanup is pending and will retry automatically." };
-    if (this._transcriptStore?.encInfo?.(roomId)) {
+    if (this.peek(roomId)?.sealing || this._transcriptStore?.encInfo?.(roomId)) {
       return { code: "crypto_required", error: "Plaintext scheduled messages are not supported in encrypted sessions" };
     }
     if ((this.config?.cryptoPlaintextRooms || "allow") !== "allow") {
@@ -1604,21 +1622,7 @@ class Rooms {
   }
   /** Fallback body preserving real anchors when available so clients do not trigger unnecessary resubscribes. */
   _fallbackSnapshotBody(roomId) {
-    let revision = null;
-    let sequence = 0;
-    const transcriptStore = this._transcriptStore;
-    if (transcriptStore && typeof transcriptStore.info === "function") {
-      try {
-        const storeInfo = transcriptStore.info(roomId);
-        if (storeInfo) {
-          if (typeof storeInfo.rev === "string") revision = storeInfo.rev;
-          if (Number.isInteger(storeInfo.seq) && storeInfo.seq >= 0) sequence = storeInfo.seq;
-        }
-      } catch (anchorError) {
-        log("snapshot fallback anchor read failed:", roomId, anchorError.message);
-      }
-    }
-    return snapshotBodyWithFinalFrames(`"rev":${JSON.stringify(revision)},"seq":${sequence},"truncated":true,"messages":[]`, this.map.get(roomId));
+    return fallbackBody(this._transcriptStore, this.map.get(roomId), roomId, true);
   }
   invalidate(roomId) {
     const room = this.map.get(roomId);
@@ -1650,7 +1654,7 @@ class Rooms {
     const metaAckAccounts = new Set();
     const facts = [];
     for (const room of this.map.values()) {
-      if (this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) continue;
+      if (room.sealing || this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) continue;
       if (!room.online) {
         if (!includeOffline) continue;
         // Hide stale unviewed offline rooms due for idle eviction
@@ -1719,8 +1723,7 @@ class Rooms {
         ...waitingOf(room, true),
         // Schedules (design D section 3.7): pruned by roomsViewFor under room.schedule cap
         schedules: this.schedulesOf(room),
-        // Body encryption flag (design section 7): present only in the raw list;
-        // roomsViewFor strips it for connections without crypto.content.
+        // Include the content transport mode on every v5 roster.
         enc: encMeta ? 1 : 0,
         ...((encMeta || room.contentKeyHost || this.deviceProtectsFiles?.(deviceId)) && { requiresSealedContent: true }),
       };

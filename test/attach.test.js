@@ -2115,10 +2115,12 @@ test("ACK storage: round-trip, preserves concurrent edits, idempotent ensure, fi
   const onDisk = JSON.parse(fs.readFileSync(ctx.file, "utf8"));
   onDisk.contentKeys.other = "b3RoZXItYWNr";
   fs.writeFileSync(ctx.file, JSON.stringify(onDisk), "utf8");
-  keys = attach.storeAccountAck(ctx.file, "second", "c2Vjb25kLWFjaw==");
+  const second = nodeCrypto.randomBytes(32).toString("base64");
+  assert.throws(() => attach.storeAccountAck(ctx.file, "second", "c2Vjb25kLWFjaw=="));
+  keys = attach.storeAccountAck(ctx.file, "second", second);
   assert.equal(attach.accountAckOf(keys, "admin"), ack1);
   assert.equal(attach.accountAckOf(keys, "other"), "b3RoZXItYWNr");
-  assert.equal(attach.accountAckOf(keys, "second"), "c2Vjb25kLWFjaw==");
+  assert.equal(attach.accountAckOf(keys, "second") === second, true);
 
   const gen = attach.ensureAccountAck(ctx.file, keys, "third");
   assert.equal(gen.created, true);
@@ -2127,7 +2129,7 @@ test("ACK storage: round-trip, preserves concurrent edits, idempotent ensure, fi
   assert.equal(again.created, false);
   assert.equal(again.ack, gen.ack, "existing ACK is never regenerated (prevents split-brain)");
 
-  // finalizePairKeys: if ackFp / grant / hasKeyHolder is present -> do not mint; if all absent -> mint locally.
+  // Only explicit first-device confirmation permits key initialization.
   const fresh = () => {
     const d = tmpDir();
     return attach.ensureDeviceKeys(path.join(d, ".env"), { env: {}, deviceId: "d1" });
@@ -2140,13 +2142,13 @@ test("ACK storage: round-trip, preserves concurrent edits, idempotent ensure, fi
   assert.equal(attach.accountAckOf(c2.keys, "admin"), "", "must not self-mint while a grant delivery is in flight");
   const c3 = fresh();
   attach.finalizePairKeys(c3, { accountId: "admin" });
-  assert.equal(Buffer.from(attach.accountAckOf(c3.keys, "admin"), "base64").length, 32, "first key device mints and holds ACK");
+  assert.equal(attach.accountAckOf(c3.keys, "admin"), "", "an unknown installation cannot initialize a new account key");
   const c4 = fresh();
   attach.finalizePairKeys(c4, { accountId: "admin", hasKeyHolder: true });
   assert.equal(attach.accountAckOf(c4.keys, "admin"), "", "must not self-mint when another key holder exists");
   const c5 = fresh();
   attach.finalizePairKeys(c5, { accountId: "admin", hasKeyHolder: false });
-  assert.equal(Buffer.from(attach.accountAckOf(c5.keys, "admin"), "base64").length, 32, "hasKeyHolder=false matches absent: first device mints");
+  assert.equal(Buffer.from(attach.accountAckOf(c5.keys, "admin"), "base64").length, 32, "only the first confirmed device initializes the key");
 });
 
 test("--pair key mode: keyRegistered pairs without token, writes only key path to .env, mints ACK, hides secrets", async () => {
@@ -2154,7 +2156,7 @@ test("--pair key mode: keyRegistered pairs without token, writes only key path t
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_" + "TOKEN=" + "stale-token" + "\n", "utf8");
   const { FakeWS, seen } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-1", keyRegistered: true } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-1", keyRegistered: true, hasKeyHolder: false } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "" }, envPath, {

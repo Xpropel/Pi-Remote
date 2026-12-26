@@ -59,7 +59,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
   )
 
   const sendDialogAnswerTo = useCallback(
-    (room: string, dialogId: string, answer: DialogAnswer): Promise<DialogAnswerResult> => {
+    (room: string, dialogId: string, answer: DialogAnswer, expectedDevice?: string | null): Promise<DialogAnswerResult> => {
       if (!room) return Promise.resolve("error")
       const fail = (): DialogAnswerResult => {
         pushNotice({ level: "error", title: t("Failed to send answer. Please try again") })
@@ -68,7 +68,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       const run = async (): Promise<DialogAnswerResult> => {
         const socket = wsRef.current
         const target = targetOf(room)
-        if (!target) return "gone"
+        if (!target || (expectedDevice && target.deviceId !== expectedDevice)) return "gone"
         const card = room === roomRef.current ? dialogsRef.current.find((item) => item.dialogId === dialogId) : undefined
         const sealed = card?.sealed === true
         let sealKey: CryptoKey | null = null

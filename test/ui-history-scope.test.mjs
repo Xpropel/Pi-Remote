@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as turn } from "node:timers/promises"
-import { historyRevision, retiredHistory } from "../ui/src/relay/data/sessionAccess.ts"
+import { historyRevision, replacedRoomIds, retiredHistory } from "../ui/src/relay/data/sessionAccess.ts"
 import { isQueryFrame, isRosterData } from "../ui/src/relay/data/contract.generated.ts"
 import { SessionChecks } from "../ui/src/relay/data/sessionChecks.ts"
 import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
@@ -272,7 +272,7 @@ test("pending signatures and reconnect command lookups never carry an old grant 
   const held = new Promise(resolve => { release = resolve })
   const { socket, channel, sent } = transport(t)
   let version = A
-  const current = () => roomTarget({ deviceId: desk.id, accountId: owner.accountId, accessRevision: version }, "")
+  const current = () => roomTarget({ deviceId: desk.id, accountId: owner.accountId, accessRevision: version, enc: false }, "")
   channel.attach(socket, current, () => version)
   channel.connected("boot", true, undefined, async frame => { await held; return frame })
   const signed = channel.deviceCommand(desk.id, "set_prevent_sleep", {}, 2000, "late")
@@ -296,4 +296,28 @@ test("pending signatures and reconnect command lookups never carry an old grant 
   channel.connected("boot", true)
   await assert.rejects(liveOnly, { code: "result_unknown" })
   assert.equal(sent.length, 2)
+})
+
+test("an address moving to another computer retires in-flight commands even outside the active editor", async t => {
+  const peers = [
+    { id: "copy", deviceId: "studio" }, { id: "same", deviceId: "studio" },
+    { id: "gone", deviceId: "studio" }, { id: "restored", deviceId: "studio" },
+  ]
+  const changed = replacedRoomIds(peers, [
+    { ...peers[0], deviceId: "laptop" }, peers[1], { ...peers[3], clearedAt: 8 },
+  ])
+  assert.deepEqual([...changed], ["copy", "gone", "restored"])
+  const { channel, socket, sent } = transport(t)
+  channel.attach(socket, () => ({ deviceId: "studio", accountId: "home", enc: false }))
+  const prompt = channel.command("copy", "prompt", { message: "Only Studio" })
+  const lookup = channel.command("gone", "get_state")
+  const same = channel.command("same", "get_state")
+  const [first, second, third] = sent
+  for (const room of changed) channel.retireRoom(room)
+  await assert.rejects(prompt, { code: "result_unknown" })
+  await assert.rejects(lookup, { code: "access_changed" })
+  assert.equal(channel.ack({ id: first.id, ok: true }), false)
+  assert.equal(channel.ack({ id: second.id, ok: true }), false)
+  assert.equal(channel.ack({ id: third.id, ok: true, data: "ok" }), true)
+  assert.equal(await same, "ok")
 })

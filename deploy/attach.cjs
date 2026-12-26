@@ -944,7 +944,7 @@ class AttachController {
     this.connected = false;
     this.authed = false;
     this.authMode = null;
-    this.reportedAckFp = "";
+    keysMod.stopAccountCustody(this);
     this.pendingClientNonce = "";
     this.ws = null;
     library.cancelLibrary(this);
@@ -1043,7 +1043,10 @@ class AttachController {
       if (keys?.deviceId === this.deviceId && (!this.deviceKeys ||
           (keys.sign.pub === this.deviceKeys.sign?.pub && keys.box.pub === this.deviceKeys.box?.pub)) && stamp() === observed) {
         const key = read(keys);
-        this.keyObservation = { stamp: observed, key };
+        this.keyObservation = {
+          stamp: observed, key,
+          invalid: !key && !!keys.contentKeys && Object.hasOwn(keys.contentKeys, this.accountId),
+        };
         return key;
       }
     } catch {}
@@ -1062,9 +1065,23 @@ class AttachController {
       return false;
     }
     if (!ack) {
-      if (!this.reportedAckFp) return true;
-      this.dropConnection("the account content key is no longer available");
-      return false;
+      if (this.reportedAckFp) {
+        this.dropConnection("the account content key is no longer available");
+        return false;
+      }
+      if (this.custody && !this.requestedAccountKey) {
+        if (this.keyObservation?.invalid) {
+          this.shutdown("The saved account content key is invalid. Restore the original identity from your backup.", 1);
+          return false;
+        }
+        if (!this.send({ type: "content_key_request", want: this.accountId })) {
+          this.dropConnection("the account key request was not delivered");
+          return false;
+        }
+        this.requestedAccountKey = true;
+        this.writeOut("Waiting for the account content key. Open another trusted device that holds it, or restore your backup.");
+      }
+      return true;
     }
     const fp = keyFingerprint(ack);
     if (this.reportedAckFp === fp) return true;
@@ -1073,6 +1090,7 @@ class AttachController {
       return false;
     }
     this.reportedAckFp = fp;
+    this.requestedAccountKey = false;
     if (this.manifestBatch && this.publishedSessions.size) this.scheduleLibrary();
     return true;
   }
@@ -1164,7 +1182,7 @@ class AttachController {
       this.authed = true;
       this.authMode = frame.auth;
       this.pendingClientNonce = "";
-      this.reportedAckFp = "";
+      keysMod.startAccountCustody(this);
       if (!this.refreshKeyReport()) return;
       // Write state on initial auth; on reconnect only overwrite if missing or owned by this window.
       if (!this.stateWritten || this.ownsStateFile() || !fs.existsSync(this.attachFile)) {
@@ -1195,6 +1213,13 @@ class AttachController {
           }
         }, fallbackMs);
       }
+      return;
+    }
+    if (frame.type === "content_key_request" || frame.type === "content_key_grant") {
+      return keysMod.handleContentKey(this, frame);
+    }
+    if (frame.type === "error" && frame.code === "key_mismatch" && this.authed && this.authMode === "key") {
+      this.writeOut("Different content keys are in use. Check the paired devices or restore a trusted backup. No keys were replaced.");
       return;
     }
     if (frame.type === "device_replaced") {
@@ -3082,7 +3107,7 @@ class AttachController {
     this.ws = null;
     this.connected = false;
     this.authed = false;
-    this.reportedAckFp = "";
+    keysMod.stopAccountCustody(this);
     this.keyObservation = null;
     if (ws) {
       try {

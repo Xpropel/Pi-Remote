@@ -29,6 +29,7 @@ kit_files=(
   deploy/attach.cjs
   deploy/lib/attach-paths.cjs
   deploy/lib/attach-env.cjs
+  deploy/lib/account-keys.cjs
   deploy/lib/attach-keys.cjs
   deploy/lib/component-update.cjs
   deploy/lib/launch-values.sh

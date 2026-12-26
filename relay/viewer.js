@@ -16,7 +16,7 @@ const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
-const { ackTrackerOf, isAckFp } = require("./acktrack");
+const { ackTrackerOf } = require("./acktrack");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { ViewerQueries } = require("./api/queries");
@@ -24,6 +24,7 @@ const { roomSwitch } = require("./api/sessionFiles");
 const { coldTarget } = require("./transcriptTarget");
 const { checkRoom, deviceFileTarget } = require("./fileTarget");
 const { fileGrant } = require("./fileProtection");
+const { commandProtection, canDispatch } = require("./commandProtection");
 const { allows } = require("./sessionAccess");
 const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
@@ -154,27 +155,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       return null;
     }
   };
-
-  /**
-   * Live keyed viewer endpoints for content-key routing: connections that completed
-   * viewer challenge-response auth whose roster row is still active. keyFp/boxPub
-   * always come from the roster row, never from the connection's own claims.
-   */
-  const viewerKeyEndpoints = (accountId) => {
-    const out = [];
-    if (accountId !== viewerAccount()) return out;
-    for (const viewerConnection of rooms.viewers) {
-      const state = viewerConnection._state;
-      if (!state || !state.authed || state.auth !== "key" || !state.viewerId || viewerConnection.readyState !== 1) continue;
-      const row = viewerRowSafe(state.viewerId);
-      if (!row || row.revokedAt || !row.signPub || !row.boxPub) continue;
-      out.push({ ws: viewerConnection, viewerId: state.viewerId, keyFp: keyFingerprint(row.signPub), boxPub: row.boxPub });
-    }
-    return out;
-  };
-  // The local channel consults this provider when routing content_key_grant frames
-  // and when broadcasting content_key_request frames to every keyed end.
-  relayContext.viewerKeyEndpoints = viewerKeyEndpoints;
 
   const plaintextPolicy = () => (config && config.cryptoPlaintextRooms) || "allow";
   const expirePendingPair = (entry) => {
@@ -364,6 +344,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     return dispatch();
 
     function dispatch() {
+      if (handoff.ready && (room.sealing || room.contentKeyHost || store.encInfo(room.id))) {
+        handoff.onResult({ ok: false, code: "crypto_required" });
+        send(socket, ackFrame(requestFrame.id, false, { room: room.id, code: "crypto_required" }), config);
+        return;
+      }
       if (handoff.ready && rejectChangedTarget(socket, requestFrame, room, requestFrame.id)) {
         handoff.onResult({ ok: false, code: "session_switched" });
         return;
@@ -415,7 +400,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
 
   function ownRoom(roomId) {
     const candidate = rooms.peek(String(roomId || ""));
-    if (!candidate || (candidate.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) return null;
+    if (!candidate || candidate.sealing || (candidate.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) return null;
     return rooms.touch(candidate);
   }
 
@@ -556,6 +541,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         handoff.onResult({ ok: false, code: "session_switched" });
         return;
       }
+      if (handoff.ready && !canDispatch(extra.protection, relayContext.contentKeys, socket, room, store)) {
+        handoff.onResult({ ok: false, code: "crypto_required" });
+        send(socket, ackFrame(origId, false, { ...ackExtra, code: "crypto_required" }), config);
+        return;
+      }
       if (extra.onForward) extra.onForward();
       const wireId = "w_" + crypto.randomBytes(8).toString("hex");
       log("forwarding command:", scope || (room && room.id), wireId, cmdName, "timeout=" + timeoutMs);
@@ -572,6 +562,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         key: dedupeKey,
         deviceId: extra.deviceId,
         fileGrant: extra.fileGrant,
+        protection: extra.protection,
+        encrypted: extra.encrypted,
         onSettle: extra.onSettle,
         // P9 B: hook run after result settles and before sending ack (e.g. purge server copies after delete)
         onResult: handoff.onResult || extra.onResult,
@@ -584,6 +576,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       const outboundFrame = { type: "command", id: wireId, command: cmdName, args: commandArgs, timeoutMs };
       if (room && room.id) outboundFrame.room = room.id;
       if (extra.deviceId) outboundFrame.deviceId = extra.deviceId;
+      if (extra.protection?.target) Object.assign(outboundFrame, extra.protection.target);
       // M-7: verify send(local, outboundFrame) succeeded before accepting; on failure
       // unwind waiter/dedupe/onSettle (releasing harness startInFlight) immediately.
       if (!send(local, outboundFrame, config)) {
@@ -621,7 +614,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
     let best = null;
     for (const room of rooms.map.values()) {
-      if (!room.online || room.deviceId !== deviceId) continue;
+      if ((!room.online && !room.sealing) || room.deviceId !== deviceId) continue;
       if (normPath(room.cwd || "", platform) !== want) continue;
       if (!best || (room.lastActivity || 0) >= (best.lastActivity || 0)) best = room;
     }
@@ -652,6 +645,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         return;
       }
       const running = onlineRoomByCwd(deviceRecord.id, cwd, deviceRecord.platform, deviceRecord.activeRoomId);
+      if (running?.sealing) {
+        send(socket, ackFrame(origId, false, { deviceId: deviceRecord.id, code: "crypto_required" }), config);
+        return;
+      }
       if (running) {
         send(socket, ackFrame(origId, true, { deviceId: deviceRecord.id, data: { status: "already_running", roomId: running.id } }), config);
         return;
@@ -664,6 +661,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         return;
       }
       const live = rooms.peek(sessionId);
+      if (live?.sealing) {
+        send(socket, ackFrame(origId, false, { deviceId: deviceRecord.id, code: "crypto_required" }), config);
+        return;
+      }
       if (live && live.online) {
         // The registry has one live owner per room ID. Opening the wrong
         // copy or launching a competing bridge could redirect the next send.
@@ -941,7 +942,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (Date.now() > pend.expiresAt) { failKeyAuth("auth_failed", "Authentication challenge expired. Please reconnect and try again."); return; }
             const row = viewerRowSafe(pend.viewerId);
             if (row && row.revokedAt) { failKeyAuth("device_revoked"); return; }
-            if (!row || !row.signPub || keyFingerprint(row.signPub) !== pend.keyFp) { failKeyAuth("device_mismatch"); return; }
+            if (!row || row.signPub !== pend.signPub || row.boxPub !== pend.boxPub) { failKeyAuth("device_mismatch"); return; }
             // The VIK is P-256: WebCrypto signatures are ECDSA/SHA-256 in IEEE P1363
             // form; the payload is the shared auth payload with viewerId as identity.
             if (!verifyP256(row.signPub, authPayload(pend.viewerId, pend.nonce, pend.clientNonce), frame.sig)) {
@@ -959,6 +960,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             state.auth = "key";
             state.viewerId = pend.viewerId;
             state.accountId = viewerAccount();
+            relayContext.contentKeys.register(socket, "viewer", pend.viewerId, row);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
@@ -979,7 +981,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const clientNonce = b64buf(frame.clientNonce);
             if (!clientNonce || clientNonce.length < 16 || clientNonce.length > 64) { failKeyAuth("auth_failed", "Invalid clientNonce (must be 16-64 bytes, base64-encoded)"); return; }
             const nonce = crypto.randomBytes(PROTOCOL.limits.authNonceBytes);
-            state.viewerKeyAuth = { viewerId, keyFp: frame.keyFp, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
+            state.viewerKeyAuth = { viewerId, signPub: row.signPub, boxPub: row.boxPub, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
             send(socket, { type: "auth_challenge", nonce: nonce.toString("base64"), expiresAt: state.viewerKeyAuth.expiresAt }, config);
             return;
           }
@@ -1143,6 +1145,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
               return;
             }
+            if (peeked?.sealing) {
+              send(socket, errorFrame("crypto_required", "The computer is preparing this session's content key", { room: rid, id }), config);
+              return;
+            }
             if (rooms.cleanup?.holdsRoom(rid)) {
               const deviceId = peeked?.deviceId || frame.expectedDeviceId;
               const account = viewerAccount();
@@ -1221,7 +1227,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const since = frame.since && typeof frame.since === "object" ? { rev: String(frame.since.rev || ""), seq: Number(frame.since.seq) } : null;
             // When persistence is off and memory has no snapshot, request resend from extension (3s fallback).
             const freshSnap = room.snap && room.snap.body && room.snap.at + config.snapshotCacheTtlMs > Date.now();
-            if (!config.persistTranscripts && room.online && room.local && !freshSnap) {
+            if (!config.persistTranscripts && room.online && room.local && !room.confirmedEmpty && !freshSnap) {
               let mem = null;
               try {
                 mem = store.snapshot(room.id, { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes });
@@ -1322,27 +1328,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(frame.id, false, { room: room.id, error: "Invalid cid", code: "bad_args" }), config);
               return;
             }
-            // Enc rooms (design sections 4.1/7): the viewer sends the envelope
-            // form {enc:{ct,h}} instead of text; the relay forwards it verbatim
-            // and never sees the plaintext. A plaintext text aimed at an enc
-            // room is rejected, as is an envelope aimed at a plaintext room.
-            if (store.encInfo(room.id)) {
-              if (!hasCap(socket, "crypto.content")) {
-                send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
-                return;
-              }
-              // Two spellings: nested {enc:{ct, h}} or flat {enc:1, ct, h}.
-              const enc = frame.enc && typeof frame.enc === "object" ? frame.enc : (frame.enc === 1 ? frame : null);
-              if (!enc || typeof enc.ct !== "string" || !enc.ct || typeof enc.h !== "string" || !/^[0-9a-f]{64}$/.test(enc.h)) {
-                send(socket, ackFrame(frame.id, false, { room: room.id, error: "Encrypted message is missing a valid enc envelope (ct/h)", code: "bad_args" }), config);
-                return;
-              }
-              const encFrame = { type: "message", room: room.id, enc: 1, ct: enc.ct, h: enc.h };
-              if (cid && hasCap(room.local, "msg.cid")) encFrame.cid = cid;
-              return forwardToLocal(socket, room, encFrame, frame, {
-                offline: "Host is not connected; message could not be delivered",
-                backpressure: "Host message channel is congested; message could not be sent. Please try again later.",
-              }, cid);
+            // A bare message has no binding to a command, device or
+            // session generation. Encrypted rooms exclusively use the
+            // authenticated prompt/steer/follow_up envelopes.
+            if (room.contentKeyHost || store.encInfo(room.id)) {
+              send(socket, ackFrame(frame.id, false, { room: room.id, code: "crypto_required",
+                error: "Send a sealed prompt command to this session" }), config);
+              return;
             }
             if (frame.enc != null) {
               send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is not encrypted; cannot send an enc envelope", code: "bad_args" }), config);
@@ -1394,6 +1386,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
             const extra = {};
             const cmdEnc = store.encInfo(room.id);
+            extra.encrypted = !!cmdEnc;
+            extra.protection = commandProtection(relayContext.contentKeys, socket, room, frame, cmdEnc);
+            if (extra.protection?.code) {
+              const code = extra.protection.code;
+              send(socket, ackFrame(origId, false, { room: room.id, code, error: PROTOCOL.errors[code].message }), config);
+              return;
+            }
             if (roomCmdName === "get_file" || roomCmdName === "get_image") {
               extra.fileGrant = fileGrant(socket, room.local, devices.get(room.deviceId), room, cmdEnc, frame.args);
               const code = checkRoom(room, frame.args, index.sessionPolicy(viewerAccount(), room.deviceId)) || extra.fileGrant.code;
@@ -1423,7 +1422,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               // but no cancel event. Only a matching positive result from the
               // original host is proof. Disappearance alone is not a receipt.
               const id = frame.args?.id;
-              const cid = room.remoteQueue?.items.find(item => item.id === id && item.status === "pending")?.cid;
+              const cid = room.remoteQueue?.items?.find(item => item.id === id && item.status === "pending")?.cid;
               const owner = room.local;
               if (cid) extra.onResult = result => {
                 if (!result.ok || !result.data?.ok || result.data.id !== id || room.local !== owner || room.finalFrames?.has(cid)) return;
@@ -1797,6 +1796,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Relay is not ready internally", code: "server_error" }), config);
               return;
             }
+            const pairing = relayContext.contentKeys.pairing(socket, entry.accountId, entry.pending.keys, frame.contentKeyGrant);
+            if (pairing.code) {
+              send(socket, ackFrame(origId, false, { code: pairing.code }), config);
+              return;
+            }
             const issuedPair = relayContext.issuePairEntry({ code, entry, cleaned: entry.pending.device, presentedToken: entry.pending.deviceToken, exceptWs: pendingWs, keys: entry.pending.keys || undefined });
             if (!issuedPair.ok) {
               // Notify waiting device of rejection immediately instead of letting it wait until expiry.
@@ -1807,11 +1811,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             if (issuedPair.keyRegistered) {
-              // Keyed device: no token issued; validate shape of optional contentKeyGrant and forward verbatim.
-              const pairResult = { type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder };
-              const grant = frame.contentKeyGrant != null && typeof relayContext.cleanKeyGrant === "function" ? relayContext.cleanKeyGrant(frame.contentKeyGrant) : null;
-              if (grant) pairResult.contentKeyGrant = grant;
-              else if (frame.contentKeyGrant != null) log("pair_approve contentKeyGrant had invalid shape; ignored (approval proceeded)");
+              const pairResult = {
+                type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId,
+                deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder,
+                ...pairing,
+              };
               send(pendingWs, pairResult, config);
             } else {
               send(pendingWs, { type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, deviceToken: issuedPair.deviceToken }, config);
@@ -1858,7 +1862,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write token file", code: "server_error", deviceId }), config);
               return;
             }
-            try { ackTrackerOf(relayContext).forgetPrefix(accountId, "device:" + deviceId + "#"); } catch {}
+            relayContext.contentKeys.revoke("device", accountId, deviceId);
             const closed = relayContext.dropDevice(deviceId);
             log("revoked device:", accountId, deviceId, "tokensRevoked", revoked, "connectionsClosed", closed);
             send(socket, ackFrame(origId, true, { deviceId, data: { revoked, closed } }), config);
@@ -1919,7 +1923,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // expose no key material beyond the fingerprint, plus live online state.
             if (rejectAdminAny(socket, frame)) break;
             const origId = frame.id ? String(frame.id) : null;
-            const online = new Set(viewerKeyEndpoints(viewerAccount()).map((endpoint) => endpoint.viewerId));
+            const online = new Set();
+            for (const endpoint of relayContext.contentKeys.online(viewerAccount())) {
+              if (endpoint.kind === "viewer") online.add(endpoint.id);
+            }
             let rows = [];
             try {
               rows = index.listViewers(viewerAccount());
@@ -1966,7 +1973,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write roster file", code: "server_error", viewerId }), config);
               return;
             }
-            ackTrackerOf(relayContext).forgetPrefix(viewerAccount(), "viewer:" + viewerId + "#");
+            relayContext.contentKeys.revoke("viewer", viewerAccount(), viewerId);
             let closed = 0;
             for (const viewerConnection of [...rooms.viewers]) {
               const state = viewerConnection._state;
@@ -1987,78 +1994,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }), config);
             break;
           }
-          case "content_key_request": {
-            // Content-key delivery request from a keyed viewer (crypto Phase 2,
-            // design §7): the sender must be key-authed with an active roster row.
-            // The relay stamps `from`/`fromBoxPub` from the roster (never from the
-            // frame) and forwards to every other keyed end of the account.
-            if (state.auth !== "key" || !state.viewerId) {
-              send(socket, errorFrame("device_mismatch", "Only viewers signed in with a key can request content key delivery"), config);
-              return;
-            }
-            const row = viewerRowSafe(state.viewerId);
-            if (!row || row.revokedAt || !row.signPub || !row.boxPub) {
-              send(socket, errorFrame("device_mismatch", "Viewer roster key is unavailable; cannot request content key delivery"), config);
-              return;
-            }
-            const accountId = viewerAccount();
-            const requestFrame = { type: "content_key_request", from: keyFingerprint(row.signPub), fromBoxPub: row.boxPub, accountId };
-            let delivered = 0;
-            if (typeof relayContext.localKeyEndpoints === "function") {
-              for (const endpoint of relayContext.localKeyEndpoints(accountId)) {
-                if (send(endpoint.ws, requestFrame, config)) delivered++;
-              }
-            }
-            for (const endpoint of viewerKeyEndpoints(accountId)) {
-              if (endpoint.ws === socket) continue;
-              if (send(endpoint.ws, requestFrame, config)) delivered++;
-            }
-            if (!delivered) {
-              send(socket, errorFrame("offline", "No other key-holding client is currently online for this account. Wait for one to come online and request content key delivery again."), config);
-            }
+          case "content_key_request":
+          case "content_key_grant":
+          case "ack_report":
+            relayContext.contentKeys.handle(socket, frame);
             break;
-          }
-          case "content_key_grant": {
-            // Content-key delivery from a keyed viewer (crypto Phase 2, design §7):
-            // shape-cleaned by the shared cleaner, stamped from the roster (a
-            // sender-supplied from/fromBoxPub inside the blob is never trusted), then
-            // routed by target fingerprint to devices and viewers alike.
-            if (state.auth !== "key" || !state.viewerId) {
-              send(socket, errorFrame("device_mismatch", "Only viewers signed in with a key can send content key delivery"), config);
-              return;
-            }
-            if (typeof relayContext.cleanKeyGrant !== "function" || typeof relayContext.routeContentKeyGrant !== "function") {
-              send(socket, errorFrame("server_error", "Relay is not ready internally"), config);
-              return;
-            }
-            const grant = relayContext.cleanKeyGrant(frame);
-            if (!grant) {
-              send(socket, errorFrame("bad_args", "Invalid content_key_grant fields (requires to fingerprint, nonce, and ct payload)"), config);
-              return;
-            }
-            const row = viewerRowSafe(state.viewerId);
-            if (!row || row.revokedAt || !row.signPub || !row.boxPub) {
-              send(socket, errorFrame("device_mismatch", "Viewer roster key is unavailable; cannot send content key delivery"), config);
-              return;
-            }
-            const grantFrame = { type: "content_key_grant", ...grant, from: keyFingerprint(row.signPub), fromBoxPub: row.boxPub };
-            if (!relayContext.routeContentKeyGrant(viewerAccount(), grant.to, grantFrame)) {
-              send(socket, errorFrame("offline", "Target client is offline; content key could not be delivered (relay does not buffer grants, so resend once it comes online)"), config);
-            }
-            break;
-          }
-          case "ack_report": {
-            // ackFp reconciliation (design §3.5 / §7): same contract as the local
-            // channel — fingerprints only, never the key itself.
-            if (state.auth !== "key" || !state.viewerId) return;
-            if (!isAckFp(frame.ackFp)) {
-              send(socket, errorFrame("bad_args", "ackFp must be a 16-character lowercase hex fingerprint"), config);
-              return;
-            }
-            state.ackFp = frame.ackFp;
-            ackTrackerOf(relayContext).report(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
-            break;
-          }
           case "ping":
             send(socket, { type: "pong", rosterRev: socket._rosterRev }, config);
             break;
@@ -2077,9 +2017,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       const state = socket._state;
       if (state) {
         if (state.authTimer) { clearTimeout(state.authTimer); state.authTimer = null; }
-        if (state.authed && state.auth === "key" && state.viewerId) {
-          try { ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId); } catch {}
-        }
+        relayContext.contentKeys.forget(socket);
       }
       queries?.dispose();
       rooms.rosters.forget(socket);

@@ -39,6 +39,7 @@ const { commandTimeoutMs, pruneDedupe } = require("./commands");
 const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
 const { Rooms, shrinkImagesDeep } = require("./rooms");
 const { ackTrackerOf } = require("./acktrack");
+const { ContentKeys } = require("./contentKeys");
 const { MultiAccountCleanup } = require("./sessionCleanup");
 const { purgeSessions } = require("./purge");
 const { InboxStore } = require("./inbox");
@@ -256,6 +257,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     };
     // Phase 4 T-1: room_list encReason derivation reads the account ackFp
     // consensus from the same tracker the local/viewer channels reconcile on.
+    relayContext.contentKeys = new ContentKeys(index, config, ackTrackerOf(relayContext));
     rooms.ackFpLookup = (accountId) => ackTrackerOf(relayContext).knownAckFp(accountId);
     relayContext.host = new HostRequests({ config, devices, index });
     const usageBroker = new UsageBroker({ index, devices, host: relayContext.host });

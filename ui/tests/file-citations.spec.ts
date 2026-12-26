@@ -30,7 +30,7 @@ async function personal(page: Page, native: boolean, content: string | Record<st
         send({
           ...viewerHello, caps: ["err.v5", "sync.v3", "device.token", "room.label"],
           devices: [{ ...historyGrant, id: "pc", name: "Workstation", online: true, platform: "linux" }],
-          rooms: [{ id: "review", accountId: "admin", deviceId: "pc", label: "Review", cwd: "/project", online: true, busy: false }],
+          rooms: [{ enc: 0, id: "review", accountId: "admin", deviceId: "pc", label: "Review", cwd: "/project", online: true, busy: false }],
         })
       } else if (type === "query") {
         send(emptyData(frame))

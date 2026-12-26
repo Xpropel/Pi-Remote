@@ -332,7 +332,7 @@ test("hasKeyHolder: second keyed device in same account gets true (prevents ACK 
   assert.equal(r2.deviceToken, undefined);
 });
 
-test("QR path: self-supplied code with keys + SAS v2 + lookup keyFp + approve contentKeyGrant passthrough", async (t) => {
+test("QR approval verifies a grant sender independently of approval authority and preserves the code on failure", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const keys = genKeys();
@@ -360,14 +360,16 @@ test("QR path: self-supplied code with keys + SAS v2 + lookup keyFp + approve co
 
   const grant = { to: keyFingerprint(keys.signPub), nonce: Buffer.alloc(12, 7).toString("base64"), ct: Buffer.alloc(48, 9).toString("base64") };
   v.send({ type: "pair_approve", id: "ap-q1", code: rr.code, adminToken: ADMIN_TOKEN, contentKeyGrant: grant });
-  const ack = await v.type("ack", (f) => f.id === "ap-q1");
+  assert.equal((await v.type("ack", f => f.id === "ap-q1")).code, "crypto_required");
+  v.send({ type: "pair_approve", id: "without-grant", code: rr.code, adminToken: ADMIN_TOKEN });
+  const ack = await v.type("ack", (f) => f.id === "without-grant");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const pr = await c.type("pair_result");
   assert.equal(pr.ok, true);
   assert.equal(pr.keyRegistered, true);
   assert.equal(pr.hasKeyHolder, false, "QR approval path matches: first keyed device has hasKeyHolder=false");
   assert.equal(pr.deviceToken, undefined);
-  assert.deepEqual(pr.contentKeyGrant, grant, "grant passed through unmodified without persisting");
+  assert.equal(pr.contentKeyGrant, undefined);
 
   // Legacy keyless request keeps v1 check digits
   const c2 = client(relay.localPort);
@@ -420,15 +422,12 @@ test("key_update rotation: old key signs new key; old key invalidated, new key l
     newBoxPub: k2.boxPub,
     sig: crypto.sign(null, payloadFor(k2.signPub, k2.boxPub), k1.signPriv).toString("base64"),
   });
-  // No ack frame on success: poll login with new key until effective
-  let ok = false;
-  for (let i = 0; i < 20 && !ok; i++) {
-    const attempt = await keyAuth(relay, "dev-rot-1", k2);
-    ok = attempt.result.ok === true;
-    attempt.conn.close();
-    if (!ok) await sleep(100);
-  }
-  assert.ok(ok, "new key can log in after rotation");
+  const updated = await conn.type("key_updated");
+  assert.equal(updated.keyFp, keyFingerprint(k2.signPub));
+  const fresh = await keyAuth(relay, "dev-rot-1", k2);
+  t.after(() => fresh.conn.close());
+  assert.equal(fresh.result.ok, true);
+  assert.notEqual(conn.ws.readyState, 1, "the retired identity must authenticate again");
   const old = await keyAuth(relay, "dev-rot-1", k1);
   t.after(() => old.conn.close());
   assert.equal(old.result.ok, false);
@@ -480,6 +479,7 @@ test("content_key passthrough: request stamps from+fromBoxPub, grant routes by f
   t.after(() => b.conn.close());
   assert.equal(b.result.ok, true);
 
+  a.conn.send({ type: "ack_report", ackFp: "a".repeat(16) });
   // B requests content key: A receives forwarded frame stamped with B's keyFp and box pubkey
   b.conn.send({ type: "content_key_request", want: "admin" });
   const req = await a.conn.type("content_key_request");

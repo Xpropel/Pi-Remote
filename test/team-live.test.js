@@ -276,7 +276,9 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   const part = "答💬";
   for (let i = 0; i < 5000; i++) {
     live.receive(host, { type: "progress", taskId, offset: Buffer.byteLength(part) * i, text: part });
+    if (i === 0) assert(host.turn.buffer.length <= 4096);
   }
+  assert(host.turn.buffer.length >= host.turn.bytes && host.turn.buffer.length < host.turn.bytes * 2);
   assert.equal(reads, 0);
   const late = live.attachViewer(socket(), { type: "authenticate", token: session() });
   live.watch(late, { type: "subscribe", watchId: 9, projectId: p.id, threadId: th.id, administration: false });
@@ -537,4 +539,65 @@ test("device presence follows the first and last viewer of each authenticated lo
   await updates(["logins"]);
   await stranger.watch();
   assert.deepEqual(stranger.frames, []);
+});
+
+test("one-recipient delivery rechecks a revoked login and releases the last preview only after a successful commit", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  const store = new TeamStore(db);
+  const live = new TeamLive(store, {});
+  cleanup(t, () => { live.close(); db.close(); });
+  const login = () => store.login({ key: setup.first.key }).session;
+  const owner = store.session(login());
+  const ticket = store.propose(owner, { proof: setup.first.key, name: "Board", device: "Desk", version: 1 });
+  const hostKey = issue("host", setup.first.id);
+  store.enroll({ projectId: ticket.id, hostKey, code: ticket.code, approval: false, grantOwner: true, files: [] });
+  const command = () => ({ operationId: opaqueId(), projectRevision: 1 });
+  const thread = store.start(owner, ticket.id, { ...command(), title: "Plan" });
+  const socket = () => ({
+    readyState: WebSocket.OPEN, bufferedAmount: 0, frames: [],
+    send(raw) { this.frames.push(JSON.parse(raw)); },
+    close(code) { this.code = code; this.readyState = WebSocket.CLOSED; },
+    terminate() { this.readyState = WebSocket.CLOSED; },
+  });
+  const viewer = live.attachViewer(socket(), { type: "authenticate", token: login() });
+  live.watch(viewer, { type: "subscribe", projectId: ticket.id, threadId: thread.id, administration: false, watchId: 1 });
+  const connect = () => live.attachWorker(socket(), { type: "authenticate", token: hostKey, instanceId: opaqueId() });
+  // Keep progress and result in the same JS turn, before the preview timer.
+  const ready = host => {
+    const { id: taskId } = store.submit(owner, thread.id, { ...command(), message: "Question" });
+    live.pump(ticket.id);
+    live.receive(host, { type: "claim", taskId });
+    viewer.socket.frames.length = 0;
+    live.receive(host, { type: "progress", taskId, offset: 0, text: "New fragment" });
+    return { type: "result", taskId, state: "done", text: "Committed text" };
+  };
+
+  const failed = connect();
+  const first = ready(failed);
+  db.db.exec("CREATE TRIGGER failed_response BEFORE INSERT ON messages " +
+    "WHEN new.role='assistant' BEGIN SELECT RAISE(ABORT,'temporary failure'); END");
+  assert.throws(() => live.receive(failed, first), /temporary failure/);
+  assert.deepEqual(viewer.socket.frames, []);
+  assert.equal(failed.turn.timer, null);
+  live.detach(failed);
+  db.db.exec("DROP TRIGGER failed_response");
+  assert.equal(store.task(owner, first.taskId).state, "interrupted");
+
+  const host = connect();
+  const next = ready(host);
+  const events = [];
+  const send = viewer.socket.send.bind(viewer.socket);
+  viewer.socket.send = raw => {
+    send(raw);
+    events.push([viewer.socket.frames.at(-1).type, store.task(owner, next.taskId).state]);
+  };
+  live.receive(host, next);
+  assert.deepEqual(events, [["progress", "done"], ["change", "done"]]);
+  const obsolete = ready(host);
+  db.run("DELETE FROM logins WHERE hash=?", viewer.hash);
+  live.receive(host, obsolete);
+  assert.deepEqual(viewer.socket.frames, []);
+  assert.equal(viewer.socket.code, 4001);
+  assert.equal(store.task(owner, obsolete.taskId).state, "done");
 });

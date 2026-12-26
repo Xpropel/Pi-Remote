@@ -42,6 +42,9 @@
 /* ------------------------------------------------------------------ */
 
 import { t } from "../i18n/index.ts"
+import { grantCipher, grantOptions, isFingerprint, planAckInstall, type AckInstallAction, type GrantOptions } from "./ackGrant.ts"
+
+export { planAckInstall, type AckInstallAction } from "./ackGrant.ts"
 const textEncoder = new TextEncoder()
 
 export function textEncode(text: string): Uint8Array {
@@ -187,10 +190,15 @@ export function ackFingerprintOf(ack: Uint8Array, subtle?: SubtleCrypto): Promis
  * CryptoKey objects are stored directly (browsers clone them into
  * IndexedDB; the key material itself stays inside the platform).
  */
+type IdentityUpdate<T> = (record: unknown, owner: unknown) => { result: T; replacement?: unknown }
+
 export interface IdentityKvStore {
   get(key: string): Promise<unknown>
   put(key: string, value: unknown): Promise<void>
   remove(key: string): Promise<void>
+  /** Read the latest book and its owning identity in one transaction.
+   * Return a replacement only when the current slots permit this write. */
+  update<T>(key: string, ownerKey: string, decide: IdentityUpdate<T>): Promise<T>
 }
 
 const IDB_NAME = "pi-remote-viewer-identity"
@@ -230,6 +238,28 @@ export function indexedDbIdentityStore(factory: IDBFactory): IdentityKvStore {
   }
   return {
     get: (key) => run("readonly", (store) => store.get(key)),
+    async update<T>(key: string, ownerKey: string, decide: IdentityUpdate<T>): Promise<T> {
+      const db = await open()
+      return new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readwrite")
+        const store = tx.objectStore(IDB_STORE)
+        const owner = store.get(ownerKey)
+        const record = store.get(key)
+        let value: T
+        record.onsuccess = () => {
+          try {
+            const { result, replacement } = decide(record.result, owner.result)
+            value = result
+            if (replacement !== undefined) store.put(replacement, key)
+          } catch (error) {
+            tx.abort()
+            reject(error)
+          }
+        }
+        tx.oncomplete = () => resolve(value)
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"))
+      })
+    },
     put: async (key, value) => {
       await run("readwrite", (store) => store.put(value, key))
     },
@@ -247,6 +277,11 @@ export function indexedDbIdentityStore(factory: IDBFactory): IdentityKvStore {
 export function memoryIdentityStore(): IdentityKvStore {
   const map = new Map<string, unknown>()
   return {
+    update: async (key, ownerKey, decide) => {
+      const { result, replacement } = decide(structuredClone(map.get(key)), structuredClone(map.get(ownerKey)))
+      if (replacement !== undefined) map.set(key, structuredClone(replacement))
+      return result
+    },
     get: async (key) => {
       const value = map.get(key)
       return value === undefined ? undefined : structuredClone(value)
@@ -281,6 +316,7 @@ export function scopedIdentityStore(store: IdentityKvStore, url: string): Identi
   const prefix = identityPrefix(url)
   return {
     get: key => store.get(prefix + key),
+    update: (key, ownerKey, decide) => store.update(prefix + key, prefix + ownerKey, decide),
     put: (key, value) => store.put(prefix + key, value),
     remove: key => store.remove(prefix + key),
   }
@@ -471,55 +507,13 @@ export const EMPTY_VIEWER_IDENTITY_STATE: ViewerIdentityState = {
 
 /** A normalized ACK delivery grant (fields already cleaned by the caller). */
 export interface AckGrantInput {
-  /** Recipient fingerprint; when present it must equal this viewer's keyFp. */
-  to?: string
-  /** Granter fingerprint (relay-stamped from the granter's roster row). */
+  to: string
   from: string
-  /** Granter box public key (spki base64, relay-stamped). */
   fromBoxPub: string
-  /** Account the ACK belongs to; defaults to the bound account. */
-  accountId?: string
-  blob: { nonce?: unknown; ct?: unknown }
-  /**
-   * Rotation marker (Phase 4 slice R-1, ACK-rotation design section 1.3):
-   * the exact string "rotation" makes the install rules check supersedes
-   * before switching the current slot; anything else is a legacy grant.
-   */
-  purpose?: string
-  /** Fingerprint of the ACK a rotation grant supersedes (16 hex chars). */
+  accountId: string
+  blob: { nonce: string; ct: string }
+  purpose?: "rotation"
   supersedes?: string
-}
-
-/** Outcome of a dual-key ACK install (Phase 4 slice R-1). */
-export type AckInstallAction = "current" | "noop" | "stash"
-
-/**
- * Deterministic install plan for an incoming ACK (Phase 4 slice R-1,
- * ACK-rotation design section 1.3) -- the same rules the device side
- * applies (extension planContentKeyInstall):
- *   "current" -- the new key takes the current slot; a displaced current
- *                key with a different fingerprint is demoted into the
- *                previous slot instead of vanishing.
- *   "noop"    -- the incoming key IS the held key (same fingerprint).
- *   "stash"   -- a rotation grant whose supersedes does not name the
- *                locally held key: the current slot is NOT switched; the
- *                new key is only parked in the previous slot and the
- *                divergence is surfaced for manual resolution.
- * Legacy grants (no purpose) always take "current", subject to "noop";
- * a rotation grant arriving while NO key is held also takes "current"
- * (there is no local key whose claim needs protecting).
- */
-export function planAckInstall(
-  currentFp: string | null,
-  newFp: string,
-  opts?: { purpose?: string | null; supersedes?: string | null },
-): AckInstallAction {
-  if (currentFp && currentFp === newFp) return "noop"
-  if (opts && opts.purpose === "rotation" && currentFp) {
-    const supersedes = typeof opts.supersedes === "string" ? opts.supersedes : ""
-    if (supersedes !== currentFp) return "stash"
-  }
-  return "current"
 }
 
 /* ------------------------------------------------------------------ */
@@ -536,8 +530,6 @@ export class ViewerIdentityCore {
   private readonly platform: IdentityPlatform
   private identity: StoredIdentity | null = null
   private ackBook: StoredAckBook = { v: 1, byAccount: {} }
-  /** Raw ACK bytes, memory only; repopulated by unsealing on demand. */
-  private readonly rawAckCache = new Map<string, Uint8Array>()
   /** Imported CryptoKey forms of previous-slot ACKs, memory only (the
    *  persisted prev slot holds fingerprint + sealed copy, never a key). */
   private readonly prevKeyCache = new Map<string, CryptoKey>()
@@ -688,7 +680,6 @@ export class ViewerIdentityCore {
   async forget(): Promise<void> {
     this.identity = null
     this.ackBook = { v: 1, byAccount: {} }
-    this.rawAckCache.clear()
     this.prevKeyCache.clear()
     this.pendingClientNonce = null
     this.mismatchFps = null
@@ -920,120 +911,100 @@ export class ViewerIdentityCore {
     })
   }
 
-  /** Persist an ACK for an account: key form + sealed raw copy + fingerprint. */
-  async storeAck(accountId: string, ackRaw: Uint8Array): Promise<string> {
-    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error(t("Invalid content key length (expected 32 bytes)"))
-    if (!this.identity) throw new Error(t("Viewer identity has not been generated; cannot store content key"))
-    const { subtle } = this.platform
-    const key = await subtle.importKey("raw", ackRaw as BufferSource, { name: "AES-GCM" }, false, ["encrypt", "decrypt"])
-    const fp = await ackFingerprintOf(ackRaw, subtle)
-    const sealed = await this.sealAck(accountId, ackRaw)
+  /** Another tab may have forgotten the identity or rotated the key while
+   * Web Crypto was running. Compare both records under a single write lock.
+   * Publish to the current editor only after IndexedDB confirms the commit. */
+  private async updateAck<T>(
+    accountId: string,
+    current: () => boolean,
+    edit: (held: StoredAckEntry | undefined) => { result: T; replacement?: StoredAckEntry },
+  ): Promise<T | null> {
+    const identity = this.identity
+    const active = () => identity && identity === this.identity && this.accountId() === accountId && current()
+    if (!identity || !active()) return null
+    type Commit = { book: StoredAckBook; result: T }
+    const commit = await this.platform.store.update<Commit | null>(ACK_RECORD_KEY, IDENTITY_RECORD_KEY, (record, owner) => {
+      const stored = owner as StoredIdentity | undefined
+      if (!active() || !stored || stored.keyFp !== identity.keyFp || stored.boxPub !== identity.boxPub ||
+          stored.registered !== identity.registered || (stored.accountId || DEFAULT_ACCOUNT_ID) !== accountId) return { result: null }
+      const previous = record as StoredAckBook | undefined
+      if (previous && (previous.v !== 1 || !previous.byAccount || typeof previous.byAccount !== "object")) return { result: null }
+      const entries = previous?.byAccount ?? {}
+      const { result, replacement } = edit(Object.hasOwn(entries, accountId) ? entries[accountId] : undefined)
+      const book: StoredAckBook = { v: 1, byAccount: replacement ? { ...entries, [accountId]: replacement } : entries }
+      return { result: { book, result }, ...(replacement && { replacement: book }) }
+    })
+    if (!commit || !active()) return null
     const previous = this.ackBook.byAccount[accountId]
-    this.ackBook.byAccount[accountId] = {
-      key,
-      fp,
-      sealedEphemeralPub: sealed.epk,
-      sealedNonce: sealed.nonce,
-      sealedCt: sealed.ct,
-      backedUpAt: previous?.fp === fp ? (previous?.backedUpAt ?? null) : null,
-      updatedAt: Date.now(),
-    }
-    await this.platform.store.put(ACK_RECORD_KEY, this.ackBook)
-    this.rawAckCache.set(accountId, new Uint8Array(ackRaw))
-    return fp
+    const saved = commit.book.byAccount[accountId]
+    // IndexedDB clones CryptoKeys on read. A receipt or backup marking
+    // the same slot must not invalidate a pending file or model request.
+    if (previous && saved && previous.fp === saved.fp) saved.key = previous.key
+    else this.prevKeyCache.clear()
+    this.ackBook = commit.book
+    return commit.result
   }
 
-  /**
-   * Install an incoming ACK (a grant delivery) under the R-1 dual-key
-   * rules (see planAckInstall):
-   *   "current" -- the new entry replaces the current slot; a displaced
-   *                entry's sealed copy moves into the prev slot verbatim
-   *                (no re-seal: the storage-local wrap stays valid), and
-   *                the new key starts un-backed-up, like any fresh key.
-   *   "noop"    -- the held entry already is this key; nothing is
-   *                written and the prev slot is untouched.
-   *   "stash"   -- the current entry is left fully untouched; the
-   *                incoming key is sealed into the prev slot only, and
-   *                the divergence is surfaced through the existing
-   *                keyMismatch state for manual resolution.
-   * storeAck/importAck deliberately keep the plain overwrite semantics:
-   * the backup-restore slotting rules are a separate slice (R-5).
-   */
-  async installAck(
-    accountId: string,
-    ackRaw: Uint8Array,
-    opts?: { purpose?: string | null; supersedes?: string | null },
-  ): Promise<{ fp: string; action: AckInstallAction }> {
-    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error(t("Invalid content key length (expected 32 bytes)"))
-    if (!this.identity) throw new Error(t("Viewer identity has not been generated; cannot store content key"))
+  private async saveAck(
+    accountId: string, raw: Uint8Array, current: () => boolean, choose: (held: string | null, fp: string) => AckInstallAction,
+  ): Promise<{ fp: string; action: AckInstallAction } | null> {
+    if (raw.length !== CONTENT_KEY_BYTES) throw new Error(t("Invalid content key length (expected 32 bytes)"))
+    const identity = this.identity
+    if (!identity || this.accountId() !== accountId || !current()) return null
     const { subtle } = this.platform
-    const fp = await ackFingerprintOf(ackRaw, subtle)
-    const existing = this.ackBook.byAccount[accountId]
-    const action = planAckInstall(existing?.fp ?? null, fp, opts)
-    if (action === "noop") return { fp, action }
-    if (action === "stash") {
-      // planAckInstall returns "stash" only when an entry is held.
-      if (!existing) return { fp, action }
-      const sealed = await this.sealAck(accountId, ackRaw)
-      existing.prev = { ackFp: fp, sealed }
-      await this.platform.store.put(ACK_RECORD_KEY, this.ackBook)
-      this.noteKeyMismatch([existing.fp, fp])
-      return { fp, action }
+    const [key, fp, sealed] = await Promise.all([
+      subtle.importKey("raw", raw as BufferSource, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]),
+      ackFingerprintOf(raw, subtle), this.sealAck(accountId, raw),
+    ])
+    const action = await this.updateAck<AckInstallAction>(accountId, () => this.identity === identity && current(), held => {
+      const result = choose(held?.fp ?? null, fp)
+      if (result !== "current") return { result }
+      const prev = held ? {
+        ackFp: held.fp, sealed: { epk: held.sealedEphemeralPub, nonce: held.sealedNonce, ct: held.sealedCt },
+      } : null
+      return { result, replacement: {
+        key, fp, sealedEphemeralPub: sealed.epk, sealedNonce: sealed.nonce, sealedCt: sealed.ct,
+        backedUpAt: null, updatedAt: Date.now(), prev,
+      } }
+    })
+    if (!action) return null
+    if (action === "current") this.noteKeyMismatch(null)
+    if (action === "conflict") {
+      const held = this.ackFpFor(accountId)
+      if (held) this.noteKeyMismatch([held, fp])
     }
-    const key = await subtle.importKey("raw", ackRaw as BufferSource, { name: "AES-GCM" }, false, ["encrypt", "decrypt"])
-    const sealed = await this.sealAck(accountId, ackRaw)
-    this.ackBook.byAccount[accountId] = {
-      key,
-      fp,
-      sealedEphemeralPub: sealed.epk,
-      sealedNonce: sealed.nonce,
-      sealedCt: sealed.ct,
-      backedUpAt: null,
-      updatedAt: Date.now(),
-      prev:
-        existing && existing.fp !== fp
-          ? {
-              ackFp: existing.fp,
-              sealed: {
-                epk: existing.sealedEphemeralPub,
-                nonce: existing.sealedNonce,
-                ct: existing.sealedCt,
-              },
-            }
-          : (existing?.prev ?? null),
-    }
-    await this.platform.store.put(ACK_RECORD_KEY, this.ackBook)
-    this.rawAckCache.set(accountId, new Uint8Array(ackRaw))
     return { fp, action }
   }
 
-  /** Store an ACK recovered from a passphrase backup (same path as a grant). */
-  async importAck(accountId: string, ackRaw: Uint8Array): Promise<string> {
-    return this.storeAck(accountId, ackRaw)
+  /** An explicit local backup restore is independent of an incoming grant.
+   * Refuse if another tab has changed the slot the user reviewed. */
+  async storeAck(accountId: string, ackRaw: Uint8Array, expected = this.ackFpFor(accountId)): Promise<string> {
+    const stored = await this.saveAck(accountId, ackRaw, () => true, (held, fp) =>
+      held === fp ? "noop" : held === expected ? "current" : "conflict")
+    if (!stored || stored.action === "conflict") throw new Error(t("The content key changed. Review this browser’s identity before trying again."))
+    return stored.fp
   }
 
-  /**
-   * Raw ACK bytes for the passphrase-backup flow ONLY. This is the single
-   * controlled exit for key material in this module: it exists so the
-   * backup agent can wrap the ACK under a user passphrase. Callers must
-   * not persist or transmit the returned bytes anywhere else.
-   */
+  async importAck(accountId: string, ackRaw: Uint8Array, expected = this.ackFpFor(accountId)): Promise<string> {
+    return this.storeAck(accountId, ackRaw, expected)
+  }
+
+  /** Only unseal when a backup or another authorized endpoint needs the
+   * raw value. Never retain a second, extractable copy in the viewer. */
   async exportAckForBackup(accountId: string): Promise<Uint8Array | null> {
-    const cached = this.rawAckCache.get(accountId)
-    if (cached) return new Uint8Array(cached)
     const entry = this.ackBook.byAccount[accountId]
-    if (!entry) return null
-    const ack = await this.unsealAck(accountId, entry)
-    if (ack) this.rawAckCache.set(accountId, new Uint8Array(ack))
-    return ack
+    if (!entry || this.accountId() !== accountId) return null
+    const raw = await this.unsealAck(accountId, entry)
+    if (this.accountId() === accountId && this.ackFpFor(accountId) === entry.fp) return raw
+    raw?.fill(0)
+    return null
   }
 
-  /** Record that a passphrase backup covering the current ACK exists. */
-  async markBackedUp(accountId: string, at: number): Promise<void> {
-    const entry = this.ackBook.byAccount[accountId]
-    if (!entry) return
-    entry.backedUpAt = at
-    await this.platform.store.put(ACK_RECORD_KEY, this.ackBook)
+  /** Record a backup only for the key actually contained in that file. */
+  async markBackedUp(accountId: string, at: number, expected = this.ackFpFor(accountId)): Promise<void> {
+    const saved = await this.updateAck(accountId, () => true, held =>
+      held && held.fp === expected ? { result: true, replacement: { ...held, backedUpAt: at } } : { result: false })
+    if (!saved) throw new Error(t("The content key changed. Review this browser’s identity before trying again."))
   }
 
   /* ---------------- ACK delivery (Phase 1 wrap contract) ---------------- */
@@ -1063,72 +1034,56 @@ export class ViewerIdentityCore {
     return subtle.importKey("raw", bits, { name: "AES-GCM" }, false, ["encrypt", "decrypt"])
   }
 
-  /**
-   * Wrap the held ACK to a recipient's box public key (the deliverer side
-   * of the Phase 1 contract; used for pair_approve's contentKeyGrant and
-   * for answering content_key_request). Returns the {to, nonce, ct} blob,
-   * or null when no ACK is held for the account. The optional rotation
-   * fields (Phase 4 slice R-1) are attached verbatim when the caller
-   * supplies them -- this is the generation half of the grant extension;
-   * receivers apply the install rules in installAck. Plain answers to
-   * content_key_request pass no opts and stay byte-identical to before.
-   */
+  /** The relay supplies the other endpoint's public box and fingerprint.
+   * A grant is bound to the account, sender and recipient. Only an explicit
+   * rotation includes authenticated replacement instructions. */
   async wrapAckGrant(
-    accountId: string,
-    recipientFp: string,
-    recipientBoxPubB64: string,
-    opts?: { purpose?: string; supersedes?: string },
-  ): Promise<{ to: string; nonce: string; ct: string; purpose?: string; supersedes?: string } | null> {
+    accountId: string, recipientFp: string, recipientBoxPubB64: string, opts?: GrantOptions,
+  ): Promise<({ to: string; nonce: string; ct: string } & GrantOptions) | null> {
     const identity = this.identity
-    if (!identity?.registered) return null
+    const purpose = grantOptions(opts)
+    const held = this.ackFpFor(accountId)
+    if (!identity?.registered || !purpose || !held || !isFingerprint(recipientFp) || recipientFp === identity.keyFp ||
+        this.accountId() !== accountId || recipientBoxPubB64.length > 512) return null
     const peerSpki = base64ToBytes(recipientBoxPubB64)
-    if (!peerSpki || !recipientFp) return null
+    if (!peerSpki) return null
     const ack = await this.exportAckForBackup(accountId)
     if (!ack) return null
-    const wrapKey = await this.ackWrapKey(peerSpki, accountId, identity.keyFp, recipientFp)
-    const nonce = this.platform.randomBytes(12)
-    const ct = await this.platform.subtle.encrypt({ name: "AES-GCM", iv: nonce as BufferSource }, wrapKey, ack as BufferSource)
-    const blob: { to: string; nonce: string; ct: string; purpose?: string; supersedes?: string } = {
-      to: recipientFp,
-      nonce: bytesToBase64(nonce),
-      ct: bytesToBase64(new Uint8Array(ct)),
+    try {
+      const wrapKey = await this.ackWrapKey(peerSpki, accountId, identity.keyFp, recipientFp)
+      const nonce = this.platform.randomBytes(12)
+      const ct = await this.platform.subtle.encrypt(grantCipher(nonce, purpose), wrapKey, ack as BufferSource)
+      if (this.identity !== identity || !identity.registered || this.accountId() !== accountId || this.ackFpFor(accountId) !== held) return null
+      return { to: recipientFp, nonce: bytesToBase64(nonce), ct: bytesToBase64(new Uint8Array(ct)), ...purpose }
+    } catch {
+      return null
+    } finally {
+      ack.fill(0)
     }
-    if (opts && typeof opts.purpose === "string" && opts.purpose) blob.purpose = opts.purpose
-    if (opts && typeof opts.supersedes === "string" && opts.supersedes) blob.supersedes = opts.supersedes
-    return blob
   }
 
-  /**
-   * Accept a grant addressed to this viewer: unwrap with the VBK private
-   * key under the Phase 1 contract and install the ACK under the R-1
-   * dual-key rules (installAck: demote-on-overwrite for legacy grants,
-   * supersedes-checked switch for rotation grants, stash-and-report on
-   * a divergent rotation grant). Any inconsistency (wrong recipient,
-   * bad blob, GCM tag failure, wrong length) is a plain false -- grants
-   * are never partially applied. A stashed grant still returns true:
-   * the key material was accepted and stored, just not switched to.
-   */
-  async acceptAckGrant(grant: AckGrantInput): Promise<boolean> {
+  async acceptAckGrant(grant: AckGrantInput, current = () => true): Promise<boolean> {
     const identity = this.identity
-    if (!identity?.registered) return false
-    if (grant.to && grant.to !== identity.keyFp) return false
+    const purpose = grantOptions(grant)
+    if (!identity?.registered || !purpose || !isFingerprint(grant.from) || grant.to !== identity.keyFp ||
+        grant.from === grant.to || grant.accountId !== this.accountId() || !current()) return false
     const granterSpki = base64ToBytes(grant.fromBoxPub)
     const nonce = base64ToBytes(grant.blob?.nonce)
     const ct = base64ToBytes(grant.blob?.ct)
-    if (!granterSpki || !nonce || nonce.length !== 12 || !ct || !grant.from) return false
-    const accountId = grant.accountId || this.accountId()
+    if (!granterSpki || !nonce || nonce.length !== 12 || !ct || ct.length !== CONTENT_KEY_BYTES + 16) return false
+    const active = () => current() && this.identity === identity && identity.registered && this.accountId() === grant.accountId
+    let ack: Uint8Array | undefined
     try {
-      const wrapKey = await this.ackWrapKey(granterSpki, accountId, grant.from, identity.keyFp)
-      const plain = await this.platform.subtle.decrypt({ name: "AES-GCM", iv: nonce as BufferSource }, wrapKey, ct as BufferSource)
-      const ack = new Uint8Array(plain)
-      if (ack.length !== CONTENT_KEY_BYTES) return false
-      await this.installAck(accountId, ack, {
-        purpose: typeof grant.purpose === "string" ? grant.purpose : null,
-        supersedes: typeof grant.supersedes === "string" ? grant.supersedes : null,
-      })
-      return true
+      const wrapKey = await this.ackWrapKey(granterSpki, grant.accountId, grant.from, identity.keyFp)
+      const plain = await this.platform.subtle.decrypt(grantCipher(nonce, purpose), wrapKey, ct as BufferSource)
+      ack = new Uint8Array(plain)
+      if (!active() || ack.length !== CONTENT_KEY_BYTES) return false
+      const stored = await this.saveAck(grant.accountId, ack, active, (held, fp) => planAckInstall(held, fp, purpose))
+      return !!stored && stored.action !== "conflict"
     } catch {
       return false
+    } finally {
+      ack?.fill(0)
     }
   }
 
@@ -1232,14 +1187,14 @@ export const viewerIdentity = {
     return core.exportAckForBackup(core.accountId())
   },
   /** Store an ACK recovered from a passphrase backup package. */
-  async importAck(ack: Uint8Array): Promise<void> {
+  async importAck(ack: Uint8Array, expected?: string | null): Promise<void> {
     const core = await requireCore()
-    await core.importAck(core.accountId(), ack)
+    await core.importAck(core.accountId(), ack, expected)
   },
   /** Record that a passphrase backup was created at the given time. */
-  async markBackedUp(at: number): Promise<void> {
+  async markBackedUp(at: number, fp?: string): Promise<void> {
     const core = await getDefaultViewerIdentityCore()
-    if (core) await core.markBackedUp(core.accountId(), at)
+    if (core) await core.markBackedUp(core.accountId(), at, fp)
   },
   /** Authorized-viewer roster (raw reply rows) via the admin channel. */
   async listViewers(): Promise<unknown> {

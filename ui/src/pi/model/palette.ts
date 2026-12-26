@@ -4,7 +4,7 @@
  * leading markers reflect real attention (attentionForRoom + rowMarkerOf), group label "device/dir".
  */
 import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
-import { attributeSessionsAcrossDevices, baseName, mergeDeviceSessions, pathKeyOf, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { baseName, mergeDeviceSessions, pathKeyOf, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import type { BodySearchPage } from "../../shell/searchModel.ts"
 import { paletteMatches } from "./composerInput.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
@@ -52,11 +52,10 @@ export function paletteSessionsOf(input: {
   sessionsByDevice: Readonly<Record<string, readonly SessionEntry[]>>
   attention: readonly AttentionItem[]
   currentRoomId?: string | null
+  currentDeviceId?: string | null
   query?: string
   limit?: number
 }): PiPaletteSession[] {
-  // Same cross-device attribution as the sidebar (B-1): a session two
-  // devices claim is offered once, under its owning device.
   const deviceById = new Map(input.devices.map((device) => [device.id, device]))
   const tagged: (ListedSession & { deviceId: string })[] = []
   for (const device of input.devices) {
@@ -65,17 +64,18 @@ export function paletteSessionsOf(input: {
     }
   }
   const rows: PiPaletteSession[] = []
-  for (const s of attributeSessionsAcrossDevices(tagged)) {
+  for (const s of tagged) {
     const { deviceId, ...row } = s
     const device = deviceById.get(deviceId)
     const group = `${device?.name ?? deviceId}/${baseName(s.cwd)}`
     if (input.query && !paletteMatches(input.query, s.title, group, s.cwd, s.firstMessage)) continue
-    const marker = rowMarkerOf(attentionForRoom(input.attention, s.id), s.busy, s.online, s.openable)
+    const marker = rowMarkerOf(attentionForRoom(input.attention, s.id, s.deviceId), s.busy, s.online, s.openable)
     rows.push({ id: s.id, title: s.title, marker, group, deviceId, updatedAt: s.updatedAt ?? 0, row })
   }
-  const current = input.currentRoomId ?? ""
+  const current = (row: PiPaletteSession) => row.id === input.currentRoomId &&
+    (!input.currentDeviceId || row.deviceId === input.currentDeviceId)
   return rows
-    .sort((a, b) => (a.id === current ? -1 : b.id === current ? 1 : b.updatedAt - a.updatedAt))
+    .sort((a, b) => Number(current(b)) - Number(current(a)) || b.updatedAt - a.updatedAt)
     .slice(0, input.limit ?? PALETTE_SESSIONS_MAX)
 }
 

@@ -147,8 +147,7 @@ function useNewState(): NewState {
 function useSelection(relay: Relay, state: NewState) {
   const prefs = usePiSettingsPrefs()
   // When an unloaded session is clicked, its entry in relay.rooms is synthetic (online means device online only, lazyRoomFromRow), not "running"
-  const lazyId = relay.lazySession?.id
-  const liveRooms = useMemo(() => (lazyId ? relay.rooms.filter((room) => room.id !== lazyId) : relay.rooms), [relay.rooms, lazyId])
+  const liveRooms = useMemo(() => relay.rooms.filter(room => !room.previewOnly), [relay.rooms])
   const preferredDeviceId = useMemo(() => {
     if (relay.selectedDeviceId) return relay.selectedDeviceId
     if (prefs.autoConnectDevice && prefs.defaultDeviceId && relay.devices.some((d) => d.id === prefs.defaultDeviceId && d.online)) {

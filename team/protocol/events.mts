@@ -1,5 +1,5 @@
 import { array, bool, choice, integer, literal, model, nullable, object, optional, string, union, type Infer } from "./schema.mts"
-import { BASE, VERSION, credential, id, limits, prompt, reply, revision } from "./models.mts"
+import { BASE, VERSION, credential, id, limits, prompt, reply, revision, workerUsage } from "./models.mts"
 
 export const sockets = { viewer: BASE + "events", worker: BASE + "worker" } as const
 const hello = { type: literal("hello"), mode: literal("team"), version: literal(VERSION), teamId: id }
@@ -60,7 +60,8 @@ export const workerEvent = model("WorkerEvent", union(offer, skip, run, abort, s
 export const claim = model("Claim", object({ type: literal("claim"), taskId: id }))
 export const workerProgress = model("WorkerProgress", object({ type: literal("progress"), ...position, text: reply }))
 export const result = model("WorkerResult", union(
-  object({ type: literal("result"), taskId: id, state: literal("done"), text: reply, stopReason: optional(literal("length")) }),
+  object({ type: literal("result"), taskId: id, state: literal("done"), text: reply,
+    stopReason: optional(literal("length")), usage: optional(workerUsage) }),
   object({ type: literal("result"), taskId: id, state: literal("interrupted") }),
   object({
     type: literal("result"), taskId: id, state: literal("failed"),

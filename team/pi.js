@@ -10,6 +10,7 @@ const { nvmNodeBins } = require("../deploy/lib/attach-env.cjs");
 const { privateDir } = require("./database");
 const { check } = require("./access");
 const { RESPONSE_BYTES } = require("./jobs");
+const { reportedUsage } = require("./usage");
 
 const SAFE_ENV_KEYS = [
   "NODE_EXTRA_CA_CERTS",
@@ -216,11 +217,12 @@ function preparePi(dir, selected) {
 function runPi({ args, dir, provider, model }, job, onText, signal) {
   return new Promise(resolve => {
     const proc = spawn(process.execPath, args, piOptions(dir));
-    let answer, result, stopTimer, cutoff = false, size = 0;
+    let answer, result, usage, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
     const finish = (state, text, issue) => {
       if (result) return;
       result = { state, text, issue, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
+      if (state === "done" && usage) result.usage = usage;
       if (state !== "done") {
         if (proc.stdin.writable) rpc({ type: "abort" });
         proc.kill("SIGTERM");
@@ -268,6 +270,7 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
         if (!["stop","length"].includes(stopReason) || !Array.isArray(content)) return finish("failed");
         cutoff = stopReason === "length";
         answer = content.filter(c => c.type === "text").map(c => c.text).join("");
+        usage = reportedUsage(event.message.usage);
       }
       if (event.type === "agent_settled") {
         if (event.aborted || !answer?.trim()) return finish("failed");

@@ -485,9 +485,29 @@ class AccountIndex {
       id,
       firstSeenAt: prev && Number.isFinite(Number(prev.firstSeenAt)) ? Number(prev.firstSeenAt) : now,
       lastSeenAt: now,
+      ...(prev?.contentKeyEstablished === true && { contentKeyEstablished: true }),
     };
     this._append(file, [row]);
     return row;
+  }
+
+  // Persist only the existence of an account key. The key and its
+  // fingerprint are not directory metadata. An offline holder or a
+  // restart must never cause a newly paired computer to mint a second key.
+  hasContentKey(accountId) {
+    return this._map(path.join(this.dir, "index.jsonl")).get(this._accountId(accountId))?.contentKeyEstablished === true;
+  }
+
+  noteContentKey(accountId) {
+    const id = this._accountId(accountId);
+    const file = path.join(this.dir, "index.jsonl");
+    const prev = this._map(file).get(id);
+    if (prev?.contentKeyEstablished) return;
+    const now = Date.now();
+    this._commitRoster(file, {
+      kind: "account", id, firstSeenAt: prev?.firstSeenAt || now,
+      lastSeenAt: now, contentKeyEstablished: true,
+    });
   }
 
   /**

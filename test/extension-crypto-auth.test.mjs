@@ -233,13 +233,14 @@ test("Bridge: device_revoked / device_mismatch rejection sets authFailed without
 /* ---------- 4) ACK delivery: test-side wrap -> bridge unwrap -> disk round-trip ---------- */
 
 /** Independent granter-side ACK wrap per §3.2 using raw node:crypto. */
-function wrapAckFor({ granterBoxPriv, recipientBoxPubB64, accountId, granterFp, recipientFp, ack }) {
+function wrapAckFor({ granterBoxPriv, recipientBoxPubB64, accountId, granterFp, recipientFp, ack, supersedes }) {
   const pub = crypto.createPublicKey({ key: Buffer.from(recipientBoxPubB64, "base64"), format: "der", type: "spki" })
   const shared = crypto.diffieHellman({ privateKey: granterBoxPriv, publicKey: pub })
   const salt = Buffer.from(`${accountId}:${granterFp}:${recipientFp}`, "utf8")
   const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from("pi-remote-ack-wrap-v1", "utf8"), 32))
   const nonce = crypto.randomBytes(12)
   const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, nonce)
+  if (supersedes) cipher.setAAD(Buffer.from("pi-remote-ack-rotation-v1:" + supersedes, "utf8"))
   const ct = Buffer.concat([cipher.update(ack), cipher.final(), cipher.getAuthTag()])
   return { nonce: nonce.toString("base64"), ct: ct.toString("base64") }
 }
@@ -263,7 +264,9 @@ test("grant unwrap round-trip + ACK persistence: saved to key file, visible on r
   const sent = []
   bridge.send = (obj) => { sent.push(obj); return true }
   bridge.deviceKey = key
-  bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
+  bridge.authed = true
+  bridge.relayAuth = "key"
+  bridge.handle({ type: "content_key_grant", accountId: "admin", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
 
   // Both memory and disk hold the ACK
   assert.deepEqual(ext.heldContentKey(key, "admin"), ack)
@@ -297,15 +300,17 @@ test("grant unwrap: wrong recipient, tampered ciphertext, or missing sender pubk
   const bridge = new ext.Bridge()
   bridge.send = () => true
   bridge.deviceKey = key
+  bridge.authed = true
+  bridge.relayAuth = "key"
 
-  bridge.handle({ type: "content_key_grant", to: "ffffffffffffffff", from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
+  bridge.handle({ type: "content_key_grant", accountId: "admin", to: "ffffffffffffffff", from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
   assert.equal(ext.heldContentKey(key, "admin"), null, "grant addressed to another fingerprint must be ignored")
 
   const tampered = { ...blob, ct: Buffer.from(blob.ct, "base64").map((b, i) => (i === 3 ? b ^ 1 : b)).toString("base64") }
-  bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...tampered })
+  bridge.handle({ type: "content_key_grant", accountId: "admin", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...tampered })
   assert.equal(ext.heldContentKey(key, "admin"), null, "tampered ciphertext must not leave partial key")
 
-  bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, ...blob })
+  bridge.handle({ type: "content_key_grant", accountId: "admin", to: key.keyFp, from: granterFp, ...blob })
   assert.equal(ext.heldContentKey(key, "admin"), null, "missing sender box pubkey cannot unwrap")
 
   const onDisk = JSON.parse(fs.readFileSync(file, "utf8"))
@@ -398,7 +403,7 @@ test("Phase 2 wrapAckGrant: deliverer wrap unwraps on the recipient side (raw cr
   assert.equal(ext.wrapAckGrant(key, "admin", ack, requesterFp, "%%%not-base64%%%"), null)
 })
 
-test("Phase 2 Bridge: answers a relayed content_key_request once per requester per connection; ACK change re-arms", () => {
+test("Phase 2 Bridge: serves authenticated requests even when a recipient reconnects", () => {
   const holder = makeKeyData("dev-holder")
   const ack1 = crypto.randomBytes(32)
   const data = { ...holder.data, contentKeys: { admin: ack1.toString("base64") } }
@@ -415,6 +420,11 @@ test("Phase 2 Bridge: answers a relayed content_key_request once per requester p
   const grants = () => sent.filter((f) => f.type === "content_key_grant")
 
   bridge.handle(request)
+  assert.equal(grants().length, 0, "pre-auth requests have no authority")
+  bridge.authed = true
+  bridge.relayAuth = "key"
+  bridge.reportAckFp()
+  bridge.handle(request)
   assert.equal(grants().length, 1, "a held ACK must be delivered on request")
   assert.equal(grants()[0].to, requesterFp)
   const recovered1 = unwrapAckRaw({
@@ -428,27 +438,27 @@ test("Phase 2 Bridge: answers a relayed content_key_request once per requester p
   assert.deepEqual(recovered1, ack1, "the requester can independently unwrap the bridge's grant")
 
   bridge.handle(request)
-  assert.equal(grants().length, 1, "same requester + same ACK on one connection is answered at most once")
+  assert.equal(grants().length, 2, "the relay can send another request after a recipient reconnects")
 
   // The ACK changed (e.g. rotation delivered a new one): the same requester is answered again.
   const ack2 = crypto.randomBytes(32)
   assert.equal(ext.storeAckInKeyFile(key, "admin", ack2), true)
+  bridge.reportAckFp()
   bridge.handle(request)
-  assert.equal(grants().length, 2, "a changed ACK re-arms the answer")
+  assert.equal(grants().length, 3, "the current key is delivered after rotation")
   const recovered2 = unwrapAckRaw({
     recipientBoxPriv: requester.box.privateKey,
     granterBoxPubB64: holder.data.box.pub,
     accountId: "admin",
     granterFp: key.keyFp,
     recipientFp: requesterFp,
-    blob: grants()[1],
+    blob: grants()[2],
   })
   assert.deepEqual(recovered2, ack2)
 
-  // A new connection session forgets the dedupe and answers again.
   bridge.socketGone()
   bridge.handle(request)
-  assert.equal(grants().length, 3, "dedupe is scoped to the connection session")
+  assert.equal(grants().length, 3, "a disconnected holder cannot distribute keys")
 })
 
 test("Phase 2 Bridge: no ACK held -> request unanswered; other account / malformed / self requests ignored", () => {
@@ -463,6 +473,8 @@ test("Phase 2 Bridge: no ACK held -> request unanswered; other account / malform
   const sent1 = []
   b1.send = (obj) => { sent1.push(obj); return true }
   b1.deviceKey = emptyKey
+  b1.authed = true
+  b1.relayAuth = "key"
   b1.handle(request)
   assert.equal(sent1.length, 0, "without the ACK the request must stay unanswered")
 
@@ -474,6 +486,9 @@ test("Phase 2 Bridge: no ACK held -> request unanswered; other account / malform
   const sent2 = []
   b2.send = (obj) => { sent2.push(obj); return true }
   b2.deviceKey = key
+  b2.authed = true
+  b2.relayAuth = "key"
+  b2.ackReportedFp = ext.contentKeyFingerprint(ack)
   b2.handle({ ...request, accountId: "someone-else" })
   b2.handle({ type: "content_key_request", from: requesterFp, accountId: "admin" }) // no fromBoxPub
   b2.handle({ type: "content_key_request", from: "zzzzzzzzzzzzzzzz", fromBoxPub: requester.data.box.pub, accountId: "admin" }) // bad fingerprint shape
@@ -510,7 +525,9 @@ test("Phase 2: a viewer-shaped grant is accepted (browser P-256 SPKI output is b
   const bridge = new ext.Bridge()
   bridge.send = () => true
   bridge.deviceKey = key
-  bridge.handle({ type: "content_key_grant", to: key.keyFp, from: viewerFp, fromBoxPub: viewerBoxPubB64, ...blob })
+  bridge.authed = true
+  bridge.relayAuth = "key"
+  bridge.handle({ type: "content_key_grant", accountId: "admin", to: key.keyFp, from: viewerFp, fromBoxPub: viewerBoxPubB64, ...blob })
   assert.deepEqual(ext.heldContentKey(key, "admin"), ack)
 })
 
@@ -526,12 +543,12 @@ test("Phase 2: ackFp reconciliation in auth_result + key_mismatch warning reacti
   // Relay reports a different account ackFp than ours: the divergence is logged.
   let mark = logText().length
   bridge.handle({ type: "auth_result", proto: 5, boot: "1f5cd779b41a", accountId: "admin", ok: true, caps: ["crypto.auth"], auth: "key", deviceId: bridge.deviceKey.deviceId, ackFp: "0000000000000000" })
-  assert.match(logText().slice(mark), /does not match/, "a diverging auth_result.ackFp must surface as a warning")
+  assert.match(logText().slice(mark), /key_mismatch/, "a diverging auth_result.ackFp must surface as a warning")
 
   // Matching ackFp: no divergence warning, no key request.
   mark = logText().length
   bridge.handle({ type: "auth_result", proto: 5, boot: "1f5cd779b41a", accountId: "admin", ok: true, caps: ["crypto.auth"], auth: "key", deviceId: bridge.deviceKey.deviceId, ackFp: ext.contentKeyFingerprint(ack) })
-  assert.ok(!/does not match/.test(logText().slice(mark)), "a matching ackFp stays quiet")
+  assert.ok(!/key_mismatch/.test(logText().slice(mark)), "a matching ackFp stays quiet")
   assert.equal(sent.filter((f) => f.type === "content_key_request").length, 0)
 
   // The relay's key_mismatch warning (error-code form): logged loudly, and the
@@ -557,7 +574,7 @@ test("Phase 2: ackFp reconciliation in auth_result + key_mismatch warning reacti
  * silent on token connections and while no ACK is held. */
 
 /** Build a relayed grant frame delivering `ack` to the bridge owning `key`. */
-function grantFrameFor(key, recipientData, ack) {
+function grantFrameFor(key, recipientData, ack, supersedes) {
   const granter = makeKeyData("dev-granter")
   const granterFp = keyFingerprint(Buffer.from(granter.data.sign.pub, "base64"))
   const blob = wrapAckFor({
@@ -566,9 +583,10 @@ function grantFrameFor(key, recipientData, ack) {
     accountId: "admin",
     granterFp,
     recipientFp: key.keyFp,
-    ack,
+    ack, supersedes,
   })
-  return { type: "content_key_grant", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...blob }
+  return { type: "content_key_grant", accountId: "admin", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...blob,
+    ...(supersedes && { purpose: "rotation", supersedes }) }
 }
 
 test("Phase 2 ack_report: key auth with ACK held reports exactly once per connection; reconnect re-reports", () => {
@@ -634,12 +652,12 @@ test("Phase 2 ack_report: an ACK change mid-connection re-reports with the new f
   assert.deepEqual(reports().map((f) => f.ackFp), [ext.contentKeyFingerprint(ack1)])
 
   // Rotation: a grant replaces the held ACK -> the new fingerprint is reported.
-  bridge.handle(grantFrameFor(key, mine.data, ack2))
+  bridge.handle(grantFrameFor(key, mine.data, ack2, ext.contentKeyFingerprint(ack1)))
   assert.deepEqual(ext.heldContentKey(key, "admin"), ack2)
   assert.deepEqual(reports().map((f) => f.ackFp), [ext.contentKeyFingerprint(ack1), ext.contentKeyFingerprint(ack2)])
 
   // The same ACK delivered again changes nothing -> no third report.
-  bridge.handle(grantFrameFor(key, mine.data, ack2))
+  bridge.handle(grantFrameFor(key, mine.data, ack2, ext.contentKeyFingerprint(ack1)))
   assert.equal(reports().length, 2, "an unchanged fingerprint is not re-reported")
 })
 

@@ -1105,17 +1105,12 @@ const indexingMethods = {
     live.metaWritten = staging.metaWritten;
     const liveEnc = encMetaOf(live.metaExtra);
     const stagingEnc = encMetaOf(staging.metaExtra);
-    if (liveEnc) {
-      // Preserve enc meta declared on live during async indexing (H-8), while
-      // still respecting gate B if disk already had a conflicting ackFp.
-      if (stagingEnc && stagingEnc.ackFp && liveEnc.ackFp && stagingEnc.ackFp !== liveEnc.ackFp) {
-        live.metaExtra = staging.metaExtra;
-      } else {
-        live.metaExtra = { ...(staging.metaExtra || {}), ...live.metaExtra };
-        live._encMetaNeedsFlush = true;
-      }
-    } else {
-      live.metaExtra = staging.metaExtra;
+    // The completed scan is authoritative. A temporary marker from
+    // a journaled envelope can only fill an otherwise missing marker.
+    live.metaExtra = staging.metaExtra;
+    if (liveEnc && !stagingEnc) {
+      live.metaExtra = { ...(staging.metaExtra || {}), enc: 1 };
+      live._encMetaNeedsFlush = true;
     }
     live.headTruncated = staging.headTruncated;
     live.seq = staging.seq;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
-import { Clock3, MessageSquare, Plus } from "lucide-react"
+import { ChartColumn, Clock3, MessageSquare, Plus } from "lucide-react"
 import { t } from "@/i18n/index"
 import { FileTypeIcon } from "@/components/kit/diff/FileTypeIcon"
 import { fileKindOf } from "@/components/kit/diff/shared"
@@ -8,8 +8,9 @@ import { parseFileTarget } from "@/shell/filePreview"
 import { problemOf, type TeamProblem, has, type CurrentProject, type SessionRef, type Snapshot as FileItem, type TeamClient } from "./api"
 import { Dialog, Problem } from "./controls"
 import { Tasks } from "./Tasks"
+import { Usage } from "./Usage"
 import { Conversation } from "./Conversation"
-import { usePager } from "./Pager"
+import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type FilePreview = { kind: "file"; file: string; line?: number; endLine?: number }
@@ -55,9 +56,11 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   const showSidebar = !phone || !thread
   const { data, error } = useTeamData(client, client.resource("threads", { projectId }, pager.query),
     channel.threads, { onData: pager.received, paused: !showSidebar || (phone && inbox) })
+  const { frame: sidebarRef, remember: rememberSession } = useListReturn(JSON.stringify(pager.query), showSidebar && !!data)
   const summary = useTeamData(client, client.resource("summary", { projectId }), channel.tasks)
   const taskError = summary.error
-  const [panel, show] = useState<"create" | "work" | FilePanel | undefined>(inbox ? "work" : undefined)
+  const [panel, show] = useState<"create" | "work" | "usage" | FilePanel | undefined>(inbox ? "work" : undefined)
+  const canReadUsage = has(project.bits, "prompt") || client.account.role === "admin"
   const [title, setTitle] = useState("")
   const [failure, setFailure] = useState<TeamProblem>()
   const [busy, setBusy] = useState(false)
@@ -138,13 +141,20 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   return (
     <main className="pt-project">
       {showSidebar && (
-        <aside className="pt-scroll pt-side">
+        <aside className="pt-scroll pt-side" ref={sidebarRef}>
           <div className="pt-stack">
             <div className="pt-row">
               <div className="pt-identity"><strong>{project.name}</strong><small>{project.device} · {project.online ? t("Online") : t("Offline")}</small></div>
               {work}
             </div>
-            {project.owner && <small>{t("Project owner")} · <bdi>{project.owner.name}</bdi></small>}
+            {(project.owner || canReadUsage) && (
+              <div className="pt-row pt-resources">
+                {project.owner && <small>{t("Project owner")} · <bdi>{project.owner.name}</bdi></small>}
+                {canReadUsage && <button type="button" className="pt-link" onClick={() => show("usage")}>
+                  <ChartColumn size={16} />{t("Usage")}
+                </button>}
+              </div>
+            )}
             {has(project.bits, "launch") && (
               <button className="pt-action primary" onClick={() => show("create")}><Plus size={17} />{t("New session")}</button>
             )}
@@ -158,7 +168,11 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
               {!data && !error && <p>{t("Loading…")}</p>}
               {data && !data.items.length && !pager.position && <p>{pager.filter ? t("No matching results") : t("No sessions yet")}</p>}
               {data?.items.map(item => (
-                <button className="pt-nav" key={item.id} aria-current={item.id === thread?.id} onClick={() => select(item)}>
+                <button className="pt-nav" key={item.id} data-list-row={item.id} aria-current={item.id === thread?.id}
+                  onClick={event => {
+                    if (phone) rememberSession(event.currentTarget, event.detail === 0)
+                    select(item)
+                  }}>
                   <MessageSquare size={15} /><span>{item.title}</span>
                 </button>
               ))}
@@ -241,6 +255,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
           </div>
         </Dialog>
       )}
+      {panel === "usage" && canReadUsage && <Usage client={client} project={project} channel={channel} close={close} />}
       {panel === "work" && (
         <Dialog title={t("Tasks")} close={close} className="pt-tasks-dialog">
           <div className="pt-stack pt-task-panel">

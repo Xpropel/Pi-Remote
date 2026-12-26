@@ -9,6 +9,8 @@
  * Without safe lookup, or across a relay restart, surface an unknown result.
  */
 
+import { isMessage, keyUnavailable, protectRoomCommand, protectsArguments, sealedFrameBytes,
+  type RoomCommandKeyOf, type RoomTarget } from "./data/roomCommands.ts"
 import { expectedSession } from "./sessionTarget.ts"
 import type { WithdrawHistory } from "./data/sessionAccess.ts"
 import type { Authorize } from "./adminAccess.ts"
@@ -17,7 +19,7 @@ import { t } from "../i18n/index.ts"
 
 export type SocketLike = { readyState: number; send(data: string): void }
 
-type Address = { room?: string; deviceId?: string; authority?: RoomTarget; accessRevision?: string }
+type Address = { room?: string; deviceId?: string; authority?: RoomTarget; accessRevision?: string; sealedFor?: () => boolean }
 type ReplyTarget = { room?: unknown; deviceId?: unknown }
 
 function targetMatches(target: Address, reply: ReplyTarget) {
@@ -45,8 +47,6 @@ type Pending = Address & {
   /** Wait deadline for device-level commands: frontend cap before accept; relay timeoutMs + margin after command_accepted */
   deadlineAt: number | null
 }
-
-type RoomTarget = { deviceId: string; accountId: string; clearedAt?: number; accessRevision?: string | null }
 
 export type CommandChannelOptions = {
   acceptTimeoutMs?: number
@@ -104,6 +104,7 @@ export class CommandChannel {
   private boot = ""
   private ws: SocketLike | null = null
   private roomTarget?: (room: string) => RoomTarget | null
+  private roomKey?: RoomCommandKeyOf
   private withdraw?: WithdrawHistory
   private deviceAccess?: (deviceId: string) => string | undefined
   private readonly acceptTimeoutMs: number
@@ -137,8 +138,10 @@ export class CommandChannel {
   }
 
   /** Current connection (swapped on new socket; in-flight commands still resend accept only on originating connection) */
-  attach(ws: SocketLike | null, roomTarget?: (room: string) => RoomTarget | null, deviceAccess?: (deviceId: string) => string | undefined, withdraw?: WithdrawHistory): void {
+  attach(ws: SocketLike | null, roomTarget?: (room: string) => RoomTarget | null, deviceAccess?: (deviceId: string) => string | undefined,
+    withdraw?: WithdrawHistory, roomKey?: RoomCommandKeyOf): void {
     this.ws = ws
+    this.roomKey = roomKey
     this.withdraw = withdraw
     if (roomTarget) this.roomTarget = roomTarget
     if (deviceAccess) this.deviceAccess = deviceAccess
@@ -150,9 +153,40 @@ export class CommandChannel {
   }
 
   /** Check before clearing a draft, starting a session or persisting a queued message. */
-  acceptsMessage(room: string, command: string, message: string, cid: string, images?: readonly unknown[], key?: string): boolean {
-    const args = { message, ...(cid ? { cid } : {}), ...(images ? { images } : {}) }
-    return this.acceptsFrame(roomFrame("c" + (this.seq + 1) + "_000000", room, command, args, key, this.roomTarget?.(room)))
+  acceptsMessage(room: string, command: string, message: string, cid: string, images?: readonly unknown[], key?: string,
+    options?: { expectedSelection?: unknown; target?: RoomTarget }): boolean {
+    const id = "c" + (this.seq + 1) + "_000000"
+    const args = { message, ...(cid && { cid }), ...(images && { images }),
+      ...(options?.expectedSelection === undefined ? {} : { expectedSelection: options.expectedSelection }) }
+    const target = options?.target ?? this.roomTarget?.(room)
+    if (target && target.enc !== false) {
+      const bytes = sealedFrameBytes({ room, command, args, dedupeKey: key || id, target },
+        sealed => roomFrame(id, room, command, sealed, key, target))
+      return bytes <= this.maxPayloadBytes
+    }
+    return this.acceptsFrame(roomFrame(id, room, command, args, key, target))
+  }
+
+  private async sealedCommand(
+    id: string, room: string, command: string, args: Record<string, unknown>, dedupeKey: string, target: RoomTarget, lost: string,
+  ): Promise<unknown> {
+    const ws = this.ws
+    const keyOf = this.roomKey
+    if (!ws || ws.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
+    if (!keyOf) throw keyUnavailable()
+    const request = await protectRoomCommand({ room, command, target, args, dedupeKey }, keyOf)
+    if (this.ws !== ws || this.roomKey !== keyOf) throw coded("offline", t("Connection disconnected"))
+    if (!request.current()) throw keyUnavailable()
+    const address = { room, deviceId: target.deviceId, authority: target, sealedFor: request.current }
+    // Receipt lookups reuse the original ciphertext and binding. No
+    // automatic retry can rebuild it against a later room or identity.
+    const reply = await this.start(id, command, address,
+      () => roomFrame(id, room, command, request.args, dedupeKey, target), true, lost, null)
+    const result = await request.open(reply)
+    if (result && request.current()) return result.data
+    throw isReadOnlyCommand(command)
+      ? coded("invalid_response", t("Incomplete server response. Please try again."))
+      : coded("result_unknown", lost)
   }
 
   /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
@@ -160,6 +194,10 @@ export class CommandChannel {
     const id = this.nextId("c")
     const target = this.roomTarget?.(room)
     if (this.roomTarget && !target) return Promise.reject(coded("access_changed", t("Session access changed. Review the list and try again.")))
+    if (protectsArguments(command)) {
+      if (target?.enc === true) return this.sealedCommand(id, room, command, args ?? {}, dedupeKey || id, target, lostMessage)
+      if (target?.enc !== false) return Promise.reject(keyUnavailable())
+    }
     const address = { room, deviceId: target?.deviceId, authority: target ?? undefined }
     const frame = () => roomFrame(id, room, command, args, dedupeKey, target)
     if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
@@ -230,7 +268,7 @@ export class CommandChannel {
     if (msg.ok) p.resolve(msg.data)
     else {
       if (msg.code === "access_changed" && p.deviceId) this.withdraw?.(p.deviceId, p.authority?.accessRevision ?? p.accessRevision)
-      const rawError = String(msg.error || t("Failed"))
+      const rawError = p.sealedFor ? t("Command failed") : String(msg.error || t("Failed"))
       const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
       if (msg.notForwarded === true) {
         // An accepted command, ordinary failure or unsolicited hint can
@@ -247,7 +285,7 @@ export class CommandChannel {
       // an old extension both surface as "unsupported"; only data.reason
       // tells them apart), and per-target merge layers need the distinction
       // to report honestly instead of blaming the extension version.
-      if (msg.data !== undefined) error.data = msg.data
+      if (!p.sealedFor && msg.data !== undefined) error.data = msg.data
       p.reject(error)
     }
     return true
@@ -265,7 +303,7 @@ export class CommandChannel {
       this.fail(p, coded("result_unknown", p.lostMessage))
       return true
     }
-    const rawError = String(msg.message || msg.code || t("Failed"))
+    const rawError = p.sealedFor ? t("Command failed") : String(msg.message || msg.code || t("Failed"))
     const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
     ;(error as Error & { rawMessage?: string }).rawMessage = rawError
     this.fail(p, error)
@@ -278,6 +316,12 @@ export class CommandChannel {
   retireHistory(deviceId: string) {
     for (const pending of this.pending.values()) {
       if (pending.deviceId === deviceId) this.retire(pending)
+    }
+  }
+
+  retireRoom(room: string) {
+    for (const pending of this.pending.values()) {
+      if (pending.room === room) this.retire(pending)
     }
   }
 
@@ -368,6 +412,7 @@ export class CommandChannel {
       const prior = p.authority
       if (!current || current.deviceId !== prior.deviceId || current.accountId !== prior.accountId ||
           (current.clearedAt || 0) !== (prior.clearedAt || 0) || current.accessRevision !== prior.accessRevision ||
+          (protectsArguments(p.command) && current.enc !== prior.enc) || (p.sealedFor && !p.sealedFor()) ||
           (p.sent && !prior.accessRevision)) {
         this.retire(p)
         return
@@ -395,7 +440,7 @@ export class CommandChannel {
     }
     p.lookup = lookup
     p.checkingUnsent = lookup && p.parked && p.acceptedUntil === null &&
-      (p.command === "prompt" || p.command === "steer" || p.command === "follow_up")
+      isMessage(p.command)
     p.parked = false
     p.sends += 1
     try {

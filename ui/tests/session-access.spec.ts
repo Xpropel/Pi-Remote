@@ -171,7 +171,7 @@ async function fake(page: Page, active = true) {
   const roster = () => ({
     devices: [device(id, grant)], rosterRev: ++revision, inbox: [], cleanupPending: false,
     rooms: !live ? [] : [{
-      id: roomId, name: label, label, online: true, busy: false, accountId: "admin", deviceId: id, cwd: privateFolder,
+      id: roomId, enc: 0, name: label, label, online: true, busy: false, accountId: "admin", deviceId: id, cwd: privateFolder,
     }],
   })
   const update = (deviceId: string, next: Grant | undefined, online: boolean, name: string) => {
@@ -344,4 +344,92 @@ test("another settings tab cannot silently change approval policy, but an explic
   report({ dialogRemoteAnswer: true, askUserEnabled: false, approvalGate: { enabled: false, tier: "high-risk" } })
   await expect(ask).not.toBeChecked()
   expect(controls()).toHaveLength(1)
+})
+
+// A copied Pi file can have the same header ID and path on two computers.
+// The live room is unique. It must not replace the other computer's listing.
+test("two computers keep separate copies in the palette, editor, previews and send target", async ({ page }) => {
+  const host = await openDataRelay()
+  const jobs: string[] = [], subscriptions: string[] = [], previews: string[] = []
+  const copy = async (id: string) => {
+    const source = await host.connect([], "local")
+    source.send({ type: "device_register", device: {
+      id, name: id, platform: "linux", requiresSealedContent: false, sessionAccess: "all", projects: [shared],
+    } })
+    const hello = await source.next((m: { type: string }) => m.type === "room_list" || m.type === "error")
+    expect(hello.type).toBe("room_list")
+    const row = {
+      ...sessionRows(1)[0], id: "copy", cwd: shared, updatedAt: Date.now(), name: id + " notebook",
+      fileRevision: "file-" + id, firstMessage: id + " first",
+    }
+    await publisher(source, id).publish([row], { full: true })
+    return source
+  }
+  try {
+    await copy("Studio")
+    const mobile = await copy("Laptop")
+    const room = await host.connect(["msg.cid"], "local")
+    room.send({ type: "room_register", room: {
+      id: "copy", deviceId: "Studio", name: "Studio notebook", cwd: shared, platform: "linux", epoch: 1, instance: "studio",
+    } })
+    expect((await room.next(m => m.type === "room_registered" || m.type === "error")).type).toBe("room_registered")
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const server = client.connectToServer()
+      client.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "query" && frame.op === "sessions.preview") previews.push(frame.params.deviceId)
+        if (frame.type === "subscribe") subscriptions.push(frame.expectedDeviceId)
+        if (frame.type === "mutation" || frame.type === "harness_start" ||
+            frame.command === "harness_start" || frame.args?.cid) jobs.push(frame.command || frame.type)
+        server.send(raw)
+      })
+    })
+    await signIn(page, "http://127.0.0.1:" + host.relay.viewerPort + "/", host.relay.cfg.viewerToken)
+    const select = async (name: string) => {
+      const device = page.getByRole("button", { name: /Device:/ }).first()
+      await expect(device).toBeVisible()
+      if (!(await device.getAttribute("aria-label"))?.includes(name)) {
+        await device.click()
+        await page.getByRole("menuitem", { name: new RegExp(name) }).click()
+      }
+      const target = page.locator('[data-pi-row-key="copy"]:visible').first()
+      await expect(page.locator('.sb-wsrow-main:visible, [data-pi-row-key="copy"]:visible').first()).toBeVisible()
+      if (!(await target.isVisible())) await page.locator('.sb-wsrow-main[aria-expanded="false"]').first().click()
+      await expect(target).toContainText(name + " notebook")
+      await target.click()
+    }
+    await select("Studio")
+    await editor(page).fill("Draft for Studio")
+    await select("Laptop")
+    const read = await mobile.next((m: { type: string }) => m.type === "session_preview")
+    mobile.send({
+      type: "session_archive", previewId: read.previewId, deviceId: "Laptop", fileRevision: read.fileRevision,
+      session: { id: "copy", messages: [{ id: "entry", role: "user", text: "Laptop history" }] },
+    })
+    await expect(page.getByText("Laptop history", { exact: true })).toBeVisible()
+    await expect(editor(page)).toHaveValue("")
+    await editor(page).fill("Draft for Laptop")
+    const choose = async (name: string) => {
+      await page.keyboard.press("Control+k")
+      const input = page.getByRole("combobox", { name: "Search commands and sessions" })
+      await input.fill("notebook")
+      const choices = page.getByRole("option", { name: /notebook/ })
+      await expect(choices).toHaveCount(2)
+      await choices.filter({ hasText: name + " notebook" }).click()
+    }
+    await choose("Studio")
+    await expect(editor(page)).toHaveValue("Draft for Studio")
+    await expect(page.getByText("Laptop history", { exact: true })).toHaveCount(0)
+    await choose("Laptop")
+    await expect(editor(page)).toHaveValue("Draft for Laptop")
+    await editor(page).press("Enter")
+    await expect(page.getByText(/running on another computer/).first()).toBeVisible()
+    await expect(editor(page)).toHaveValue("Draft for Laptop")
+    expect(jobs).toEqual([])
+    expect(new Set(previews)).toEqual(new Set(["Laptop"]))
+    expect(new Set(subscriptions)).toEqual(new Set(["Studio"]))
+  } finally {
+    await page.close()
+    await host.close()
+  }
 })

@@ -31,7 +31,7 @@ function roomSwitch({ rooms, index, devices }, room, input) {
     return { code: "busy" };
   }
   const current = rooms.peek(input.sessionId);
-  if (current?.online && current !== room) return { code: "session_switched" };
+  if ((current?.online || current?.sealing) && current !== room) return { code: "session_switched" };
   try {
     const row = selected({ rooms, index, accountId }, { ...input, deviceId });
     return { args: { sessionId: row.id, sessionPath: row.path, fileRevision: row.fileRevision } };
@@ -105,7 +105,7 @@ function editSession(scope, socket, frame, reader) {
     const device = host.select(accountId, deviceId);
     selected(scope, params);
     const current = rooms.peek(sessionId);
-    if (op !== "sessions.fork" && (current?.online || device.startTarget === sessionId)) throw new ReadFailure("session_running");
+    if (op !== "sessions.fork" && (current?.online || current?.sealing || device.startTarget === sessionId)) throw new ReadFailure("session_running");
     if (op === "sessions.delete" && current &&
         (current.accountId !== accountId || (current.deviceId && current.deviceId !== deviceId))) {
       throw new ReadFailure("session_switched");

@@ -5,6 +5,7 @@ const { Projects } = require("./projects");
 const { check, exact, text, requestId, opaqueId, permits, digest, matches } = require("./access");
 
 const { page } = require("./pages");
+const { recordUsage } = require("./usage");
 const { limits, prompt, reply } = require("./protocol/models.mjs");
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
 
@@ -341,7 +342,7 @@ class TeamStore extends Projects {
     return job && this.validHost(host) && live(this.db, job) ? job : null;
   }
 
-  finish(host, id, { state, text: response, stopReason, issue }) {
+  finish(host, id, { state, text: response, stopReason, issue, usage }) {
     check(["done","failed","interrupted"].includes(state));
     check(stopReason === undefined || (state === "done" && stopReason === "length"));
     return this.db.write(() => {
@@ -353,6 +354,7 @@ class TeamStore extends Projects {
         this.db.run("INSERT INTO messages(thread,job,role,author,body,created,stop_reason) VALUES(?,?,'assistant','Pi',?,?,?)",
           job.thread, id, response, now, stopReason ?? null);
         this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);
+        recordUsage(this.db, job, now, usage);
       }
       const reason = state === "done" ? null : issue ?? (state === "failed" ? "worker_failed" : "worker_interrupted");
       this.db.run("UPDATE jobs SET state=?,issue=?,prompt=CASE WHEN ?='done' THEN '' ELSE prompt END WHERE id=?", state, reason, state, id);

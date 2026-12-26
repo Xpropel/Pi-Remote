@@ -34,6 +34,7 @@ export const MANIFEST = [
   "file-prefetch.ts",
   "dialog-approval.ts",
   "event-projection.ts",
+  "account-keys.ts",
   "crypto.ts",
   "session-files.ts",
   "config-providers.ts",
@@ -45,6 +46,7 @@ export const MANIFEST = [
   "bridge-manifest.ts",
   "bridge-sync.ts",
   "bridge-queue.ts",
+  "room-commands.ts",
   "bridge-commands.ts",
   "bridge-sessions.ts",
   "bridge-transport.ts",
@@ -381,7 +383,14 @@ function main() {
     .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
     .replace(/^export (function|const) /gm, "$1 ")
     .replace(/\bRemoteError\b/g, "FileReadError");
+  const accounts = fs.readFileSync(path.join(SRC_DIR, "account-keys.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace('import { PROTOCOL } from "./constants";', 'const PROTOCOL = require("../../protocol/v5.json");')
+    .replace('import { editProfileFiles, readProfileDocument } from "./config-io";', 'const { editProfileFiles, readProfileDocument } = require("./config-io.cjs");')
+    .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
+    .replace(/^export (function|const) /gm, "$1 ");
   const copies = [
+    [path.join(ROOT, "deploy/lib/account-keys.cjs"), "// Generated from extension/src/account-keys.ts. Run npm run build:extension.\n" +
+      '"use strict";\n' + accounts + "\nmodule.exports = { readIdentityDocument, contentKeyFingerprint, heldContentKey, heldPrevContentKey, planContentKeyInstall, installContentKeyInKeyFile, wrapAckGrant, unwrapAckGrant, storeAckInKeyFile, storeRoomKeyInKeyFile, acceptAccountGrant, answerAccountRequest, observeIdentityFile };\n"],
     [path.join(ROOT, "deploy/lib/read-file.cjs"), "// Generated from extension/src/read-file.ts. Run npm run build:extension.\n" +
       '"use strict";\n' + reader + "\nmodule.exports = { FILE_MAX_BYTES, FileReadError, mimeForFile, resolveFileInRoot, readFileInRoot, previewReply, sessionFileStamp, sessionContentTag, sessionFileRevision };\n"],
     [path.join(ROOT, "deploy/lib/config-io.cjs"), "// Generated from extension/src/config-io.ts and config-providers.ts. Run npm run build:extension.\n" +

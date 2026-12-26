@@ -24,8 +24,8 @@ export const A_SESSION_INFO = "a:session-info"
  */
 function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null {
   const { relay } = p
-  const room = relay.roomId
-  const ask = enabled && !!room && relay.authed && relay.online && !relay.lazySession
+  const room = relay.draftKey
+  const ask = enabled && !!room && !!relay.roomId && relay.authed && relay.online && !relay.lazySession
   const seq = relay.turnEnd?.seq ?? 0
   const run = relay.runCommand
   const [got, setGot] = useState<{ room: string; branch: PiGitBranch | null } | null>(null)
@@ -54,9 +54,10 @@ export function useSessionHead(p: PiContainerProps) {
     () => sidebarDataOf({ devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice }, sessionDirectory),
     [sessionDirectory, devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice],
   )
-  const room = rooms.find((r) => r.id === roomId) ?? null
-  const row = data.sessions.find((x) => x.id === roomId)
-  const deviceId = row?.deviceId ?? room?.deviceId ?? selectedDevice?.id ?? null
+  const owner = p.relay.lazySession?.deviceId ?? selectedDevice?.id
+  const room = rooms.find(r => r.id === roomId && (!owner || r.deviceId === owner)) ?? null
+  const row = data.sessions.find(x => x.id === roomId && (!owner || x.deviceId === owner))
+  const deviceId = owner ?? room?.deviceId ?? row?.deviceId ?? null
   const device = data.devices.find((d) => d.id === deviceId) ?? null
   const title = roomId ? (row?.title ?? attentionRoomTitle(room)) : ""
   const encryption = roomId

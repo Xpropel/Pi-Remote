@@ -42,7 +42,7 @@ function dropStoredRoom(roomStore, roomId, deviceId, recovering) {
 function canRemove(rooms, accountId, deviceId, id) {
   if (!safeId(id) || typeof accountId !== "string" || !accountId) return false;
   const room = rooms.peek(id);
-  return !room || (!room.online && (!room.deviceId || room.deviceId === deviceId) &&
+  return !room || (!room.online && !room.local && (!room.deviceId || room.deviceId === deviceId) &&
     room.accountId === accountId);
 }
 

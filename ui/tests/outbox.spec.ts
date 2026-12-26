@@ -25,7 +25,7 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate) 
         const accept = () => send({ ...viewerHello, boot: "queue-fixture",
           caps: ["err.v5", "sync.v3", "device.token", "msg.cid"],
           devices: [{ ...historyGrant, id: deviceId, name: "Local device", online: true, platform: "linux" }],
-          rooms: [{ id: room, busy: false, label: "Test", name: "Test", online: true, deviceId, accountId: "admin", cwd: "/work" }] })
+          rooms: [{ enc: 0, id: room, busy: false, label: "Test", name: "Test", online: true, deviceId, accountId: "admin", cwd: "/work" }] })
         if (gate) connection = ++gate.attempts
         if (gate && connection > 1) gate.release = accept
         else accept()

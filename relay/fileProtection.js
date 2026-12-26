@@ -1,7 +1,7 @@
 "use strict";
 const { errors } = require("./protocol.json");
 
-const BINDING = /^[0-9a-f]{32}$/;
+const { validBinding, validCiphertext } = require("./protectedPayload");
 const MAX_SEALED_CHARS = 10 * 1024 * 1024;
 
 function protectedFile(device, room, encrypted) {
@@ -18,7 +18,7 @@ function fileGrant(socket, remote, device, room, encrypted, args) {
   const viewer = socket._state;
   const host = remote?._state;
   if (host?.auth !== "key" || viewer.auth !== "key" || !host.ackFp || !viewer.ackFp ||
-      typeof args?.binding !== "string" || !BINDING.test(args.binding)) return { code: "crypto_required" };
+      !validBinding(args?.binding)) return { code: "crypto_required" };
   if (host.ackFp !== viewer.ackFp) return { code: "key_mismatch" };
   if (typeof args.cwd !== "string" || !args.cwd) return { code: "bad_args" };
   return { sealed, ackFp: host.ackFp };
@@ -27,14 +27,6 @@ function fileGrant(socket, remote, device, room, encrypted, args) {
 function refused(code) {
   const safe = Object.hasOwn(errors, code) ? code : "invalid_response";
   return { ok: false, code: safe, error: errors[safe].message };
-}
-
-function validBody(data) {
-  if (data?.enc !== 1 || Object.keys(data).length !== 2 || typeof data.ct !== "string") return false;
-  const value = data.ct;
-  if (value.length < 40 || value.length > MAX_SEALED_CHARS || value.length % 4 !== 0) return false;
-  const end = value.length - (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0);
-  return !/[^A-Za-z0-9+/]/.test(value.slice(0, end));
 }
 
 // Verify again on delivery. No plaintext can fill an old request after
@@ -52,7 +44,9 @@ function fileReply(entry, frame, viewer, { devices, store, config }) {
   if (frame.ok !== true) return refused(frame.ok === false ? frame.code : "invalid_response");
   const data = frame.data;
   if (grant.sealed) {
-    if (!validBody(data)) return refused("invalid_response");
+    if (data?.enc !== 1 || Object.keys(data).length !== 2 || !validCiphertext(data.ct, MAX_SEALED_CHARS)) {
+      return refused("invalid_response");
+    }
     if (data.ct.length + 512 > config.viewerMaxBufferBytes) return refused("payload_too_large");
   } else if (!data || typeof data !== "object" || Array.isArray(data) || "enc" in data || "ct" in data) {
     return refused("invalid_response");

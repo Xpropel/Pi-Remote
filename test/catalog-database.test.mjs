@@ -1,0 +1,211 @@
+// Persistent account data is deliberately exercised through real SQLite
+// files, including recovery in a new process. Fixtures are disposable.
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { AccountIndex } from "../relay/index.js"
+import { MAX_OPEN } from "../relay/catalogStore.js"
+import { openDatabase } from "../relay/catalogDatabase.js"
+import { observation } from "./helpers/catalog.cjs"
+
+const account = "admin", device = "pc"
+function fixture(t) {
+  const root = fs.mkdtempSync(join(tmpdir(), "pi-catalog-transaction-"))
+  const index = new AccountIndex(root)
+  const file = index._sessionsFile(account, device)
+  t.after(() => {
+    index.release()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  return { root, index, file, source: file.replace(/\.sqlite$/, ".jsonl") }
+}
+function indexed(i, n) {
+  const name = ["İZMİR-Σ", "[todo] 5%", "東京_项目", "version 2.1", "a+✈︎", "e\u0301xposé", "🙂\u200d↔️"]
+  return observation({
+    id: "x-" + i, fileRevision: "f" + i + "-" + n, updatedAt: (i * 47 + n * 5) % 117 + 5,
+    cwd: "/work/project-" + i % 3, path: "/sessions/" + i + ".jsonl",
+    name: name[(i + n) % name.length] + " " + n,
+    firstMessage: i % 13 ? "needle #" + i + " / " + n : null,
+    ...(!(i % 13) && { firstMessageEnc: { enc: 1, ct: "not-searchable-" + n } }),
+  })
+}
+
+function projection(row) {
+  return [row.id, row.updatedAt, row.name, row.fileRevision, row.clearedAt ?? 0]
+}
+function reference(rows, omit) {
+  return [...rows.values()].filter(r => !r.deleted && !omit?.includes(r.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1))
+}
+
+test("every hot-prefix read and filtered search agrees with a separate reference across edits, deletions, restorations and clock changes", t => {
+  const { index } = fixture(t)
+  const rows = new Map()
+  let seed = 0x6d63b881
+  const choose = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n)
+  const begin = Date.now()
+  const store = index.sessionCatalog(account, device, true)
+  const initial = Array.from({ length: 413 }, (_, i) => indexed(i, 0))
+  assert.ok(index.applyManifest(account, device, { sessions: initial }).ok)
+  for (const item of initial) rows.set(item.id, item)
+  const inspect = (step, omit) => {
+    const expected = reference(rows, omit)
+    const hidden = omit ? JSON.stringify(omit) : null
+    assert.equal(store.visibleTotal(hidden), expected.length)
+    for (const [start, size] of [[0, 200], [190, 32], [choose(500), choose(37) + 1]]) {
+      assert.deepEqual(store.page(start, size, hidden).map(projection), expected.slice(start, start + size).map(projection))
+    }
+    if (!omit) {
+      assert.ok(store.head.length <= 200)
+      assert.ok(store.headBytes <= 384 * 1024)
+      for (const item of store.head) assert.ok(Object.isFrozen(item.row))
+    }
+    const phrase = ["İzmİr-Σ", "[todo]", "_项目", "5%", "a+", "e\u0301", "🙂", "needle #", "not-searchable", "miss"][step % 10]
+    const needle = phrase.toLowerCase()
+    const start = choose(100)
+    const through = start + 233
+    const matches = expected.slice(start, through).filter(row =>
+      [row.name, row.cwd, row.firstMessage || ""].some(field => field.toLowerCase().includes(needle))).slice(0, 11)
+    const page = store.search(start, 233, hidden, needle, 1024 * 1024, 10)
+    assert.deepEqual(page.hits.map(row => row.id), matches.map(row => row.id))
+    assert.equal(page.end, Math.min(expected.length, through))
+    if (page.hits.length) {
+      const last = page.hits.at(-1)
+      assert.equal(store.position(last, hidden), expected.findIndex(row => row.id === last.id))
+    }
+  }
+  inspect(0)
+  for (let step = 1; step <= 70; step++) {
+    const picks = new Set()
+    const width = step % 11 === 0 ? 190 : choose(16) + 1
+    while (picks.size < width) picks.add(choose(465))
+    const sessions = [], removed = []
+    const now = begin + 100 - step
+    for (const id of picks) {
+      const row = indexed(id, step)
+      const prior = rows.get(row.id)
+      if (!choose(4) && prior && !prior.deleted) {
+        removed.push(row.id)
+        rows.set(row.id, { id: row.id, deleted: true, updatedAt: Math.max(now, (prior.clearedAt || 0) + 1) })
+      } else {
+        sessions.push(row)
+        rows.set(row.id, { ...row, clearedAt: prior?.deleted ? prior.updatedAt : prior?.clearedAt })
+      }
+    }
+    const outcome = index.applyManifest(account, device, { sessions, removed }, now)
+    assert.equal(outcome.ok, true, outcome.reason)
+    inspect(step)
+    if (step % 7 === 1) inspect(step, [...rows.keys()].filter((_key, n) => n % 5 === 0))
+  }
+  const records = reference(rows)
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM terms").get().n, records.length)
+  assert.deepEqual([...store.tags(0, records.length)].map(({ id }) => id), records.map(({ id }) => id))
+})
+
+test("a failure in a later bulk search block rolls back data, terms, cached rows, cursor and proof together", t => {
+  const { index } = fixture(t)
+  const store = index.sessionCatalog(account, device, true)
+  const rows = Array.from({ length: 405 }, (_, i) => indexed(i, 0))
+  const proof = "c".repeat(64)
+  const start = index.applyManifest(account, device, { sessions: rows, replacementProof: undefined })
+  assert.equal(start.ok, true)
+  store.commit([], 0, Date.now(), proof)
+  const before = store.page(0, rows.length)
+  const revision = store.revision
+  store.db.exec("CREATE TEMP TRIGGER interrupt_batch BEFORE INSERT ON terms WHEN NEW.id='x-291' BEGIN SELECT RAISE(ABORT,'test stop'); END;")
+  const result = index.applyManifest(account, device, { sessions: rows.map((_, i) => indexed(i, 1)) })
+  assert.equal(result.ok, false)
+  store.reload()
+  assert.equal(store.revision, revision)
+  assert.equal(store.proof, proof)
+  assert.equal(store.total, rows.length)
+  assert.deepEqual(store.page(0, rows.length), before)
+  assert.equal(store.db.prepare("PRAGMA quick_check").get().quick_check, "ok")
+  assert.ok(!store.db.prepare("SELECT 1 FROM entries WHERE tag<>?").get(revision))
+  assert.equal(store.db.prepare("SELECT count(*) n FROM terms").get().n, rows.length)
+  store.db.exec("DROP TRIGGER interrupt_batch")
+  assert.ok(index.applyManifest(account, device, { sessions: rows.map((_, i) => indexed(i, 1)) }).ok)
+  assert.notEqual(store.revision, revision)
+  assert.equal(store.proof, null)
+})
+
+test("the last committed catalog survives an interrupted writer with dirty pages already spilled to disk", t => {
+  const { file, index } = fixture(t)
+  const rows = Array.from({ length: 512 }, (_, i) => indexed(i, 0))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const before = store.page(0, rows.length)
+  const revision = store.revision
+  index.release()
+  const child = spawnSync(process.execPath, ["-e", `
+    const {openDatabase} = require("./catalogDatabase")
+    const {CatalogStore} = require("./catalogStore")
+    const db=openDatabase(process.argv[1], "admin","pc",false)
+    const store=new CatalogStore(process.argv[1],db)
+    const rows=store.page(0,store.total).map(r => ({...r,name:"uncommitted-"+r.id,firstMessage:"private".repeat(450)}))
+    db.exec("PRAGMA cache_size=4; PRAGMA cache_spill=ON; BEGIN IMMEDIATE")
+    store.stage(rows,0,Date.now(),"not-published")
+    if (db.prepare("SELECT COUNT(*) n FROM entries WHERE tag='not-published'").get().n !== rows.length) process.exit(2)
+    // Terminate without a COMMIT, rollback or normal close.
+    process.exit(73)
+  `, file], {
+    cwd: fileURLToPath(new URL("../relay/", import.meta.url)), encoding: "utf8", timeout: 15000,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+  })
+  assert.equal(child.status, 73, child.stderr)
+  const db = openDatabase(file, account, device, false)
+  try {
+    assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok")
+    assert.equal(db.prepare("SELECT revision FROM catalog").get().revision, revision)
+    assert.equal(db.prepare("SELECT count(*) n FROM terms").get().n, rows.length)
+    assert.equal(db.prepare("SELECT count(*) n FROM terms WHERE instr(words,'uncommitted')").get().n, 0)
+    assert.deepEqual(db.prepare("SELECT body FROM entries ORDER BY modified DESC, id").all().map(r => JSON.parse(r.body)), before)
+  } finally { db.close() }
+})
+
+test("startup resumes after committing an imported catalog and refuses a changed import source", t => {
+  const { file, source, index } = fixture(t)
+  fs.mkdirSync(join(source, ".."), { recursive: true })
+  const contents = Array.from({ length: 259 }, (_, i) => JSON.stringify({ ...indexed(i, 0), kind: "session" })).join("\n")
+  fs.writeFileSync(source, contents, { mode: 0o600 })
+  const unlink = fs.unlinkSync
+  const blocked = t.mock.method(fs, "unlinkSync", function (name) {
+    if (name === source) throw Object.assign(new Error("local test interruption"), { code: "EIO" })
+    return unlink.apply(this, arguments)
+  })
+  assert.throws(() => index.sessionCatalog(account, device), { code: "EIO" })
+  blocked.mock.restore()
+  assert.ok(fs.existsSync(source) && fs.existsSync(file))
+  const saved = fs.readFileSync(file)
+  fs.appendFileSync(source, "\n" + JSON.stringify({ ...indexed(999, 0), kind: "session" }))
+  assert.throws(() => index.sessionCatalog(account, device), { code: "catalog_conflict" })
+  assert.deepEqual(fs.readFileSync(file), saved)
+  assert.equal(fs.existsSync(source), true)
+  fs.writeFileSync(source, contents)
+  const store = index.sessionCatalog(account, device)
+  assert.equal(store.total, 259)
+  assert.equal(store.read("x-1").name, indexed(1, 0).name)
+  assert.equal(fs.existsSync(source), false)
+  assert.equal(store.db.prepare("SELECT imported FROM catalog").get().imported, null)
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o077, 0)
+})
+
+test("open catalogs are bounded, reopen independently and never accept a different device's database", t => {
+  const { file, index } = fixture(t)
+  for (let i = 0; i <= MAX_OPEN + 4; i++) {
+    const target = i ? "pc-" + i : device
+    assert.ok(index.applyManifest(account, target, { sessions: [indexed(i, 0)] }).ok)
+    assert.ok(index.catalogs.live.size <= MAX_OPEN)
+  }
+  assert.ok(!index.catalogs.live.has(file))
+  assert.equal(index.getSession(account, device, "x-0").id, "x-0")
+  const duplicate = index._sessionsFile(account, "different")
+  fs.copyFileSync(file, duplicate)
+  assert.throws(() => index.sessionCatalog(account, "different"), { code: "catalog_owner" })
+  assert.equal(index.sessionCatalog(account, device).total, 1)
+  assert.equal(index.catalogs.live.has(duplicate), false)
+})

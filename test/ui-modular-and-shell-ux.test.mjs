@@ -235,13 +235,15 @@ describe("relayFrameParsers pure frame normalizers", () => {
   })
 
   test("frame patchers, deferred queue capping, and reply parsers", () => {
-    const grant = parseContentKeyGrantMsg({ to: "t1", from: "fp1", boxPub: "bp1", accountId: "acc", nonce: "n1", ct: "c1" })
-    assert.deepEqual(grant, { to: "t1", from: "fp1", fromBoxPub: "bp1", accountId: "acc", blob: { nonce: "n1", ct: "c1" } })
-    assert.deepEqual(parseContentKeyRequestMsg({ from: "fp2", fromBoxPub: "pub", accountId: "" }, "default"), {
-      fromFp: "fp2",
-      fromBoxPub: "pub",
-      account: "default",
-    })
+    const sender = { from: "b".repeat(16), fromBoxPub: "bp1", accountId: "acc" }
+    const blob = { nonce: "n".repeat(16), ct: "c".repeat(64) }
+    const target = { to: "a".repeat(16), ...sender }
+    assert.deepEqual(parseContentKeyGrantMsg({ ...target, ...blob }), { ...target, blob })
+    assert.equal(parseContentKeyGrantMsg({ ...target, blob }), null)
+    assert.equal(parseContentKeyGrantMsg({ ...target, ...blob, purpose: "rotation" }), null)
+    assert.deepEqual(parseContentKeyRequestMsg(sender), { fromFp: sender.from, fromBoxPub: "bp1", account: "acc" })
+    assert.equal(parseContentKeyRequestMsg({ ...sender, accountId: "" }), null)
+    assert.equal(parseContentKeyRequestMsg({ ...sender, fromBoxPub: undefined, boxPub: "bp1" }), null)
     assert.deepEqual(parseKeyMismatchFps(["a", "b", 123]), ["a", "b"])
     assert.equal(parseKeyMismatchFps(["only-one"]), null)
 
@@ -262,7 +264,7 @@ describe("relayFrameParsers pure frame normalizers", () => {
       { roomId: "r2", at: 2000 },
     ])
 
-    const entry = { enc: true, keyInfo: null, status: null, keyWaiters: [], ackRequested: false, deferred: null, drainingDeferred: false }
+    const entry = { enc: true, keyInfo: null, status: null, keyWaiters: [], deferred: null, drainingDeferred: false }
     deferSnapshotInEntry(entry, { type: "snapshot", seq: 1 })
     const overflow = 25
     for (let i = 0; i < DEFERRED_EVENT_CAP + overflow; i++) deferEventInEntry(entry, { type: "room_event", seq: i })

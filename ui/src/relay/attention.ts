@@ -119,8 +119,10 @@ function dialogWaitingText(kind: string): string {
 /** Snapshot -> pending list. Sole attention derivation across the UI; counts only read its length. */
 export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   const items: AttentionItem[] = []
-  const roomsById = new Map(snapshot.rooms.map((room) => [room.id, room]))
-  const currentRoom = snapshot.currentRoomId ? roomsById.get(snapshot.currentRoomId) : undefined
+  const roomsById = new Map(snapshot.rooms.filter(room => !room.previewOnly).map(room => [room.id, room]))
+  const currentRoomId = snapshot.rooms.some(room => room.previewOnly && room.id === snapshot.currentRoomId)
+    ? "" : snapshot.currentRoomId
+  const currentRoom = currentRoomId ? roomsById.get(currentRoomId) : undefined
   const currentDeviceId = currentRoom?.deviceId ?? snapshot.selectedDevice?.id ?? null
 
   // 1) Unresolved dialogs (current room, O1 multi-slot): one entry per dialog; shrinks automatically on dialog_close.
@@ -129,9 +131,9 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
     items.push({
       // Room-scoped, matching the relay inbox ledger key shape: bridge
       // dialogIds are per-process counters and repeat across rooms.
-      key: snapshot.currentRoomId ? `dialog:${snapshot.currentRoomId}:${dialog.dialogId}` : `dialog:${dialog.dialogId}`,
+      key: currentRoomId ? `dialog:${currentRoomId}:${dialog.dialogId}` : `dialog:${dialog.dialogId}`,
       kind: "waiting",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: currentDeviceId,
       dialogId: dialog.dialogId,
       title: attentionRoomTitle(currentRoom),
@@ -142,11 +144,11 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   }
 
   // 2) Legacy ui_prompt signal: fallback only when dialogs is empty so the same popup isn't double-counted.
-  if (snapshot.dialogs.length === 0 && snapshot.uiPrompt && snapshot.currentRoomId) {
+  if (snapshot.dialogs.length === 0 && snapshot.uiPrompt && currentRoomId) {
     items.push({
-      key: `prompt:${snapshot.currentRoomId}`,
+      key: `prompt:${currentRoomId}`,
       kind: "waiting",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: currentDeviceId,
       dialogId: null,
       title: attentionRoomTitle(currentRoom),
@@ -175,7 +177,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
         })
         continue
       }
-      if (entry.kind !== "waiting" || entry.roomId === snapshot.currentRoomId) continue
+      if (entry.kind !== "waiting" || entry.roomId === currentRoomId) continue
       const room = roomsById.get(entry.roomId)
       const deviceId = entry.deviceId ?? (room ? roomDeviceId(room) : null)
       if (entry.subkind === "dialog" || entry.subkind === "ask") {
@@ -210,7 +212,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       }
     }
   } else for (const room of snapshot.rooms) {
-    if (!room.online || room.id === snapshot.currentRoomId) continue
+    if (room.previewOnly || !room.online || room.id === currentRoomId) continue
     const deviceId = roomDeviceId(room)
     for (const waiting of room.waiting ?? []) {
       const key = `dialog:${room.id}:${waiting.dialogId}`
@@ -253,7 +255,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   }
   if (snapshot.turnEnd && snapshot.turnEnd.roomId) otherEnds.set(snapshot.turnEnd.roomId, snapshot.turnEnd)
   for (const end of otherEnds.values()) {
-    if (end.roomId === snapshot.currentRoomId) continue
+    if (end.roomId === currentRoomId) continue
     const room = roomsById.get(end.roomId)
     items.push({
       key: `turn:${end.roomId}:${end.seq}`,
@@ -274,7 +276,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
     items.push({
       key: `device:${device.id}`,
       kind: "device-offline",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: device.id,
       dialogId: null,
       title: device.name || t("Device"),
@@ -315,9 +317,10 @@ export function attentionCountByDevice(items: readonly AttentionItem[]): Map<str
  * Most urgent item for a room (sidebar session row status dot): list is already priority-sorted, so take the first hit.
  * Excludes device-offline items (their roomId only points to the active room; device status renders in group headers).
  */
-export function attentionForRoom(items: readonly AttentionItem[], roomId: string): AttentionItem | null {
+export function attentionForRoom(items: readonly AttentionItem[], roomId: string, deviceId?: string): AttentionItem | null {
   if (!roomId) return null
-  return items.find((item) => item.roomId === roomId && item.kind !== "device-offline") ?? null
+  return items.find(item => item.roomId === roomId && item.kind !== "device-offline" &&
+    (!deviceId || !item.deviceId || item.deviceId === deviceId)) ?? null
 }
 
 /* ── Other-room turn edge tracking (B-1 fix) ────────────────────────────────

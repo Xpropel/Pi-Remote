@@ -190,8 +190,8 @@ describe("source contract: M-2 wiring and M-6 row behavior", () => {
 
   test("@ candidates scan history only when draft contains @ (no full scan per streaming frame)", () => {
     assert.match(composer, /const poolWanted = isStatic \|\| draft\.includes\("@"\)/)
-    assert.match(composer, /poolWanted\s*\?\s*mentionPathsIn\(mergeMentionCandidates\(collectTranscriptFiles\(items\), viewedMentionFiles\(roomId\)\)\.map\(\(f\) => f\.path\), sessionCwd, sessionPlatform\)\s*:\s*EMPTY_MENTION_POOL/)
-    assert.match(composer, /\[poolWanted, items, roomId, sessionCwd, sessionPlatform\]/)
+    assert.match(composer, /poolWanted\s*\?\s*mentionPathsIn\(mergeMentionCandidates\(collectTranscriptFiles\(items\), viewedMentionFiles\(draftKey\)\)\.map\(\(f\) => f\.path\), sessionCwd, sessionPlatform\)\s*:\s*EMPTY_MENTION_POOL/)
+    assert.match(composer, /\[poolWanted, items, draftKey, sessionCwd, sessionPlatform\]/)
     assert.match(composer, /const EMPTY_MENTION_POOL: string\[\] = \[\]/)
   })
 

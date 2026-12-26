@@ -19,9 +19,11 @@ catalogImports.js
 catalogRows.js
 catalogStore.js
 catalogWorker.js
+commandProtection.js
 commands.js
 config.js
 conn.js
+contentKeys.js
 controllers.js
 devicePaths.js
 devices.js
@@ -42,11 +44,13 @@ pairing.js
 personalData.js
 prefs.js
 previewRequests.js
+protectedPayload.js
 protocol.json
 purge.js
 readiness.js
 receipts.js
 retention.js
+roomProtection.js
 rooms.js
 roster.js
 schedule.js

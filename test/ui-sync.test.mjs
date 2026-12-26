@@ -281,6 +281,7 @@ test("sync: room_event deduplicates by seq, detects gaps, resyncs on rev change,
   assert.equal(fresh.next.rev, "C")
 })
 
+const plainRoom = () => ({ deviceId: "pc", accountId: "admin", accessRevision: "a".repeat(32), enc: false })
 function fakeSocket() {
   return { readyState: 1, sent: [], send(data) { this.sent.push(JSON.parse(data)) } }
 }
@@ -289,7 +290,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 test("CommandChannel: switches to relay timeoutMs after accept and settles on ack", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 30, slackMs: 10 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const p = ch.command("r", "compact", {})
   const frame = ws.sent[0]
   assert.equal(frame.type, "command")
@@ -305,7 +306,7 @@ test("CommandChannel: switches to relay timeoutMs after accept and settles on ac
 test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room and device commands", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   ch.connected("example", true, undefined, async frame => ({ ...frame, adminToken: "secret-admin-token" }))
   const settings = ch.command("r", "set_prevent_sleep", { enabled: true })
   await Promise.resolve()
@@ -335,7 +336,7 @@ test("CommandChannel: preserves structured data.reason on failed ack; omits data
   // A command refusal can include an optional typed reason.
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const p = ch.command("r", "export_session", {})
   ch.ack({ id: ws.sent[0].id, ok: false, code: "unsupported", error: "This session is encrypted; this operation is unavailable", data: { unsupported: true, reason: "room_encrypted" } })
   await assert.rejects(p, (err) => {
@@ -356,7 +357,7 @@ test("CommandChannel: retries once with same dedupeKey if unaccepted, then repor
   const ch = new CommandChannel({ acceptTimeoutMs: 20 })
   ch.connected("boot1", true)
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const p = ch.command("r", "prompt", { message: "x" }, "LOST")
   await sleep(30)
   assert.equal(ws.sent.length, 2)
@@ -371,12 +372,12 @@ test("CommandChannel: parks on disconnect and replays on reconnect to same relay
   const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
   ch.connected("boot1", true)
   const a = fakeSocket()
-  ch.attach(a)
+  ch.attach(a, plainRoom)
   const p = ch.command("r", "steer", { message: "x" })
   ch.accepted(a.sent[0].id, 1000)
   ch.disconnected()
   const b = fakeSocket()
-  ch.attach(b)
+  ch.attach(b, plainRoom)
   ch.connected("boot1", true)
   assert.equal(b.sent.length, 1)
   assert.equal(b.sent[0].dedupeKey, a.sent[0].dedupeKey)
@@ -389,14 +390,14 @@ test("CommandChannel: only a reconnect lookup of an unaccepted message can verif
   for (const command of ["prompt", "steer", "follow_up"]) {
     const ch = new CommandChannel()
     const first = fakeSocket()
-    ch.attach(first)
+    ch.attach(first, plainRoom)
     ch.connected("boot", true)
     const p = ch.command("r", command, { cid: "queued-1", message: "first" }, "lost", "once")
     const frame = first.sent[0]
     assert.equal(frame.checkUnsent, undefined)
     ch.disconnected()
     const next = fakeSocket()
-    ch.attach(next)
+    ch.attach(next, plainRoom)
     ch.connected("boot", true)
     assert.deepEqual(next.sent, [{ ...frame, lookupOnly: true, checkUnsent: true }])
     ch.ack({ id: frame.id, ok: false, code: "offline", dedup: true, notForwarded: true })
@@ -409,7 +410,7 @@ test("CommandChannel: an incomplete or contradictory not-forwarded hint leaves t
   for (const kind of ["normal", "accepted", "accepted after reconnect", "other command", "not cached", "unknown"]) {
     const ch = new CommandChannel()
     const first = fakeSocket()
-    ch.attach(first)
+    ch.attach(first, plainRoom)
     ch.connected("boot", true)
     const p = ch.command("r", kind === "other command" ? "compact" : "prompt", { cid: "id" }, "lost", "once")
     const { id } = first.sent[0]
@@ -417,7 +418,7 @@ test("CommandChannel: an incomplete or contradictory not-forwarded hint leaves t
     if (kind !== "normal") {
       ch.disconnected()
       const next = fakeSocket()
-      ch.attach(next)
+      ch.attach(next, plainRoom)
       ch.connected("boot", true)
       assert.equal(next.sent.length, 1)
       if (kind === "accepted" || kind === "other command") assert.equal(next.sent[0].checkUnsent, undefined)
@@ -432,12 +433,12 @@ test("CommandChannel: on relay restart (boot changed) replays read-only commands
   const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
   ch.connected("boot1")
   const a = fakeSocket()
-  ch.attach(a)
+  ch.attach(a, plainRoom)
   const write = ch.command("r", "compact", {})
   const read = ch.command("r", "get_state", {})
   ch.disconnected()
   const b = fakeSocket()
-  ch.attach(b)
+  ch.attach(b, plainRoom)
   ch.connected("boot2")
   await assert.rejects(write, /Relay restarted/)
   assert.equal(b.sent.length, 1)
@@ -449,7 +450,7 @@ test("CommandChannel: on relay restart (boot changed) replays read-only commands
 test("CommandChannel: raw frames fail immediately on disconnect without retry; dispose fails all", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const raw = ch.raw({ type: "abort", room: "r" })
   const cmd = ch.command("r", "get_state", {})
   ch.disconnected()
@@ -762,6 +763,10 @@ test("lazy session: synthetic room is display-only and real online room wins", (
   assert.equal(replaced[0], lazy)
   const online = room({ id: "s1", online: true })
   assert.deepEqual(withLazyRoom([online], lazy), [online])
+  const foreign = { ...online, deviceId: "other" }
+  assert.deepEqual(withLazyRoom([foreign], lazy), [lazy, foreign])
+  assert.equal(lazy.previewOnly, true)
+  assert.equal(mergeDeviceSessions(dev(true), [lazy, foreign], [sess()])[0].openable, false)
 })
 
 test("lazy session title: falls back to directory name instead of raw session id when title/firstMessage are absent", () => {
@@ -861,7 +866,7 @@ test("deviceErrorText: maps six codes to unified copy, appends spawn_failed reas
 test("deviceCommand: uses frontend deadline pre-accept, relay timeoutMs + slack post-accept, never resends", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 50, slackMs: 40 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   // 1) Never accepted: fails at frontend deadline
   const lost = ch.deviceCommand("d1", "switch_session", { sessionPath: "x" }, 60, "LOST")
   assert.equal(ws.sent[0].deviceId, "d1")
@@ -899,7 +904,7 @@ test("harness_start / device command deadlines exceed relay timeouts with headro
 test("CommandChannel: error frame carrying id (rate_limited) fails matching command immediately with code", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 5000 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const p = ch.command("r1", "get_state")
   const id = ws.sent[0].id
   assert.equal(ch.error({ id: "other", code: "rate_limited", message: "Too many requests" }), false, "ignores unknown ids")
@@ -1134,7 +1139,7 @@ test("transcript: snapshot remote echo merges into matching cid bubble then yiel
 test("CommandChannel: assigns codes for local failures (result_unknown/offline/closed) and forwards ack code/retryable", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 10, graceMs: 20 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   ch.connected("boot1")
   const lost = ch.command("r", "prompt", { message: "x" }, "LOST")
   await assert.rejects(lost, (e) => e.code === "result_unknown" && e.message === "LOST")
@@ -1149,14 +1154,14 @@ test("CommandChannel: assigns codes for local failures (result_unknown/offline/c
   await assert.rejects(device, (e) => e.code === "result_unknown", "the transmitted startup could already be running")
   await assert.rejects(ch.deviceCommand("d1", "harness_start", {}, 1000, "LOST"), (e) => e.code === "offline",
     "a new request after disconnect has definitely not gone out")
-  ch.attach(fakeSocket())
+  ch.attach(fakeSocket(), plainRoom)
   ch.connected("boot2")
   await assert.rejects(parked, (e) => e.code === "result_unknown" && /Relay restarted/.test(e.message))
 
   ch.attach(null)
   await assert.rejects(ch.command("r", "get_state"), (e) => e.code === "offline")
   const open = fakeSocket()
-  ch.attach(open)
+  ch.attach(open, plainRoom)
   const pending = ch.command("r", "get_state")
   ch.dispose("bye")
   await assert.rejects(pending, (e) => e.code === "closed" && e.message === "bye")
@@ -1222,7 +1227,7 @@ test("admin token: travels in admin frames only, never viewer auth; localStorage
 
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const pair = ch.raw(pairCreateFrame("secret-pair"))
   const revoke = ch.raw(deviceRevokeFrame("dev-1", "secret-revoke"))
   const [pairFrame, revokeFrame] = ws.sent
@@ -3025,7 +3030,7 @@ test("CommandChannel: a resend transport failure is unknown after a successful s
   const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
   ch.connected("boot1", true)
   const a = fakeSocket()
-  ch.attach(a)
+  ch.attach(a, plainRoom)
   const p = ch.command("r", "prompt", { message: "one" })
   ch.disconnected()
   ch.attach({ readyState: 1, send() { throw new Error("connection lost") } })
@@ -3037,12 +3042,12 @@ test("CommandChannel: a relay without safe lookup still refreshes reads but neve
   const ch = new CommandChannel({ acceptTimeoutMs: 500, graceMs: 500 })
   ch.connected("old", false)
   const a = fakeSocket()
-  ch.attach(a)
+  ch.attach(a, plainRoom)
   const write = ch.command("r", "prompt", { message: "one" }).catch((e) => e.code)
   const read = ch.command("r", "get_state", {})
   ch.disconnected()
   const b = fakeSocket()
-  ch.attach(b)
+  ch.attach(b, plainRoom)
   ch.connected("old", false)
   assert.deepEqual(b.sent.map(f => f.command), ["get_state"])
   ch.ack({ id: b.sent[0].id, ok: true, data: {} })
@@ -3053,7 +3058,7 @@ test("CommandChannel: a relay without safe lookup still refreshes reads but neve
 test("CommandChannel: repeated disconnect notifications cannot extend the same reconnect grace", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const ch = new CommandChannel({ acceptTimeoutMs: 100, graceMs: 50 })
-  ch.attach(fakeSocket())
+  ch.attach(fakeSocket(), plainRoom)
   const p = ch.command("r", "prompt", {}).catch(e => e.code)
   ch.disconnected()
   t.mock.timers.tick(40)
@@ -3066,10 +3071,10 @@ test("CommandChannel: repeated disconnect notifications cannot extend the same r
 test("CommandChannel uses the negotiated limit on complete UTF-8 frames including escapes and attachments", async () => {
   const ch = new CommandChannel()
   const ws = fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   const images = [{ type: "image", mimeType: "image/png", data: "a".repeat(180) }]
   const args = {message: '🌍中\n"\\'.repeat(20), cid: "abc", images}
-  const encoded = JSON.stringify({type:"command",id:"c1_000000",room:"r",command:"prompt",args,dedupeKey:"c1_000000"})
+  const encoded = JSON.stringify({type:"command",id:"c1_000000",room:"r",command:"prompt",args,dedupeKey:"c1_000000",expectedDeviceId:"pc",expectedAccountId:"admin",expectedClearedAt:0,expectedAccessRevision:"a".repeat(32)})
   const limit = Buffer.byteLength(encoded)
   assert.ok(limit>encoded.length)
   ch.connected("boot",true,limit-1)
@@ -3098,7 +3103,7 @@ test("CommandChannel uses the negotiated limit on complete UTF-8 frames includin
 test("an exact-fit write becoming too large in lookup mode is unknown and the retry is not transmitted", async () => {
   const ch=new CommandChannel()
   const ws=fakeSocket()
-  ch.attach(ws)
+  ch.attach(ws, plainRoom)
   ch.connected("boot",true)
   const p=ch.command("r","prompt",{message:"hi"}).catch(e=>e.code)
   const size=Buffer.byteLength(JSON.stringify(ws.sent[0]))

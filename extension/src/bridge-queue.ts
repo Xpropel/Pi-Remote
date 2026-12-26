@@ -4,6 +4,7 @@ import { deviceIdentity, log } from "./diag";
 import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUEUE_FULL_TEXT_MAX_BYTES, REMOTE_QUEUE_PENDING_MAX, REMOTE_QUEUE_SOURCE, REMOTE_QUEUE_TERMINAL_MAX, clipQueueBody, contentHasImage, msgText, newRemoteQueueId, normalizeImages, projectRemoteQueueItem, queueBody, remoteQueueTextHash, toModel } from "./event-projection";
 import type { RemoteQueueItem, RemoteQueueSegment } from "./event-projection";
 import { encryptTextCt, remoteEchoMatchesText, remoteHashOf } from "./crypto";
+import { roomRequiresSealing } from "./room-commands";
 import { formatBytes } from "./session-files";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
@@ -142,7 +143,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
         if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
-        else if (expand) log("Expanded command injection failed:", String(e?.message || e));
+        else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
   } catch (e: any) {
@@ -376,7 +377,7 @@ export function bridgePublishRemoteQueue(bridge: any) {
   try {
     bridge.forward({ type: "remote_queue_state", rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) }, false);
   } catch (e: any) {
-    log("Failed to broadcast remote queue state:", e?.message);
+    log("Failed to broadcast remote queue state:", remoteErrorCode(e));
   }
 }
 
@@ -673,7 +674,7 @@ export function bridgeResetRemoteQueueForSession(bridge: any, error: string, cod
 /** Report injection failure so UI marks the matching bubble failed (otherwise client and host silently diverge).
  *  If target room is no longer current (session-switch window), send as a top-level frame routed by relay to the original room. */
 export function bridgeFailRemote(bridge: any, text: string, error: string, room?: string | null, cid?: string | null, code?: string) {
-  log("Injection failed:", error);
+  log("Injection failed:", remoteErrorCode({ code }));
   const target = room || bridge.roomId;
   if (!target) return;
   // Phase 3 (tier b): for an enc room the failure frame must not carry
@@ -681,27 +682,30 @@ export function bridgeFailRemote(bridge: any, text: string, error: string, room?
   // h, mirroring markRemoteFailed's cid-first discipline. The matched
   // echo entry is consumed so a later identical user message cannot
   // inherit its echoH.
-  const encEntry = target === bridge.roomId ? bridge.encEntry(target) : null;
-  if (encEntry) {
+  if (roomRequiresSealing(bridge, target)) {
+    const current = target === bridge.roomId;
+    const entry = bridge.roomKeyCache.get(target);
+    // Do not consume a matching echo from a different room after a switch.
     let i = -1;
-    if (cid) i = bridge.pendingRemoteEchoes.findIndex((p) => p.cid === cid);
-    if (i < 0) {
+    if (current && cid) i = bridge.pendingRemoteEchoes.findIndex((p) => p.cid === cid);
+    if (current && !cid) {
       for (let j = bridge.pendingRemoteEchoes.length - 1; j >= 0; j--) {
         if (remoteEchoMatchesText(bridge.pendingRemoteEchoes[j].text, text)) { i = j; break; }
       }
     }
     const hit = i >= 0 ? bridge.pendingRemoteEchoes.splice(i, 1)[0] : null;
-    const extra: any = { code: code || "internal", enc: 1, h: hit ? hit.h : remoteHashOf(encEntry.rck, text) };
-    if (cid) extra.cid = cid;
-    if (target !== bridge.roomId) {
-      // Failure frames are business traffic too: local bookkeeping (the
-      // echo consumption above) still happens pre-auth, the wire send
-      // waits for auth_result ok.
-      if (bridge.authed) bridge.send({ type: "remote_message_failed", room: target, error, ...extra }, { essential: true });
+    const extra: any = { code: remoteErrorCode({ code }), enc: 1 };
+    if (hit) extra.h = hit.h;
+    else if (entry) extra.h = remoteHashOf(entry.rck, text);
+    if (validCid(cid)) extra.cid = cid;
+    if (!current) {
+      if (bridge.authed && (extra.h || extra.cid)) {
+        bridge.send({ type: "remote_message_failed", room: target, ...extra }, { essential: true });
+      }
       return;
     }
     bridge.flushPending();
-    bridge.sendEvent({ type: "remote_message_failed", error, at: Date.now(), ...extra }, true);
+    bridge.sendEvent({ type: "remote_message_failed", at: Date.now(), ...extra }, true);
     return;
   }
   const extra: any = { code: code || "internal" };
@@ -915,7 +919,7 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
     bridge.followUpQueue.length = 0;
     bridge.publishQueue();
   } catch (e: any) {
-    log("Failed to hand back aborted remote queue:", e?.message);
+    log("Failed to hand back aborted remote queue:", remoteErrorCode(e));
   }
 }
 

@@ -9,8 +9,8 @@ import { useTranscriptStick } from "./useTranscriptStick"
 export function useVisibleTurn(relay: Relay, ready: boolean): void {
   const { scrollDown } = useTranscriptStick()
   const { roomId, dismissInbox } = relay
-  const entry = ready && !scrollDown && roomId && relay.authed && relay.serverCaps.includes("inbox.read")
-    ? relay.inbox.find(row => row.roomId === roomId && row.subkind === "turn")
+  const entry = ready && !relay.lazySession && !scrollDown && roomId && relay.authed && relay.serverCaps.includes("inbox.read")
+    ? relay.inbox.find(row => row.roomId === roomId && row.subkind === "turn" && (!row.deviceId || row.deviceId === relay.selectedDeviceId))
     : undefined
   const key = entry?.key
   const at = entry?.at

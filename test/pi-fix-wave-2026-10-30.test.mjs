@@ -206,8 +206,11 @@ test("A3-F2: the viewer-list read waits out the identity reconnect instead of fa
 test("A3-F3: waiting-for-ACK copy is honest and the devices section re-reads on identity changes", () => {
   const logic = read("ui/src/pi/settings/pages/identityLogic.ts")
   assert.doesNotMatch(logic, /just keep connected and wait/i)
-  assert.match(logic, /delivery time is uncertain/)
-  assert.match(read("ui/src/relay/useRelay.ts"), /ackAskAtRef/)
+  assert.match(logic, /Bring a trusted computer.*online or restore a backup/)
+  const source = read("ui/src/relay/useRelay.ts")
+  assert.doesNotMatch(source, /ackAskAtRef/)
+  assert.equal(source.split("contentKeyRequestFrame()").length - 1, 1, "one request per authenticated connection")
+  assert.doesNotMatch(read("ui/src/relay/useRelayCrypto.ts"), /contentKeyRequestFrame/, "room changes cannot restart delivery")
   assert.match(read("ui/src/pi/settings/pages/IdentitySection.tsx"), /identitySignal/)
 })
 

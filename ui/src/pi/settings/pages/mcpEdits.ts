@@ -31,7 +31,14 @@ export function mcpForm(row?: McpRow): McpForm {
 
 export const inheritsSettings = (row?: McpRow) => row?.source === "inherited" || row?.source === "override"
 
-export function mcpError(error: unknown): string {
+export function editsProcess(change: McpEditIntent, row?: McpRow): boolean {
+  if (change.kind === "remove") return false
+  if (change.kind === "settings") return row?.transport === "stdio" && change.patch.enabled === true
+  return change.transport === "stdio" && (change.kind === "create" || change.enabled === true ||
+    change.command !== undefined || change.args !== undefined || change.env !== undefined)
+}
+
+export function mcpError(error: unknown, process = false): string {
   switch (errorCode(error)) {
     case "revision_conflict":
     case "stale_cursor":
@@ -50,7 +57,9 @@ export function mcpError(error: unknown): string {
     case "admin_required": return t("Admin access is required to change computer settings.")
     case "credential_locked": return t("Remove existing credentials on the computer before changing this connection.")
     case "payload_too_large": return t("This change is too large.")
-    case "unsupported":
+    case "unsupported": return process
+      ? t("This computer or relay restricts remote commands. Check the remote command settings.")
+      : t("Review this configuration on the computer.")
     case "fs_denied": return t("Review this configuration on the computer.")
     case "busy": return t("Request in progress")
     case "bad_args": return t("Check the MCP server settings.")

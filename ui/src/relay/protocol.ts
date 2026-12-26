@@ -2,6 +2,7 @@
  * previews, cleanup and roster updates are part of the base protocol.
  * The remaining flags describe optional host or account features. */
 import { DATA_PROTOCOL, type RosterData } from "./data/contract.generated.ts"
+import { grantOptions, type GrantOptions } from "./ackGrant.ts"
 import { validRoster } from "./rosterSync.ts"
 
 export const PROTO = DATA_PROTOCOL
@@ -130,21 +131,14 @@ export function authResponseFrame(sig: string) {
  * the sender's roster row and never trusts frame-supplied copies.
  */
 export function contentKeyRequestFrame() {
-  return { type: "content_key_request" }
+  return { type: "content_key_request", id: "content-key" }
 }
 
-/**
- * Deliver a wrapped ACK to one end, routed by its key fingerprint (design 3.2).
- * The wire shape is FLAT -- { type, to, nonce, ct } -- the canonical shape the
- * relay's shared grant cleaner (cleanKeyGrant) accepts and the device bridge
- * itself sends; a nested blob is rejected by the relay as bad_args. No
- * accountId rides the frame: the relay derives the account from the sender's
- * connection and the cleaner drops frame-supplied copies anyway, while
- * receivers (bridge unwrapAckGrant, viewer acceptAckGrant) unwrap against
- * their own account context -- so the field could never reach a consumer.
- */
-export function contentKeyGrantFrame(input: { to: string; blob: { nonce: string; ct: string } }) {
-  return { type: "content_key_grant", to: input.to, nonce: input.blob.nonce, ct: input.blob.ct }
+/** Sender identity and account are always assigned by the relay. */
+export function contentKeyGrantFrame(input: { to: string; blob: { nonce: string; ct: string } & GrantOptions }) {
+  const purpose = grantOptions(input.blob)
+  if (!purpose) throw new TypeError("Invalid content key grant")
+  return { type: "content_key_grant", to: input.to, nonce: input.blob.nonce, ct: input.blob.ct, ...purpose }
 }
 
 /**

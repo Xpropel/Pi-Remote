@@ -136,6 +136,9 @@ export function lazyRoomFromRow(row: LazySelection): RoomInfo {
   return {
     id: row.id,
     label: row.title || derived,
+    previewOnly: true,
+    ...(row.enc !== undefined && { enc: row.enc }),
+    ...(row.encReason && { encReason: row.encReason }),
     name,
     firstMessage: row.firstMessage || null,
     cwd: row.cwd || null,
@@ -150,10 +153,13 @@ export function lazyRoomFromRow(row: LazySelection): RoomInfo {
   }
 }
 
-/** Merge synthetic rooms into relay room list: real online room wins on same id; real offline room is replaced by synthetic entry. */
+/** Only a real room owned by this computer can replace its preview.
+ * Keep the preview first for the selected editor while the other computer's
+ * live room remains accessible to navigation and inbox actions. */
 export function withLazyRoom(rooms: RoomInfo[], lazy: RoomInfo | null): RoomInfo[] {
   if (!lazy) return rooms
-  const at = rooms.findIndex((room) => room.id === lazy.id)
+  const at = rooms.findIndex(room => room.id === lazy.id && room.deviceId === lazy.deviceId &&
+    (!room.accountId || room.accountId === lazy.accountId) && (room.clearedAt ?? 0) === (lazy.clearedAt ?? 0))
   if (at < 0) return [lazy, ...rooms]
   if (rooms[at]?.online) return rooms
   const next = rooms.slice()

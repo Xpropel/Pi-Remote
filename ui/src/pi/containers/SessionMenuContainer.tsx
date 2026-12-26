@@ -46,8 +46,8 @@ function targetOf(p: PiContainerProps, rowId: string | undefined, syncDeleteSess
     : row
   const model = sessionMenuOf({
     row: { id: effectiveRow.id, openable: effectiveRow.openable, path: effectiveRow.path, cwd: effectiveRow.cwd },
-    currentRoomId: relay.roomId,
-    lazySessionId: relay.lazySession?.id ?? null,
+    currentRoomId: relay.selectedDeviceId === row.deviceId ? relay.roomId : "",
+    lazySessionId: isLazySelected ? row.id : null,
     authed: relay.authed,
     online: relay.online,
     busy: relay.busy,
@@ -58,7 +58,8 @@ function targetOf(p: PiContainerProps, rowId: string | undefined, syncDeleteSess
     deleteRoute,
   })
   // Scheduled message count (D-§3.7): schedules bucketed by room (relay.schedulesByRoom), armed only
-  const scheduleCount = relay.serverCaps.includes("room.schedule")
+  const scheduleCount = relay.serverCaps.includes("room.schedule") &&
+    relay.rooms.some(room => room.id === row.id && room.deviceId === row.deviceId && !room.previewOnly)
     ? (relay.schedulesByRoom[effectiveRow.id] ?? []).filter((s) => s.state === "armed").length
     : undefined
   return {
@@ -160,9 +161,9 @@ function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuActi
 function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: () => void }) {
   const { relay, variant } = props
   const t = props.t
-  const list = relay.schedulesByRoom[t.row.id] ?? []
+  const list = t.scheduleCount !== undefined ? relay.schedulesByRoom[t.row.id] ?? [] : []
   const [creating, setCreating] = useState(false)
-  const active = relay.roomId === t.row.id && !relay.lazySession
+  const active = relay.roomId === t.row.id && relay.selectedDeviceId === t.row.deviceId && !relay.lazySession
   const available = active && relay.authed && !relay.roomCryptoStatus && t.scheduleCount !== undefined
   const now = useNow(30_000)
   const phone = variant === "phone"

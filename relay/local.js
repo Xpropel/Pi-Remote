@@ -10,17 +10,20 @@ const { allows } = require("./sessionAccess");
 const { bindWriter } = require("./transcriptTarget");
 const { protectedFile, fileReply } = require("./fileProtection");
 const { cleanCid } = require("./store");
+const { sameEncMeta } = require("./store/codec");
+const roomProtection = require("./roomProtection");
+const { commandReply } = require("./commandProtection");
 const PROTOCOL = require("./protocol.json");
 const { safeId, safeEqual, log, keyFingerprint } = require("./util");
 const { normalizeAccount } = require("./config");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { RELAY_CAPS, parseHello, rejectIncompatible, singleCredential, helloText, hasCap, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { attachCommon, keepalive } = require("./conn");
-const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, p256PubKey, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
+const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
 const { REMOTE_MESSAGE_EVENTS, finishWaiter, hostDisconnected, rememberCommandResult, settleEntry } = require("./commands");
 const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, cleanProjects, blankDevice, boundAccount } = require("./devices");
 const { inspectLiveHistory, queuePreview, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, broadcastRoomWaiting, snapshotBodyWithFinalFrames } = require("./rooms");
-const { ackTrackerOf, isAckFp } = require("./acktrack");
+const { ackTrackerOf } = require("./acktrack");
 const { createNotifier } = require("./notify");
 const { receiveArchive, refreshPreviews } = require("./sessionArchive");
 const { dropPreviewHost } = require("./previewRequests");
@@ -33,28 +36,6 @@ const DEVICE_FEATURES = ["session.files", "fs.browse", "device.ops", "session.fi
 /** G2 approval-gate tiers (same values as the bridge's APPROVAL_GATE_TIERS):
  *  the ext_status cache only carries a switches block whose tier is legal. */
 const APPROVAL_GATE_TIERS = ["high-risk", "all-non-readonly", "list"];
-
-/** Phase 4 gate B (ACK-rotation design section 1.2): does an enc-meta
- *  declaration (room_register room object / snapshot frame) try to move a
- *  room's stored ackFp to a different value? Such transitions are refused
- *  at both declaration intakes (and again inside store.setEncMeta): the
- *  stored rckWrap is the room's only key pointer, and re-pointing it at
- *  another ACK would orphan the room's whole encrypted history. The
- *  legitimate transition channels are migration (store.migrateRoom) and
- *  the future room_key_rewrap frame — never a plain re-declaration. A
- *  stored meta without an ackFp (the store's _markEncUnknown safety net)
- *  may still be completed by a declaration, so only a change between two
- *  concrete fingerprints counts. */
-function encDeclChangesAckFp(existingMeta, decl) {
-  return !!(
-    existingMeta &&
-    typeof existingMeta.ackFp === "string" &&
-    existingMeta.ackFp &&
-    decl &&
-    typeof decl.ackFp === "string" &&
-    decl.ackFp !== existingMeta.ackFp
-  );
-}
 
 /** Deep-clone one side of the queue so later mutations of the event do not affect the cache. */
 function cloneQueueSide(value) {
@@ -113,12 +94,12 @@ const REMOTE_QUEUE_CACHE_MAX = 120;
 const REMOTE_QUEUE_TEXT_MAX = 8000;
 const REMOTE_QUEUE_IMAGE_MAX = 16;
 
-function cleanRemoteQueueItem(raw, redacted) {
+function cleanRemoteQueueItem(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const segment = raw.segment === "steer" || raw.segment === "follow_up" ? raw.segment : "";
   const status = raw.status === "pending" || raw.status === "injected" || raw.status === "failed" ? raw.status : "";
-  const text = !redacted && typeof raw.text === "string" ? raw.text : "";
+  const text = typeof raw.text === "string" ? raw.text : "";
   if (!id || !segment || !status) return null;
   const item = {
     id: id.slice(0, 80),
@@ -131,14 +112,12 @@ function cleanRemoteQueueItem(raw, redacted) {
   };
   // The bridge projects a preview, not always the whole message. Retain
   // its edit guard on both live delivery and cached replay.
-  if (!redacted) {
-    const length = Number.isSafeInteger(raw.textLen) && raw.textLen >= text.length ? raw.textLen : text.length;
-    if (raw.truncated === true || length > item.text.length) {
-      item.truncated = true;
-      if (length > item.text.length) item.textLen = length;
-    }
-    if (typeof raw.textHash === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(raw.textHash)) item.textHash = raw.textHash;
+  const length = Number.isSafeInteger(raw.textLen) && raw.textLen >= text.length ? raw.textLen : text.length;
+  if (raw.truncated === true || length > item.text.length) {
+    item.truncated = true;
+    if (length > item.text.length) item.textLen = length;
   }
+  if (typeof raw.textHash === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(raw.textHash)) item.textHash = raw.textHash;
   if (Array.isArray(raw.images)) {
     for (const image of raw.images.slice(0, REMOTE_QUEUE_IMAGE_MAX)) {
       if (!image || typeof image !== "object") continue;
@@ -159,11 +138,11 @@ function cleanRemoteQueueItem(raw, redacted) {
 }
 
 /** Replace remote_queue_state wholesale; ignore malformed frames. */
-function rememberRemoteQueue(room, event, redacted) {
+function rememberRemoteQueue(room, event) {
   if (!room || !event || !Array.isArray(event.items)) return;
   const items = [];
   for (const raw of event.items.slice(0, REMOTE_QUEUE_CACHE_MAX)) {
-    const item = cleanRemoteQueueItem(raw, redacted);
+    const item = cleanRemoteQueueItem(raw);
     if (item) items.push(item);
   }
   const rev = typeof event.rev === "number" && Number.isFinite(event.rev) && event.rev >= 0 ? Math.floor(event.rev) : 0;
@@ -378,7 +357,8 @@ function rememberDialogOpen(room, event) {
   if (!room || !event) return;
   const slot = cleanDialogSlot(event);
   if (!slot) return;
-  if (!room.dialogs) room.dialogs = {};
+  if (room.contentKeyHost) slot.sealed = true;
+  if (!room.dialogs) room.dialogs = Object.create(null);
   // Re-entering the same id (reconnect/replay) moves it to the end without duplicating.
   delete room.dialogs[slot.dialogId];
   room.dialogs[slot.dialogId] = slot;
@@ -522,7 +502,7 @@ function takeDialogs(room) {
 }
 
 /** Cache the latest whitelisted ext_status snapshot for late subscribers; ignore frames without a statuses object. */
-function rememberExtStatus(room, event) {
+function rememberExtStatus(room, event, sealed = false) {
   if (!room || !event || typeof event !== "object") return;
   if (!event.statuses || typeof event.statuses !== "object" || Array.isArray(event.statuses)) return;
   const limits = PROTOCOL.limits || {};
@@ -542,9 +522,14 @@ function rememberExtStatus(room, event) {
     }
   }
   const cached = { type: "ext_status", statuses, widgets };
-  cached.title = typeof event.title === "string" ? event.title.slice(0, limits.dialogTitleMax || 120) : null;
-  cached.working = event.working && typeof event.working === "object" && !Array.isArray(event.working) ? cloneQueueSide(event.working) : null;
-  cached.tap = event.tap && typeof event.tap === "object" && typeof event.tap.state === "string" ? { state: event.tap.state } : null;
+  if (sealed) {
+    cached.textEnc = { enc: 1, ct: event.textEnc.ct };
+    if (["off", "ok", "failed"].includes(event.tap?.state)) cached.tap = { state: event.tap.state };
+  } else {
+    cached.title = typeof event.title === "string" ? event.title.slice(0, limits.dialogTitleMax || 120) : null;
+    cached.working = event.working && typeof event.working === "object" && !Array.isArray(event.working) ? cloneQueueSide(event.working) : null;
+    cached.tap = event.tap && typeof event.tap === "object" && typeof event.tap.state === "string" ? { state: event.tap.state } : null;
+  }
   // Device-owned switch state (dialog.observe): late subscribers adopt
   // the gate / remote-answer / ask_user state from this snapshot, so it
   // must survive the cache. Whitelist-cleaned like the rest; a malformed
@@ -679,7 +664,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (!room) return;
     const sendEvent = (event) => broadcast(room.viewers, { type: "room_event", room: room.id, event }, config);
     sendEvent({ type: "queue_update", steering: [], followUp: [] });
-    sendEvent({ type: "remote_queue_state", rev: 0, items: [] });
+    if (room.remoteQueue?.enc !== 1 && !room.contentKeyHost) sendEvent({ type: "remote_queue_state", rev: 0, items: [] });
     sendEvent({ type: "task_list_state", tasks: [] });
     sendEvent({ type: "agent_state", agents: [] });
     if (room.uiPrompt) sendEvent({ type: "ui_prompt_end" });
@@ -834,77 +819,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     return !!(sign && typeof sign.pub === "string" && sign.pub && sign.revokedAt);
   };
 
-  /** Device ID for a local socket: token/key binding first, then window registration, then room ownership. */
-  const connDeviceId = (connection) => {
-    const state = connection && connection._state;
-    return (state && state.boundDeviceId) || connection._deviceId || (connection._room && connection._room.deviceId) || "";
-  };
-
-  /** Online key-holding local endpoints for an account: [{ws, deviceId, keyFp}]. Computed fresh (no drifting cache). */
-  const keyEndpoints = (accountId) => {
-    const out = [];
-    for (const clientSocket of wss.clients) {
-      const state = clientSocket._state;
-      if (!state || !state.authed || clientSocket.readyState !== 1) continue;
-      const deviceId = connDeviceId(clientSocket);
-      if (!deviceId) continue;
-      const row = deviceRowSafe(boundAccount(index, devices, deviceId, config.accountId), deviceId);
-      const keys = activeKeysOf(row);
-      if (!keys) continue;
-      if (boundAccount(index, devices, deviceId, config.accountId) !== accountId) continue;
-      out.push({ ws: clientSocket, deviceId, keyFp: keyFingerprint(keys.signPub) });
-    }
-    return out;
-  };
-
-  /**
-   * Content key grant routing (design sections 3.2/7 passthrough): delivers opaque grant blobs to
-   * online endpoints holding the target fingerprint without parsing or persisting. Exposed on ctx for viewer.js.
-   */
-  const routeContentKeyGrant = (accountId, toKeyFp, frame) => {
-    // Deliver to EVERY endpoint holding the target fingerprint, never just the
-    // first match: one device normally holds two local connections with the
-    // same keyFp -- the attach window connection (which does not process grant
-    // frames) and the extension bridge connection (which does) -- and first-
-    // match routing silently drops the grant whenever the window connected
-    // first. Delivery is idempotent (receivers store the same ACK; non-
-    // processing connections ignore the frame). Keyed viewers are first-class
-    // targets too and always get their matching copies, not only when no local
-    // end matched. Returns true iff at least one send succeeded, so callers
-    // still answer "offline" when the target is genuinely unreachable.
-    let delivered = false;
-    for (const endpoint of keyEndpoints(accountId)) {
-      if (endpoint.keyFp !== toKeyFp) continue;
-      if (send(endpoint.ws, frame, config)) delivered = true;
-    }
-    if (typeof relayContext.viewerKeyEndpoints === "function") {
-      for (const viewerEndpoint of relayContext.viewerKeyEndpoints(accountId)) {
-        if (viewerEndpoint.keyFp !== toKeyFp) continue;
-        if (send(viewerEndpoint.ws, frame, config)) delivered = true;
-      }
-    }
-    return delivered;
-  };
-  relayContext.routeContentKeyGrant = routeContentKeyGrant;
-  // The viewer channel needs the local endpoint list to broadcast content_key_request
-  // frames from viewers to the account's keyed devices.
-  relayContext.localKeyEndpoints = keyEndpoints;
-
-  /** Passthrough shape check for content_key_grant: {to, nonce, ct} plus optional valid fromBoxPub. */
-  const cleanKeyGrant = (raw) => {
-    if (!raw || typeof raw !== "object") return null;
-    const to = typeof raw.to === "string" ? raw.to : "";
-    const nonce = typeof raw.nonce === "string" ? raw.nonce : "";
-    const ct = typeof raw.ct === "string" ? raw.ct : "";
-    if (!/^[0-9a-f]{16}$/.test(to) || !nonce || nonce.length > 64 || !ct) return null;
-    const ctBytes = b64buf(ct);
-    if (!ctBytes || ctBytes.length > PROTOCOL.limits.wrappedKeyMaxBytes) return null;
-    const out = { to, nonce, ct };
-    if (typeof raw.fromBoxPub === "string" && p256PubKey(raw.fromBoxPub)) out.fromBoxPub = raw.fromBoxPub;
-    return out;
-  };
-  relayContext.cleanKeyGrant = cleanKeyGrant;
-
   /** Normalize pairing device info (shared by handlePair and pair_request): optional safeId id, required name and platform. */
   const cleanPairDevice = (device, fallbackName) => {
     const raw = device && typeof device === "object" ? device : {};
@@ -934,7 +848,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       log("rejected re-pairing: device uses key pairing; legacy downgrade blocked", accountId, deviceId);
       return { ok: false, code: "device_mismatch", error: "Key-based pairing is already enabled on this device; legacy re-pairing is disabled (use the latest attach; to start over, revoke the device in the admin panel first)" };
     }
-    if (keys && prevKeys && prevKeys.signPub !== keys.signPub) {
+    if (keys && prevKeys && (prevKeys.signPub !== keys.signPub || prevKeys.boxPub !== keys.boxPub)) {
       // Active unrevoked keys cannot be replaced via pairing; use key_update or revoke first (section 3.5).
       log("rejected re-pairing: active key already registered; key replacement blocked", accountId, deviceId);
       return { ok: false, code: "device_mismatch", error: "This device's key is already registered and active; pairing cannot replace it (use key_update to rotate keys, or revoke the device before re-pairing)" };
@@ -954,15 +868,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
     if (keys) {
       // Key-mode issuance: register public keys and revoke/skip device tokens (section 3.4).
-      // hasKeyHolder reports whether another device on this account already holds an active key
-      // (proxy signal since relay never holds the ACK itself) so attach requests the ACK instead of forking one.
-      let hasKeyHolder = false;
+      // A registered viewer may already have the account key before
+      // the first computer is paired. A registration without a report
+      // does not itself make a browser a holder.
+      let hasKeyHolder;
       try {
-        for (const row of index.listDevices(accountId)) {
-          if (!row || row.id === deviceId) continue;
-          if (activeKeysOf(row)) { hasKeyHolder = true; break; }
-        }
-      } catch {}
+        hasKeyHolder = index.hasContentKey(accountId) ||
+          index.listDevices(accountId).some(row => row.id !== deviceId && !!activeKeysOf(row));
+      } catch {
+        return { ok: false, code: "server_error", error: "Could not verify the current account key status" };
+      }
       try {
         const prevFps = Array.isArray(prevRow && prevRow.prevKeyFps) ? [...prevRow.prevKeyFps] : [];
         if (prevRevoked && prevRow.keys && prevRow.keys.sign && typeof prevRow.keys.sign.pub === "string") {
@@ -1176,7 +1091,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     send(socket, { type: "pair_request_result", proto: PROTOCOL.proto, ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
   };
 
-  const hasPlainHistory = (info) => !info.enc && (info.msgCount > 0 || info.indexing || info.indexFailed);
+  const requireCrypto = (socket, room) => {
+    send(socket, { ...errorFrame("crypto_required", undefined, { room }), retryable: false }, config);
+  };
   const registered = (socket, room) => {
     const info = store.info(room.id);
     // An indexing placeholder looks like an empty plaintext generation.
@@ -1191,8 +1108,57 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       }).catch((err) => log("room anchor unavailable:", room.id, err.message));
       return;
     }
-    send(socket, { type: "room_registered", room: room.id, epoch: room.epoch, rev: info.rev, seq: info.seq, msgCount: info.msgCount, firstHash: info.firstHash, lastHash: info.lastHash, tailHashes: store.tailHashes(room.id), enc: info.enc || 0,
-      ...(info.historyIncomplete ? { historyIncomplete: true } : {}) }, config);
+    const meta = info.enc && hasCap(socket, "crypto.content") ? store.encInfo(room.id) : null;
+    send(socket, {
+      type: "room_registered", room: room.id, epoch: room.pendingEpoch ?? room.epoch,
+      rev: info.rev, seq: info.seq, msgCount: info.msgCount, firstHash: info.firstHash,
+      lastHash: info.lastHash, tailHashes: store.tailHashes(room.id), enc: info.enc || 0,
+      ...(meta && { keyInfo: { ackFp: meta.ackFp || null, rckWrap: meta.rckWrap || null } }),
+      ...(room.sealing && { keyPending: true }),
+      ...((info.historyIncomplete || info.indexFailed) && { historyIncomplete: true }),
+    }, config);
+  };
+
+  // Do not publish a writer, send switches or route viewer work while
+  // the host is recovering a key or verifying a migration.
+  const activate = (socket, room) => {
+    room.sealing = false;
+    room.online = true;
+    if (room.pendingEpoch) room.epoch = room.pendingEpoch;
+    if (room.pendingInstance) room.instance = room.pendingInstance;
+    room.pendingEpoch = null;
+    room.pendingInstance = null;
+    noteActive(room);
+    registered(socket, room);
+    // O2 gate/switch replay on bridge (re)connect (bridge memory resets to defaults).
+    pushDialogGate(room, config, true);
+    // Rooms that registered after the viewer's last explicit set
+    // adopt their own account's value, so their bridges do not
+    // silently stay at the default (see viewer.js fan-out) or leak across accounts.
+    const roomSwitches = room.accountId ? rooms.accountSwitchesFor(room.accountId) : null;
+    if (roomSwitches && typeof room.dialogRemoteAnswer !== "boolean" && typeof roomSwitches.dialogRemoteAnswer === "boolean") {
+      room.dialogRemoteAnswer = roomSwitches.dialogRemoteAnswer;
+    }
+    if (typeof room.dialogRemoteAnswer === "boolean") {
+      send(socket, { type: "dialog_answer_switch", room: room.id, enabled: room.dialogRemoteAnswer }, config);
+    }
+    // G1/G2 switch replay (same rule as dialog_answer_switch).
+    if (roomSwitches && typeof room.askUserEnabled !== "boolean" && typeof roomSwitches.askUserEnabled === "boolean") {
+      room.askUserEnabled = roomSwitches.askUserEnabled;
+    }
+    if (typeof room.askUserEnabled === "boolean") {
+      send(socket, { type: "ask_user_switch", room: room.id, enabled: room.askUserEnabled }, config);
+    }
+    if (roomSwitches && !room.approvalGateSwitch && roomSwitches.approvalGateSwitch) {
+      room.approvalGateSwitch = roomSwitches.approvalGateSwitch;
+    }
+    if (room.approvalGateSwitch) {
+      send(socket, { type: "approval_gate_switch", room: room.id, ...room.approvalGateSwitch }, config);
+    }
+    // D-4: this live registration supersedes the empty shells
+    // earlier attach runs left for the same device + workspace.
+    try { rooms.supersedeStaleShells(room); } catch (shellSweepError) { log("stale shell sweep error:", shellSweepError.message); }
+    rooms.broadcastRoomList();
   };
 
   /** Enc rooms (design sections 5/7): when a room becomes encrypted (register
@@ -1224,6 +1190,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   /** Broadcast snapshot after store update: full on reset/seed, delta on append.
    *  Replays in-progress assistant draft on full snapshots only, followed by cached room state. */
   const publishSnapshot = (room, storeResult) => {
+    room.confirmedEmpty = false;
     rooms.invalidate(room.id);
     if (!room.viewers.size) return;
     let sent = false;
@@ -1291,6 +1258,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         log("store write error (live stream unaffected):", storeWriteError.message);
       }
     }
+    if (assignedSeq || type === "remote_message_delivered" || type === "message_start") room.confirmedEmpty = false;
     if (assignedSeq || type === "remote_message_failed") rooms.invalidate(room.id);
     // E1: remember delivery finals per room (see recordFinalFrame
     // in rooms.js). The live broadcast below only reaches the
@@ -1398,6 +1366,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const source = requestSource(request);
     attachCommon(socket, config, {
       onMessage(frame, frameBytes, wireBytes) {
+        if (socket.readyState !== 1) return;
         const state = socket._state;
         if (!state.authed) {
           if ((frame.type === "auth" || frame.type === "pair" || frame.type === "pair_request") &&
@@ -1424,7 +1393,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const row = deviceRowSafe(pend.accountId, pend.deviceId);
             if (revokedKeysOf(row)) return fail("device_revoked");
             const keys = activeKeysOf(row);
-            if (!keys || keyFingerprint(keys.signPub) !== pend.keyFp) return fail("device_mismatch");
+            if (!keys || keys.signPub !== pend.signPub || keys.boxPub !== pend.boxPub) return fail("device_mismatch");
             if (!verifyEd25519(keys.signPub, authPayload(pend.deviceId, pend.nonce, pend.clientNonce), frame.sig)) {
               log("key auth signature verification failed:", pend.deviceId);
               return fail("auth_failed", "Invalid signature");
@@ -1436,6 +1405,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             state.auth = "key";
             state.boundDeviceId = pend.deviceId;
             state.accountId = pend.accountId;
+            relayContext.contentKeys.register(socket, "device", pend.deviceId, keys);
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, accountId: pend.accountId, auth: "key", deviceId: pend.deviceId };
             // §7: key-authed connections learn the account's currently agreed ackFp
             // (null while unknown or diverged) so the end can reconcile its own copy.
@@ -1478,7 +1448,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const clientNonce = b64buf(frame.clientNonce);
             if (!clientNonce || clientNonce.length < 16 || clientNonce.length > 64) return fail("auth_failed", "Invalid clientNonce (must be 16-64 bytes, base64-encoded)");
             const nonce = crypto.randomBytes(PROTOCOL.limits.authNonceBytes);
-            state.keyAuth = { deviceId, accountId, keyFp: frame.keyFp, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
+            state.keyAuth = { deviceId, accountId, signPub: keys.signPub, boxPub: keys.boxPub, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
             send(socket, { type: "auth_challenge", nonce: nonce.toString("base64"), expiresAt: state.keyAuth.expiresAt }, config);
             return;
           }
@@ -1523,6 +1493,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           send(socket, authResult, config);
           log("local authenticated", state.auth, state.boundDeviceId || "", helloText(state));
           return;
+        }
+        const owner = socket._room;
+        if (owner?.local === socket && owner.sealing &&
+            !["room_register", "room_closed", "ack_report", "key_update", "content_key_request",
+              "content_key_grant", "sync"].includes(frame.type) &&
+            !(frame.type === "snapshot" && frame.migration)) {
+          return requireCrypto(socket, owner.id);
         }
         const replay = frame.type === "event" && frame.receiptReplay === true;
         if (replay && (frame.event?.type === "remote_message" ||
@@ -1691,11 +1668,18 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 return;
               }
             }
+            if (state.auth === "key" && (!state.ackFp || !hasCap(socket, "crypto.content") ||
+                !relayContext.contentKeys.current(socket))) return requireCrypto(socket, rid);
             if (!bindWriter({ index, store }, resolvedRoomAccount, claimedDevice, frame.room, existing, grant)) {
               send(socket, errorFrame("session_switched", "A different copy owns this session", { room: rid }), config);
               socket.close(4003, "Session copy changed");
               return;
             }
+            // Refuse a divergent declaration before it can replace a
+            // healthy host, mark a room online or reset the old epoch.
+            const decision = roomProtection.registration(socket, frame.room, store);
+            if (!decision) return requireCrypto(socket, rid);
+            if (decision.install && !store.setEncMeta(rid, decision.install)) return requireCrypto(socket, rid);
             // D-4: registration must not renew the idle clock (see
             // Rooms.get); the offline paths stamp it when the session ends.
             const room = rooms.get(rid, { activity: false });
@@ -1719,6 +1703,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               if (old.local === socket) {
                 old.local = null;
                 old.online = false;
+                old.sealing = false;
+                old.pendingEpoch = old.pendingInstance = null;
                 if (!old.viewers.size) store.releaseCache?.(old.id);
                 // D-4: the idle window runs from when the session ended.
                 rooms.touch(old);
@@ -1735,8 +1721,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (room.local !== socket || !room.hostRevision) room.hostRevision = crypto.randomBytes(8).toString("hex");
             room.local = socket;
             room.lastLocal = socket;
+            const wasOnline = room.online;
+            room.confirmedEmpty = false;
+            if (decision.install || decision.sealing) rooms.invalidate(room.id);
             room.contentKeyHost = state.auth === "key";
-            room.online = true;
+            room.sealing = decision.sealing;
+            room.online = !decision.sealing;
             // A replacement process must never inherit its predecessor's
             // launch association, even if it reuses the same room ID.
             const launchId = frame.room?.launchId;
@@ -1758,7 +1748,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const piVersion = frame.room && typeof frame.room.piVersion === "string" ? frame.room.piVersion.trim() : "";
             room.piVersion = piVersion && piVersion.length <= 64 && /^[\x21-\x7e]+$/.test(piVersion) ? piVersion : null;
             room.lastRegisterAt = Date.now();
-            noteActive(room);
             // Branch generation epoch (bumped on navigate_tree / /tree): changing epoch within the same instance
             // resets storage; changing instance (pi restart/reload) preserves storage and lets extension sync by hash.
             // Older extensions without instance keep the legacy "epoch change resets" behavior.
@@ -1775,80 +1764,29 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               if (clearSessionState(room, { keepSchedules: !!keepSchedules })) broadcastRoomAttention(rooms, room, config);
             }
             const epochChanged = epoch && room.epoch && epoch !== room.epoch && sameInstance;
-            const regEncDecl = frame.room && frame.room.enc
-              ? (typeof frame.room.enc === "object" ? frame.room.enc : frame.room)
-              : null;
-            // A first registration with a key can discover existing plaintext.
-            // Neither registration nor older clients' migration epoch bump may
-            // change that generation before store.migrateRoom accepts it.
-            const prior = regEncDecl && store.info(room.id);
-            const needsMigration = prior && hasPlainHistory(prior);
-            const regEncExisting = prior && prior.enc ? store.encInfo(room.id) : null;
-            if (epochChanged && !needsMigration) {
+            socket._room = room;
+            if (decision.sealing) {
+              room.pendingEpoch = epoch || room.epoch;
+              if (instance) room.pendingInstance = instance;
+              clearActive(room);
+              cancelResend(room);
+              registered(socket, room);
+              if (wasOnline) rooms.broadcastRoomList();
+              return;
+            }
+            if (epochChanged && !decision.waiting) {
               try { store.reset(room.id); } catch (storeResetError) { log("store reset error:", storeResetError.message); }
               rooms.invalidate(room.id);
               if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
               log("session generation changed, resetting store:", room.id, room.epoch, "->", epoch);
             }
+            room.pendingEpoch = null;
+            room.pendingInstance = null;
             if (epoch) room.epoch = epoch;
             if (instance) room.instance = instance;
-            const wasRegistered = socket._room === room;
-            socket._room = room;
-            socket._legacyMigration = null;
-            if (regEncDecl && store && typeof store.setEncMeta === "function") {
-              if (!hasCap(socket, "crypto.content")) {
-                log("rejected enc declaration (missing crypto.content cap):", room.id);
-                send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
-              } else if (encDeclChangesAckFp(regEncExisting, regEncDecl)) {
-                // Phase 4 gate B: an ackFp transition may not ride a plain
-                // re-registration. Refuse the declaration (the stored meta
-                // stays authoritative and is what room_registered reports
-                // back), but let the registration itself proceed.
-                log("rejected enc declaration (ackFp transition guard gate B):", room.id, regEncExisting.ackFp, "->", regEncDecl.ackFp);
-                send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
-              } else if (needsMigration) {
-                // Pre-fix extensions put the metadata only on the second
-                // registration and expect an empty anchor. Ask for their
-                // pending migration explicitly without faking that anchor.
-                if (wasRegistered && epochChanged) {
-                  socket._legacyMigration = { room, ackFp: regEncDecl.ackFp, rckWrap: regEncDecl.rckWrap };
-                }
-              } else if (store.setEncMeta(room.id, regEncDecl)) {
-                evictIncapableViewers(room);
-              }
-            }
+            if (decision.install) evictIncapableViewers(room);
             log("room registered:", room.id, room.label || "", "epoch", room.epoch);
-            if (socket._legacyMigration) send(socket, { type: "snapshot_request", room: room.id, reason: "migration" }, config);
-            else registered(socket, room);
-            // O2 gate/switch replay on bridge (re)connect (bridge memory resets to defaults).
-            pushDialogGate(room, config, true);
-            // Rooms that registered after the viewer's last explicit set
-            // adopt their own account's value, so their bridges do not
-            // silently stay at the default (see viewer.js fan-out) or leak across accounts.
-            const roomSwitches = room.accountId ? rooms.accountSwitchesFor(room.accountId) : null;
-            if (roomSwitches && typeof room.dialogRemoteAnswer !== "boolean" && typeof roomSwitches.dialogRemoteAnswer === "boolean") {
-              room.dialogRemoteAnswer = roomSwitches.dialogRemoteAnswer;
-            }
-            if (typeof room.dialogRemoteAnswer === "boolean") {
-              send(socket, { type: "dialog_answer_switch", room: room.id, enabled: room.dialogRemoteAnswer }, config);
-            }
-            // G1/G2 switch replay (same rule as dialog_answer_switch).
-            if (roomSwitches && typeof room.askUserEnabled !== "boolean" && typeof roomSwitches.askUserEnabled === "boolean") {
-              room.askUserEnabled = roomSwitches.askUserEnabled;
-            }
-            if (typeof room.askUserEnabled === "boolean") {
-              send(socket, { type: "ask_user_switch", room: room.id, enabled: room.askUserEnabled }, config);
-            }
-            if (roomSwitches && !room.approvalGateSwitch && roomSwitches.approvalGateSwitch) {
-              room.approvalGateSwitch = roomSwitches.approvalGateSwitch;
-            }
-            if (room.approvalGateSwitch) {
-              send(socket, { type: "approval_gate_switch", room: room.id, ...room.approvalGateSwitch }, config);
-            }
-            // D-4: this live registration supersedes the empty shells
-            // earlier attach runs left for the same device + workspace.
-            try { rooms.supersedeStaleShells(room); } catch (shellSweepError) { log("stale shell sweep error:", shellSweepError.message); }
-            rooms.broadcastRoomList();
+            activate(socket, room);
             break;
           }
           case "event": {
@@ -1867,22 +1805,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // - Plaintext rooms honor cryptoPlaintextRooms: readonly/deny
             //   reject record-bearing writes.
             const roomEncMeta = store ? store.encInfo(room.id) : null;
+            if (!roomEncMeta && room.contentKeyHost) return requireCrypto(socket, room.id);
             if (roomEncMeta) {
               if (!hasCap(socket, "crypto.content")) {
                 log("rejected write to enc room (missing crypto.content cap):", room.id, type);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
                 return;
               }
-              if (type === "message_end" && !(frame.event.message && frame.event.message.enc === 1)) {
-                log("rejected plaintext message_end in enc room:", room.id);
-                send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
-                return;
-              }
-              if (type === "remote_message" && !(typeof frame.event.h === "string" && typeof frame.event.ct === "string")) {
-                log("rejected plaintext remote_message in enc room:", room.id);
-                send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
-                return;
-              }
+              if (!roomProtection.sealedEvent(frame.event)) return requireCrypto(socket, room.id);
             } else {
               if ((type === "message_end" || type === "remote_message" || type === "tool_execution_end") &&
                   ((config && config.cryptoPlaintextRooms) || "allow") !== "allow") {
@@ -1893,6 +1823,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               shrinkImagesDeep(frame.event);
             }
             if (type === "remote_message_failed") frame.event.code = failureCode(frame.event.code);
+            if (roomEncMeta && (type === "remote_message_failed" || type === "remote_message_delivered")) {
+              const { cid, h } = frame.event;
+              const code = Object.hasOwn(PROTOCOL.errors, frame.event.code) ? frame.event.code : "internal";
+              frame.event = {
+                type, cid, at: Date.now(),
+                ...(typeof h === "string" && /^[a-f0-9]{64}$/.test(h) && { enc: 1, h }),
+                ...(type === "remote_message_failed" && { code, error: PROTOCOL.errors[code].message }),
+              };
+            }
             if (REMOTE_MESSAGE_EVENTS.has(type) && "cid" in frame.event) {
               const cid = cleanCid(frame.event.cid);
               if (cid) frame.event.cid = cid;
@@ -1913,11 +1852,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try { rememberQueue(room, frame.event); } catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
             }
             if (type === "remote_queue_state") {
-              try {
-                rememberRemoteQueue(room, frame.event, !!roomEncMeta || frame.event.enc === 1);
-                // Broadcast the sanitized cached snapshot so caps apply to live viewers as well
-                if (room.remoteQueue) frame.event = { type: "remote_queue_state", rev: room.remoteQueue.rev, items: room.remoteQueue.items };
-              } catch (remoteQueueCacheError) { log("remote queue cache error:", remoteQueueCacheError.message); }
+              if (roomEncMeta) {
+                const { rev, ct } = frame.event;
+                room.remoteQueue = { rev, ct, enc: 1, at: Date.now() };
+              } else {
+                if (!Array.isArray(frame.event.items) || frame.event.enc === 1) return;
+                rememberRemoteQueue(room, frame.event);
+                // Publish exactly the version cached for a late join.
+                frame.event = { type, rev: room.remoteQueue.rev, items: room.remoteQueue.items };
+              }
             }
             if (type === "task_list_state") {
               const snapshot = rememberTaskList(room, frame.event, config, !!roomEncMeta);
@@ -1927,7 +1870,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (type === "agent_state") {
               try { rememberAgentState(room, frame.event); } catch (agentStateCacheError) { log("agent state cache error:", agentStateCacheError.message); }
             }
-            if (type === "message_start") {
+            if (roomEncMeta) {
+              // Encrypted fragments cannot be concatenated into a draft.
+              // Keeping such a prefix wastes memory and CPU on every token.
+              room.assistantDraft = null;
+            } else if (type === "message_start") {
               try { rememberAssistantStart(room, frame.event); } catch (assistantCacheError) { log("assistant draft cache error:", assistantCacheError.message); }
             } else if (type === "message_update") {
               try { rememberAssistantDelta(room, frame.event, config); } catch (assistantCacheError) { log("assistant draft cache error:", assistantCacheError.message); }
@@ -1991,7 +1938,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try { cleanExtNotifySealed(frame.event); } catch (notifyCleanError) { log("ext_notify sealed sanitize error:", notifyCleanError.message); }
             }
             if (type === "ext_status") {
-              try { rememberExtStatus(room, frame.event); } catch (statusCacheError) { log("ext_status cache error:", statusCacheError.message); }
+              try {
+                rememberExtStatus(room, frame.event, !!roomEncMeta);
+                if (roomEncMeta) frame.event = room.extStatus;
+              } catch (statusCacheError) {
+                log("ext_status cache error:", statusCacheError.message);
+                return;
+              }
             }
             publishEvent(socket, room, frame.event, { terminal });
             break;
@@ -2000,75 +1953,51 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const room = ownRoom(socket, frame);
             if (!room) return;
             const messages = Array.isArray(frame.messages) ? frame.messages : [];
-            // Phase 3 snapshot gates (design sections 5/7), same discipline as
-            // the event gate: enc rooms only take snapshot writes from
-            // crypto.content connections; declaring enc also requires the cap;
-            // plaintext-policy modes reject plaintext snapshot writes.
-            const snapEncMeta = store ? store.encInfo(room.id) : null;
-            // Enc declaration spellings (same as room_register): flat fields on
-            // the frame ({enc:1, ackFp, rckWrap}) or a nested enc object.
-            const snapEncDecl = frame.enc ? (typeof frame.enc === "object" ? frame.enc : frame) : null;
-            const declaresEnc = !!snapEncDecl;
-            if ((snapEncMeta || declaresEnc) && !hasCap(socket, "crypto.content")) {
-              log("rejected snapshot write for enc room (missing crypto.content cap):", room.id);
-              send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
+            const snapEncMeta = store.encInfo(room.id);
+            const meta = roomProtection.declaration(frame);
+            const declaresEnc = !!frame.enc;
+            const sealed = !!(snapEncMeta || declaresEnc || room.contentKeyHost);
+            const hasPointer = !!(frame.ackFp != null || frame.rckWrap != null || typeof frame.enc === "object");
+            if (sealed && (!hasCap(socket, "crypto.content") ||
+                (hasPointer && !meta) || (!snapEncMeta && !meta) || !Array.isArray(frame.messages) ||
+                !messages.every(roomProtection.sealedMessage))) {
+              return requireCrypto(socket, room.id);
+            }
+            if (!sealed && (config.cryptoPlaintextRooms || "allow") !== "allow") {
+              send(socket, errorFrame("unsupported", "Plaintext room writes are disabled", { room: room.id }), config);
               return;
             }
-            if (!snapEncMeta && !declaresEnc && ((config && config.cryptoPlaintextRooms) || "allow") !== "allow") {
-              log("rejected plaintext snapshot write (cryptoPlaintextRooms =", (config && config.cryptoPlaintextRooms) || "allow", "):", room.id);
-              send(socket, { type: "error", code: "unsupported", retryable: false, room: room.id, message: "plaintext room writes are disabled by the cryptoPlaintextRooms policy" }, config);
-              return;
-            }
-            // Phase 4 gate B: the same ackFp-transition guard as
-            // room_register. A snapshot whose declaration would move the
-            // room's stored ackFp is refused wholesale (crypto_required),
-            // like this path's other crypto refusals — its records were
-            // sealed under the declaring end's divergent key state and
-            // must not land in the room. Migration frames are exempt:
-            // their meta is applied by store.migrateRoom after
-            // verification, one of the two legitimate transition channels.
-            if (declaresEnc && !frame.migration && encDeclChangesAckFp(snapEncMeta, snapEncDecl)) {
-              log("rejected enc snapshot declaration (ackFp transition guard gate B):", room.id, snapEncMeta.ackFp, "->", snapEncDecl.ackFp);
-              send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
-              return;
-            }
-            // Migration frames skip the standalone declaration on purpose: the
-            // declaration is part of the migration and may only take effect
-            // AFTER the trailer verifies (design section 5 — verification
-            // precedes any state change; migrateRoom applies the meta itself
-            // once verification passes). Applying it here would flip a
-            // still-plaintext room to enc on a refused migration.
-            if (declaresEnc && !frame.migration && store && typeof store.setEncMeta === "function") {
-              // A delayed seed or a retry without a trailer must not commit
-              // the declaration either. Re-offer the authoritative anchor.
-              if (!snapEncMeta && hasPlainHistory(store.info(room.id))) {
-                registered(socket, room);
-                return;
+            // Install migration metadata and records together, only
+            // after verifying the trailer. Never reinterpret a retry as
+            // a declaration, even when the previous write failed.
+            if (frame.migration) {
+              if (!meta || (room.contentKeyHost &&
+                  (!relayContext.contentKeys.current(socket) || state.ackFp !== meta.ackFp))) {
+                return requireCrypto(socket, room.id);
               }
-              if (store.setEncMeta(room.id, snapEncDecl)) evictIncapableViewers(room);
-            }
-            if (frame.migration && store && typeof store.migrateRoom === "function") {
-              // Encrypted-generation migration (design section 5): the store
-              // verifies the trailer before touching the plaintext generation;
-              // a second live writer blocks the deletion step entirely.
               const hasLiveWriter = !!(room.busy || (room.local && room.local !== socket));
-              const legacy = socket._legacyMigration?.room === room && !snapEncMeta;
-              const declaration = legacy && frame.enc === 1 && frame.ackFp == null && frame.rckWrap == null
-                ? socket._legacyMigration : snapEncDecl;
-              const migration = store.migrateRoom(room.id, messages, frame.migration, declaration, { hasLiveWriter });
+              const migration = store.migrateRoom(room.id, messages, frame.migration, meta, { hasLiveWriter });
+              send(socket, { type: "migration_result", room: room.id, ok: migration.ok,
+                ...(migration.ok ? { msgCount: migration.msgCount, lastHash: migration.lastHash } : { reason: migration.reason }) }, config);
               if (migration.ok) {
-                socket._legacyMigration = null;
                 log("room migration to encrypted generation completed:", room.id, migration.msgCount, "messages");
+                // No plaintext cache may survive the generation change.
+                if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
                 evictIncapableViewers(room);
                 cancelResend(room);
+                activate(socket, room);
                 publishSnapshot(room, { reset: true });
-                rooms.broadcastRoomList();
               } else {
-                log("room migration verification failed (both generations retained):", room.id, migration.reason);
+                log("room migration verification failed:", room.id, migration.reason);
               }
-              send(socket, { type: "migration_result", room: room.id, ok: migration.ok, ...(migration.ok ? { msgCount: migration.msgCount, lastHash: migration.lastHash } : { reason: migration.reason }) }, config);
-              if (legacy && migration.ok) registered(socket, room);
               return;
+            }
+            if (meta && snapEncMeta && !sameEncMeta(snapEncMeta, meta)) return requireCrypto(socket, room.id);
+            if (meta && !snapEncMeta) {
+              if (room.contentKeyHost) return requireCrypto(socket, room.id);
+              if (roomProtection.pendingHistory(store.info(room.id))) return registered(socket, room);
+              if (!store.setEncMeta(room.id, meta)) return requireCrypto(socket, room.id);
+              evictIncapableViewers(room);
             }
             // Encrypted payloads skip image rewriting (nothing readable inside a
             // ct; rewriting would break the h anchors).
@@ -2077,7 +2006,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // append mode with empty messages remains a no-op.
             if (frame.mode !== "append" && !messages.length) {
               const info = store.info(room.id);
+              if (info.indexing || info.indexFailed) return;
               if (!info.msgCount) {
+                // Remember the explicit empty answer for this writer. A
+                // subsequent subscriber need not ask again, even after
+                // the short-lived serialized snapshot is evicted.
+                room.confirmedEmpty = true;
+                rooms.invalidate(room.id);
                 cancelResend(room);
                 const emptyEncMeta = store.encInfo(room.id);
                 const emptyEncFields = emptyEncMeta ? { enc: 1, keyInfo: { ackFp: emptyEncMeta.ackFp || null, rckWrap: emptyEncMeta.rckWrap || null } } : {};
@@ -2207,8 +2142,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             log("command_result:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
             // low-20: late result after relay timeout -- still settle, run onResult, and update dedupe table.
             if (entry._timedOut && !entry.done) log("late command_result received after timeout (reconciling):", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
-            let result;
-            if (entry.fileGrant) {
+            let result = commandReply(entry, frame, store, config);
+            if (result) {
+              // Already validated and projected. Never copy sibling fields.
+            } else if (entry.fileGrant) {
               result = fileReply(entry, frame, entry.waiters[0]?.ws, { devices, store, config });
             } else if (entry.command === "get_mcp_runtime") {
               const code = frame.ok === false && Object.hasOwn(PROTOCOL.errors, frame.code) ? frame.code : "invalid_response";
@@ -2220,7 +2157,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 : { ok: false, error: String(frame.error || "Local execution failed"), code: failureCode(frame.code) };
             }
             // Shrink images in command replies too so large base64 payloads don't blow viewer frame limits
-            if (result.ok && result.data && !entry.fileGrant) shrinkImagesDeep(result.data);
+            if (result.ok && result.data && !entry.fileGrant && !entry.protection?.binding) shrinkImagesDeep(result.data);
             entry.done = true;
             entry.result = result;
             entry.at = Date.now();
@@ -2272,9 +2209,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const room = rooms.peek(String(frame.room || ""));
             if (!room || (room.local !== socket && room.lastLocal !== socket)) return;
             const hasEncH = frame.enc === 1 && typeof frame.h === "string" && /^[0-9a-f]{64}$/.test(frame.h);
-            const event = hasEncH
-              ? { type: "remote_message_failed", enc: 1, h: frame.h, error: String(frame.error || "Message was not injected"), code: failureCode(frame.code), at: Date.now() }
-              : { type: "remote_message_failed", text: String(frame.text || ""), error: String(frame.error || "Message was not injected"), code: failureCode(frame.code), at: Date.now() };
+            const sealed = hasEncH || room.contentKeyHost || !!store.encInfo(room.id);
+            const code = sealed && !Object.hasOwn(PROTOCOL.errors, frame.code) ? "internal" : failureCode(frame.code);
+            const event = {
+              type: "remote_message_failed", code, at: Date.now(),
+              error: sealed ? PROTOCOL.errors[code].message : String(frame.error || "Message was not injected"),
+              ...(hasEncH ? { enc: 1, h: frame.h } : !sealed && { text: String(frame.text || "") }),
+            };
             const cid = cleanCid(frame.cid);
             if (cid) event.cid = cid;
             try { if (store.markRemoteFailed(room.id, hasEncH ? null : event.text, cid, hasEncH ? frame.h : null)) rooms.invalidate(room.id); } catch {}
@@ -2299,6 +2240,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // Session ended: clear pending queues/tasks/dialogs/drafts first (not written to store, no seq/rev).
             broadcastClearedSessionState(room, { settled: true });
             room.online = false;
+            room.sealing = false;
+            room.pendingEpoch = room.pendingInstance = null;
             if (!room.viewers.size) store.releaseCache?.(room.id);
             room.local = null;
             // D-4: the idle window runs from when the session ended.
@@ -2312,81 +2255,21 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             rooms.broadcastRoomList();
             break;
           }
-          case "content_key_request": {
-            // Content key delivery request (phase 1 passthrough, design sections 3.2/7): forward to other
-            // online key-holding clients for this account without storing or caching grants.
-            const deviceId = connDeviceId(socket);
-            if (!deviceId) return;
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
-            const myKeys = activeKeysOf(deviceRowSafe(accountId, deviceId));
-            if (!myKeys) {
-              send(socket, errorFrame("device_mismatch", "This device has no registered public key and cannot request content key delivery"), config);
-              return;
-            }
-            // Stamp requester's keyFp and box public key from the roster so holders can wrap the ACK.
-            const requestFrame = { type: "content_key_request", from: keyFingerprint(myKeys.signPub), fromBoxPub: myKeys.boxPub, accountId };
-            let delivered = 0;
-            for (const endpoint of keyEndpoints(accountId)) {
-              if (endpoint.ws === socket) continue;
-              if (send(endpoint.ws, requestFrame, config)) delivered++;
-            }
-            // Phase 2: keyed viewers are request targets as well — a viewer holding
-            // the ACK can answer a device's delivery request.
-            if (typeof relayContext.viewerKeyEndpoints === "function") {
-              for (const viewerEndpoint of relayContext.viewerKeyEndpoints(accountId)) {
-                if (send(viewerEndpoint.ws, requestFrame, config)) delivered++;
-              }
-            }
-            if (!delivered) {
-              send(socket, errorFrame("offline", "No other key-holding client is currently online for this account. Wait for one to come online and request content key delivery again."), config);
-            }
+          case "content_key_request":
+          case "content_key_grant":
+          case "ack_report":
+            relayContext.contentKeys.handle(socket, frame);
             break;
-          }
-          case "content_key_grant": {
-            // Content key grant (passthrough): sender must be a registered key-holding client; routed by target fingerprint.
-            const deviceId = connDeviceId(socket);
-            if (!deviceId) return;
-            const grant = cleanKeyGrant(frame);
-            if (!grant) {
-              send(socket, errorFrame("bad_args", "Invalid content_key_grant fields (requires to fingerprint, nonce, and ct payload)"), config);
-              return;
-            }
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
-            const myKeys = activeKeysOf(deviceRowSafe(accountId, deviceId));
-            if (!myKeys) {
-              send(socket, errorFrame("device_mismatch", "This device has no registered public key and cannot send content key delivery"), config);
-              return;
-            }
-            // Stamp from/fromBoxPub authoritatively from the roster (ignore sender-supplied values).
-            const grantFrame = { type: "content_key_grant", ...grant, from: keyFingerprint(myKeys.signPub), fromBoxPub: myKeys.boxPub };
-            if (!routeContentKeyGrant(accountId, grant.to, grantFrame)) {
-              send(socket, errorFrame("offline", "Target device is offline; content key could not be delivered (relay does not buffer grants, so resend once it comes online)"), config);
-            }
-            break;
-          }
-          case "ack_report": {
-            // ackFp reconciliation (design §3.5 / §7): only key-authed ends hold an ACK
-            // copy, so only they may report. The relay keeps fingerprints only (never
-            // the key); on divergence every reporting end of the account is warned.
-            if (state.auth !== "key" || !state.boundDeviceId) return;
-            if (!isAckFp(frame.ackFp)) {
-              send(socket, errorFrame("bad_args", "ackFp must be a 16-character lowercase hex fingerprint"), config);
-              return;
-            }
-            const accountId = state.accountId || boundAccount(index, devices, state.boundDeviceId, config.accountId);
-            state.ackFp = frame.ackFp;
-            ackTrackerOf(relayContext).report(accountId, "device:" + state.boundDeviceId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
-            break;
-          }
           case "key_update": {
             // Device key rotation (section 3.5): old DIK signs new public keys (pi-remote-keyupdate-v1).
             // Old fingerprint moves to prevKeyFps and other sockets for this device are disconnected.
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId || deviceId !== connDeviceId(socket)) {
-              if (deviceId) mismatch(socket, "key_update", deviceId);
+            const who = relayContext.contentKeys.current(socket);
+            if (!deviceId || who?.kind !== "device" || deviceId !== who.id) {
+              mismatch(socket, "key_update", deviceId);
               return;
             }
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
+            const accountId = who.accountId;
             const row = deviceRowSafe(accountId, deviceId);
             const cur = activeKeysOf(row);
             if (!cur) {
@@ -2417,8 +2300,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               send(socket, errorFrame("server_error", "Failed to save new public key"), config);
               return;
             }
+            // A valid rotation authorizes the new identity, not continued
+            // use of a connection authenticated under the retired one.
+            const keyFp = keyFingerprint(pubs.signPub);
+            relayContext.contentKeys.revoke("device", accountId, deviceId);
             relayContext.dropDevice(deviceId, { except: socket });
-            log("device key rotated:", accountId, deviceId, "keyFp", keyFingerprint(pubs.signPub));
+            send(socket, { type: "key_updated", deviceId, keyFp }, config);
+            socket.close(4009, "Reconnect with the updated key");
+            log("device key rotated:", accountId, deviceId);
             rooms.broadcastRoomList();
             break;
           }
@@ -2441,9 +2330,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       if (cs) {
         if (cs.authTimer) { clearTimeout(cs.authTimer); cs.authTimer = null; }
         if (cs.pairExpireTimer) { clearTimeout(cs.pairExpireTimer); cs.pairExpireTimer = null; }
-        if (cs.authed && cs.auth === "key" && cs.boundDeviceId) {
-          try { ackTrackerOf(relayContext).forget(cs.accountId || "", "device:" + cs.boundDeviceId + "#" + cs.connId); } catch {}
-        }
+        relayContext.contentKeys.forget(socket);
       }
       // Pending QR-link codes live and die with the requesting socket
       dropPairPending(socket);
@@ -2451,6 +2338,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       if (room && room.local === socket) {
         room.local = null;
         room.online = false;
+        room.sealing = false;
+        room.pendingEpoch = room.pendingInstance = null;
         if (!room.viewers.size) store.releaseCache?.(room.id);
         // D-4: the idle window runs from when the session ended.
         rooms.touch(room);
@@ -2479,6 +2368,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         if (staleRoom !== room && staleRoom.local === socket) {
           staleRoom.local = null;
           staleRoom.online = false;
+          staleRoom.sealing = false;
+          staleRoom.pendingEpoch = staleRoom.pendingInstance = null;
           if (!staleRoom.viewers.size) store.releaseCache?.(staleRoom.id);
           // D-4: the idle window runs from when the session ended.
           rooms.touch(staleRoom);

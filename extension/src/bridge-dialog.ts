@@ -1,4 +1,5 @@
 import { PROTOCOL, RemoteError } from "./constants";
+import { roomRequiresSealing } from "./room-commands";
 import { log, recordDiagError } from "./diag";
 import { APPROVAL_CHOICE_DENY, APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_GATE_TIERS, APPROVAL_READONLY_TOOLS, APPROVAL_SCOPES, APPROVAL_WORKSPACE_WRITE_TOOLS, ASK_USER_TOOL_NAME, DIALOG_KINDS, TAP_TAG, approvalBlockReason, approvalCommandMatchesAllowlist, approvalGateDecision, approvalPathWithinRoot, approvalSummary, askResultError, askResultMultiOk, askResultOk, askResultUnanswered, askSelectComponentFactory, askTimeoutMs, buildDialogOpen, isAskLocalFreeText, makeDialogMethod, makeObserveMethod, multiSelectRange, prepareAskOptions, tapSink, validateAskOptions, validateMultiValues } from "./dialog-approval";
 import type { ApprovalPolicyScope } from "./dialog-approval";
@@ -137,7 +138,8 @@ export function bridgeDialogCancelValue(bridge: any, kind: string): any {
 
 /** Direct remote-answer gate (ask_user / approval gate): does not depend on ctx.ui tap wrapping; active when switch is on, viewers are online, and a room is registered. */
 export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
-  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
+  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId &&
+    (!roomRequiresSealing(bridge, bridge.roomId) || bridge.dialogSealContext()));
 }
 
 /** When the gate flips true (viewer returns, reconnects, or clicks "Enable web answering" on a read-only card),
@@ -162,7 +164,7 @@ export function bridgeBeginDialog(
   onSettle?: (reason: string) => void,
   beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
 ): Promise<any> | null {
-  if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
+  if (!bridge.canRemoteAnswerDirect()) return null;
   if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // Failed self-check falls back to local for O2 tap; direct producers don't rely on tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
@@ -323,11 +325,11 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
 
 /** (b+) interaction-text seal context (crypto.dialog): non-null only
  *  when this room is the confirmed encrypted room AND the relay declared
- *  crypto.dialog in auth_result. encEntry already gates on content
- *  readiness (key auth + relay crypto.content + held ACK); anything less
- *  and interaction frames go out byte-identical to before (b+). */
+ *  crypto.dialog in auth_result. Without these, private dialogs are
+ *  answered locally and the remote side receives no dialog text. */
 export function bridgeDialogSealContext(bridge: any): { entry: any; ack: Buffer } | null {
-  if (!bridge.relayCaps || !bridge.relayCaps.has("crypto.dialog")) return null;
+  if (!bridge.relayCaps?.has("crypto.dialog") || bridge.encWriteRejected ||
+      (bridge.keyState && bridge.keyState.stage !== "ready") || bridge.keyStaleRooms.has(bridge.roomId)) return null;
   const entry = bridge.encEntry(bridge.roomId);
   if (!entry || !entry.rck) return null;
   const ack = bridge.accountAck();
@@ -398,14 +400,13 @@ export function bridgeNoteSealSuccess(bridge: any) {
  *  kept, every text field dropped, no sealed field attached -- and
  *  the failure is recorded through noteSealFailure (D-5: first
  *  failure of an episode is announced loudly, repeats only count).
- *  Plaintext only ever leaves when the seal conditions
- *  themselves do not hold (see dialogSealContext). */
+ *  Only explicitly unencrypted rooms can send plaintext. */
 export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
   if (!ev || typeof ev !== "object") return ev;
   const type = ev.type;
   if (type !== "dialog_open" && type !== "ui_prompt_start" && type !== "ui_prompt_end" && type !== "ext_notify") return ev;
   const ctx = bridge.dialogSealContext();
-  if (!ctx) return ev;
+  if (!ctx) return roomRequiresSealing(bridge, bridge.roomId) ? null : ev;
   try {
     if (type === "dialog_open") {
       // Pack order follows buildDialogOpen's own field order.
@@ -466,10 +467,15 @@ export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
  *  fields with sealed ones, is rejected whole: the caller replies
  *  bad_args and ciphertext never reaches pi as a value. */
 export function bridgeOpenSealedAnswer(bridge: any, msg: any): { ok: boolean; msg?: any } {
-  if (msg.valueEnc === undefined && msg.valuesEnc === undefined && msg.noteEnc === undefined) return { ok: true, msg };
+  const encrypted = roomRequiresSealing(bridge, bridge.roomId);
+  const sealed = msg.valueEnc !== undefined || msg.valuesEnc !== undefined || msg.noteEnc !== undefined;
+  if (!encrypted) return sealed ? { ok: false } : { ok: true, msg };
   if (msg.value !== undefined || msg.values !== undefined || msg.note !== undefined) return { ok: false };
-  const entry = bridge.encEntry(bridge.roomId);
+  const entry = bridge.dialogSealContext()?.entry;
   if (!entry || !entry.rck) return { ok: false };
+  // Confirm/deny use an action only. A textual value or reason must
+  // always use the sealed slot, even during a key transition.
+  if (!sealed) return { ok: true, msg };
   const openField = (field: any): string | null => {
     const ct = typeof field === "string"
       ? field

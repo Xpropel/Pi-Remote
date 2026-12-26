@@ -227,10 +227,10 @@ export class Bridge {
    *  exactly once. */
   authReplayDone = false;
 
-  /** Grants already answered on this connection: requester fingerprint -> ackFp
-   *  that was granted. One grant per requester per connection session; only a
-   *  changed ACK (different ackFp, e.g. after a rotation) re-arms an answer. */
-  ackGrantsAnswered = new Map<string, string>();
+  /** Connection-scoped account custody and room registration. */
+  keyState: { accountId: string; stage: string; roomId: string | null; gen: number | null } | null = null;
+  stopKeyWatch: (() => void) | null = null;
+  grantRetry: ReturnType<typeof setTimeout> | null = null;
 
   /** ackFp most recently sent to the relay in an ack_report frame on this
    *  connection; null = nothing reported yet. The relay forgets an end's
@@ -254,8 +254,7 @@ export class Bridge {
    *  enc record -- which the currently held ACK cannot open. Minting a
    *  fresh RCK for such a room would orphan its whole encrypted history,
    *  so ensureRoomKey refuses and the room sits in this set instead: body
-   *  sends stop (sendEvent / pushSnapshot) and the current content key is
-   *  requested from the account's key holders (noteRoomKeyStale). A room
+   *  sends stop (sendEvent / pushSnapshot) pending an authorized recovery. A room
    *  leaves the set when real key material for it is recovered. */
   keyStaleRooms = new Set<string>();
 
@@ -264,10 +263,6 @@ export class Bridge {
    *  process -- a room never returns to plaintext once enc (generation
    *  resets inherit enc), so entries are never removed. */
   relayEncRooms = new Set<string>();
-
-  /** Rooms for which a key_stale content_key_request already went out on
-   *  this connection; re-armed by socketGone and when a room heals. */
-  staleKeyRequestsSent = new Set<string>();
 
   /** Remote echoes sent for enc rooms, FIFO: { text, h, cid }. Matched
    *  against the superseding user message_end so its envelope can carry

@@ -28,3 +28,18 @@ export function retiredHistory(previous: readonly HistoryDevice[], next: readonl
   }
   return retired
 }
+
+type RoomOwner = { id: string; deviceId?: string | null; accountId?: string | null; clearedAt?: number }
+
+/** A room address is unique only for the lifetime of its current owner.
+ * Retire keys and pending work on replacement even in a background room. */
+export function replacedRoomIds(previous: readonly RoomOwner[], next: readonly RoomOwner[]) {
+  const owners = new Map(next.map(room => [room.id, room]))
+  const replaced = new Set<string>()
+  for (const room of previous) {
+    const after = owners.get(room.id)
+    if (!after || room.accountId !== after.accountId || room.deviceId !== after.deviceId ||
+        (room.clearedAt ?? 0) !== (after.clearedAt ?? 0)) replaced.add(room.id)
+  }
+  return replaced
+}

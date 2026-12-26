@@ -13,7 +13,18 @@ const {
 const BACKLOG = 1536 * 1024;
 const FIRST_PREVIEW_MS = 8;
 const PREVIEW_MS = 25;
+const PREVIEW_SIZES = [4 * 1024, 16 * 1024, 64 * 1024, limits.responseBytes];
 const HANDSHAKE_MS = 15_000;
+
+// Both fanout paths resolve the same current authority. A single recipient
+// can use the login index directly without preparing a JSON collection.
+const recipientFields = "SELECT l.hash,m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits ";
+const recipientAccess = "JOIN members m ON m.id=l.member " +
+  "LEFT JOIN grants g ON g.member=m.id AND g.project=? " +
+  "LEFT JOIN projects p ON p.id=g.project AND p.active=1 AND p.host_hash IS NOT NULL " +
+  "WHERE m.active=1 AND m.revision=l.revision AND m.key_hash IS NOT NULL";
+const singleRecipient = recipientFields + "FROM logins l " + recipientAccess + " AND l.hash=?";
+const multipleRecipients = recipientFields + "FROM json_each(?) keys JOIN logins l ON l.hash=keys.value " + recipientAccess;
 
 function send(socket, schema, frame) {
   if (socket.readyState !== WebSocket.OPEN) return false;
@@ -189,15 +200,15 @@ class TeamLive {
       if (peer.socket.readyState === WebSocket.OPEN && interested(peer)) viewers.push(peer);
     }
     if (!viewers.length) return;
+    if (viewers.length === 1) {
+      const viewer = viewers[0];
+      const actor = this.store.db.one(singleRecipient, project, viewer.hash);
+      if (!actor) viewer.socket.close(4001);
+      else publish(viewer, actor);
+      return;
+    }
     const hashes = JSON.stringify([...new Set(viewers.map(peer => peer.hash))]);
-    const access = new Map(this.store.db.all(
-      "SELECT l.hash,m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits " +
-      "FROM json_each(?) keys JOIN logins l ON l.hash=keys.value JOIN members m ON m.id=l.member " +
-      "LEFT JOIN grants g ON g.member=m.id AND g.project=? " +
-      "LEFT JOIN projects p ON p.id=g.project AND p.active=1 AND p.host_hash IS NOT NULL " +
-      "WHERE m.active=1 AND m.revision=l.revision AND m.key_hash IS NOT NULL",
-      hashes, project,
-    ).map(row => [row.hash, row]));
+    const access = new Map(this.store.db.all(multipleRecipients, hashes, project).map(row => [row.hash, row]));
     for (const viewer of viewers) {
       const actor = access.get(viewer.hash);
       if (!actor) viewer.socket.close(4001);
@@ -344,9 +355,16 @@ class TeamLive {
       if (failed) this.change(peer.host.id, "messages", turn);
       return;
     }
-    turn.buffer ??= Buffer.alloc(limits.responseBytes);
+    // Most replies are small. Grow geometrically instead of reserving the
+    // full 192 KiB on every first fragment, still with one buffer per turn.
+    const end = turn.bytes + bytes;
+    if (!turn.buffer || turn.buffer.length < end) {
+      const next = Buffer.alloc(PREVIEW_SIZES.find(capacity => capacity >= end));
+      turn.buffer?.copy(next, 0, 0, turn.bytes);
+      turn.buffer = next;
+    }
     turn.buffer.write(frame.text, turn.bytes);
-    turn.bytes += bytes;
+    turn.bytes = end;
     turn.timer ??= setTimeout(() => {
       try { this.flush(peer, turn); }
       catch { peer.socket.close(1011); }
@@ -359,6 +377,10 @@ class TeamLive {
     if (this.closed || peer.turn !== turn || turn.stopping ||
       peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
     if (!this.store.running(peer.host, turn.taskId)) return this.abort(peer, "stopped");
+    this.publishPreview(peer, turn);
+  }
+
+  publishPreview(peer, turn) {
     const projectId = peer.host.id;
     // Validate and encode a shared suffix once even if every subscriber has
     // a different sequence. Keep at most one offset within the batch. The
@@ -403,10 +425,12 @@ class TeamLive {
         peer.turn = { taskId: frame.taskId, thread: payload.threadId, member: outcome.member, bytes: 0 };
         send(socket, workerEvent, { type: "run", ...payload });
         this.change(host.id, "messages", peer.turn);
-      } else {
-        send(socket, workerEvent, { type: "skip", taskId: frame.taskId });
-        if (outcome.changedJob) this.change(host.id, "tasks", outcome.changedJob);
+        // This synchronous dispatch has already authorized the current turn.
+        // The worker cannot accept another offer until its result settles.
+        return;
       }
+      send(socket, workerEvent, { type: "skip", taskId: frame.taskId });
+      if (outcome.changedJob) this.change(host.id, "tasks", outcome.changedJob);
       return this.pump(host.id);
     }
     check(turn && frame.taskId === turn.taskId);
@@ -415,11 +439,16 @@ class TeamLive {
     let disposition = "discarded", error = turn.error;
     if (!turn.stopping) {
       const valid = result.is(frame);
-      if (turn.timer && valid && frame.state === "done") this.flush(peer, turn);
+      const pending = !!turn.timer;
+      clearTimeout(turn.timer);
+      turn.timer = null;
       if (!valid) error = "invalid_result";
       else if (frame.state === "done" && !frame.text.trim()) error = "bad_message";
       const changed = this.store.finish(host, turn.taskId, error ? { state: "failed", issue: "invalid_result" } : frame);
       if (changed) {
+        // An accepted result has just passed the full transactional check.
+        // Do not publish the last buffered fragment if that commit failed.
+        if (pending && !error && frame.state === "done") this.publishPreview(peer, turn);
         disposition = error ? "failed" : "committed";
         this.change(host.id, "messages", turn);
       }

@@ -4,7 +4,7 @@ import { setImmediate as turn } from "node:timers/promises"
 import { ComputerMcp } from "../ui/src/relay/data/computerMcp.ts"
 import { isMcpData, isMcpEnvelope, isMutationFrame, isQueryFrame } from "../ui/src/relay/data/contract.generated.ts"
 import { decryptCtText } from "../ui/src/relay/contentDecrypt.ts"
-import { mcpForm, mcpIntent, mcpError } from "../ui/src/pi/settings/pages/mcpEdits.ts"
+import { editsProcess, mcpForm, mcpIntent, mcpError } from "../ui/src/pi/settings/pages/mcpEdits.ts"
 import { MCP_VISIBLE, patchMcpWindow, readMcpWindow } from "../ui/src/pi/settings/pages/mcpWindow.ts"
 import { mcpRuntimeOf } from "../ui/src/pi/model/dialogsData.ts"
 
@@ -240,4 +240,18 @@ test("a late or contradictory receipt requires review without reissuing the edit
     assert.equal(ui.writes.length, 1)
     stop()
   }
+})
+
+test("limited remote command guidance is offered only when a process would be changed or enabled", () => {
+  const denied = { code: "unsupported" }
+  for (const change of [
+    { kind: "settings", patch: { enabled: true } },
+    { kind: "create", transport: "stdio" },
+    { kind: "edit", transport: "stdio", args: [] },
+    { kind: "edit", transport: "stdio", env: null },
+  ]) assert.match(mcpError(denied, editsProcess(change, server)), /remote commands/)
+  for (const change of [
+    toggle, { kind: "remove" }, { kind: "settings", patch: { timeout: 15 } },
+    { kind: "edit", transport: "stdio", description: "New" }, { kind: "create", transport: "http" },
+  ]) assert.doesNotMatch(mcpError(denied, editsProcess(change, server)), /remote commands/)
 })

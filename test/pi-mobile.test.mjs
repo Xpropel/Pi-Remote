@@ -306,7 +306,8 @@ test("S6 r5: desktopAddressOf mirrors mobile deep-link format on room switch and
 test("S6 r5: DesktopApp mounts usePiAddressSync (no-op in static mode; replaceState preserves state)", async () => {
   const hook = await read("ui/src/pi/hooks/usePiAddressSync.ts")
   assert.equal(hook.includes("if (isStatic) return"), true)
-  assert.equal(hook.includes("const moved = lastRoomRef.current !== null && lastRoomRef.current !== roomId"), true, "initial mount is not a switch")
+  assert.match(hook, /JSON\.stringify\(\[deviceId, roomId\]\)/)
+  assert.equal(hook.includes("const moved = lastRoomRef.current !== null && lastRoomRef.current !== owner"), true, "initial mount is not a switch")
   assert.equal(hook.includes('if (url != null) window.history.replaceState(window.history.state, "", url)'), true)
   assert.equal(hook.includes("pushState"), false)
   const desktop = await read("ui/src/pi/containers/DesktopApp.tsx")

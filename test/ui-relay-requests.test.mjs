@@ -4,7 +4,8 @@ import { setImmediate as flush } from "node:timers/promises"
 import test from "node:test"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 import { CommandChannel } from "../ui/src/relay/commands.ts"
-import { attributeSessionsAcrossDevices, RelayError } from "../ui/src/relay/devices.ts"
+import { indexSessions, sessionForTarget } from "../ui/src/pi/model/sidebarSource.ts"
+import { RelayError } from "../ui/src/relay/devices.ts"
 import { RelayActions } from "../ui/src/relay/relayActions.ts"
 import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
 import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
@@ -556,7 +557,7 @@ test("hiding is local and reversible, while purge cannot be undone by an older w
 test("only boolean command acks on their original target can settle success", async () => {
   const ch = new CommandChannel()
   const ws = socket()
-  ch.attach(ws, () => ({ deviceId: "d", accountId: "a" }))
+  ch.attach(ws, () => ({ deviceId: "d", accountId: "a", enc: false }))
   for (const ack of [
     { ok: "false" }, { ok: 1 }, { ok: true, room: "wrong" },
     { ok: true, deviceId: "other" }, { ok: true, notForwarded: true },
@@ -581,7 +582,7 @@ test("only boolean command acks on their original target can settle success", as
 test("interrupted writes stay uncertain unless the relay proves the message was never forwarded", async () => {
   const channel = new CommandChannel()
   const initial = socket()
-  channel.attach(initial)
+  channel.attach(initial, () => ({ deviceId: "d", accountId: "a", enc: false, accessRevision: "b".repeat(32) }))
   channel.connected("same", true)
   const device = channel.deviceCommand("d", "harness_start", {}, 1_000, "lost")
   channel.accepted(initial.sent.at(-1).id, 300)
@@ -595,7 +596,7 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
   assert.equal(channel.accepted(id, 999), false)
   await Promise.all([rejected(device, "result_unknown"), rejected(read, "offline"), rejected(raw, "result_unknown")])
   const next = socket()
-  channel.attach(next)
+  channel.attach(next, () => ({ deviceId: "d", accountId: "a", enc: false, accessRevision: "b".repeat(32) }))
   channel.connected("same", true)
   assert.deepEqual(next.sent.map(frame => frame.command), ["prompt", "set_session_name"])
   assert.ok(next.sent.every(frame => frame.lookupOnly))
@@ -608,14 +609,14 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
 test("repeated short reconnects cannot keep an unaccepted write alive indefinitely", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const channel = new CommandChannel({ acceptTimeoutMs: 250, graceMs: 60 })
-  channel.attach(socket())
+  channel.attach(socket(), () => ({ deviceId: "d", accountId: "a", enc: false, accessRevision: "b".repeat(32) }))
   channel.connected("same", true)
   const pending = rejected(channel.command("chat", "prompt", { cid: "once" }), "result_unknown")
   for (let i = 0; i < 3; i++) {
     channel.disconnected()
     t.mock.timers.tick(15)
     const again = socket()
-    channel.attach(again)
+    channel.attach(again, () => ({ deviceId: "d", accountId: "a", enc: false, accessRevision: "b".repeat(32) }))
     channel.connected("same", true)
     assert.equal(again.sent[0].lookupOnly, true)
   }
@@ -733,7 +734,7 @@ test("speech config rejects malformed success responses, stale writes, and post-
   }), /Incomplete server response/)
 })
 
-test("shared device libraries resolve every copied session in linear work and keep all rows on the first live owner", () => {
+test("shared libraries resolve every copied file under its own computer in linear work", () => {
   let count = 0
   const rows = Array.from({ length: 4_000 }, (_, i) => {
     const id = "session-" + i
@@ -751,10 +752,13 @@ test("shared device libraries resolve every copied session in linear work and ke
       return Reflect.get(target, key, receiver)
     },
   })
-  const selected = attributeSessionsAcrossDevices(observed)
-  assert.equal(selected.length, 4_000)
-  assert.ok(selected.every((row, i) => row.deviceId === (i % 2 === 0 ? "second" : "first")))
-  assert.ok(count < 3 * rows.length)
+  const selected = indexSessions(observed)
+  assert.equal(selected.size, 12_000)
+  for (const row of rows) {
+    assert.equal(sessionForTarget(selected, { roomId: row.id }), undefined)
+    assert.equal(sessionForTarget(selected, { roomId: row.id, deviceId: row.deviceId }), row)
+  }
+  assert.equal(count, 0, "online state is irrelevant to file ownership")
 })
 test("selected unloaded metadata follows the latest matching device without erasing a manual rename on sparse or older rows", () => {
   const selected = {

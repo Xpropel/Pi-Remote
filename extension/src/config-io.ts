@@ -15,7 +15,7 @@ function profileIoError(ErrorType, message, error = { code: "" }) {
   return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
 }
 
-function profileBytes(file, label, io, ErrorType) {
+function profileBytes(file, label, io, ErrorType, limit) {
   let st;
   try {
     st = io.lstatSync(file);
@@ -25,7 +25,7 @@ function profileBytes(file, label, io, ErrorType) {
   }
   if (st.isSymbolicLink()) throw profileIoError(ErrorType, label + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
   if (!st.isFile() || st.nlink !== 1) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
-  if (st.size > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
+  if (st.size > limit) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
   // Read the file we inspected, with a fixed memory bound even if Pi
   // replaces or extends it between the initial lstat and the last byte.
   const changed = () => new ErrorType("revision_conflict", "Configuration changed. Read it again before editing.");
@@ -68,8 +68,8 @@ function profileDocument(bytes, label, ErrorType) {
   return { data, existed: true };
 }
 
-export function readProfileDocument(file, label, io, ErrorType) {
-  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType);
+export function readProfileDocument(file, label, io, ErrorType, limit = PROFILE_FILE_LIMIT) {
+  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit);
   return profileDocument(bytes, label, ErrorType);
 }
 
@@ -150,12 +150,12 @@ function syncProfileDirectory(file, io) {
   } finally { if (fd !== undefined) io.closeSync(fd); }
 }
 
-function publishProfileFiles(originals, updates, locks, io, ErrorType, validate) {
+function publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit) {
   const staged = new Map();
   const published = Array(0);
   const verify = (file, expected) => {
     if (!ownsProfileLock(locks.get(file), io)) throw new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
-    const bytes = profileBytes(file, "configuration file", io, ErrorType);
+    const bytes = profileBytes(file, "configuration file", io, ErrorType, limit);
     if (bytes === null ? expected !== null : !expected || !bytes.equals(expected)) {
       throw new ErrorType("revision_conflict", "Configuration changed during this edit. Reload it and try again.");
     }
@@ -205,7 +205,7 @@ function publishProfileFiles(originals, updates, locks, io, ErrorType, validate)
 
 /** Lock before reading, in one order for all callers. Stage every output
  * before publishing any. Paths and raw bytes must stay inside the host. */
-export function editProfileFiles(files, io, ErrorType, change, validate = () => {}) {
+export function editProfileFiles(files, io, ErrorType, change, validate = () => {}, limit = PROFILE_FILE_LIMIT) {
   const locks = new Map();
   const originals = new Map();
   const updates = new Map();
@@ -213,7 +213,7 @@ export function editProfileFiles(files, io, ErrorType, change, validate = () => 
     for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType));
     const read = (file, label) => {
       if (!locks.has(file)) throw profileIoError(ErrorType, "Configuration file is not locked");
-      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType));
+      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit));
       const doc = profileDocument(originals.get(file), label, ErrorType);
       checkProfileShape(doc.data, label, ErrorType);
       return doc;
@@ -221,13 +221,13 @@ export function editProfileFiles(files, io, ErrorType, change, validate = () => 
     const write = (file, data) => {
       if (!originals.has(file)) read(file, "configuration file");
       const bytes = Buffer.from(JSON.stringify(data, null, 2) + "\n");
-      if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, "Configuration would exceed the 1 MiB file limit.");
+      if (bytes.length > limit) throw profileIoError(ErrorType, "Configuration would exceed the " + (limit / 1048576) + " MiB file limit.");
       updates.set(file, bytes);
       return { bytes: bytes.length };
     };
     const result = change({ read, write });
     if (result && typeof result.then === "function") throw profileIoError(ErrorType, "Configuration change must be synchronous");
-    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate);
+    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit);
     return result;
   } finally {
     for (const lock of [...locks.values()].reverse()) {

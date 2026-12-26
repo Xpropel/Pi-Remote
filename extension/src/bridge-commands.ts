@@ -6,6 +6,7 @@ import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, 
 import { canShareSession, manifestProjectDirs, previewTarget } from "./session-files";
 import { previewReply } from "./read-file";
 import { encryptTextCt } from "./crypto";
+import { openRoomCommand, roomCommandContext, roomRequiresSealing, sealRoomResult } from "./room-commands";
 import { modelPreferences } from "./config-bridge";
 import { isIdleKillManaged } from "./bridge-sync";
 
@@ -32,6 +33,14 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   }
   if (command === "new_session" && Object.hasOwn(args, "parentSession")) {
     bridge.sendResult(room, id, false, null, "A remote new session cannot supply a parent file path", "bad_args");
+    return;
+  }
+  const gen = bridge.gen;
+  let context;
+  try {
+    context = roomCommandContext(bridge, msg, room, command);
+  } catch (error) {
+    bridge.sendResult(room, id, false, null, undefined, remoteErrorCode(error));
     return;
   }
   // Finish 1.5s before relay's waiter so the host reports a clear timeout reason instead of a generic relay timeout
@@ -62,7 +71,10 @@ export function bridgeRunCommand(bridge: any, msg: any) {
           !canShareSession(bridge)) {
         throw new RemoteError("session_switched", "The connection or sharing policy changed before the command could run.");
       }
-      return bridge.executeCommand(command, args);
+      if (gen !== bridge.gen || (!context && roomCommandContext(bridge, msg, room, command))) {
+        throw new RemoteError("session_switched");
+      }
+      return bridge.executeCommand(command, context ? openRoomCommand(bridge, msg, context) : args);
     });
     const reply = bridge.withTimeout(exec, left, command);
     if (queued) {
@@ -85,18 +97,30 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
   const current = () => !bridge.shareBlocked && bridge.ws === socket && access === (bridge.shareGeneration || 0);
-  p.then(
-    (data) => current() && bridge.sendResult(room, id, true, data),
-    (e) => current() && bridge.sendResult(room, id, false, null, String((e && e.message) || e), remoteErrorCode(e)),
-  );
+  const fail = (e: any) => {
+    if (!current()) return;
+    const detail = context || roomRequiresSealing(bridge, room) ? undefined : String((e && e.message) || e);
+    bridge.sendResult(room, id, false, null, detail, remoteErrorCode(e));
+  };
+  p.then(data => {
+    if (!current()) return;
+    try {
+      if (!context && roomCommandContext(bridge, msg, room, command)) throw new RemoteError("session_switched");
+      bridge.sendResult(room, id, true, context ? sealRoomResult(context, data) : data);
+    } catch (e) { fail(e); }
+  }, fail);
 }
 
 export function bridgeSendResult(bridge: any, room: any, id: any, ok: boolean, data: any, error?: string, code?: string) {
+  // A thrown error can contain the entire request or a provider response.
+  // Keyed rooms expose a protocol code only, including to diagnostics.
+  const hidden = !ok && roomRequiresSealing(bridge, room);
+  const detail = hidden ? "Execution failed" : error || "Execution failed";
+  const failureCode = remoteErrorCode({ code });
   const frame = ok
     ? { type: "command_result", room, id, ok: true, data: data === undefined ? null : data }
-    : { type: "command_result", room, id, ok: false, error: error || "Execution failed", code: code || "internal" };
-  // Record command failures in the diagnostics ring with protocol code for get_host_diag
-  if (!ok) recordDiagError(frame.error, frame.code);
+    : { type: "command_result", room, id, ok: false, code: failureCode, ...(!hidden && { error: detail }) };
+  if (!ok) recordDiagError(detail, failureCode);
   // Failure replies are essential too: dropping them under backpressure leaves the viewer waiting until timeout
   bridge.send(frame, { essential: true });
 }
@@ -696,11 +720,11 @@ export async function bridgeCmdBash(bridge: any, args: any) {
     try {
       const body = "Ran `" + cmd + "`\n```\n" + (tail(output, BASH_CONTEXT_MAX_CHARS) || "(no output)") + "\n```";
       const sr: any = bridge.pi.sendMessage({ customType: "remote-bash", content: body, display: true, details: { command: cmd.slice(0, 2000), exitCode, cancelled } });
-      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("Failed to persist bash output:", e?.message));
+      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("Failed to persist bash output:", remoteErrorCode(e)));
       // When idle, pi writes custom_message directly without emitting message_end to extensions: schedule a sync probe
       bridge.scheduleProbe(200);
     } catch (e: any) {
-      log("Failed to persist bash output:", e?.message);
+      log("Failed to persist bash output:", remoteErrorCode(e));
     }
   }
   // Official response shape (rpc-commands.md §bash): truncated=true when output exceeded 1 MB and was tailed

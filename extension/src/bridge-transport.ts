@@ -1,3 +1,4 @@
+import { bridgeStopKeyWatch } from "./bridge-crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
@@ -237,6 +238,7 @@ export function bridgeStop(bridge: any) {
 }
 
 export function bridgeClearTimers(bridge: any) {
+  bridgeStopKeyWatch(bridge);
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   bridge.clearAuthDeadline();
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
@@ -572,12 +574,8 @@ export function bridgeSocketGone(bridge: any) {
   bridge.authExpected = null;
   bridge.relayAuth = null;
   bridge.ackRequestSent = false;
-  // Gate A: a key_stale room may ask for the current content key once
-  // per connection; a fresh connection re-arms that request.
-  bridge.staleKeyRequestsSent.clear();
+  bridgeStopKeyWatch(bridge);
   bridge.authReplayDone = false;
-  // Grant-answer dedupe is scoped to the connection session too.
-  bridge.ackGrantsAnswered.clear();
   // The relay drops this end's ackFp report together with the connection,
   // so forget what was reported: the next connection must report again.
   bridge.ackReportedFp = null;
@@ -680,7 +678,13 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
       return false;
     }
   }
-  return bridge.sendRaw(payload, opts, obj && obj.type);
+  // A fork can be waiting for the new room's key handshake when the
+  // previous room's command finishes. A protected reply still belongs
+  // to the old request on this same authenticated connection.
+  const protectedReply = obj?.type === "command_result" && bridge.authed &&
+    (obj.ok === false && obj.error === undefined ||
+      obj.ok === true && obj.data?.enc === 1 && typeof obj.data.binding === "string" && typeof obj.data.ct === "string");
+  return bridge.sendRaw(payload, opts, protectedReply ? "protected_reply" : obj && obj.type);
 }
 
 /** Essential frame pushed send buffer past hard cap: disconnect and reconnect (keep backoff; auth success resets it to 1s).
@@ -702,6 +706,13 @@ export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: n
 /** Send a pre-serialized JSON string (used for snapshots and large frames to avoid stringify -> parse -> stringify CPU overhead). */
 export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?: boolean }, what?: string): boolean {
   if (!bridge.ws || !bridge.connected) return false;
+  const stage = bridge.keyState?.stage;
+  if (stage && stage !== "ready") {
+    const custody = what === "ack_report" || what === "content_key_request" || what === "content_key_grant";
+    const registration = (stage === "probe" || stage === "declare") && what === "room_register";
+    const migration = stage === "migrate" && (what === "sync" || (what === "snapshot" && bridge.migrationPending));
+    if (!custody && !registration && !migration && !(stage !== "waiting" && what === "protected_reply")) return false;
+  }
   const essential = !!(opts && opts.essential);
   const buffered = Number(bridge.ws.bufferedAmount) || 0;
   // Backpressure: unchecked bufferedAmount on slow networks would grow TUI memory indefinitely
@@ -771,10 +782,14 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   // a room already known to be relay-encrypted whose key is not yet ready
   // must never leak plaintext body events. Non-body frames keep flowing.
   const enc = bridge.encEntry(bridge.roomId);
+  // Also protect direct sends, coalesced events, and republished dialogs.
+  ev = bridge.sealInteractionEvent(ev);
+  if (!ev) return;
   if (
     ev &&
     typeof ev.type === "string" &&
-    (bridge.keyStaleRooms.has(bridge.roomId) || (bridge.relayEncRooms.has(bridge.roomId) && !enc)) &&
+    (bridge.keyStaleRooms.has(bridge.roomId) ||
+      ((bridge.relayAuth === "key" || bridge.relayEncRooms.has(bridge.roomId)) && !enc)) &&
     BODY_EVENT_TYPES.has(ev.type)
   ) {
     return;
@@ -852,7 +867,6 @@ export function bridgeEmitEvent(bridge: any, ev: any) {
 export function bridgeEmitEventNow(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   ev = bridge.capDeltaEvent(ev);
-  ev = bridge.sealInteractionEvent(ev);
   if (mergeableDelta(ev)) {
     const p = bridge.pendingDelta;
     const a = ev.assistantMessageEvent;

@@ -6,31 +6,21 @@ import {
   type Self, type TeamClient, type TeamProblem, type Ticket,
 } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
-import { permissionLabels, permissionList, roleLabel } from "./labels"
+import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
 import { ProjectAccess } from "./ProjectAccess"
+import { Invitation } from "./Invitation"
+import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 import { usePager } from "./Pager"
-import { limits, permissionTemplates } from "./generated/models"
+import { limits } from "./generated/models"
 import type { Result } from "./generated/contract"
 
-type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "invite" | "register" }
+type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "register" }
 type Draft = { action: Action; version: number; administrators: number }
 
-const templates = [
-  [permissionTemplates.none, t("No access")],
-  [permissionTemplates.reader, t("Read only")],
-  [permissionTemplates.contributor, t("Contributor")],
-  [permissionTemplates.reviewer, t("Reviewer")],
-  [permissionTemplates.full, t("Full access")],
-] as const
 const titles = {
   edit: t("Edit member"), reset: t("Reset login key"), revoke: t("Revoke project"), renew: t("New enrollment code"),
   invite: t("Invite member"), register: t("Register project"), replace: t("Replace device"),
-}
-function status(m: Entry) {
-  if (!m.active) return t("Disabled")
-  if (!m.activated) return m.expires && m.expires > Date.now() ? t("Invited") : t("Invitation expired")
-  return roleLabel(m.role)
 }
 function projectStatus(project: Device) {
   if (!project.enrolled) return project.expires && project.expires > Date.now() ? t("Awaiting enrollment") : t("Needs enrollment")
@@ -40,6 +30,7 @@ function projectStatus(project: Device) {
 export function Administration({ client, self, channel }: { client: TeamClient; self: Self; channel: Channel }) {
   const [tab, setTab] = useState(0)
   const [draft, setDraft] = useState<Draft>()
+  const [inviting, invite] = useState<{ version: number; scope?: Device }>()
   const [ticket, setTicket] = useState<Ticket>()
   const [access, viewAccess] = useState<{ project: Device; version: number; memberId?: string }>()
   const people = usePager(), projects = usePager()
@@ -55,6 +46,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
   const device = ticket && "device" in ticket ? ticket.device : undefined
   const completed = (issued?: Ticket) => {
     setDraft(undefined)
+    invite(undefined)
     if (issued?.code) setTicket(issued)
     channel.changed("", "directory")
   }
@@ -64,7 +56,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
         <div className="pt-row">
           <h1>{t("Manage members")}</h1>
           {version && tab < 2 && (
-            <button className="pt-action primary" onClick={() => open({ type: tab === 0 ? "invite" : "register" })}>
+            <button className="pt-action primary" onClick={() => tab === 0 ? invite({ version }) : open({ type: "register" })}>
               <Plus size={16} />{tab === 0 ? titles.invite : titles.register}
             </button>
           )}
@@ -86,7 +78,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
                   <button className="pt-item" onClick={() => open({ type: "edit", member: m })}>
                     <span className="pt-symbol">{m.role === "admin" ? <UsersRound size={19} /> : <UserRound size={19} />}</span>
                     <span><strong><bdi>{m.name}</bdi>{self.member.id === m.id && <> · {t("You")}</>}</strong>
-                      <small>{status(m)} · {tpl`Projects · ${m.grantCount}`}</small></span>
+                      <small>{memberStatus(m)} · {tpl`Projects · ${m.grantCount}`}</small></span>
                     <ChevronRight size={16} />
                   </button>
                   {m.active && m.id !== self.member.id && (
@@ -133,6 +125,8 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
       </div>
       {draft && <Editor client={client} draft={draft} self={self} version={version} entries={members.data?.items}
         channel={channel} completed={completed} close={() => { setDraft(undefined); channel.changed("", "directory") }} />}
+      {inviting && <Invitation client={client} channel={channel} {...inviting} latest={version} completed={completed}
+        close={() => { invite(undefined); channel.changed("", "directory") }} />}
       {access && (access.memberId ? (
         <ProjectGrant client={client} self={self} channel={channel} memberId={access.memberId}
           project={access.project} version={access.version} latest={version}
@@ -141,12 +135,14 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
       ) : (
         <ProjectAccess client={client} channel={channel} project={access.project} version={access.version}
           edit={memberId => viewAccess({ ...access, memberId })} latest={version}
+          invite={() => { viewAccess(undefined); invite({ version: access.version, scope: access.project }) }}
           close={() => { viewAccess(undefined); channel.changed("", "directory") }} />
       ))}
       {ticket && (
         <Dialog title={device ? t("Device enrollment") : t("Member invitation")} close={() => setTicket(undefined)}>
           <div className="pt-stack">
             <strong><bdi>{[device, ticket.name].filter(Boolean).join(" · ")}</bdi></strong>
+            {"grantCount" in ticket && <small>{tpl`Projects · ${ticket.grantCount}`}</small>}
             <small>{client.origin}</small>
             {device ? (
               <>
@@ -202,17 +198,7 @@ const Grant = memo(function Grant({ project, bits, disabled, change }: {
   return (
     <fieldset className="pt-grants" disabled={disabled}>
       <legend><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></legend>
-      <label className="pt-field pt-template">
-        {t("Permission template")}
-        <select value={templates.find(([mask]) => mask === bits)?.[0] ?? "custom"}
-          onChange={event => {
-            const value = Number(event.target.value)
-            if (templates.some(([mask]) => mask === value)) change(project, () => value)
-          }}>
-          <option value="custom" disabled>{t("Custom")}</option>
-          {templates.map(([mask, label]) => <option key={mask} value={mask}>{label}</option>)}
-        </select>
-      </label>
+      <PermissionTemplate bits={bits} choose={value => change(project, () => value)} />
       <div className="pt-checks">
         {(Object.keys(rights) as Right[]).map(key => (
           <label key={key}><input type="checkbox" checked={has(bits, key)}
@@ -245,15 +231,17 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [error, setError] = useState<TeamProblem>()
   const [review, setReview] = useState(false)
   const edit = action.type === "edit"
+  const resetting = action.type === "reset" && !!member?.grantCount
   const pager = usePager()
   const [assigned, onlyAssigned] = useState(false)
-  const query = { ...pager.query, ...(assigned ? { access: "granted" as const } : {}) }
-  const grants = useTeamData(client, edit && member && !scope ?
+  const query = { ...pager.query, ...(assigned || resetting ? { access: "granted" as const } : {}) }
+  const grants = useTeamData(client, (edit || resetting) && member && !scope ?
     client.resource("grants", { memberId: member.id }, query) : undefined, channel.directory, { onData: pager.received })
   const current = member && entries?.find(item => item.id === member.id)
   const conflict = draft.version !== version || (!!member && member.impact.revision !== current?.impact.revision) ||
     (!!grants.data && (draft.version !== grants.data.version || member?.impact.revision !== grants.data.member.impact.revision))
   const lastAdmin = member?.role === "admin" && member.activated && member.active && draft.administrators === 1
+  const unavailable = resetting && (!grants.data || !!grants.error)
   const changed = Object.values(changes)
   const edited = member && (member.active !== active || member.role !== role || !!changed.length)
   const registration = action.type === "register"
@@ -270,7 +258,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   }, [])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy || conflict || (edit && !edited)) return
+    if (busy || conflict || unavailable || (edit && !edited)) return
     if (edit && !review) { setReview(true); return }
     if (proofRequired && !proof.trim()) return
     setBusy(true)
@@ -289,7 +277,6 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         case "reset":
           completed(await write("resetMember", { memberId: action.member.id }, { ...guard, impact: action.member.impact }))
           break
-        case "invite": completed(await write("invite", {}, { ...guard, name })); break
         case "register": completed(await write("registerProject", {}, { ...guard, name, device })); break
         case "revoke":
           await write("removeProject", { projectId: action.project.id }, { ...guard, projectRevision: action.project.revision })
@@ -310,14 +297,14 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
       className={edit && !review ? "pt-choice-dialog" : undefined}>
       <form className="pt-stack" onSubmit={e => void submit(e)} autoComplete="off">
-        {member && <strong><bdi>{member.name}</bdi> · {status(member)}</strong>}
+        {member && <strong><bdi>{member.name}</bdi> · {memberStatus(member)}</strong>}
         {project && <strong><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></strong>}
         {project && <small className="pt-request-id">{t("Project ID")} <code>{project.id}</code></small>}
         {registration && <label className="pt-field">{t("Device name")}
           <input value={device} onChange={e => setDevice(e.target.value)} maxLength={64} required />
         </label>}
-        {(registration || action.type === "invite") && (
-          <label className="pt-field">{registration ? t("Project name") : t("Invited name")}
+        {registration && (
+          <label className="pt-field">{t("Project name")}
             <input value={name} onChange={e => setName(e.target.value)} maxLength={64} required />
           </label>
         )}
@@ -380,9 +367,33 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
               <small>{t("The member stops being the owner of any project they can no longer access.")}</small>}
             <small>{t("All project readers can see shared conversations. Changes sign this member out and stop pending work.")}</small>
             {active && !member?.active && <p>{t("This member will need a new invitation.")}</p>}
+            {active && member?.active && !member.activated && (
+              <small>{t("A member who has already claimed a key will need to claim it again.")}</small>
+            )}
           </>
         )}
-        {action.type === "reset" && <p>{t("The old key, open sessions and previous invitation will stop working. The member must claim a new key.")}</p>}
+        {action.type === "reset" && member && (
+          <>
+            <p>{t("The old key, open sessions and previous invitation will stop working. The member must claim a new key.")}</p>
+            <div className="pt-stack compact">
+              <strong>{roleLabel(member.role)} · {tpl`Projects · ${member.grantCount}`}</strong>
+              <small>{t("This member keeps their role and project permissions. Review access before issuing a new invitation.")}</small>
+              {pager.controls(grants.data?.page, false)}
+              {grants.error && <button type="button" className="pt-link" onClick={channel.refresh}>{grants.error} · {t("Retry")}</button>}
+              {resetting && !grants.data && !grants.error && <p>{t("Loading…")}</p>}
+              {grants.data && (
+                <div className="pt-stack compact pt-retained" key={JSON.stringify(pager.query)}>
+                  {grants.data.items.map(p => (
+                    <div key={p.id}>
+                      <strong><bdi>{p.device}</bdi> · <bdi>{p.name}</bdi></strong>
+                      <p>{permissionList(p.bits)}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
         {action.type === "replace" && <p>{t("Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.")}</p>}
         {action.type === "revoke" && <p>{t("This disconnects the device and removes all project access. Running work may already have reached Pi.")}</p>}
         {member && (review || !edit) && <div>
@@ -396,7 +407,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <button type="button" className="pt-action" disabled={busy} onClick={() => {
             if (review && !conflict) { setReview(false); setProof(""); setError(undefined) } else close()
           }}>{review && !conflict ? t("Back") : t("Cancel")}</button>
-          <button type="submit" className="pt-action primary" disabled={busy || conflict || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
+          <button type="submit" className="pt-action primary" disabled={busy || conflict || unavailable || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
             {busy ? t("Saving…") : edit ? review ? t("Apply changes") : t("Review changes") : title}
           </button>
         </div>
@@ -408,6 +419,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
 const auditLabels: Record<string, string> = {
   prepare_join: t("Member key prepared"), revoke_login: t("Device signed out"),
   initialize: t("Team created"), login: t("Signed in"), logout: t("Signed out"), join: t("Key claimed"),
+  invite_grant: t("Project access included in invitation"),
   invite: t("Member invited"), permissions: t("Permissions changed"), disable: t("Member disabled"),
   assign_owner: t("Project owner assigned"), clear_owner: t("Project owner cleared"),
   reset_key: t("Login key reset"), recovery: t("Administrator recovered"), restore: t("Backup restored"),

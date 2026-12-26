@@ -133,10 +133,8 @@ test("streaming: sealed deltas decrypt and reassemble; message_end envelope is a
   const full = asstMsg("Hello, world")
   const wire = [
     { type: "message_start", message: nodeEnvelope(RCK, empty) },
-    // delta carried as a bare ct string
-    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, ct: nodeSeal(RCK, Buffer.from("Hello, ", "utf8")) } },
-    // delta carried as an envelope JSON string
-    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: JSON.stringify({ enc: 1, role: "assistant", h: "", ct: nodeSeal(RCK, Buffer.from("world", "utf8")) }) } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, enc: 1, delta: nodeSeal(RCK, Buffer.from("Hello, ")) } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, enc: 1, delta: nodeSeal(RCK, Buffer.from("world")) } },
     { type: "message_end", message: nodeEnvelope(RCK, full) },
   ]
   let state = emptyTranscript()
@@ -145,9 +143,8 @@ test("streaming: sealed deltas decrypt and reassemble; message_end envelope is a
     assert.equal(drop, false)
     assert.equal(failures, 0)
     state = dispatchEvent(state, event)
-    if (frame.type === "message_update" && frame.assistantMessageEvent.ct) {
-      // After the first delta the live bubble already shows decrypted text.
-      assert.equal(liveText(state), "Hello, ")
+    if (frame.type === "message_update") {
+      assert.equal(liveText(state), frame === wire[1] ? "Hello, " : "Hello, world")
     }
   }
   assert.equal(liveText(state), "Hello, world")
@@ -161,7 +158,7 @@ test("streaming: a corrupted delta is dropped (counted), message_end still settl
   state = dispatchEvent(state, start.event)
   const bad = await decryptRoomEvent(key, {
     type: "message_update",
-    assistantMessageEvent: { type: "text_delta", contentIndex: 0, ct: nodeSeal(WRONG_ACK, Buffer.from("garbage", "utf8")) },
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, enc: 1, delta: nodeSeal(WRONG_ACK, Buffer.from("garbage", "utf8")) },
   })
   assert.equal(bad.drop, true)
   assert.equal(bad.failures, 1, "a dropped delta is still counted, never silent")
@@ -463,4 +460,78 @@ test("protocol + wiring: crypto.content rides the key-auth frame only; useRelay 
   for (const needle of ["crypto-required", "waiting-ack", "mismatch", "processEncSnapshot", "processEncRoomEvent", "decryptedPreviews", "RoomKeyCache", "noteKeyMismatch"]) {
     assert.ok(src.includes(needle), `useRelay wiring missing: ${needle}`)
   }
+})
+
+test("live remote echoes, bash output and tool envelopes use plaintext only after a verified open", async () => {
+  const key = await webKey(RCK)
+  const owner = { room: "notes", encrypted: true }
+  const text = "Private remote answer"
+  const ct = nodeSeal(RCK, Buffer.from(text))
+  const echo = { type: "remote_message", enc: 1, h: "hash", ct, at: 22, cid: "mine" }
+  const bash = { type: "bash_execution_update", enc: 1, id: "run", delta: ct }
+  const open = msg => decryptRoomEvent(key, msg, undefined, owner)
+  assert.deepEqual((await open(echo)).event, { type: "remote_message", text, at: 22, cid: "mine" })
+  assert.deepEqual((await open(bash)).event, { type: "bash_execution_update", id: "run", delta: text })
+  for (const invalid of [{ ...echo, ct: "" }, { ...echo, enc: 0, text }, { ...bash, delta: "invalid" }, { ...bash, enc: 0 }]) {
+    const failed = await open(invalid)
+    assert.equal(failed.drop, true)
+    assert.equal(failed.failures, 1)
+    assert.deepEqual(Object.keys(failed.event), ["type"])
+  }
+  const fields = { args: { query: text }, partialResult: { data: text }, result: { output: text } }
+  const encrypted = Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, nodeEnvelope(RCK, value)]))
+  const result = await open({ type: "tool_execution_end", ...encrypted })
+  assert.equal(result.failures, 0)
+  assert.deepEqual(result.event, { type: "tool_execution_end", ...fields })
+})
+
+test("a sealed queue update is inseparable from its room and revision", async () => {
+  const key = await webKey(RCK)
+  const items = [{ id: "q1", text: "Do this later", textHash: "version-one", status: "pending" }]
+  const payload = { type: "remote_queue_state", room: "notes", rev: 11, items }
+  const frame = { type: payload.type, rev: payload.rev, ...nodeEnvelope(RCK, payload) }
+  const open = (msg = frame, room = payload.room) => decryptRoomEvent(key, msg, undefined, { room, encrypted: true })
+  assert.deepEqual((await open()).event, { type: payload.type, rev: payload.rev, items })
+  assert.equal((await open(frame, "other")).drop, true)
+  assert.equal((await open({ ...frame, ct: "A".repeat(256 * 1024 + 1) })).drop, true)
+  assert.equal((await open({ ...frame, rev: 12 })).drop, true)
+  assert.equal((await open(payload)).drop, true, "never accept a cleartext replacement of the pending queue")
+  assert.equal((await open({ ...payload, items: [] })).drop, false, "relay disconnect may clear an empty queue")
+})
+
+test("private extension status uses only protected text with separate public switch facts", async () => {
+  const key = await webKey(RCK)
+  const owner = { room: "notes", encrypted: true }
+  const publicStatus = {
+    type: "ext_status", at: 9, tap: { state: "ok" }, switches: { dialogRemote: true },
+  }
+  const privateStatus = {
+    statuses: { workspace: "Private branch" }, widgets: [{ key: "tasks", lines: ["plan"] }], title: "Review", working: { count: 2 },
+  }
+  const packed = { ...privateStatus, room: owner.room, type: publicStatus.type }
+  const open = value => decryptRoomEvent(key, {
+    ...publicStatus, statuses: { workspace: "fake" }, title: "ignored", widgets: [], textEnc: nodeEnvelope(RCK, value),
+  }, undefined, owner)
+  assert.deepEqual((await open(packed)).event, { ...publicStatus, ...privateStatus })
+  assert.deepEqual((await open({ ...packed, room: "other" })).event, { ...publicStatus, statuses: {}, widgets: [] })
+  assert.deepEqual((await open({ ...packed, truncated: true })).event, { ...publicStatus, statuses: {}, widgets: [], truncated: true })
+})
+
+test("encrypted streaming uses the v5 delta field and keeps literal JSON in a plaintext answer", async () => {
+  const key = await webKey(RCK)
+  const owner = { room: "notes", encrypted: true }
+  const received = value => decryptRoomEvent(key, { type: "message_update", assistantMessageEvent: value }, undefined, owner)
+  const ct = nodeSeal(RCK, Buffer.from("Working…"))
+  for (const type of ["thinking_delta", "text_delta"]) {
+    const opened = await received({ type, contentIndex: 2, enc: 1, delta: ct })
+    assert.deepEqual(opened.event.assistantMessageEvent, { type, contentIndex: 2, delta: "Working…" })
+    assert.equal((await received({ type, contentIndex: 2, delta: ct })).drop, true)
+    assert.equal((await received({ type, contentIndex: 2, enc: 1, delta: ct, ct })).drop, true)
+  }
+  for (const type of ["thinking_end", "text_end"]) {
+    const opened = await received({ type, contentIndex: 2, enc: 1, ct })
+    assert.deepEqual(opened.event.assistantMessageEvent, { type, contentIndex: 2, content: "Working…" })
+  }
+  const literal = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: '{"enc":1,"ct":"example"}' } }
+  assert.equal((await decryptRoomEvent(null, literal)).event, literal)
 })

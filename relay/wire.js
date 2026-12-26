@@ -194,6 +194,7 @@ function snapshotBodyFrom(snapshot) {
   // Cap state (sparse; only store-produced snapshots carry these): the UI
   // shows a dedicated "stopped saving at the storage cap" notice instead of
   // folding the cap into the generic truncated meaning.
+  if (typeof snapshot.snapshotPending === "boolean") body += `,"snapshotPending":${snapshot.snapshotPending}`;
   if (snapshot.historyIncomplete) body += `,"historyIncomplete":true`;
   if (snapshot.writePending) body += `,"writePending":true`;
   if (snapshot.writeConflict) body += `,"writeConflict":true`;

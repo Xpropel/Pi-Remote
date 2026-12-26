@@ -93,7 +93,7 @@ test("seal: dialog_open packs the five text fields into textEnc (RCK) + titleEnc
   const pack = JSON.parse(ext.decryptTextCt(entry.rck, ev.textEnc.ct))
   assert.deepEqual(pack, { title: "Pick one BPLUS-Q", options: ["alpha", "beta"] })
   assert.equal(ext.decryptAckText(ack, ev.titleEnc), "Pick one BPLUS-Q")
-  bridge.noteDialogAnswer({ aid: "a0", dialogId: ev.dialogId, action: "submit", value: "alpha" })
+  bridge.noteDialogAnswer({ aid: "a0", dialogId: ev.dialogId, action: "submit", valueEnc: ext.encryptTextCt(entry.rck, "alpha") })
   assert.equal(await p, "alpha")
 })
 
@@ -108,29 +108,38 @@ test("seal: confirm message and editor prefill ride the same pack; no title mean
   const p2 = bridge.beginDialog("editor", ["Edit the draft", "prefill BPLUS-P"], () => {})
   const ev2 = eventsOf(sent, "dialog_open")[1].event
   assert.deepEqual(JSON.parse(ext.decryptTextCt(entry.rck, ev2.textEnc.ct)), { title: "Edit the draft", prefill: "prefill BPLUS-P" })
-  bridge.noteDialogAnswer({ aid: "a2", dialogId: ev2.dialogId, action: "submit", value: "edited" })
+  bridge.noteDialogAnswer({ aid: "a2", dialogId: ev2.dialogId, action: "submit", valueEnc: ext.encryptTextCt(entry.rck, "edited") })
   assert.equal(await p2, "edited")
 })
 
-test("seal condition matrix: no crypto.dialog from the relay, or no ACK held, keeps frames byte-identical plaintext", async () => {
-  // (a) relay without the cap (old relay): device must not seal.
-  const a = sealBridge("room-s2-a", { dialogCap: false })
-  const pa = a.bridge.beginDialog("select", ["Plain Q", ["x", "y"], {}], () => {})
-  const eva = eventsOf(a.sent, "dialog_open")[0].event
-  assert.equal(eva.title, "Plain Q")
-  assert.deepEqual(eva.options, ["x", "y"])
-  assert.ok(!("textEnc" in eva) && !("titleEnc" in eva))
-  a.bridge.noteDialogAnswer({ aid: "a", dialogId: eva.dialogId, action: "submit", value: "x" })
-  assert.equal(await pa, "x")
-  // (b) cap present but the device holds no ACK: encEntry is null, no seal.
-  const b = sealBridge("room-s2-b", { ack: null })
-  const pb = b.bridge.beginDialog("input", ["Your name?", "type here"], () => {})
-  const evb = eventsOf(b.sent, "dialog_open")[0].event
-  assert.equal(evb.title, "Your name?")
-  assert.equal(evb.placeholder, "type here")
-  assert.ok(!("textEnc" in evb) && !("titleEnc" in evb))
-  b.bridge.noteDialogAnswer({ aid: "b", dialogId: evb.dialogId, action: "submit", value: "n" })
-  assert.equal(await pb, "n")
+test("key rooms keep dialogs local without a seal capability or content key", () => {
+  for (const options of [{ dialogCap: false }, { ack: null }]) {
+    const { bridge, sent } = sealBridge("room-s2-wait", options)
+    assert.equal(bridge.canRemoteAnswerDirect(), false)
+    const answer = bridge.beginDialog("select", ["Secret question", ["x", "y"], {}], () => {})
+    assert.equal(answer, null, "caller should use the original local method")
+    bridge.noteDialogCapture("select", ["Secret question", ["x", "y"], {}])
+    bridge.emitEvent({ type: "ui_prompt_start", title: "Secret title" })
+    bridge.emitEvent({ type: "ext_notify", message: "Secret notice" })
+    assert.equal(JSON.stringify(sent).includes("Secret"), false)
+    assert.equal(eventsOf(sent, "dialog_open").length, 0)
+    bridge.clearTimers()
+  }
+})
+
+test("key rooms reject plain text replies and notes without settling the held dialog", async () => {
+  const { bridge, sent, roomId } = sealBridge()
+  const answer = bridge.beginDialog("input", ["Private", ""], () => {})
+  const dialogId = eventsOf(sent, "dialog_open")[0].event.dialogId
+  bridge.noteDialogAnswer({ aid: "p1", dialogId, action: "submit", value: "unsealed" })
+  bridge.noteDialogAnswer({ aid: "p2", dialogId, action: "deny", note: "unsealed" })
+  assert.deepEqual(resultsOf(sent).map(r => r.code), ["bad_args", "bad_args"])
+  assert.equal(await pending(answer), "pending")
+  const rck = bridge.ensureRoomKey(roomId).rck
+  bridge.noteDialogAnswer({ aid: "p3", dialogId, action: "submit", valueEnc: ext.encryptTextCt(rck, "accepted") })
+  assert.equal(await answer, "accepted")
+  assert.equal(JSON.stringify(sent).includes("unsealed"), false)
+  bridge.clearTimers()
 })
 
 test("seal: ui_prompt start AND end carry titleEnc only; ext_notify carries messageEnc only", () => {
@@ -199,7 +208,7 @@ test("seal failure: frame goes out textless (structure kept, no text fields, no 
   const ev2 = eventsOf(sent, "dialog_open").at(-1).event
   assert.ok(ev2.textEnc, "sealing must resume after a failure")
   assert.ok(!("title" in ev2))
-  bridge.noteDialogAnswer({ aid: "f1", dialogId: ev2.dialogId, action: "submit", value: "ok" })
+  bridge.noteDialogAnswer({ aid: "f1", dialogId: ev2.dialogId, action: "submit", valueEnc: ext.encryptTextCt(entry.rck, "ok") })
   assert.equal(await p2, "ok")
 })
 
@@ -267,8 +276,10 @@ test("answer: deny with noteEnc passes the bare ct through to dialog_close unope
   assert.equal(eventsOf(sent, "dialog_close")[1].event.noteEnc, noteCt)
 })
 
-test("answer: plaintext answers keep the pre-(b+) path exactly (unsealed dialog, mixed bridge state)", async () => {
+test("answer: an explicitly shared plaintext room accepts text answers and notes", async () => {
   const { bridge, sent } = sealBridge("room-s2-plain", { dialogCap: false })
+  bridge.deviceKey = null
+  bridge.relayAuth = "shared"
   const p = bridge.beginDialog("select", ["Plain Q", ["x", "y"], {}], () => {})
   const id = eventsOf(sent, "dialog_open")[0].event.dialogId
   bridge.noteDialogAnswer({ aid: "p1", dialogId: id, action: "submit", value: "y" })

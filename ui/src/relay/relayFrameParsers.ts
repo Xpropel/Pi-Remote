@@ -6,7 +6,6 @@ import {
   UNDECRYPTABLE_LABEL,
   UNDECRYPTABLE_TEXT,
   decryptCtText,
-  envelopeFromTextField,
   isContentEnvelope,
 } from "./contentDecrypt.ts"
 import {
@@ -20,6 +19,7 @@ import {
   type RoomInfo,
   type SessionEntry,
 } from "./devices.ts"
+import { grantOptions, isFingerprint } from "./ackGrant.ts"
 import { dialogEventHasSealedFields } from "./dialogCrypto.ts"
 import type { InboxEntry } from "./inbox.ts"
 import { isRecord, resultText } from "./relayHelpers.ts"
@@ -31,14 +31,12 @@ import { isEncryptedShellOutputEvent } from "./shellCrypto.ts"
 /** Does this streaming event carry a sealed CONTENT envelope (message body material)?
  *  Only these prove the room body itself is encrypted. */
 export function eventHasContentEnvelope(event: Record<string, unknown>): boolean {
+  if (event.enc === 1 && (event.type === "remote_message" || event.type === "remote_queue_state" || event.type === "bash_execution_update")) return true
   if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return true
   if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return true
   if (isEncryptedShellOutputEvent(event)) return true
   const inner = event.assistantMessageEvent
-  if (isRecord(inner)) {
-    if (typeof inner.ct === "string") return true
-    if (envelopeFromTextField(inner.delta) || envelopeFromTextField(inner.content)) return true
-  }
+  if (isRecord(inner) && inner.enc === 1) return true
   return false
 }
 
@@ -112,32 +110,23 @@ export async function decryptArchiveSessionPayload(
   return { ...session, messages, firstMessage, enc: undefined, ct: undefined }
 }
 
-/** Normalize an incoming `content_key_grant` wire frame for `ViewerIdentityCore.acceptAckGrant`. */
-export function parseContentKeyGrantMsg(msg: Record<string, unknown>) {
-  const blob =
-    msg.blob && typeof msg.blob === "object" && !Array.isArray(msg.blob)
-      ? (msg.blob as { nonce?: unknown; ct?: unknown })
-      : { nonce: msg.nonce, ct: msg.ct }
-  return {
-    to: typeof msg.to === "string" ? msg.to : undefined,
-    from: typeof msg.from === "string" ? msg.from : "",
-    fromBoxPub:
-      typeof msg.fromBoxPub === "string"
-        ? msg.fromBoxPub
-        : typeof msg.boxPub === "string"
-          ? msg.boxPub
-          : "",
-    accountId: typeof msg.accountId === "string" ? msg.accountId : undefined,
-    blob,
-  }
+/** A v5 sender and account must both be attested by the server. A
+ * missing binding, nested envelope or partial rotation is never accepted. */
+export function parseContentKeyRequestMsg(msg: Record<string, unknown>) {
+  if (!isFingerprint(msg.from) || typeof msg.fromBoxPub !== "string" || !msg.fromBoxPub ||
+      msg.fromBoxPub.length > 512 || typeof msg.accountId !== "string" || !msg.accountId) return null
+  return { fromFp: msg.from, fromBoxPub: msg.fromBoxPub, account: msg.accountId }
 }
 
-/** Normalize an incoming `content_key_request` wire frame. */
-export function parseContentKeyRequestMsg(msg: Record<string, unknown>, fallbackAccountId: string) {
+export function parseContentKeyGrantMsg(msg: Record<string, unknown>) {
+  const sender = parseContentKeyRequestMsg(msg)
+  const purpose = grantOptions(msg)
+  if (!sender || !purpose || !isFingerprint(msg.to) || msg.blob !== undefined ||
+      typeof msg.nonce !== "string" || msg.nonce.length !== 16 ||
+      typeof msg.ct !== "string" || msg.ct.length !== 64) return null
   return {
-    fromFp: typeof msg.from === "string" ? msg.from : "",
-    fromBoxPub: typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "",
-    account: typeof msg.accountId === "string" && msg.accountId ? msg.accountId : fallbackAccountId,
+    to: msg.to, from: sender.fromFp, fromBoxPub: sender.fromBoxPub, accountId: sender.account,
+    blob: { nonce: msg.nonce, ct: msg.ct }, ...purpose,
   }
 }
 

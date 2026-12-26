@@ -100,9 +100,20 @@ async function authedLocal(relay) {
   return c;
 }
 
-async function localRoom(relay, roomId = ROOM) {
+async function commandTarget(t, relay) {
+  const device = await authedLocal(relay);
+  t.after(() => device.close());
+  const deviceId = "test-computer";
+  device.send({ type: "device_register", device: {
+    sessionAccess: "all", id: deviceId, name: "Computer", platform: "linux", projects: ["/tmp"], requiresSealedContent: false,
+  } });
+  const list = await device.type("room_list", f => f.devices?.some(d => d.id === deviceId && d.accessRevision));
+  return { deviceId, enc: false, accountId: "admin", accessRevision: list.devices.find(d => d.id === deviceId).accessRevision };
+}
+
+async function localRoom(relay, roomId = ROOM, deviceId) {
   const c = await authedLocal(relay);
-  c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
+  c.send({ type: "room_register", room: { id: roomId, deviceId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
   await c.type("room_registered");
   return c;
 }
@@ -325,10 +336,11 @@ test("a parked write stays result_unknown across host reconnect, while interrupt
     await relay.close();
     fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
   });
-  const host = await localRoom(relay);
+  const target = await commandTarget(t, relay);
+  const host = await localRoom(relay, ROOM, target.deviceId);
   const viewer = await authedViewer(relay);
   const bootId = viewer.frames.find((f) => f.type === "auth_result").boot;
-  channel.attach(viewer.ws);
+  channel.attach(viewer.ws, () => target);
   channel.connected(bootId, viewer.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
   const pending = channel.command(ROOM, "compact", {}, "lost", "once");
   const outcome = pending.catch((e) => e.code);
@@ -344,11 +356,11 @@ test("a parked write stays result_unknown across host reconnect, while interrupt
   host.close();
   await until(() => !relay.rooms.commandWaiters.size, "host disconnect cleared all wire IDs");
 
-  const host2 = await localRoom(relay);
+  const host2 = await localRoom(relay, ROOM, target.deviceId);
   const viewer2 = await authedViewer(relay);
   const nextBoot = viewer2.frames.find((f) => f.type === "auth_result").boot;
   assert.equal(nextBoot, bootId);
-  channel.attach(viewer2.ws);
+  channel.attach(viewer2.ws, () => target);
   channel.connected(nextBoot, viewer2.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
   const retry = await viewer2.wait((f) => f.id === accepted.id);
   assert.equal(retry.type, "ack");
@@ -911,11 +923,12 @@ test("lost ack after result eviction never repeats a viewer write, including on 
   const { CommandChannel } = await import("../ui/src/relay/commands.ts");
   const relay = await boot({ dedupeTtlMs: 15 });
   t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
-  const host = await localRoom(relay);
+  const target = await commandTarget(t, relay);
+  const host = await localRoom(relay, ROOM, target.deviceId);
   const v = await authedViewer(relay);
   const ch = new CommandChannel({ acceptTimeoutMs: 500, graceMs: 1000 });
   t.after(() => ch.dispose());
-  ch.attach(v.ws);
+  ch.attach(v.ws, () => target);
   ch.connected(relay.rooms.boot, true);
   const outcome = ch.command(ROOM, "prompt", { message: "one test", cid: "once" })
     .then(() => "success", e => e.code);
@@ -930,7 +943,7 @@ test("lost ack after result eviction never repeats a viewer write, including on 
   pruneDedupe(relay.rooms, relay.cfg);
   assert.equal(relay.rooms.dedupe.size, 0);
   const again = await authedViewer(relay);
-  ch.attach(again.ws);
+  ch.attach(again.ws, () => target);
   ch.connected(relay.rooms.boot, true);
   const reply = await again.wait(f => f.id === accepted.id);
   assert.equal(reply.type, "ack", "a lookup cannot start a new model call after eviction");

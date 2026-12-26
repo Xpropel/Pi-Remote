@@ -59,10 +59,14 @@ test("v5 schema, relay and browser validators are generated from the checked API
     assert.equal(c.DATA_PROTOCOL, 5)
     assert.deepEqual(c.dataSchema(), schema)
     for (const [key, limit] of Object.entries({
+      roomCommandBytes: "roomCommandBytes", roomCommandCtMax: "roomCommandCtMax",
       page: "sessionPageMax", changes: "sessionChangesMax", search: "sessionMatchesMax",
       searchChars: "sessionSearchChars", usageDays: "usageDaysMax", models: "usageModelsMax",
     })) assert.equal(c.DATA_LIMITS[key], protocol.limits[limit])
   }
+  for (const c of [browser, server, computer]) assert.deepEqual(c.SEALED_ROOM_COMMANDS, protocol.sealedRoomCommands)
+  const names = [...protocol.commands.room.read, ...protocol.commands.room.write]
+  assert.ok(protocol.sealedRoomCommands.every(command => names.includes(command)))
   const check = spawnSync(process.execPath, ["protocol/build-data.cjs", "--check"], {
     cwd: new URL("..", import.meta.url), encoding: "utf8",
   })

@@ -1081,14 +1081,14 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const poolWanted = isStatic || draft.includes("@")
   const sessionRoom = relay.rooms.find((r) => r.id === roomId)
   const sessionLazy = relay.lazySession?.id === roomId ? relay.lazySession : null
-  const sessionCwd = sessionRoom?.cwd ?? sessionLazy?.cwd ?? ""
+  const sessionCwd = sessionLazy?.cwd ?? sessionRoom?.cwd ?? ""
   const sessionPlatform = relay.devices.find((d) => d.id === (sessionRoom?.deviceId ?? sessionLazy?.deviceId))?.platform ?? null
   const mentionPool = useMemo(
     () =>
       poolWanted
-        ? mentionPathsIn(mergeMentionCandidates(collectTranscriptFiles(items), viewedMentionFiles(roomId)).map((f) => f.path), sessionCwd, sessionPlatform)
+        ? mentionPathsIn(mergeMentionCandidates(collectTranscriptFiles(items), viewedMentionFiles(draftKey)).map((f) => f.path), sessionCwd, sessionPlatform)
         : EMPTY_MENTION_POOL,
-    [poolWanted, items, roomId, sessionCwd, sessionPlatform],
+    [poolWanted, items, draftKey, sessionCwd, sessionPlatform],
   )
   const slashGroups: SlashGroup[] = useMemo(() => slashBrowseGroupsOf(BUILTIN_ROWS, resources, usageOrder), [resources, usageOrder])
 

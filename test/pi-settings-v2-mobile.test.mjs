@@ -416,7 +416,7 @@ test("mobile identity section: passphrase backup export/import and viewer roster
   assert.match(section, /createIdentityBackup/)
   assert.match(section, /await bridge\.exportAck\(\)/)
   assert.match(section, /openIdentityBackup/)
-  assert.match(section, /await bridge\.importAck\(opened\.ack\)/)
+  assert.match(section, /await bridge\.importAck\(opened\.ack, view\?\.ackFp \?\? null\)/)
   assert.match(section, /downloadTextFile/)
   assert.match(section, /type="file"/)
   assert.match(section, /authorizedViewerRowsOf/)

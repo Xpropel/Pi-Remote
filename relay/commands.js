@@ -22,8 +22,9 @@ function commandTimeoutMs(command, args, harnessStartTimeoutMs) {
   }
   if (command === "compact" || command === "regenerate") return 120000;
   // navigate_tree with summarize waits for a model call; 30s would time out before the summary returns.
-  if (command === "navigate_tree" && args && args.summarize === true) return 120000;
+  if (command === "navigate_tree" && (args?.summarize === true || args?.enc === 1)) return 120000;
   if (command === "bash") {
+    if (args?.enc === 1) return 135000;
     const seconds = Math.max(1, Math.min(120, Number(args && args.timeout) || 30));
     return (seconds + 15) * 1000;
   }

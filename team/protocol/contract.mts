@@ -5,6 +5,7 @@ import {
   BASE, VERSION, auditEntry, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
+  initialGrants, usageReport, usageScope,
 } from "./models.mts"
 
 const noQuery = object({})
@@ -13,6 +14,7 @@ const pageQuery = object(boundaries)
 const directoryFields = { ...boundaries, q: optional(string({ min: 1, max: 120 })) }
 const directoryQuery = object(directoryFields)
 const projectQuery = object({ ...directoryFields, reviews: optional(literal("pending")) })
+const deviceQuery = object({ ...directoryFields, enrolled: optional(literal("true")) })
 const grantQuery = object({ ...directoryFields, access: optional(literal("granted")) })
 const sequence = string({ pattern: /^[1-9][0-9]{0,15}$/ })
 const messageQuery = object({
@@ -70,6 +72,9 @@ export const operations = {
   messages: read("threads/{threadId}/messages", "member", messages, messageQuery),
 
   summary: read("projects/{projectId}/tasks/summary", "member", taskSummary),
+  usage: read("projects/{projectId}/usage", "member", usageReport, object({
+    scope: optional(usageScope), days: optional(choice("7", "30")),
+  })),
   active: read("projects/{projectId}/tasks/active", "member", tasks, pageQuery),
   reviews: read("projects/{projectId}/tasks/reviews", "member", tasks, pageQuery),
   history: read("projects/{projectId}/tasks/history", "member", tasks, pageQuery),
@@ -96,7 +101,7 @@ export const operations = {
   grant: read("admin/members/{memberId}/grants/{projectId}", "admin", object({
     version: revision, member: entry, project: granted,
   })),
-  devices: read("admin/projects", "admin", object({ version: revision, ...collection(device) }), directoryQuery),
+  devices: read("admin/projects", "admin", object({ version: revision, ...collection(device) }), deviceQuery),
   projectMembers: read("admin/projects/{projectId}/members", "admin", object({
     projectId: id, projectRevision: revision, version: revision, owner, ...collection(projectMember),
   }), directoryQuery),
@@ -104,7 +109,9 @@ export const operations = {
     ...projectGuard, ownerId: nullable(id),
   }), object({ projectId: id, owner })),
   audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), directoryQuery),
-  invite: action("POST", "admin/invitations", "admin", object({ ...guard, name }), invitation),
+  invite: action("POST", "admin/invitations", "admin", object({
+    ...guard, name, initialGrants: optional(initialGrants),
+  }), invitation),
   editMember: action("PATCH", "admin/members/{memberId}", "admin", object({
     ...guard, role, active: bool, impact, grantChanges: optional(dictionary(id, bits, limits.grantChanges)),
   }), object({ invitation: nullable(invitation) })),

@@ -699,16 +699,17 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal(readAck.ok, true);
 });
 
-test("H-8 & L-1: store.encInfo detects upgraded cold rooms and _readManifest returns encMeta; _transplantIndex preserves enc meta", async () => {
+test("H-8 & L-1: cold and async readers retain the exact installed wrap; only migration can replace plaintext", async () => {
   const dir = tmpDir("pi-audit-h8-store-");
   const s1 = new RoomStore(dir, { persist: true, prewarm: false, segmentMaxBytes: 1200 });
-  // Start as plaintext, write messages, then upgrade via setEncMeta (appends later meta line)
+  // Historical on-disk format with a later enc metadata line.
   for (let i = 0; i < 4; i++) {
     s1.record("r-up", { type: "message_end", message: { role: "user", content: [{ type: "text", text: `plain-${i}` }], timestamp: i + 1 } });
   }
   s1.flushAll();
-  assert.equal(s1.setEncMeta("r-up", ENC_META), true);
-  s1.flushAll();
+  assert.equal(s1.setEncMeta("r-up", ENC_META), false, "ordinary declarations cannot relabel plaintext");
+  const rev = s1.info("r-up").rev;
+  fs.appendFileSync(s1.rooms.get("r-up").file, JSON.stringify({ k: "meta", rev, seq: 0, ...ENC_META }) + "\n");
 
   // Cold reopen: encInfo() (without loading room via info()) must see the appended enc meta!
   const s2 = new RoomStore(dir, { persist: true, prewarm: false, segmentMaxBytes: 1200 });
@@ -726,21 +727,21 @@ test("H-8 & L-1: store.encInfo detects upgraded cold rooms and _readManifest ret
   assert.deepEqual(manifest.encMeta, ENC_META, "L-1: _readManifest must return encMeta");
   assert.deepEqual(s3.encInfo("r-up"), ENC_META);
 
-  // _transplantIndex preserves live.metaExtra declared while async indexing is in flight
+  // A placeholder never grants permission to install a different key.
   const dir2 = tmpDir("pi-audit-h8-async-");
   const sa1 = new RoomStore(dir2, { persist: true, prewarm: false });
+  assert.equal(sa1.setEncMeta("r-async", ENC_META), true);
   for (let i = 0; i < 10; i++) {
-    sa1.record("r-async", { type: "message_end", message: { role: "user", content: [{ type: "text", text: `p-${i}-` + "z".repeat(100) }], timestamp: i + 1 } });
+    sa1.record("r-async", { type: "message_end", message: makeEnvelope("user", "item-" + i) });
   }
   sa1.flushAll();
 
   const sa2 = new RoomStore(dir2, { persist: true, prewarm: false, syncScanMaxBytes: 1 });
   // Trigger async indexing
   assert.equal(sa2.info("r-async").indexing, true);
-  // Declare enc meta while async indexing is in flight
-  assert.equal(sa2.setEncMeta("r-async", ENC_META), true);
+  assert.equal(sa2.setEncMeta("r-async", { ...ENC_META, rckWrap: "replacement" }), false);
   await sa2.whenIndexed("r-async");
-  assert.deepEqual(sa2.encInfo("r-async"), ENC_META, "_transplantIndex must preserve live enc meta");
+  assert.deepEqual(sa2.encInfo("r-async"), ENC_META, "the installed on-disk wrap wins");
   sa2.flushAll();
   const sa3 = new RoomStore(dir2, { persist: true, prewarm: false });
   assert.deepEqual(sa3.encInfo("r-async"), ENC_META, "flushed enc meta must survive cold reopen");

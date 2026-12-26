@@ -36,7 +36,7 @@ export type LazySendWithImages = LazySend & { images?: SendImage[] }
  * this viewer access to the enc room; failed = the keyInfo arrived but
  * the RCK would not unwrap under the held ACK.
  */
-export type RoomCryptoStatus = "ready" | "waiting-ack" | "mismatch" | "crypto-required" | "failed"
+export type RoomCryptoStatus = "ready" | "waiting-room-key" | "waiting-ack" | "mismatch" | "crypto-required" | "failed"
 
 export type RoomCryptoEntry = {
   /** The relay stated (room_list / snapshot header) that this room is body-encrypted. */
@@ -46,8 +46,6 @@ export type RoomCryptoEntry = {
   status: RoomCryptoStatus | null
   /** Resolvers parked until keyInfo lands (live events ahead of the first snapshot). */
   keyWaiters: Array<() => void>
-  /** A content_key_request was already sent for this room since it was last opened. */
-  ackRequested: boolean
   /** Frames held back while the room key is missing but an ACK grant is still pending. */
   deferred: { snapshot: Record<string, unknown> | null; events: Array<Record<string, unknown>> } | null
   /** A deferred-drain task is already queued/running for this room. */

@@ -21,7 +21,7 @@ import {
   type PiPhoneLayer,
   type PiPhonePageKey,
 } from "@/pi/model/phoneRoute"
-import { openSessionRow, sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { openSessionRow, sidebarRowForKey } from "@/pi/model/sidebarSource"
 import { mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
 import { useMobileNavigation } from "@/mobile/useMobileNavigation"
 import { translate as __piT } from "../../i18n/index.ts"
@@ -124,7 +124,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   /** Route mirror: re-read from location.search on popstate; updated directly on openConversation */
   const routeRef = useRef<MobileRoute>({ screen: "index" })
   const startedRef = useRef(false)
-  const seenRef = useRef<{ page: PiPhonePageKey; roomId: string } | null>(null)
+  const seenRef = useRef<{ page: PiPhonePageKey; roomId: string; deviceId?: string } | null>(null)
   const lastBaseRef = useRef<PiPhoneBase | null>(null)
   const userPopRef = useRef(false)
   const waitBackRef = useRef(false)
@@ -243,7 +243,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         if (ui.phonePage !== "list") act.setPhonePage("list")
       } else show(targetOf(init))
     }
-    seenRef.current = { page, roomId }
+    seenRef.current = { page, roomId, deviceId }
     // Run on first render only (re-runs while unwinding stale sentinels)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick])
@@ -281,7 +281,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     }
     if (isPhonePushPage(page)) {
       if (!push) setPush({ base: lastBaseRef.current ?? phoneBaseOf({ boot, phonePage: ui.phonePage, roomId }), room: roomId, page, draft: latest.current.draft })
-      seenRef.current = { page, roomId }
+      seenRef.current = { page, roomId, deviceId }
       return
     }
     lastBaseRef.current = page === "chat" ? "chat" : "list"
@@ -294,7 +294,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       }
       setPush(null)
       setPushByBack(false)
-      seenRef.current = { page, roomId }
+      seenRef.current = { page, roomId, deviceId }
       return
     }
     if (waitOpenRef.current || waitBackRef.current) return
@@ -302,7 +302,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     const base: PiPhoneBase = page === "chat" ? "chat" : "list"
     if (userPopRef.current) {
       userPopRef.current = false
-      const step = phoneRouteStep(route, base, opening ? opening.sessionId : roomId)
+      const matching = route.screen === "conversation" && route.deviceId && route.deviceId !== deviceId ? "" : roomId
+      const step = phoneRouteStep(route, base, opening ? opening.sessionId : matching)
       if (step.kind === "list") {
         act.setPhonePage("list")
         setOpening(null)
@@ -311,11 +312,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         act.setPhonePage("chat")
         setOpening(null)
       } else if (step.kind === "open") show(targetOf(step))
-      seenRef.current = { page, roomId }
+      seenRef.current = { page, roomId, deviceId }
       return
     }
     const seen = seenRef.current
-    if (seen && seen.page === page && seen.roomId === roomId) return
+    if (seen && seen.page === page && seen.roomId === roomId && seen.deviceId === deviceId) return
     const want = opening ? routeOfTarget(opening) : phoneRouteOf(base, roomId, deviceId)
     const step = phoneHistoryStep(route, want)
     if (step.kind !== "none") {
@@ -341,7 +342,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         }, POP_WAIT_MS)
       }
     }
-    seenRef.current = { page, roomId }
+    seenRef.current = { page, roomId, deviceId }
   }, [tick, relay.historyEpoch, arrived, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
 
   // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
@@ -353,7 +354,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       if (devices.some((d) => d.id === wantDevice)) relay.selectDevice(wantDevice)
       return
     }
-    const row = sidebarSessionsOf(devices, rooms, sessionsByDevice).find((r) => r.id === opening.sessionId && (!wantDevice || r.deviceId === wantDevice))
+    const row = sidebarRowForKey(devices, rooms, sessionsByDevice, wantDevice ? `${wantDevice}::${opening.sessionId}` : opening.sessionId)
     if (row) {
       const key = `${row.deviceId}:${row.id}:${row.openable ? 1 : 0}:${row.accessRevision ?? ""}`
       if (triedRef.current === key) return

@@ -40,24 +40,6 @@ export function isContentEnvelope(value: unknown): value is ContentEnvelope {
   )
 }
 
-/**
- * Defensive form: some producers put the envelope JSON itself into a text
- * field (delta / content) instead of a dedicated ct field. Only strings
- * that parse as a full envelope object qualify -- ordinary text that
- * merely starts with "{" is not an envelope.
- */
-export function envelopeFromTextField(value: unknown): ContentEnvelope | null {
-  if (typeof value !== "string") return null
-  const trimmed = value.trim()
-  if (!trimmed.startsWith("{")) return null
-  try {
-    const parsed: unknown = JSON.parse(trimmed)
-    return isContentEnvelope(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
-
 const GCM_NONCE_BYTES = 12
 const GCM_TAG_BYTES = 16
 /** Room content keys are 32-byte AES-256 keys (design 2.2). */
@@ -403,43 +385,30 @@ export async function decryptAssistantEvent(
   event: AssistantEvent & Record<string, unknown>,
   subtle?: SubtleCrypto,
 ): Promise<(AssistantEvent & Record<string, unknown>) | null> {
-  let out: (AssistantEvent & Record<string, unknown>) | null = null
-  const editable = (): AssistantEvent & Record<string, unknown> => {
-    if (!out) out = { ...event }
-    return out
+  // v5 carries live text/thinking fragments directly in delta and
+  // authoritative end values in ct. Never interpret arbitrary text that
+  // happens to look like a JSON envelope as a protocol field.
+  if (event.enc !== 1) return null
+  const live = event.type === "text_delta" || event.type === "thinking_delta"
+  const ct = live ? event.delta : event.ct
+  if (typeof ct !== "string" || (live ? event.ct !== undefined : event.delta !== undefined)) return null
+  const text = await decryptCtText(key, ct, subtle)
+  if (text === null) return null
+  const out = { ...event }
+  delete out.ct
+  delete out.enc
+  if (event.type === "toolcall_end") {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+      out.toolCall = parsed as AssistantEvent["toolCall"]
+    } catch { return null }
+  } else if (event.type === "text_end" || event.type === "thinking_end") {
+    out.content = text
+  } else {
+    out.delta = text
   }
-  const ctField = typeof event.ct === "string" ? event.ct : null
-  if (ctField !== null) {
-    const text = await decryptCtText(key, ctField, subtle)
-    if (text === null) return null
-    const target = editable()
-    delete target.ct
-    if (event.type === "toolcall_end") {
-      try {
-        const parsed: unknown = JSON.parse(text)
-        if (parsed && typeof parsed === "object") target.toolCall = parsed as AssistantEvent["toolCall"]
-      } catch {
-        return null
-      }
-    } else if (event.type === "text_end" || event.type === "thinking_end") {
-      target.content = text
-    } else {
-      target.delta = text
-    }
-  }
-  const deltaEnvelope = envelopeFromTextField(event.delta)
-  if (deltaEnvelope) {
-    const text = await decryptCtText(key, deltaEnvelope.ct, subtle)
-    if (text === null) return null
-    editable().delta = text
-  }
-  const contentEnvelope = envelopeFromTextField(event.content)
-  if (contentEnvelope) {
-    const text = await decryptCtText(key, contentEnvelope.ct, subtle)
-    if (text === null) return null
-    editable().content = text
-  }
-  return out ?? event
+  return out
 }
 
 export interface RoomEventDecryptResult {
@@ -463,7 +432,50 @@ export async function decryptRoomEvent(
   key: CryptoKey | null,
   event: Record<string, unknown>,
   subtle?: SubtleCrypto,
+  owner?: { room: string; encrypted: boolean },
 ): Promise<RoomEventDecryptResult> {
+  // Remote queue content, edits and the revision they describe must
+  // travel together. A malformed update cannot clear a local edit.
+  const invalid = (): RoomEventDecryptResult => ({ event: { type: event.type }, failures: 1, drop: true })
+  if (event.type === "ext_status" && (event.textEnc !== undefined || owner?.encrypted)) {
+    const safe = { type: event.type, at: event.at, tap: event.tap, switches: event.switches, statuses: {}, widgets: [] }
+    // Switches are public state. Never apply cleartext substitutes for
+    // a protected widget, including when an extension status is clipped.
+    const sealed = event.textEnc
+    const privateStatus = owner?.room && key && isContentEnvelope(sealed) && sealed.ct.length <= 256 * 1024
+      ? await decryptEnvelopeJson(key, sealed.ct, subtle) : null
+    if (!privateStatus || privateStatus.type !== event.type || privateStatus.room !== owner?.room ||
+        !privateStatus.statuses || typeof privateStatus.statuses !== "object" || Array.isArray(privateStatus.statuses) ||
+        !Array.isArray(privateStatus.widgets)) {
+      return { event: safe, failures: sealed === undefined ? 0 : 1, drop: false }
+    }
+    if (privateStatus.truncated === true) return { event: { ...safe, truncated: true }, failures: 0, drop: false }
+    const { statuses, widgets, title, working } = privateStatus
+    return { event: { ...safe, statuses, widgets, title, working }, failures: 0, drop: false }
+  }
+  if (event.enc === 1 || owner?.encrypted) {
+    if (event.type === "remote_queue_state") {
+      if (event.enc !== 1 && Array.isArray(event.items) && !event.items.length) return { event, failures: 0, drop: false }
+      if (!owner?.room || !key || !isContentEnvelope(event) || event.ct.length > 256 * 1024 ||
+          !Number.isSafeInteger(event.rev) || Number(event.rev) < 0) return invalid()
+      const queue = await decryptEnvelopeJson(key, event.ct, subtle)
+      if (!queue || queue.type !== event.type || queue.room !== owner.room || queue.rev !== event.rev ||
+          !Array.isArray(queue.items)) return invalid()
+      return { event: { type: event.type, rev: queue.rev, items: queue.items }, failures: 0, drop: false }
+    }
+    if (event.type === "remote_message") {
+      if (!key || !isContentEnvelope(event)) return invalid()
+      const text = await decryptCtText(key, event.ct, subtle)
+      if (text === null) return invalid()
+      return { event: { type: event.type, text, cid: event.cid, at: event.at }, failures: 0, drop: false }
+    }
+    if (event.type === "bash_execution_update") {
+      if (!key || event.enc !== 1 || typeof event.delta !== "string") return invalid()
+      const delta = await decryptCtText(key, event.delta, subtle)
+      if (delta === null) return invalid()
+      return { event: { type: event.type, id: event.id, delta }, failures: 0, drop: false }
+    }
+  }
   let out: Record<string, unknown> | null = null
   const editable = (): Record<string, unknown> => {
     if (!out) out = { ...event }
@@ -484,8 +496,8 @@ export async function decryptRoomEvent(
   const assistantEvent = event.assistantMessageEvent
   if (assistantEvent && typeof assistantEvent === "object" && !Array.isArray(assistantEvent)) {
     const inner = assistantEvent as AssistantEvent & Record<string, unknown>
-    const sealed =
-      typeof inner.ct === "string" || envelopeFromTextField(inner.delta) !== null || envelopeFromTextField(inner.content) !== null
+    const sealed = inner.enc === 1 || inner.ct !== undefined ||
+      (owner?.encrypted && (inner.delta !== undefined || inner.content !== undefined))
     if (sealed) {
       const plain = key ? await decryptAssistantEvent(key, inner, subtle) : null
       if (plain) editable().assistantMessageEvent = plain

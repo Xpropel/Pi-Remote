@@ -7,6 +7,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const {
+  readIdentityDocument, storeAckInKeyFile, acceptAccountGrant, answerAccountRequest, observeIdentityFile,
+} = require("./account-keys.cjs");
 
 const {
   HOST_PLATFORM,
@@ -82,10 +85,8 @@ const DEVICE_KEY_CORRUPT_HINT = "Keep a private backup of the file. Restore the 
 function loadDeviceKeys(file) {
   let data;
   try {
-    const info = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!info) return null;
-    if (!info.isFile()) throw new Error("Identity must be a regular file");
-    data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    data = readIdentityDocument(file);
+    if (!data) return null;
   } catch {
     throw new Error(`Device key file is corrupted (${file}). Check JSON syntax and read permissions. ${DEVICE_KEY_CORRUPT_HINT}`);
   }
@@ -207,18 +208,23 @@ function accountAckOf(keys, accountId) {
   return typeof v === "string" && v ? v : "";
 }
 
-/**
- * Write an account's ACK: re-read from disk first so we do not clobber updates written by the extension.
- * Only updates contentKeys[accountId] and preserves all other fields. Returns the updated key object.
- */
+/** Use the same account-key operations as a running Pi extension. */
+function accountIdentity(keys, filePath) {
+  return {
+    filePath, deviceId: keys.deviceId, keyFp: keyFingerprint(keys.sign.pub),
+    signPubB64: keys.sign.pub, boxPubB64: keys.box.pub,
+    boxPriv: deviceKeyObjects(keys).boxPriv,
+    contentKeys: keys.contentKeys, contentKeysPrev: keys.contentKeysPrev,
+  };
+}
+
 function storeAccountAck(file, accountId, ackB64) {
   const keys = loadDeviceKeys(file);
-  if (!keys) throw new Error(`Device key file does not exist (${file}); cannot store account content key`);
-  const all = keys.contentKeys && typeof keys.contentKeys === "object" ? { ...keys.contentKeys } : {};
-  all[accountId] = ackB64;
-  keys.contentKeys = all;
-  writeDeviceKeyFile(file, keys);
-  return keys;
+  if (!keys) throw new Error("Device identity is unavailable. Check this profile before saving.");
+  if (!storeAckInKeyFile(accountIdentity(keys, file), accountId, Buffer.from(ackB64, "base64"))) {
+    throw new Error("The account key could not be confirmed on disk. Check the identity and its permissions.");
+  }
+  return loadDeviceKeys(file);
 }
 
 /**
@@ -243,18 +249,78 @@ function syncDeviceKeyId(file, keys, deviceId) {
   return fresh;
 }
 
-/**
- * Decide whether to self-mint an ACK after key-based pairing (design §8 Phase 1, called by persistPairResult):
- * if any signal indicates the account already has an ACK (contentKeyGrant, ackFp, or hasKeyHolder===true),
- * do not generate one — wait for delivery or request via content_key_request after connecting.
- * Otherwise this is the first key-enabled device for the account, so generate and store one.
- */
+/** Only the first confirmed account installation may create the initial
+ * content key. A QR approval can include a same-account sealed delivery.
+ * Failure to verify it is not permission to generate a new account key. */
 function finalizePairKeys(keyCtx, result) {
   const accountId = result.accountId || "admin";
   if (accountAckOf(keyCtx.keys, accountId)) return;
-  if (result.contentKeyGrant || (typeof result.ackFp === "string" && result.ackFp)) return;
-  if (result.hasKeyHolder === true) return;
+  if (result.contentKeyGrant) {
+    if (!result.contentKeyGrant.purpose && keyCtx.keys.deviceId) {
+      const identity = accountIdentity(keyCtx.keys, keyCtx.file);
+      const install = acceptAccountGrant(identity, accountId, result.contentKeyGrant);
+      if (install?.saved) keyCtx.keys = loadDeviceKeys(keyCtx.file);
+    }
+    return;
+  }
+  if (result.hasKeyHolder !== false || result.ackFp) return;
   keyCtx.keys = ensureAccountAck(keyCtx.file, keyCtx.keys, accountId).keys;
+}
+
+function stopAccountCustody(ctl) {
+  ctl.stopKeyWatch?.();
+  ctl.stopKeyWatch = null;
+  clearTimeout(ctl.grantRetry);
+  ctl.grantRetry = null;
+  ctl.requestedAccountKey = false;
+  ctl.custody = null;
+  ctl.reportedAckFp = "";
+}
+
+function startAccountCustody(ctl) {
+  stopAccountCustody(ctl);
+  if (!ctl.authed || ctl.authMode !== "key" || !ctl.deviceKeys || !ctl.keyFilePath) return;
+  ctl.custody = accountIdentity(ctl.deviceKeys, ctl.keyFilePath);
+  const socket = ctl.ws;
+  ctl.stopKeyWatch = observeIdentityFile(ctl.keyFilePath, () => {
+    if (ctl.ws === socket && !ctl.closing && ctl.authed) ctl.refreshKeyReport();
+  });
+}
+
+// The relay remembers requests only until the socket closes. No idle
+// resend timer, and no permanent suppression of a reconnecting requester.
+function handleContentKey(ctl, frame, attempt = 0) {
+  if (!ctl.authed || ctl.authMode !== "key" || !ctl.custody || ctl.closing ||
+      !ctl.refreshKeyReport()) return;
+  const identity = ctl.custody;
+  if (frame.type === "content_key_request") {
+    const grant = answerAccountRequest(identity, ctl.accountId, frame, ctl.reportedAckFp);
+    if (grant) ctl.send({ type: "content_key_grant", ...grant });
+    return;
+  }
+  if (frame.type !== "content_key_grant") return;
+  const result = acceptAccountGrant(identity, ctl.accountId, frame);
+  if (!result) return;
+  if (!result.saved) {
+    // A sibling Pi can be committing the same delivery or a room wrap.
+    // Retry only the actual contended file write on this same connection.
+    if (["busy", "revision_conflict"].includes(result.code) && attempt < 3 && !ctl.grantRetry) {
+      const socket = ctl.ws;
+      ctl.grantRetry = setTimeout(() => {
+        ctl.grantRetry = null;
+        if (ctl.ws === socket && ctl.custody === identity) handleContentKey(ctl, frame, attempt + 1);
+      }, 35 * (attempt + 1));
+      ctl.grantRetry.unref?.();
+      return;
+    }
+    ctl.writeOut(result.action === "conflict" ?
+      "The account content keys disagree. Both local slots were kept. Check your trusted devices or restore a backup." :
+      "The content key could not be saved. Check the identity file and permissions, then reconnect this device.");
+  }
+  const waiting = ctl.requestedAccountKey;
+  if (ctl.refreshKeyReport() && waiting && ctl.reportedAckFp) {
+    ctl.writeOut("The account content key is ready on this computer.");
+  }
 }
 
 /** Use the paired device token when available. Only unpaired devices send the shared credential. */
@@ -552,6 +618,7 @@ function authPostureOf({ deviceId = "", deviceToken = "", sharedToken = "", keyS
 }
 
 module.exports = {
+  startAccountCustody, stopAccountCustody, handleContentKey,
   DEVICE_KEY_FILE_NAME,
   DEVICE_KEY_PATH_VAR,
   DEVICE_KEY_CORRUPT_HINT,

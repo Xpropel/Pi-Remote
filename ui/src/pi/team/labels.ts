@@ -1,8 +1,13 @@
 import { t } from "@/i18n/index"
-import { has, rights, type Member, type Pending, type Right } from "./api"
+import { has, rights, type Entry, type Member, type Pending, type Right } from "./api"
 
 export function roleLabel(role: Member["role"]) {
   return role === "admin" ? t("Administrator") : t("Member")
+}
+export function memberStatus(m: Entry) {
+  if (!m.active) return t("Disabled")
+  if (!m.activated) return m.expires && m.expires > Date.now() ? t("Invited") : t("Invitation expired")
+  return roleLabel(m.role)
 }
 
 export const taskNames: Record<Pending["state"], string> = {

@@ -11,6 +11,7 @@
  * Desktop InboxContainer and phone MobileInboxPage share this single rule set (inboxViewOf / openInboxEntry);
  * the two shells only handle layout, icons, and in-flight answering state.
  */
+import { indexSessions, openSessionRow, sessionForTarget, type PiOpenSessionRelay, type SessionDirectory } from "./sidebarSource.ts"
 import { attentionRoomTitle } from "../../relay/attention.ts"
 import type { Device, ListedSession, RoomInfo } from "../../relay/devices.ts"
 import { inboxDialogIdOf, type InboxEntry } from "../../relay/inbox.ts"
@@ -35,9 +36,9 @@ export function inboxEntryTitleOf(
   sessionsById: ReadonlyMap<string, ListedSession>,
   devicesById: ReadonlyMap<string, Device>,
 ): string {
-  const session = sessionsById.get(entry.roomId)
+  const session = sessionForTarget(sessionsById, entry)
   if (session?.title) return session.title
-  const room = roomsById.get(entry.roomId)
+  const room = sessionForTarget(roomsById, entry)
   if (room) return attentionRoomTitle(room)
   const device = entry.deviceId ? devicesById.get(entry.deviceId) : undefined
   if (device?.name) return device.name
@@ -111,14 +112,14 @@ export function inboxViewOf(input: {
   devices: readonly Device[]
   now: number
 }): InboxViewSection[] {
-  const roomsById = new Map(input.rooms.map((room) => [room.id, room]))
-  const sessionsById = new Map(input.sessions.map((session) => [session.id, session]))
+  const roomsById = indexSessions(input.rooms.filter(room => !room.previewOnly))
+  const sessionsById = indexSessions(input.sessions)
   const devicesById = new Map(input.devices.map((device) => [device.id, device]))
   return inboxGroupsOf(input.entries).map((group) => ({
     kind: group.kind,
     label: group.label,
     rows: group.entries.map((entry) => {
-      const cwd = roomsById.get(entry.roomId)?.cwd || sessionsById.get(entry.roomId)?.cwd
+      const cwd = sessionForTarget(roomsById, entry)?.cwd || sessionForTarget(sessionsById, entry)?.cwd
       const status = inboxDetailOf(entry)
       return {
         entry,
@@ -134,15 +135,20 @@ export function inboxViewOf(input: {
 }
 
 /** Minimal relay switching surface needed to open a session from a row (structural type so model doesn't depend on useRelay) */
-export type InboxOpenTarget = {
-  selectedDeviceId: string | null
-  roomId: string
-  selectDevice: (deviceId: string) => void
-  selectRoom: (roomId: string) => void
-}
+export type InboxOpenTarget = PiOpenSessionRelay & { sessionDirectory?: SessionDirectory; rooms?: readonly RoomInfo[] }
 
-/** Row click: switch device first if on another device, then switch room; host handles navigating back to session view. */
+/** A switch clears the previous editor immediately. Resolve the whole
+ * target first so a stale inbox entry cannot open a copied session. */
 export function openInboxEntry(relay: InboxOpenTarget, entry: InboxEntry): void {
-  if (entry.deviceId && entry.deviceId !== relay.selectedDeviceId) relay.selectDevice(entry.deviceId)
-  if (entry.roomId !== relay.roomId) relay.selectRoom(entry.roomId)
+  const row = relay.sessionDirectory?.sessions.find(item =>
+    item.id === entry.roomId && item.deviceId === entry.deviceId)
+  if (row) {
+    openSessionRow(relay, row, () => {})
+    return
+  }
+  if (relay.rooms && !relay.rooms.some(room => !room.previewOnly && room.id === entry.roomId &&
+      (!entry.deviceId || room.deviceId === entry.deviceId))) return
+  const change = !!entry.deviceId && entry.deviceId !== relay.selectedDeviceId
+  if (change) relay.selectDevice(entry.deviceId!)
+  if (change || entry.roomId !== relay.roomId) relay.selectRoom(entry.roomId)
 }

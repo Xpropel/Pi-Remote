@@ -4,7 +4,8 @@ import { COPY, RelayError, errorCode } from "../devices.ts"
 import {
   DATA_LIMITS, isUpdateFrame, type CatalogModel, type ModelChange, type ModelsData, type QueryMap,
 } from "./contract.generated.ts"
-import { randomBinding, resultUnknown } from "./mutationClient.ts"
+import { randomBinding } from "./binding.ts"
+import { resultUnknown } from "./mutationClient.ts"
 import { invalidData, type QueryClient } from "./queryClient.ts"
 
 export type ModelTarget = { owner: string; deviceId: string }

@@ -1,7 +1,9 @@
 import * as crypto from "node:crypto";
+import { acceptAccountGrant, answerAccountRequest, observeIdentityFile, refreshAccountSlots } from "./account-keys";
+import { PROTOCOL, remoteErrorCode, validCid } from "./constants";
 import { deviceIdentity, log } from "./diag";
 import { msgText } from "./event-projection";
-import { canonicalJsonOf, contentKeyCandidates, contentKeyFingerprint, encryptTextBlocksDeep, encryptTextCt, heldContentKey, installContentKeyInKeyFile, remoteEchoMatchesText, remoteHashOf, sealBody, shrinkImagesWithBudget, storeRoomKeyInKeyFile, unwrapAckGrant, unwrapRoomKey, wrapAckGrant, wrapRoomKey } from "./crypto";
+import { contentKeyCandidates, contentKeyFingerprint, encryptTextCt, heldContentKey, remoteEchoMatchesText, remoteHashOf, sealBody, shrinkImagesWithBudget, storeRoomKeyInKeyFile, unwrapRoomKey, wrapRoomKey } from "./crypto";
 
 export function bridgeApplyRelayCaps(bridge: any, msg: any) {
   if (!Array.isArray(msg.caps)) {
@@ -14,157 +16,120 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
 
 }
 
-/** ACK self-custody reconciliation after key auth succeeds (encryption phase 1, section 3.2):
- *  if held -> record ackFp and compare with auth_result.ackFp (warn only on mismatch; formal key_mismatch frame belongs to relay);
- *  if missing -> send content_key_request at most once per connection and wait for an online key holder to grant it.
- *  In this phase the ACK is only held (body encryption is in phase 3), but custody state must be visible in logs. */
+/** The content key belongs to the authenticated account. A keyless
+ * connection stays available only for custody, never plaintext traffic. */
 export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  if (!key || !bridge.authed || bridge.relayAuth !== "key") return;
+  const accountId = msg.accountId;
+  const ws = bridge.ws;
+  bridge.keyState ??= { accountId, stage: "waiting", roomId: null, gen: null };
+  if (ws && key.filePath && !bridge.stopKeyWatch) {
+    bridge.stopKeyWatch = observeIdentityFile(key.filePath, () => {
+      if (bridge.ws !== ws || bridge.deviceKey !== key || !bridge.authed || bridge.relayAuth !== "key") return;
+      bridgeRefreshAccount(bridge);
+    });
+  }
   const ack = heldContentKey(key, accountId);
   if (ack) {
-    const fp = contentKeyFingerprint(ack);
-    log("Key auth succeeded; account ACK is held (ackFp " + fp + ")");
-    if (typeof msg.ackFp === "string" && msg.ackFp && msg.ackFp !== fp) {
-      log("Warning: relay ackFp (" + msg.ackFp + ") does not match local ACK fingerprint (" + fp + "); clients' content keys may have diverged and require re-delivery or rotation");
-    }
+    if (msg.ackFp && msg.ackFp !== contentKeyFingerprint(ack)) bridge.noteKeyMismatch("The current device reports a different key");
     bridge.reportAckFp();
     return;
   }
   if (bridge.ackRequestSent) return;
   bridge.ackRequestSent = true;
-  log("Key auth succeeded; no ACK held for this account yet, sent content_key_request to wait for an online key holder");
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
+  log("Waiting for the account content key. Open a trusted key holder or restore a backup before sharing this session.");
 }
 
-/** Report the held ACK's fingerprint to the relay (ack_report frame, design
- *  section 3.5): the relay reconciles fingerprints across the account's keyed
- *  ends and warns every reporting end with key_mismatch on divergence, but
- *  never sees the ACK itself -- only the 16-hex fingerprint is sent.
- *  Emission rules: key-authed connections only (the relay drops reports from
- *  token connections), only while an ACK is actually held, and at most once
- *  per fingerprint per connection -- a mid-connection ACK change (a grant
- *  replacing the held key) reports the new fingerprint again. */
+export function bridgeStopKeyWatch(bridge: any) {
+  bridge.stopKeyWatch?.();
+  bridge.stopKeyWatch = null;
+  clearTimeout(bridge.grantRetry);
+  bridge.grantRetry = null;
+  bridge.keyState = null;
+}
+
 export function bridgeReportAckFp(bridge: any) {
-  const key = bridge.deviceKey;
-  if (!key || bridge.relayAuth !== "key") return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  const ack = heldContentKey(key, accountId);
+  if (!bridge.deviceKey || !bridge.authed || bridge.relayAuth !== "key") return;
+  const ack = bridge.accountAck();
   if (!ack) return;
   const fp = contentKeyFingerprint(ack);
   if (bridge.ackReportedFp === fp) return;
+  if (bridge.send({ type: "ack_report", ackFp: fp }, { essential: true }) === false) return;
   bridge.ackReportedFp = fp;
-  bridge.send({ type: "ack_report", ackFp: fp }, { essential: true });
-  log("Reported account ACK fingerprint to relay (ackFp " + fp + ") for cross-client reconciliation");
+  bridge.ackRequestSent = false;
+  if (bridge.keyState?.stage === "waiting" && bridge.contentReady()) bridge.keyState.stage = "loading";
 }
 
-/** Handle incoming ACK grant (content_key_grant): accept only grants addressed to this device's fingerprint.
- *  The granter's fingerprint and box public key ride on the frame (from / fromBoxPub, stamped by relay on forward);
- *  if either is missing, unwrapping is impossible so drop and log. After unwrapping, persist into the key file per R-1
- *  dual-key rules (installContentKeyInKeyFile): legacy grants replace the current slot and demote the old key to prev;
- *  purpose:"rotation" grants switch only if supersedes matches the current local key, otherwise stash into prev and report mismatch.
- *  On write failure, keep the key in memory only and warn. */
-export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
+function bridgeRefreshAccount(bridge: any) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  if (typeof msg.to === "string" && msg.to && msg.to !== key.keyFp) {
-    log("Received content_key_grant addressed to another device (to " + msg.to + "); ignored");
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const prior = bridge.ackReportedFp;
+  let ack;
+  try {
+    ack = refreshAccountSlots(key, accountId);
+  } catch {
+    bridge.authFailed = true;
+    log("The device identity is unavailable or changed. Check this profile and restart Pi.");
+    bridge.suspendConnection();
     return;
   }
-  const granterFp = typeof msg.from === "string" ? msg.from : "";
-  const granterBoxPub = typeof msg.fromBoxPub === "string"
-    ? msg.fromBoxPub
-    : typeof msg.boxPub === "string"
-      ? msg.boxPub
-      : msg.from && typeof msg.from === "object" && typeof msg.from.boxPub === "string"
-        ? msg.from.boxPub
-        : "";
-  if (!granterFp || !granterBoxPub) {
-    log("content_key_grant is missing granter fingerprint or box public key; cannot unwrap, dropped");
-    return;
-  }
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  const ack = unwrapAckGrant(key, accountId, msg, granterFp, granterBoxPub);
   if (!ack) {
-    log("Failed to unwrap content_key_grant (account/fingerprint context mismatch or tampered ciphertext); dropped");
+    if (prior) {
+      // A live socket cannot continue to represent a removed key.
+      if (bridge.keyState) bridge.keyState.stage = "waiting";
+      bridge.authed = false;
+      try { bridge.ws?.close(4001, "Account content key unavailable"); } catch {}
+    }
     return;
   }
-  const heldBefore = heldContentKey(key, accountId);
-  const heldBeforeFp = heldBefore ? contentKeyFingerprint(heldBefore) : null;
-  const install = installContentKeyInKeyFile(key, accountId, ack, {
-    purpose: typeof msg.purpose === "string" ? msg.purpose : null,
-    supersedes: typeof msg.supersedes === "string" ? msg.supersedes : null,
-  });
-  if (install.action === "stash") {
-    // A rotation grant that does not supersede the locally held key:
-    // the current slot stays untouched, the incoming key is parked in
-    // the previous slot, and the divergence goes through the existing
-    // key_mismatch presentation for manual resolution (design 1.3).
-    bridge.noteKeyMismatch(
-      "Received rotation grant (ackFp " + install.fp + ", supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "(missing)") +
-        ") does not match current local key (ackFp " + String(heldBeforeFp) + "): kept current key and stashed incoming key in previous slot" +
-        (install.saved ? "" : "; key file write-back also failed, so it is held in memory only"),
-    );
-  } else if (install.action === "noop") {
-    log("Received account ACK grant (ackFp " + install.fp + ") identical to current local key; no change needed");
-  } else {
-    log(
-      "Received account ACK (ackFp " + install.fp + ")" +
-        (install.demotedFp ? ", demoted previous key (ackFp " + install.demotedFp + ") to previous slot" : "") +
-        (install.saved ? " and saved to key file" : "; warning: failed to save key file, ACK is held in memory only and will need re-delivery after restart"),
-    );
-  }
-  // A grant is the one mid-connection event that can create or replace the
-  // held ACK: (re)report its fingerprint so relay-side reconciliation tracks
-  // this end's current copy. reportAckFp itself no-ops unless this
-  // connection is key-authed, and dedupes an unchanged fingerprint.
+  if (contentKeyFingerprint(ack) === prior) return;
   bridge.reportAckFp();
-  // Phase 3: a freshly arrived ACK may be the last missing leg for
-  // content encryption (re-wrap cached room keys under it, offer room
-  // meta for an empty room, or kick off a deferred migration).
-  try { bridge.maybeContentBecameReady(); } catch {}
+  if (!bridge.contentReady() || !bridge.ackReportedFp) return;
+  if (!bridge.authReplayDone && bridge.keyState) {
+    bridge.onAuthSuccess();
+    return;
+  }
+  if (bridge.keyState?.stage === "stale") {
+    bridge.keyState.stage = "probe";
+    bridge.requestSync("restored content key", true);
+    return;
+  }
+  bridge.maybeContentBecameReady();
   bridge.sessionChanged();
 }
 
-/** Answer a content_key_request (Phase 2, design sections 3.2/7): when this
- *  device holds the account ACK, wrap it for the requester and return it as a
- *  content_key_grant via the relay. The relay stamps from/fromBoxPub from the
- *  roster when it forwards a request, so the frame already carries the
- *  requester's fingerprint and box public key (the requester may be another
- *  device or a viewer -- the handling is identical). Requests for a different
- *  account, malformed frames, self-requests, and requests we cannot serve
- *  because no ACK is held stay unanswered: silence on the wire, never a
- *  partial or wrong grant. */
-export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
+export function bridgeAcceptContentKeyGrant(bridge: any, msg: any, attempt = 0) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  if (typeof msg.accountId !== "string" || msg.accountId !== accountId) {
-    log("Received content_key_request with mismatched accountId (frame: " + String(msg.accountId || "") + ", local: " + accountId + "); ignored");
+  if (!key || !bridge.authed || bridge.relayAuth !== "key" || bridge.closing) return;
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const result = acceptAccountGrant(key, accountId, msg);
+  if (!result) return;
+  if (!result.saved) {
+    if ((result.code === "busy" || result.code === "revision_conflict") && attempt < 3 && !bridge.grantRetry) {
+      const socket = bridge.ws;
+      bridge.grantRetry = setTimeout(() => {
+        bridge.grantRetry = null;
+        if (bridge.ws === socket && bridge.deviceKey === key) bridgeAcceptContentKeyGrant(bridge, msg, attempt + 1);
+      }, 35 * (attempt + 1));
+      bridge.grantRetry.unref?.();
+      return;
+    }
+    if (result.action === "conflict") bridge.noteKeyMismatch("Delivery conflicted with the stored key. Both local slots were kept.");
+    else log("The account content key could not be saved. Check this device identity and file permissions, then reconnect.");
     return;
   }
-  const requesterFp = typeof msg.from === "string" ? msg.from : "";
-  const requesterBoxPub = typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "";
-  if (!/^[0-9a-f]{16}$/.test(requesterFp) || !requesterBoxPub || requesterFp === key.keyFp) {
-    log("content_key_request is missing a valid requester fingerprint/box public key (or targets this device); ignored");
-    return;
-  }
-  const ack = heldContentKey(key, accountId);
-  if (!ack) {
-    log("Received content_key_request from " + requesterFp + ", but this device does not hold the account ACK (no reply)");
-    return;
-  }
-  const ackFp = contentKeyFingerprint(ack);
-  if (bridge.ackGrantsAnswered.get(requesterFp) === ackFp) return;
-  const grant = wrapAckGrant(key, accountId, ack, requesterFp, requesterBoxPub);
-  if (!grant) {
-    log("Failed to wrap ACK for " + requesterFp + " (requester box public key unavailable); not delivered");
-    return;
-  }
-  bridge.send({ type: "content_key_grant", to: grant.to, nonce: grant.nonce, ct: grant.ct }, { essential: true });
-  bridge.ackGrantsAnswered.set(requesterFp, ackFp);
-  log("Answered content_key_request from " + requesterFp + "; wrapped ACK delivered (ackFp " + ackFp + ")");
+  bridgeRefreshAccount(bridge);
+}
+
+/** The relay coalesces a waiting request for the life of the requesting
+ * socket. A new connection can legitimately ask our existing session. */
+export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
+  if (!bridge.deviceKey || !bridge.authed || bridge.relayAuth !== "key" || bridge.closing) return;
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const grant = answerAccountRequest(bridge.deviceKey, accountId, msg, bridge.ackReportedFp);
+  if (grant) bridge.send({ type: "content_key_grant", ...grant }, { essential: true });
 }
 
 /** React to a key_mismatch warning (design section 3.5): the relay found this
@@ -185,7 +150,7 @@ export function bridgeNoteKeyMismatch(bridge: any, detail: string) {
 /** The ACK this bridge currently holds for its account (32 bytes) or null. */
 export function bridgeAccountAck(bridge: any): Buffer | null {
   if (!bridge.deviceKey) return null;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  const accountId = bridge.keyState?.accountId || deviceIdentity(process.env, bridge.platform).accountId;
   return heldContentKey(bridge.deviceKey, accountId);
 }
 
@@ -195,7 +160,7 @@ export function bridgeAccountAck(bridge: any): Buffer | null {
  *  previous slot). Empty when this bridge holds no usable ACK. */
 export function bridgeAccountAckCandidates(bridge: any, ackFpHint?: string | null): { ack: Buffer; fp: string; prev: boolean }[] {
   if (!bridge.deviceKey) return [];
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  const accountId = bridge.keyState?.accountId || deviceIdentity(process.env, bridge.platform).accountId;
   return contentKeyCandidates(bridge.deviceKey, accountId, ackFpHint);
 }
 
@@ -272,34 +237,22 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
   return entry;
 }
 
-/** Phase 4 gate A: put a room into key_stale state. The transition is
- *  logged loudly exactly once per episode; while stale, body sends for
- *  the room stop (sendEvent / pushSnapshot enforce it). The current
- *  content key is requested through the existing content_key_request
- *  path -- one request per room per connection -- because the self-heal
- *  for a stale room is a holder answering with the consensus ACK, after
- *  which the room's relay wrap opens again (adoptRoomWrap) and the room
- *  leaves this state via clearRoomKeyStale. */
+/** An old wrap is evidence that the room already has a key. Neither
+ * an ordinary delivery nor creation of a new room key may replace it. */
 export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.has(roomId)) {
     bridge.keyStaleRooms.add(roomId);
-    log("Error: room", roomId, "already has a content key wrap (local key file or relay room meta) that the current ACK cannot open; entered key_stale state: stopping body sends and refusing to mint a new room key (minting and rewriting meta would make encrypted history permanently unreadable). Requesting current content key from online holders.");
+    log("Room", roomId, "is in key_stale state. Check your account content key backup before reopening the session.");
   }
   if (bridge.activeShell && bridge.activeShell.roomId === roomId && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  if (!bridge.deviceKey || !bridge.authed || bridge.staleKeyRequestsSent.has(roomId)) return;
-  bridge.staleKeyRequestsSent.add(roomId);
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
-  log("Room", roomId, "is in key_stale state; sent content_key_request to ask online key holders for the current content key");
 }
 
 /** A room leaves key_stale once real key material for it is in hand
  *  (key-file wrap recovered, or the relay wrap adopted). */
 export function bridgeClearRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.delete(roomId)) return;
-  bridge.staleKeyRequestsSent.delete(roomId);
   log("Room", roomId, "acquired a usable room key and exited key_stale state");
 }
 
@@ -338,7 +291,7 @@ export function bridgeAdoptRoomWrap(bridge: any, roomId: string, rckWrap: any, a
 
 /** The room's live content key entry when bodies must be sealed for it:
  *  content ready, the room is the confirmed live room, and key material
- *  exists. Any other state sends plaintext exactly as before Phase 3. */
+ *  exists. A key-authenticated connection waits for confirmation. */
 export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   if (!roomId || bridge.confirmedRoom !== roomId || !bridge.contentReady()) return null;
   const cached = bridge.roomKeyCache.get(roomId);
@@ -350,6 +303,56 @@ export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   // excluded -- their key material is created by migration, not here.
   if (bridge.plainHistoryRooms.has(roomId)) return null;
   return bridge.ensureRoomKey(roomId);
+}
+
+/** Resolve an already stored room wrap before declaring anything.
+ * Missing local room metadata is common after restoring an installation.
+ * Creating a fresh key on the first registration would orphan history. */
+export function bridgeConfirmKeyRoom(bridge: any, msg: any): boolean {
+  const state = bridge.keyState;
+  if (!state) return true;
+  if (state.stage === "waiting" || state.roomId !== bridge.roomId || state.gen !== bridge.gen ||
+      !bridge.contentReady() || !bridge.ackReportedFp) return false;
+  const room = bridge.roomId;
+  if (msg.enc === 1) {
+    bridge.relayEncRooms.add(room);
+    const wrap = msg.keyInfo?.rckWrap;
+    if (bridge.roomKeyCache.get(room)?.rckWrap !== wrap) bridge.roomKeyCache.delete(room);
+    const entry = wrap && bridge.adoptRoomWrap(room, wrap, msg.keyInfo?.ackFp);
+    if (!entry || entry.ackFp !== msg.keyInfo?.ackFp || entry.rckWrap !== wrap ||
+        (msg.keyPending === true && state.stage === "declare")) {
+      state.stage = "stale";
+      bridge.noteRoomKeyStale(room);
+      return false;
+    }
+    if (msg.keyPending === true) {
+      state.stage = "declare";
+      bridge.plainHistoryRooms.delete(room);
+      bridge.requestSync("confirm existing encryption", true);
+      return false;
+    }
+    state.stage = "ready";
+    return true;
+  }
+  if (msg.historyIncomplete || !Number.isSafeInteger(msg.msgCount) || msg.msgCount < 0 || state.stage === "declare") {
+    state.stage = "stale";
+    log("Could not verify the room's encryption metadata. Keep this session local until it can be checked.");
+    return false;
+  }
+  if (msg.msgCount || bridge.migrationPending?.roomId === room) {
+    state.stage = "migrate";
+    bridge.noteRoomCrypto(msg);
+    return false;
+  }
+  // A second registration can declare a room key only for an empty
+  // generation. Wait for its confirmation before sending any bodies.
+  if (!bridge.ensureRoomKey(room)) {
+    state.stage = "stale";
+    return false;
+  }
+  state.stage = "declare";
+  bridge.requestSync("initialize encryption", true);
+  return false;
 }
 
 /** A pending migration owns snapshot delivery until the relay verifies it.
@@ -501,107 +504,135 @@ export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any): string |
   return hit && typeof hit.h === "string" ? hit.h : null;
 }
 
-/** Seal or strip body-carrying outgoing events for the live enc room.
- *  Returns null to suppress events whose entire payload is plaintext body
- *  that has no enc wire representation. Metadata-only events (agent_start,
- *  agent_end, agent_settled, turn_start, dialog_open/dialog_close,
- *  ext_status, ext_notify, etc.) pass through by design (tier b / b+). */
+// A 12-byte nonce and 16-byte authentication tag are included in the
+// base64 ceiling. Measure serialized UTF-8, including JSON escaping.
+const SEALED_STATE_BYTES = Math.floor(PROTOCOL.limits.sealedQueueCtMax / 4) * 3 - 28;
+
+function encryptedQueueFrame(rck: Buffer, room: string, event: any) {
+  const { type, rev } = event;
+  if (!Number.isSafeInteger(rev) || rev < 0 || !Array.isArray(event.items)) return null;
+  // A long item stays editable by id and version. Never drop a later
+  // entry to make a previous preview fit. The full-text command still
+  // reads the original object in memory.
+  let items = event.items.map((item: any) => ({
+    ...item,
+    images: Array.isArray(item.images) ? item.images.slice(0, 16).map((img: any) => ({
+      mimeType: String(img.mimeType || "").slice(0, 100), bytes: img.bytes,
+    })) : [],
+    ...(item.error && { error: "Message was not injected", code: remoteErrorCode(item) }),
+  }));
+  let length = 4000;
+  for (;;) {
+    const text = JSON.stringify({ type, room, rev, items });
+    if (Buffer.byteLength(text) <= SEALED_STATE_BYTES) return { type, enc: 1, rev, ct: encryptTextCt(rck, text) };
+    if (!length) return null;
+    length = Math.floor(length / 2);
+    items = items.map((item: any) => {
+      if (typeof item.text !== "string" || item.text.length <= length) return item;
+      return {
+        ...item, text: item.text.slice(0, length).replace(/[\uD800-\uDBFF]$/, ""),
+        truncated: true, textLen: item.textLen ?? item.text.length,
+      };
+    });
+  }
+}
+
+function encryptedStatusFrame(rck: Buffer, room: string, event: any) {
+  const { type, at, tap, switches, statuses, widgets, title, working } = event;
+  let text = JSON.stringify({ type, room, statuses: statuses || {}, widgets: widgets || [], title: title ?? null, working: working ?? null });
+  if (Buffer.byteLength(text) > SEALED_STATE_BYTES) {
+    text = JSON.stringify({ type, room, statuses: {}, widgets: [], title: null, working: null, truncated: true });
+  }
+  return { type, at, tap, switches, statuses: {}, widgets: [], textEnc: { enc: 1, ct: encryptTextCt(rck, text) } };
+}
+
+function eventCounters(event: any, fields: string[]) {
+  const out: any = {};
+  for (const k of fields) {
+    if (Number.isFinite(event[k]) || typeof event[k] === "boolean") out[k] = event[k];
+  }
+  return out;
+}
+
+/** Private tool data frequently lives outside {type:"text"} blocks, in
+ * images, provider-specific fields or error details. Seal each whole
+ * payload. Only routing and compact terminal metadata remain visible. */
+function encryptedToolFrame(rck: Buffer, event: any) {
+  const { type, toolCallId, toolName, parentToolCallId } = event;
+  const out: any = { type, toolCallId, toolName, parentToolCallId,
+    ...eventCounters(event, ["isError", "exit_code", "wall_time_seconds"]) };
+  if (event.termStatus === "timeout" || event.termStatus === "aborted") out.termStatus = event.termStatus;
+  const envelope = (value: any) => ({ enc: 1, ct: encryptTextCt(rck, JSON.stringify(shrinkImagesWithBudget(value))) });
+  if (event.args && typeof event.args === "object" && !Array.isArray(event.args)) out.args = envelope(event.args);
+  if (type === "tool_execution_start") return out;
+  const field = type === "tool_execution_update" ? "partialResult" : "result";
+  const value = event[field];
+  if (typeof value === "string") out[field] = envelope({ content: [{ type: "text", text: value }] });
+  else if (value && typeof value === "object") {
+    if (Array.isArray(value)) out[field] = envelope({ content: value });
+    else {
+      // Keep the same projection for tool-private details as before.
+      const { details, ...result } = value;
+      out[field] = envelope(result);
+    }
+  }
+  return out;
+}
+
+/** Seal or strip body-carrying events for the confirmed room. An
+ * authoritative message_end supplies all final content. Streaming
+ * metadata must never contain the provider's full message or error. */
 export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
   const entry = bridge.encEntry(bridge.roomId);
   if (!entry || !ev || typeof ev.type !== "string") return ev;
   const rck: Buffer = entry.rck;
-  const sealObjEnvelope = (obj: any) => ({
-    enc: 1,
-    ct: encryptTextCt(rck, canonicalJsonOf(shrinkImagesWithBudget(obj))),
-  });
   switch (ev.type) {
     case "message_start":
     case "message_end": {
-      if (!ev.message || typeof ev.message !== "object") return ev;
+      if (!ev.message || typeof ev.message !== "object") return null;
       const shrunk = shrinkImagesWithBudget(ev.message);
       const env = sealBody(rck, shrunk);
       if (ev.type === "message_end" && shrunk && shrunk.role === "user") {
         const echoH = bridge.consumeRemoteEcho(shrunk);
         if (echoH) env.echoH = echoH;
       }
-      return { ...ev, message: env };
+      return { type: ev.type, message: env };
     }
     case "message_update": {
+      const out: any = { type: ev.type };
+      if (ev.stopped === true) out.stopped = true;
+      if (ev.usage && typeof ev.usage === "object") {
+        out.usage = eventCounters(ev.usage, ["input", "output", "cacheRead", "cacheWrite", "totalTokens"]);
+        if (ev.usage.cost) out.usage.cost = eventCounters(ev.usage.cost, ["input", "output", "cacheRead", "cacheWrite", "total"]);
+      }
       const a = ev.assistantMessageEvent;
-      let out = ev;
-      if (a && typeof a === "object") {
-        const nextA: any = { ...a };
-        delete nextA.partial;
+      if (a && typeof a.type === "string") {
+        const next: any = { type: a.type };
+        if (Number.isSafeInteger(a.contentIndex)) next.contentIndex = a.contentIndex;
+        if (typeof a.toolCallId === "string") next.toolCallId = a.toolCallId;
+        if (typeof a.toolName === "string") next.toolName = a.toolName;
+        if (["stop", "length", "toolUse", "aborted", "error"].includes(a.reason)) next.reason = a.reason;
         if ((a.type === "text_delta" || a.type === "thinking_delta") && typeof a.delta === "string") {
-          nextA.delta = encryptTextCt(rck, a.delta);
-          nextA.enc = 1;
-        } else if ((a.type === "text_end" || a.type === "thinking_end") && typeof a.content === "string") {
-          delete nextA.content;
-          nextA.ct = encryptTextCt(rck, a.content);
-          nextA.enc = 1;
-        } else if (a.type === "toolcall_delta" && typeof a.delta === "string") {
-          delete nextA.delta;
-          nextA.ct = encryptTextCt(rck, a.delta);
-          nextA.enc = 1;
-        } else if (a.type === "toolcall_end" && a.toolCall && typeof a.toolCall === "object") {
-          delete nextA.toolCall;
-          nextA.ct = encryptTextCt(rck, JSON.stringify(a.toolCall));
-          nextA.enc = 1;
+          next.delta = encryptTextCt(rck, a.delta);
+          next.enc = 1;
         } else {
-          if (typeof nextA.delta === "string") {
-            nextA.ct = encryptTextCt(rck, nextA.delta);
-            nextA.enc = 1;
-            delete nextA.delta;
-          } else if (typeof nextA.content === "string") {
-            nextA.ct = encryptTextCt(rck, nextA.content);
-            nextA.enc = 1;
-            delete nextA.content;
+          const text = a.type === "toolcall_end" && a.toolCall && typeof a.toolCall === "object"
+            ? JSON.stringify(a.toolCall)
+            : typeof a.delta === "string" ? a.delta : a.content;
+          if (typeof text === "string") {
+            next.ct = encryptTextCt(rck, text);
+            next.enc = 1;
           }
-          if (nextA.toolCall !== undefined) delete nextA.toolCall;
         }
-        out = { ...out, assistantMessageEvent: nextA };
+        out.assistantMessageEvent = next;
       }
-      if (out.message && typeof out.message === "object") {
-        out = { ...out, message: sealBody(rck, shrinkImagesWithBudget(out.message)) };
-      }
+      if (ev.message && typeof ev.message === "object") out.message = sealBody(rck, shrinkImagesWithBudget(ev.message));
       return out;
     }
-    case "tool_execution_start": {
-      const out: any = { ...ev };
-      if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
-        out.args = sealObjEnvelope(out.args);
-      } else {
-        delete out.args;
-      }
-      delete out.input;
-      delete out.result;
-      delete out.partialResult;
-      return out;
-    }
+    case "tool_execution_start":
     case "tool_execution_update":
-    case "tool_execution_end": {
-      const field = ev.type === "tool_execution_update" ? "partialResult" : "result";
-      let out: any = { ...ev };
-      if (typeof out[field] === "string") {
-        out[field] = encryptTextCt(rck, out[field]);
-        out.enc = 1;
-      } else if (out[field] && typeof out[field] === "object") {
-        let sealed = encryptTextBlocksDeep(rck, out[field]);
-        if ("details" in sealed) {
-          sealed = { ...sealed };
-          delete sealed.details;
-        }
-        out[field] = sealed;
-      }
-      if ("args" in out) {
-        if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
-          out.args = sealObjEnvelope(out.args);
-        } else {
-          delete out.args;
-        }
-      }
-      return out;
-    }
+    case "tool_execution_end":
+      return encryptedToolFrame(rck, ev);
     case "tool_call": {
       const out: any = { type: "tool_call" };
       if (ev.toolCallId !== undefined) out.toolCallId = ev.toolCallId;
@@ -609,29 +640,38 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       return out;
     }
     case "bash_execution_update": {
-      const out: any = { ...ev };
-      delete out.command;
-      if (typeof out.output === "string" && out.output) {
-        out.output = encryptTextCt(rck, out.output);
-        out.enc = 1;
-      }
-      return out;
+      const delta = typeof ev.delta === "string" ? ev.delta : ev.output;
+      if (typeof delta !== "string") return null;
+      return { type: ev.type, id: ev.id, enc: 1, delta: encryptTextCt(rck, delta) };
     }
     case "user_bash":
       return { type: "user_bash", enc: 1 };
-    case "before_agent_start": {
-      const out: any = { type: "before_agent_start" };
-      if (ev.systemPromptChars !== undefined) out.systemPromptChars = ev.systemPromptChars;
-      if (ev.systemPromptOptions !== undefined) out.systemPromptOptions = ev.systemPromptOptions;
-      return out;
-    }
-    case "turn_end": {
-      const out: any = { ...ev };
-      delete out.message;
-      delete out.toolResults;
-      if (Array.isArray(out.entries)) out.entries = { omitted: true, kind: "array", length: out.entries.length };
-      return out;
-    }
+    case "before_agent_start":
+      return { type: ev.type, ...eventCounters(ev, ["systemPromptChars"]) };
+    case "turn_start":
+    case "turn_end":
+    case "agent_start":
+    case "agent_before_settle":
+    case "agent_end":
+    case "agent_settled":
+      return { type: ev.type, ...eventCounters(ev, ["turnIndex", "messageCount", "timestamp", "willRetry", "aborted", "stopped"]) };
+    case "session_tree":
+      return { type: ev.type, fromExtension: ev.fromExtension === true };
+    case "auto_retry_start":
+    case "auto_retry_end":
+    case "summarization_retry_scheduled":
+    case "summarization_retry_attempt_start":
+    case "summarization_retry_finished":
+      return { type: ev.type, ...eventCounters(ev, ["attempt", "maxAttempts", "delayMs", "success", "aborted"]) };
+    case "session_compact_failed":
+    case "extension_error":
+    case "mcp_servers_change":
+    case "cache_warming_decision":
+      return { type: ev.type };
+    case "agent_state":
+      return { type: ev.type, agents: [] };
+    case "ext_status":
+      return encryptedStatusFrame(rck, bridge.roomId, ev);
     case "entry_appended":
     case "queue_update":
     case "provider_stream_event":
@@ -648,22 +688,14 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       }));
       return { type: "task_list_state", tasks, redacted: true };
     }
-    case "remote_queue_state": {
-      const items = Array.isArray(ev.items)
-        ? ev.items.map((it: any) => {
-            if (!it || typeof it !== "object") return it;
-            const copy: any = { ...it, text: "", images: [] };
-            delete copy.preview;
-            return copy;
-          })
-        : [];
-      return { type: "remote_queue_state", rev: ev.rev ?? 0, items, enc: 1 };
-    }
+    case "remote_queue_state":
+      return encryptedQueueFrame(rck, bridge.roomId, ev);
+    case "session_before_compact":
+    case "compaction_start":
     case "compaction_end": {
-      const out: any = { type: "compaction_end" };
-      for (const k of ["aborted", "reason", "willRetry", "errorMessage", "tokensBefore", "estimatedTokensAfter"]) {
-        if (ev[k] !== undefined) out[k] = ev[k];
-      }
+      const out: any = { type: ev.type, ...eventCounters(ev, ["aborted", "willRetry", "tokensBefore", "estimatedTokensAfter"]) };
+      if (["manual", "threshold", "overflow"].includes(ev.reason)) out.reason = ev.reason;
+      if (ev.errorMessage) out.errorMessage = "Compaction failed";
       if (ev.result && typeof ev.result === "object") {
         const safeRes: any = {};
         if (typeof ev.result.tokensBefore === "number" && Number.isFinite(ev.result.tokensBefore)) {
@@ -679,17 +711,23 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
     case "session_compact": {
       const out: any = { type: "session_compact" };
       if (ev.fromExtension !== undefined) out.fromExtension = !!ev.fromExtension;
-      if (ev.reason !== undefined) out.reason = ev.reason;
+      if (["manual", "threshold", "overflow"].includes(ev.reason)) out.reason = ev.reason;
       return out;
     }
+    case "dialog_close": {
+      const { note, ...close } = ev;
+      return close;
+    }
+    case "remote_message_failed":
+      return {
+        type: ev.type, enc: 1, code: remoteErrorCode(ev), cid: validCid(ev.cid), at: ev.at,
+        h: typeof ev.h === "string" && /^[a-f0-9]{64}$/.test(ev.h) ? ev.h : undefined,
+      };
     case "remote_message": {
-      if (ev.enc === 1) return ev;
-      if (typeof ev.text === "string") {
-        const out: any = { ...ev, enc: 1, ct: encryptTextCt(rck, ev.text), h: remoteHashOf(rck, ev.text) };
-        delete out.text;
-        return out;
-      }
-      return ev;
+      const out: any = { type: ev.type, enc: 1, cid: validCid(ev.cid), at: ev.at };
+      if (ev.enc === 1 && typeof ev.ct === "string" && typeof ev.h === "string") return { ...out, ct: ev.ct, h: ev.h };
+      if (typeof ev.text !== "string") return null;
+      return { ...out, ct: encryptTextCt(rck, ev.text), h: remoteHashOf(rck, ev.text) };
     }
     default:
       return ev;

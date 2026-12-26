@@ -324,12 +324,12 @@ test("grant rejection: tampered ciphertext, wrong recipient, and swapped salt fi
   const tamperedCt = Buffer.from(good.ct, "base64")
   tamperedCt[0] ^= 1
   assert.equal(
-    await core.acceptAckGrant({ to: core.snapshot().keyFp, from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), blob: { nonce: good.nonce, ct: tamperedCt.toString("base64") } }),
+    await core.acceptAckGrant({ to: core.snapshot().keyFp, from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), accountId: ACCOUNT, blob: { nonce: good.nonce, ct: tamperedCt.toString("base64") } }),
     false,
   )
   // Addressed to someone else.
   assert.equal(
-    await core.acceptAckGrant({ to: "ffffffffffffffff", from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), blob: good }),
+    await core.acceptAckGrant({ to: "ffffffffffffffff", from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), accountId: ACCOUNT, blob: good }),
     false,
   )
   // Salt context swapped (deliverer/recipient reversed) derives a wrong key.
@@ -342,7 +342,7 @@ test("grant rejection: tampered ciphertext, wrong recipient, and swapped salt fi
     ack,
   })
   assert.equal(
-    await core.acceptAckGrant({ to: core.snapshot().keyFp, from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), blob: swapped }),
+    await core.acceptAckGrant({ to: core.snapshot().keyFp, from: deviceFp, fromBoxPub: bytesToBase64(new Uint8Array(device.pubSpki)), accountId: ACCOUNT, blob: swapped }),
     false,
   )
   assert.equal(core.hasAckFor(ACCOUNT), false, "no rejected grant may leave an ACK behind")

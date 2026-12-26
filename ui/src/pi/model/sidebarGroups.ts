@@ -104,7 +104,7 @@ export function waitingTrailingText(answerable: boolean | undefined): string {
 }
 
 function rowOf(session: PiSidebarSession, device: PiSidebarDevice, attention: readonly AttentionItem[]): PiSidebarRow {
-  const item = attentionForRoom(attention, session.id)
+  const item = attentionForRoom(attention, session.id, session.deviceId)
   const row: PiSidebarRow = {
     id: session.id,
     title: session.title,
@@ -152,11 +152,11 @@ function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly 
  * Rows shown in a collapsed group: first maxRows rows, plus trailing pending rows (needs reply / error, matching auto-expand rules) in original order;
  * remainder goes into "More N". Otherwise a pending row past maxRows would stay hidden even after auto-expanding.
  */
-export function cappedGroupRows<T extends { id: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
+export function cappedGroupRows<T extends { id: string; deviceId?: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
   if (sorted.length <= maxRows) return [...sorted]
   return sorted.filter((session, index) => {
     if (index < maxRows) return true
-    const kind = attentionForRoom(attention, session.id)?.kind
+    const kind = attentionForRoom(attention, session.id, session.deviceId)?.kind
     return kind === "waiting" || kind === "error"
   })
 }

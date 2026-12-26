@@ -222,7 +222,7 @@ export function MobileIdentitySection() {
         setExportError(t("The browser blocked the download. Check your download settings and try again."))
         return
       }
-      await bridge.markBackedUp(pkg.createdAt)
+      await bridge.markBackedUp(pkg.createdAt, pkg.ackFp)
       setExportPass("")
       setExportPass2("")
       setPanel("none")
@@ -265,7 +265,7 @@ export function MobileIdentitySection() {
     let opened: { ack: Uint8Array } | null = null
     try {
       opened = await openIdentityBackup(importPkg, importPass)
-      await bridge.importAck(opened.ack)
+      await bridge.importAck(opened.ack, view?.ackFp ?? null)
       setImportPass("")
       setImportPkg(null)
       setImportName(null)
@@ -330,6 +330,7 @@ export function MobileIdentitySection() {
 
           {stateError ? <div className="sm-identity-error">{t("Failed to read identity status:")}{stateError}</div> : null}
 
+          {relayIdentity?.keyMismatch && <p role="alert" className="sm-identity-error">{t("Content keys differ. Your saved keys are unchanged. Check the fingerprints in Settings.")}</p>}
           {phase === "none" ? (
             <>
               <div className="sm-identity-block">

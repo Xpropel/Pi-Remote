@@ -5,7 +5,8 @@ import {
   DATA_LIMITS, isMcpEnvelope, isUpdateFrame, type McpChange, type McpData, type McpEdit, type McpEnvelope,
   type McpRow, type McpChanged, type QueryMap,
 } from "./contract.generated.ts"
-import { randomBinding, resultUnknown } from "./mutationClient.ts"
+import { randomBinding } from "./binding.ts"
+import { resultUnknown } from "./mutationClient.ts"
 import { invalidData, type QueryClient } from "./queryClient.ts"
 import { historyRevision } from "./sessionAccess.ts"
 

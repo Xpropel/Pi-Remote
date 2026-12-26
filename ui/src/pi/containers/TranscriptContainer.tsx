@@ -66,6 +66,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const { autoScroll } = usePiSettingsPrefs()
   const now = useNow(1000)
   const roomId = relay.roomId
+  const owner = relay.draftKey || roomId
   const liveItems: Item[] = roomId ? relay.transcript.items : EMPTY_ITEMS
   const lazy = relay.lazySession && relay.lazySession.id === roomId ? relay.lazySession : null
 
@@ -84,16 +85,16 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   // reads 1s clock from useNow, error <= 1s, matching whole-second "Thought Ns" display)
   const snapshotPending = relay.snapshotPending
   const [clock, setClock] = useState<{ room: string; items: readonly Item[] | null; clock: PiThinkingClock }>(() => ({
-    room: roomId,
+    room: owner,
     items: null,
     clock: EMPTY_THINKING_CLOCK,
   }))
-  if (!snapshotPending && (clock.items !== liveItems || clock.room !== roomId)) {
-    const base = clock.room === roomId ? clock.clock : EMPTY_THINKING_CLOCK
-    setClock({ room: roomId, items: liveItems, clock: observeThinking(base, liveItems, now) })
+  if (!snapshotPending && (clock.items !== liveItems || clock.room !== owner)) {
+    const base = clock.room === owner ? clock.clock : EMPTY_THINKING_CLOCK
+    setClock({ room: owner, items: liveItems, clock: observeThinking(base, liveItems, now) })
   }
-  const observed = clock.room === roomId ? clock.clock.done : EMPTY_THINKING_CLOCK.done
-  const thinkingSince = clock.room === roomId ? clock.clock.open : EMPTY_THINKING_CLOCK.open
+  const observed = clock.room === owner ? clock.clock.done : EMPTY_THINKING_CLOCK.done
+  const thinkingSince = clock.room === owner ? clock.clock.open : EMPTY_THINKING_CLOCK.open
   // Append unsent messages from page outbox at stream tail (P5.6, §1.12: gray "Waiting to reconnect" under card; replaced by same-cid bubble on replay)
   const outbox = relay.outbox
   const outboxItems = useMemo(() => outboxItemsOf(outbox, liveItems), [outbox, liveItems])
@@ -190,20 +191,21 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const subagents = useMemo(() => subagentsOf(relay.agentState), [relay.agentState])
 
   // Fetch original image (get_image): tracks loading state per entryId + blockIndex; clears on session switch
-  const [loads, setLoads] = useState<{ room: string; map: Record<string, PiImageLoad> }>(() => ({ room: roomId, map: {} }))
-  const loadMap = loads.room === roomId ? loads.map : EMPTY_LOADS
-  const getImage = relay.getImage
+  const [loads, setLoads] = useState<{ room: string; map: Record<string, PiImageLoad> }>(() => ({ room: owner, map: {} }))
+  const loadMap = loads.room === owner ? loads.map : EMPTY_LOADS
+  const { getImage, captureDraft } = relay
   const loadImage = useCallback(
     (image: PiImagePart) => {
       const ref = remoteImageRef(image)
       if (!ref) return
       const key = imageKey(ref)
+      const selection = captureDraft()
       const put = (state: PiImageLoad) =>
-        setLoads((cur) => ({ room: roomId, map: { ...(cur.room === roomId ? cur.map : {}), [key]: state } }))
+        selection.active() && setLoads((cur) => ({ room: owner, map: { ...(cur.room === owner ? cur.map : {}), [key]: state } }))
       put({ phase: "loading" })
       void loadRemoteImage(ref, (r) => getImage(r.entryId, r.blockIndex)).then((state) => put(state))
     },
-    [getImage, roomId],
+    [getImage, owner, captureDraft],
   )
 
   // Lightbox: which image group/index and clicked element (focus restores on close); portaled to clicked image's PiRoot (covers shell, inherits theme & safe-area vars)
@@ -216,11 +218,11 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   } | null>(null)
   // Keep lightbox callback stable: passed as a PiTranscript prop into every message's memo check (UI perf M-1)
   const openImage = useCallback<PiOpenImage>(
-    (images, index, el) => setLightbox({ room: roomId, images, index, opener: el, root: el.closest<HTMLElement>("[data-pi-root]") }),
-    [roomId, setLightbox],
+    (images, index, el) => setLightbox({ room: owner, images, index, opener: el, root: el.closest<HTMLElement>("[data-pi-root]") }),
+    [owner, setLightbox],
   )
   // Session changed: close previous session's lightbox
-  const lightboxShown = lightbox && lightbox.room === roomId ? lightbox : null
+  const lightboxShown = lightbox && lightbox.room === owner ? lightbox : null
 
   const itemsRef = useRef(source)
   useLayoutEffect(() => {
@@ -240,7 +242,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     busyRef.current = relay.busy
     legacyRef.current = legacy
   }, [relay.busy, legacy])
-  const scope = JSON.stringify([relay.relayUrl, roomId])
+  const scope = JSON.stringify([relay.relayUrl, owner])
   const [picker, setChoices] = useState<{ scope: string; paths: string[] } | null>(null)
   if (picker && picker.scope !== scope) setChoices(null)
   const actions = useMemo<PiTranscriptActions>(
@@ -359,7 +361,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   // Content decryption states (crypto Phase 3): honest, plain-language
   // room states -- never silent blanks and never garbled content.
   if (!lazy) {
-    if (relay.roomCryptoStatus === "waiting-ack") own.push({ text: t("This room is encrypted. Waiting for the content key to arrive"), tone: "muted" })
+    if (relay.roomCryptoStatus === "waiting-room-key" && !snapshotPending) own.push({ text: t("Waiting for this session’s encryption key. Reconnect or check your identity in Settings."), tone: "muted", action: "enable-identity", actionText: t("Devices") })
+    if (relay.roomCryptoStatus === "waiting-ack") own.push({ text: t("This room is encrypted. Waiting for the content key to arrive"), tone: "muted", action: "enable-identity", actionText: t("Devices") })
     if (relay.roomCryptoStatus === "mismatch") own.push({ text: t("Content key mismatch: The content key on this device is different from the key for this room. Messages cannot be decrypted"), tone: "error" })
     if (relay.roomCryptoStatus === "failed") own.push({ text: t("Unable to open this encrypted session. Check your viewer identity and reconnect."), tone: "error", action: "enable-identity", actionText: t("Devices") })
     if (relay.roomCryptoStatus === "crypto-required") own.push(cryptoRequiredTopLineOf())
@@ -369,7 +372,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const readFailure = !lazy && (storage?.historyIncomplete || (relay.history.room === roomId && relay.history.historyIncomplete))
   const missingHistory = !storage?.fileCapped && (storage?.dropped ?? 0) > 0
   useVisibleTurn(relay, !lazy && !busy && !snapshotPending && !readFailure && !missingHistory &&
-    !relay.roomCryptoStatus && !relay.decryptFailureCount && !!lastLive && lastLive.kind !== "user" &&
+    (!relay.roomCryptoStatus || relay.roomCryptoStatus === "ready") && !relay.decryptFailureCount && !!lastLive && lastLive.kind !== "user" &&
     ui.view === "session" && !ui.deviceHub && !ui.paletteOpen && !ui.dialog && !ui.sheet && !ui.menu && !ui.blockedBy &&
     (!storage?.deviceId || !relay.inbox.some(row => row.roomId === roomId && row.subkind === "turn" &&
       row.deviceId && row.deviceId !== storage.deviceId)))
@@ -446,7 +449,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         variant={variant}
         density={ui.prefs.density}
         now={now}
-        sessionKey={roomId}
+        sessionKey={owner}
         topLine={topLine}
         running={running}
         runningLabel={runningLabel}

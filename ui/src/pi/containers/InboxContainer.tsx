@@ -43,7 +43,7 @@ export function InboxContainer(props: PiContainerProps) {
   const answerConfirm = (row: InboxViewRow, action: "allow" | "deny") => {
     if (!row.confirm || answering) return
     setAnswering(row.key)
-    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }).finally(() => setAnswering(null))
+    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }, row.entry.deviceId).finally(() => setAnswering(null))
   }
 
   return (

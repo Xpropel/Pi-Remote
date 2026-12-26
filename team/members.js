@@ -2,7 +2,7 @@
 const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches } = require("./access");
 
 const { page, search } = require("./pages");
-const { limits, required } = require("./protocol/models.mjs");
+const { initialGrants, limits, required } = require("./protocol/models.mjs");
 
 const INVITE_LIFETIME = 24 * 60 * 60 * 1000;
 const CLAIM_LIFETIME = 15 * 60 * 1000;
@@ -222,13 +222,14 @@ class Membership {
   devices(actor, query = {}) {
     requireAdmin(actor);
     const filter = search(query, ["p.device", "p.name"]);
+    const enrolled = query.enrolled === "true";
     const result = page(this.db, actor, query, {
-      kind: "projects", target: "devices",
+      kind: "projects", target: ["devices", enrolled],
       fields: projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
         CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
           (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`,
       source: `FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'
-        WHERE p.active=1` + filter.sql,
+        WHERE p.active=1` + (enrolled ? " AND p.host_hash IS NOT NULL" : "") + filter.sql,
       args: filter.args,
     });
     return {
@@ -279,7 +280,9 @@ class Membership {
     const expires = Date.now() + INVITE_LIFETIME;
     this.db.run("DELETE FROM invitations WHERE subject=?", subject);
     this.db.run("INSERT INTO invitations VALUES(?,?,?,?,?)", digest(code), subject, issuer, kind, expires);
-    return { code, expires };
+    if (kind !== "invite") return { code, expires };
+    const grants = this.db.one("SELECT count(*) AS n FROM grants WHERE member=?", subject);
+    return { code, expires, grantCount: grants.n };
   }
   inspectInvitation(kind, code) {
     const hash = secretHash(kind, this.id, code);
@@ -295,17 +298,28 @@ class Membership {
   }
 
   invite(actor, body) {
-    exact(body, ["proof","version","name"]);
+    exact(body, ["proof","version","name","initialGrants"]);
     return this.db.write(() => {
       this.guard(actor, body);
+      const grants = body.initialGrants === undefined ? {} : body.initialGrants;
+      check(initialGrants.is(grants));
       const name = text(body.name);
       const login = identity(name);
       check(!this.db.one("SELECT 1 FROM members WHERE login=?", login), "duplicate_member", 409);
       const id = opaqueId();
       this.db.run("INSERT INTO members(id,name,login,role,active,revision,key_hash,created) VALUES(?,?,?,'member',1,1,NULL,?)",
         id, name, login, Date.now());
+      // Grants only become effective when a valid candidate activates the
+      // account. A replaced workspace or one invalid mask cancels everything.
+      for (const [projectId, choice] of Object.entries(grants)) {
+        const project = this.db.one("SELECT revision FROM projects WHERE id=? AND active=1 AND host_hash IS NOT NULL", projectId);
+        check(project, "missing", 404);
+        check(project.revision === choice.projectRevision, "conflict", 409);
+        this.db.run("INSERT INTO grants(member,project,bits) VALUES(?,?,?)", id, projectId, checkedMask(choice.bits));
+      }
       this.bump();
       this.db.audit(actor.id, "invite", id);
+      for (const projectId of Object.keys(grants)) this.db.audit(actor.id, "invite_grant", projectId, id);
       return { id, name, ...this.issueCode(actor.id, id, "invite") };
     });
   }

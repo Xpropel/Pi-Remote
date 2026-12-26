@@ -2,7 +2,7 @@ import { t } from "../../i18n/index.ts"
 import { decryptCtText, sealCtText } from "../contentDecrypt.ts"
 import { RelayError } from "../devices.ts"
 import { isContentHits, type ContentHit, type ContentQuery, type ContentResult } from "./contract.generated.ts"
-import { randomBinding } from "./mutationClient.ts"
+import { randomBinding } from "./binding.ts"
 import { invalidData, type Query } from "./queryClient.ts"
 
 export type ContentRequest = { deviceId: string; accessRevision: string; query: string; cursor?: string; signal: AbortSignal }

@@ -39,6 +39,7 @@ const {
   remoteEnvelopeJson,
   remoteEnvelopeOf,
   cleanEncMeta,
+  sameEncMeta,
   encMetaOf,
   anchorOf,
   newRev,
@@ -953,34 +954,19 @@ const writeMethods = {
     return 0;
   },
 
-  /** Declare (or replace) a room's enc meta (design section 5: the meta record
-   *  gains enc/ackFp/rckWrap). Takes effect in memory immediately; on disk it
-   *  rides the generation's next meta line — appended right away when the
-   *  current generation already has one (the scanner honors the latest meta
-   *  line), otherwise the first write of the generation carries it. rckWrap is
-   *  stored verbatim and never parsed or logged (opaque to the relay).
-   *  Phase 4 gate B (ACK-rotation design section 1.2): an ackFp TRANSITION
-   *  through this declaration path is refused — the stored wrap is the
-   *  room's only key pointer, and re-pointing it at another ACK orphans
-   *  the room's whole encrypted history. Legitimate transitions never come
-   *  through here: migration assigns metaExtra itself inside migrateRoom,
-   *  and the future room_key_rewrap channel must land its own store entry
-   *  point rather than weaken this guard. A stored meta without an ackFp
-   *  (the _markEncUnknown safety net) may still be completed by a
-   *  declaration, and same-ackFp re-declarations keep working as before. */
+  /** Install the first key pointer of an empty generation. A repeat
+   *  must be identical, including the opaque wrap. Only a verified
+   *  migration may replace existing records and their key together. */
   setEncMeta(roomId, declaration) {
     const cleaned = cleanEncMeta(declaration);
     if (!cleaned) return false;
     const room = this._room(roomId, { create: true });
-    if (!room) return false;
+    if (!room || room._indexing || room._indexFailed || room.indexPartial) return false;
     const stored = encMetaOf(room.metaExtra);
-    if (stored && stored.ackFp && stored.ackFp !== cleaned.ackFp) {
-      console.warn(`[store] refused enc meta ackFp transition (gate B): room=${roomId} ${stored.ackFp} -> ${cleaned.ackFp}`);
-      return false;
-    }
+    if (stored) return sameEncMeta(stored, cleaned);
+    if (room.msgCount || room.seq) return false;
     room.metaExtra = { ...(room.metaExtra || {}), ...cleaned };
     this._encProbeCache.delete(roomId);
-    if (stored && stored.ackFp === cleaned.ackFp && stored.rckWrap === cleaned.rckWrap) return true;
     if (room.metaWritten && this.persist && !room._indexing) {
       const metadataRecord = { k: "meta", seq: 0, rev: room.rev, headTruncated: room.headTruncated || undefined };
       Object.assign(metadataRecord, room.metaExtra);
@@ -1007,7 +993,7 @@ const writeMethods = {
     const fail = (reason, extra) => ({ ok: false, reason, ...(extra || {}) });
     const room = this._room(roomId, { create: true });
     if (!room) return fail("bad_room");
-    if (room._indexFailed) return fail("history_incomplete");
+    if (room._indexFailed || room.indexPartial) return fail("history_incomplete");
     if (room._indexing) return fail("indexing");
     if (hasLiveWriter) return fail("live_writer");
     const cleaned = cleanEncMeta(meta);
@@ -1016,9 +1002,10 @@ const writeMethods = {
         typeof trailer.lastHash !== "string" || !trailer.lastHash) {
       return fail("bad_trailer");
     }
-    const raw = Array.isArray(messages) ? messages : [];
-    const candidates = raw.filter((message) => message && typeof message.role === "string" && message.role !== "system");
-    if (!candidates.length || candidates.some((message) => !isEnvelope(message))) return fail("not_envelopes");
+    const candidates = Array.isArray(messages) ? messages : [];
+    if (!candidates.length || candidates.some((message) => !isEnvelope(message) || message.role === "system")) {
+      return fail("not_envelopes");
+    }
     const lastHash = candidates[candidates.length - 1].h;
     if (candidates.length !== trailer.msgCount || lastHash !== trailer.lastHash) {
       return fail("trailer_mismatch", { landed: { msgCount: candidates.length, lastHash } });

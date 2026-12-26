@@ -197,6 +197,8 @@ export function sessionEncryptionOf(state: {
 }
 
 export type RoomInfo = {
+  /** A local history selection, never an addressable Pi process. */
+  previewOnly?: true
   requiresSealedContent?: boolean
   /** Matched by device during the atomic roster projection. */
   accessRevision?: string
@@ -804,7 +806,8 @@ function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], lis
 /** Active rooms pinned first, index sorted by updatedAt desc; active room wins on id tie. When device is disconnected, keep index only (plus unindexed rooms), all unopenable.
  *  listTruncated = manifest frame carried truncated (incomplete): drives honest fork lineage state (C-3). */
 export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions: SessionEntry[], listTruncated = false): ListedSession[] {
-  const mine = rooms.filter((room) => roomDeviceId(room) === device.id)
+  const mine = rooms.filter(room => roomDeviceId(room) === device.id)
+    .map(room => room.previewOnly ? { ...room, online: false } : room)
   // Attach the grant used to produce each row. Stale clicks cannot inherit
   // another policy revision from the currently selected computer.
   const authorized = (rows: ListedSession[]) => {
@@ -948,49 +951,6 @@ function embeddedSessionIdOf(value: string): string {
   const stem = base.replace(/\.jsonl$/i, "")
   const id = stem.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "")
   return id === stem ? "" : id
-}
-
-/**
- * B-1 cross-device attribution. mergeDeviceSessions collapses the
- * spellings of one session WITHIN a device, but the same session can
- * still be claimed by two devices at once: every attach publishes its
- * whole session-library scan, so two bridges that see the same session
- * files (two installs sharing one session root, a synced ~/.pi) each
- * list every session, and the sidebar grows a second row under the
- * wrong device. That row opens an unloaded "shadow" view that would
- * load the session on the wrong device if the user sent from it --
- * forking a session another device's pi owns.
- *
- * Attribution runs where all devices' rows meet. Rows are keyed by the
- * actual session id (legacy room rows may spell it as a file path),
- * falling back to the filename only when there is no id. A key claimed by rows of
- * exactly one device is left untouched, so same-device rows are never
- * collapsed here. For a contested key exactly one device keeps its
- * row(s): a device whose row is a live room (online + openable -- the
- * pi is actually running there) always wins; otherwise the first
- * claimant in row order wins (callers pass devices online-first, so an
- * online claimant beats an offline one). The losing rows are dropped
- * outright: no cross-device reference row remains, so there is no
- * shadow view to send from.
- */
-export function attributeSessionsAcrossDevices<T extends ListedSession & { deviceId: string }>(rows: readonly T[]): T[] {
-  // A Pi header id wins over a path hint. A custom prefix in a copied
-  // filename cannot split two rows with the same real id. Only decode a
-  // path-shaped id on legacy room rows.
-  const keyOf = (row: T): string =>
-    (/\.jsonl$/i.test(row.id) && embeddedSessionIdOf(row.id)) || row.id || embeddedSessionIdOf(row.path || "")
-  const keys = rows.map(keyOf)
-  // A large shared library can repeat every id on several devices. Keep
-  // the first claimant until a live room appears, then keep that first
-  // live claimant. All rows belonging to the winning device survive.
-  const owner = new Map<string, T>()
-  rows.forEach((row, index) => {
-    const key = keys[index]
-    if (!key) return
-    const previous = owner.get(key)
-    if (!previous || (!(previous.online && previous.openable) && row.online && row.openable)) owner.set(key, row)
-  })
-  return rows.filter((row, index) => !keys[index] || row.deviceId === owner.get(keys[index])?.deviceId)
 }
 
 export function groupListedSessions(rows: ListedSession[], platform?: string | null): { cwd: string; items: ListedSession[] }[] {

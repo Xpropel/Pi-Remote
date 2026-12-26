@@ -14,7 +14,7 @@ import { describe, has, type Self, type SessionRef, TeamClient, TeamError } from
 import { LoadFailure } from "./ModeGate"
 import { preloadAllowed } from "./mode"
 import { roleLabel } from "./labels"
-import { usePager } from "./Pager"
+import { useListReturn, usePager } from "./Pager"
 import { SignedInDevices } from "./SignedInDevices"
 import { TeamLogin } from "./TeamLogin"
 import { useTeamChannel, useTeamData } from "./useTeam"
@@ -91,6 +91,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const projectQuery = { ...pager.query, ...(reviewsOnly ? { reviews: "pending" as const } : {}) }
   const home = useTeamData(client, channel.projectReady && !managing && !selected ?
     client.resource("projects", {}, projectQuery) : undefined, channel.home, { onData: pager.received })
+  const { frame: homeRef, remember: rememberProject } = useListReturn(JSON.stringify(projectQuery), !selected && !!home.data)
   const details = useTeamData(client, channel.projectReady && projectId ?
     client.resource("project", { projectId }) : undefined, channel.project, {
       onData: ({ project }) => {
@@ -167,7 +168,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
             inbox={!!selected?.inbox} clearInbox={() => setProject(item => item && { ...item, inbox: false })}
             channel={channel} thread={thread} select={setThread} phone={phone} />
           : selected ? <div className="pt-empty">{error ? null : failed ? <LoadFailure /> : t("Loading…")}</div> : (
-            <main className="pt-scroll">
+            <main className="pt-scroll" ref={homeRef}>
               <div className="pt-body pt-home">
                 <div className="pt-row pt-projects-head">
                   <h1>{t("Shared projects")} <span aria-hidden className="pt-count">{home.data?.total ?? "…"}</span></h1>
@@ -191,9 +192,10 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                 {!home.data ? !home.error && <p>{t("Loading…")}</p> : home.data.items.length ? (
                   <div className="pt-card">
                     {home.data.items.map(p => (
-                      <button key={p.id} className="pt-item" onClick={() => setProject({
-                        id: p.id, revision: p.revision, inbox: reviewsOnly,
-                      })}>
+                      <button key={p.id} className="pt-item" data-list-row={p.id} onClick={event => {
+                        rememberProject(event.currentTarget, event.detail === 0)
+                        setProject({ id: p.id, revision: p.revision, inbox: reviewsOnly })
+                      }}>
                         <span className="pt-symbol"><Folder size={20} /></span>
                         <span><strong><bdi>{p.name}</bdi></strong><small><bdi>{p.device}</bdi> · {p.online ? t("Online") : t("Offline")}</small></span>
                         {p.reviews ? <small className="pt-awaiting">{t("Reviews")} · {p.reviews}</small>

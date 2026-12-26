@@ -290,6 +290,9 @@
 
 .pt-project { display: grid; grid-template-columns: clamp(240px,25%,330px) minmax(0,1fr); min-height: 0; }
 .pt-side { background: var(--cw-surface); border-right: 1px solid var(--pt-border); padding: 20px 14px calc(16px + var(--pt-safe)); }
+/* The row that just moved to the top is a poor automatic scroll anchor.
+   The list remembers neighboring rows and restores them before painting. */
+.pt-side, .pt-home { overflow-anchor: none; }
 .pt-side .pt-stack { min-width: 0; }
 .pt-nav { padding: 8px 10px; color: var(--cw-text); justify-content: flex-start; border-radius: 11px; font-weight: 450; gap: 10px; }
 .pt-nav[aria-current="true"] { color: var(--pt-brand); background: var(--pt-tint); font-weight: 550; }
@@ -443,6 +446,9 @@
 
 .pt-template { gap: 4px; margin-bottom: 8px; }
 .pt-template > select { min-height: 36px; font-size: 14px; }
+@media (max-width: 767px) {
+  .pt-template > select { min-height: 44px; font-size: 16px; }
+}
 .pt-owner-list {
   display: grid;
   max-height: min(36dvh, 360px);
@@ -456,9 +462,16 @@
 .pt-owner-entry .pt-icon { width: 44px; height: 44px; }
 .pt-access-title .pt-link { min-height: 44px; flex-shrink: 0; max-width: 45%; font-size: 13px; }
 .pt-picker { min-height: 0; gap: 12px; }
-.pt-picker > :not(.pt-card) { flex-shrink: 0; }
+.pt-picker > :not(.pt-card,.pt-grant-pages) { flex-shrink: 0; }
 .pt-picker .pt-card { min-height: 104px; overscroll-behavior: auto; }
 .pt-picker .pt-item strong { white-space: normal; }
+.pt-picker .pt-grant-pages { max-height: min(54dvh, 460px); }
+.pt-picker fieldset { flex-shrink: 0; }
+.pt-retained { max-height: 26dvh; padding: 10px; background: var(--cw-bg); border-radius: 12px; overflow-y: auto; }
+.pt-retained > * { flex-shrink: 0; }
+.pt-invite-count { flex-wrap: wrap; gap: 4px 8px; }
+.pt-invite-count button { min-height: 44px; }
+.pt-invite-grant { padding: 8px 10px; border-radius: 10px; background: var(--pt-tint); }
 .pt-owner-list input { accent-color: var(--pt-brand); width: 17px; height: 17px; flex-shrink: 0; }
 .pt-owner-list span { display: grid; gap: 3px; min-width: 0; }
 /* Leave the action row outside the scrollable choices. With a keyboard
@@ -553,3 +566,20 @@
 
 .pt-note { padding: 8px 12px; border-left: 3px solid var(--pt-brand); background: var(--pt-tint); border-radius: 6px; }
 .pt-note-toggle { align-self: flex-start; min-height: 40px; font-size: 13px; }
+
+.pt-resources { margin-block: -8px; }
+.pt-resources .pt-link { min-height: 44px; margin-left: auto; flex-shrink: 0; }
+.pt-usage { gap: 13px; }
+.pt-usage-tools { flex-wrap: wrap; gap: 6px; }
+.pt-usage-tools .pt-action { padding-inline: 10px; }
+.pt-usage-tools button[aria-pressed="true"] { color: var(--pt-brand); border-color: var(--pt-brand); background: var(--pt-tint); }
+.pt-usage-tools .pt-link { min-height: 44px; margin-left: auto; }
+.pt-usage dl { margin: 0; font-variant-numeric: tabular-nums; }
+.pt-usage-totals { background: var(--pt-tint); border-radius: 12px; padding: 10px 13px; }
+.pt-usage-totals div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; padding-block: 4px; }
+.pt-usage-totals dd { margin-left: auto; font-size: 16px; font-weight: 600; color: var(--pt-brand); }
+.pt-usage-parts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 16px; }
+.pt-usage-parts dt { font-size: 12px; color: var(--pt-muted); }
+.pt-usage-parts dd { margin: 0; }
+.pt-usage summary { cursor: pointer; color: var(--pt-brand); min-height: 44px; padding-block: 10px; }
+.pt-usage-day { display: grid; gap: 3px; padding-block: 10px; border-top: 1px solid var(--pt-border); }

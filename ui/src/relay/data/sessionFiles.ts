@@ -3,7 +3,8 @@ import { decryptCtText } from "../contentDecrypt.ts"
 import { RelayError, errorCode, type ListedSession } from "../devices.ts"
 import { toEntry } from "../sessionPages.ts"
 import type { MutationMap, QueryMap, SessionFileTarget } from "./contract.generated.ts"
-import { randomBinding, resultUnknown } from "./mutationClient.ts"
+import { randomBinding } from "./binding.ts"
+import { resultUnknown } from "./mutationClient.ts"
 import { invalidData, type QueryClient } from "./queryClient.ts"
 
 type Owner = { relayId: string; accountId: string; loginId: string; accessRevision?: string }

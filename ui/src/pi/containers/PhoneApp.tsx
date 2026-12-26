@@ -446,7 +446,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
   const answer = (row: InboxViewRow, action: "allow" | "deny") => {
     if (!row.confirm || answering) return
     setAnswering(row.key)
-    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }).finally(() => setAnswering(null))
+    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }, row.entry.deviceId).finally(() => setAnswering(null))
   }
   const groups: MobileInboxGroup[] = sections.map((section) => ({
     kind: section.kind,

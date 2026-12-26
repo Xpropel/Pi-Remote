@@ -308,7 +308,8 @@ describe("extension + attach.cjs: cwd suffix lookup and device-level get_file fo
       "custom.identity", "private.profile", ".env", ".env.local", ".env.production", ".npmrc",
       ".ssh/id_ed25519", ".aws/credentials", ".git/config", "relay/config.json", "data/rooms/notes.txt",
       "custom-profile/auth.json", "custom-profile/settings.json", "custom-profile/models.json", "custom-profile/mcp.json",
-      "custom-profile/auth.json.bak", ".pi/settings.json", ".pi/mcp.json", ".pi/agent/models.json",
+      "custom-profile/auth.json.bak", "custom-profile/mcp-auth.json", "custom-profile/mcp.log.1",
+      "custom-profile/.mcp.json.tmp-private", ".pi/settings.json", ".pi/mcp.json", ".pi/agent/models.json",
       "pi-remote-credentials-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.tmp",
     ]
     const ordinary = ["config.json", "auth.json", "models.json", "docs/settings.json", "docs/relay/config.json",

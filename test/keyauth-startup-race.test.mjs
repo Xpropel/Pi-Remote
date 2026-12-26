@@ -174,6 +174,9 @@ function keyFileData(deviceId, keys) {
     v: 1,
     deviceId,
     createdAt: Date.now(),
+    // Pairing provisions the first computer's account key before Pi
+    // starts. A keyless computer intentionally waits for authorization.
+    contentKeys: { admin: crypto.randomBytes(32).toString("base64") },
     sign: { alg: "ed25519", pub: keys.signPub, priv: keys.signPrivDer },
     box: { alg: "p256", pub: keys.boxPub, priv: keys.boxPrivDer },
   };
@@ -251,6 +254,8 @@ test("key auth: start + bindSession in the same tick -> challenge completes, roo
 
   await until(() => bridge.authed && relay.rooms.peek(ROOM_KEY) && relay.rooms.peek(ROOM_KEY).online, 4000, "key-authed room online");
   assert.equal(bridge.relayAuth, "key");
+  assert.equal(relay.store.info(ROOM_KEY).enc, 1);
+  assert.ok(relay.store.encInfo(ROOM_KEY).rckWrap);
   assert.equal(bridge.authFailed, false);
   // Settled stability: no flap, no late latch, room stays bound to this bridge.
   await sleep(400);

@@ -8,7 +8,7 @@ const draft = "Keep these private notes"
 const composer = (page: Page) => page.locator('textarea[data-cw-id="pi-composer-input"]')
 const chosen = (page: Page) => page.evaluate(() => sessionStorage.getItem("pi_room"))
 const room = (id: string, online: boolean) => ({
-  id, label: id, name: id, online, busy: false, deviceId, accountId: "admin", cwd: "/same/project",
+  id, enc: 0, label: id, name: id, online, busy: false, deviceId, accountId: "admin", cwd: "/same/project",
 })
 
 // The browser may authenticate between the two Pi processes. Hold that

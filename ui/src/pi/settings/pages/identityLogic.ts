@@ -45,7 +45,7 @@ export const IDENTITY_BACKUP_RECOMMENDATION =
 
 /** State copy while the identity exists but no content key has been delivered yet. */
 export const IDENTITY_WAITING_ACK_TEXT =
-  t("This device's identity is registered, but it hasn't received the account content key (ACK) yet. When a device holding the key is online, the system will automatically request delivery from it, but delivery time is uncertain and may take a while. If it doesn't arrive after a long time, open any encrypted room to trigger another request, or import a passphrase backup below to restore the content key directly.")
+  t("This identity is registered and waiting for the account content key (ACK). Bring a trusted computer with the key online or restore a backup below.")
 
 /** Honest notice attached to the viewer revoke confirmation. */
 export const VIEWER_REVOKE_ACK_NOTICE =

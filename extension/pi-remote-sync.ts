@@ -136,7 +136,7 @@ const PROTOCOL = {
     "viewer.live-replay": "After skipping streaming updates for a slow viewer, send a bounded room_event.live_preview to replace only the current live assistant content and replay cached tool progress. Existing full and incremental snapshots are unchanged. A partial flag marks an incomplete preview. Oversized snapshots omit older whole records and set transportLimited and truncated. A limited snapshot always replaces the transcript. An oversized command response reports result_unknown when the device may have completed the operation.",
     "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
     "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\" and viewerId to auth_result; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; signer is named by adminBy (defaults to the connection's bound viewerId; viewer_revoke's viewerId is the revocation target, not the signer), and a key-bound connection may only sign as itself; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
-    "crypto.content": "End-to-end content encryption (encryption foundation, design A section 4.1 middle tier b; phase 3 implemented across relay storage/gating/migration; depends on crypto.auth): message bodies and remote echoes in enc rooms use envelopes -- message envelope {enc:1, role, h, ct} (AES-256-GCM under a per-room RCK, ct=base64(nonce12||ciphertext||tag16); RCK is wrapped by account master key ACK, rckWrap ships with room meta and snapshot keyInfo and is stored as an opaque blob up to wrappedKeyMaxBytes), where h is 64-char lowercase hex HMAC-SHA256(RCK, canonical body) used by the relay without keys for anchor checks (firstHash/lastHash/tailHashes) and remote replacement (same h supersedes earlier FIFO entry); on-disk records: msg row {k:\"msg\", seq, enc:1, role, h, ct} (coexisting with plaintext {k:\"msg\", seq, m}, discriminated per row), remote row {k:\"remote\", seq, enc:1, at, cid?, h, ct}, viewer->device message frame {type:\"message\", room, enc:1, ct, h, cid?} (cid still gated by msg.cid), device->relay remote event flat form {type:\"remote_message\", enc:1, h, ct, cid?, at?}; room meta carries enc/ackFp/rckWrap (ackFp is the first 8 bytes of ACK SHA-256 in hex, length contentKeyFpChars), and reset preserves enc so rooms cannot be washed back to plaintext; checkpoints/manifests carry encMeta{enc,ackFp,rckWrap} and enc pending{seq, enc:1, h, ct, cid?} (plaintext pending remains {seq, text, cid?}), and index.json top level carries enc/ackFp/rckWrap; snapshot frames include enc:1 and keyInfo{ackFp, rckWrap} only for connections declaring this cap (snapshot messages are envelope JSON strings); room_list/auth_result.rooms include enc:0|1 only for declaring connections, and room_registered includes enc:0|1; version gate: viewers without this cap subscribing to an enc room receive error code=crypto_required (retryable:false) with no snapshot, extension writes without this cap and plaintext writes from capable connections (non-envelope message_end / remote_message / plaintext snapshot) are each rejected with crypto_required without hitting disk, and existing incapable viewers are evicted on the same frame when a room becomes encrypted (by register declaration or migration); sending an enc envelope message into a plaintext room returns bad_args; body search (search_session_bodies) hitting an enc room fails ack with code=unsupported and data{unsupported:true, reason:\"room_encrypted\", roomId} instead of silently omitting it; migration (design section 5): device sends {type:\"snapshot\", room, migration:{msgCount, lastHash}, messages:[envelopes...]} declaring enc on the same frame (flat enc:1/ackFp/rckWrap or nested enc object, both accepted; same for room_register), and relay validates the trailer in memory (candidate count and last h) before touching disk: mismatch replies migration_result{ok:false, reason:\"trailer_mismatch\"} preserving both generations for retry; another live writer (busy or different local socket) replies reason:\"live_writer\"; only after passing verification does relay drop the plaintext generation (reset subset: truncate active file, remove sealed segments/manifest/checkpoint) and seed the envelope generation, replying migration_result{ok:true, msgCount, lastHash}; relay config cryptoPlaintextRooms (config.json, default \"allow\"): \"readonly\" rejects new plaintext room writes (event records and snapshot seeds, returning code=unsupported), \"deny\" rejects both reads and writes in plaintext rooms (subscriptions return unsupported); enc rooms are unaffected; relay sees only metadata such as seq/role/timestamps/byte sizes/toolmeta; dialog prompts and ext_notify remain plaintext in this tier until crypto.dialog seals them in enc rooms; image budget rewriting is automatically skipped for enc records (no readable image inside ct, and rewriting would break h anchors); relay never holds ACK/RCK",
+    "crypto.content": "All authenticated v5 rosters indicate enc:0|1. A key-authenticated host first reports its account key fingerprint. A room_register without key metadata reserves a writer and returns a room_registered anchor with keyPending:true, msgCount, enc and existing keyInfo{ackFp,rckWrap} when encrypted. No viewer writes or host events are allowed until activation. Confirm exactly the stored key pointer after opening the room key, or declare a fresh pointer on a verified empty room. Existing plaintext history changes only by verified snapshot migration. Echoing an incorrect wrap is refused even with the same account fingerprint. An incomplete history is never a fresh room. Only crypto.content peers may send or receive sealed content. In an encrypted room, message bodies use {enc:1, role, h, ct} with h the HMAC-SHA256 of the canonical message and ct the base64 nonce, AES-256-GCM ciphertext and tag under the room key. Commands listed in sealedRoomCommands use {enc:1,binding,ct,cid?} to protect all arguments and successful results with the room key, including images and queue edits. Request payloads bind type=room.command, command, room, dedupeKey, binding, expected session fields and args. Result payloads bind type=room.result, command, room, binding and data. Only a protocol error code crosses on failure. The relay stores no content keys.",
     "crypto.dialog": "Interactive text encryption ((b+); depends on crypto.content): in enc rooms, devices declaring this cap seal dialog_open text fields (title/options/message/placeholder/prefill) into textEnc (RCK envelope {enc:1,ct}) and title separately into titleEnc (ACK envelope {enc:1,ct}), seal ui_prompt_start and ui_prompt_end titles into titleEnc (ACK envelope; both frames carry title symmetrically), and seal ext_notify message into messageEnc (RCK envelope {enc:1,ct}); structural fields (dialogId/kind/startedAt/timeout/minSelect/maxSelect/optionsTotal/answerable) remain plaintext on the frame; relay checks only envelope shape and length (limits dialogTextEncMax/dialogTitleEncMax/extNotifyEncMax), storing/forwarding/replaying verbatim while dropping any co-occurring plaintext text fields on sealed frames (without rejecting the dialog itself); waiting summaries (room_waiting and room_list waiting/waitingPrompt) and inbox ledger entries carry only titleEnc's ct string (limit inboxTitleEncMax) with no plaintext title, and inbox ask subkind entries (entry point ready, no producer yet) reserve titleEnc the same way; answer text self-negotiates with the prompt form: dialog_answer for sealed slots accepts only valueEnc/valuesEnc/noteEnc (ct strings decrypted by the bridge under the room's RCK before normal resolution), while any *Enc field on a plaintext slot or any plaintext value/values/note on a sealed slot returns bad_args without forwarding; dialog_close noteEnc is passed through verbatim from the answer noteEnc with relay checking only shape and length (replacing plaintext sanitization); viewers without this cap receive a degraded read-only card for sealed dialogs (textEnc/titleEnc and answerable stripped, structural fields only), with titleEnc and sealed answerable stripped from waiting summaries and inbox entries; plaintext rooms, legacy devices, and legacy relays behave identically byte-for-byte; ext_status text is outside this cap ((b++) candidate)"
   },
   "errors": {
@@ -511,7 +511,10 @@ const PROTOCOL = {
     "modelDataBytes": 262144,
     "catalogReplacements": 64,
     "catalogPatchBytes": 98304,
-    "catalogMinCheck": 256
+    "catalogMinCheck": 256,
+    "roomCommandBytes": 8388608,
+    "roomCommandCtMax": 11534336,
+    "sealedQueueCtMax": 262144
   },
   "commands": {
     "room": {
@@ -594,7 +597,33 @@ const PROTOCOL = {
         "update_pi"
       ]
     }
-  }
+  },
+  "sealedRoomCommands": [
+    "bash",
+    "clone",
+    "compact",
+    "export_session",
+    "follow_up",
+    "fork",
+    "get_children",
+    "get_entries",
+    "get_entry",
+    "get_fork_messages",
+    "get_host_diag",
+    "get_labels",
+    "get_last_assistant_text",
+    "get_messages",
+    "get_projection",
+    "get_system_prompt",
+    "get_tree",
+    "navigate_tree",
+    "prompt",
+    "queue_edit",
+    "queue_get",
+    "queue_send",
+    "regenerate",
+    "steer"
+  ]
 } as const;
 // @@PROTOCOL_END
 export { PROTOCOL };
@@ -700,7 +729,7 @@ export const BODY_EVENT_TYPES = new Set([
 export const IMMEDIATE_COMMANDS = new Set([
   "get_state", "get_messages", "get_entries", "get_all_tools", "get_available_models",
   "get_available_thinking_levels", "get_active_tools",
-  "get_mcp_servers", "get_system_prompt", "get_entry", "get_labels", "get_children", "get_routing", "get_flags",
+  "get_mcp_runtime", "get_system_prompt", "get_entry", "get_labels", "get_children", "get_routing", "get_flags",
   "export_session", "get_scoped_models", "get_last_assistant_text", "get_context_usage",
   "get_commands", "get_fork_messages", "get_tree", "get_git_branch", "get_projection", "get_session_stats",
   "get_file", "get_image", "get_host_diag", "queue_get", "queue_edit", "queue_cancel", "queue_send",
@@ -1002,7 +1031,7 @@ function privateFile() {
  * unless they belong to the selected installation or a Pi profile. */
 function privateFileName(file) {
   const key = file.replace(/\\/g, "/");
-  return /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|pi-remote\.env|pi-remote-device\.key\.json|pi-remote-credentials-[a-f0-9-]+\.tmp)(?:~)?$/i.test(key) ||
+  return /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|pi-remote\.env|pi-remote-device\.key\.json|pi-remote-credentials-[a-f0-9-]+\.tmp|\.(?:auth|settings|models|mcp|mcp-auth)\.json\.tmp-[^/]+)(?:~)?$/i.test(key) ||
     /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.pi\/agent)\//i.test(key) ||
     /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config|\.git\/config|\.pi\/(?:auth|settings|models|mcp)\.json)(?:[.~][^/]*)?$/i.test(key);
 }
@@ -4043,6 +4072,296 @@ export function redactDeep(v: any): any {
   return v;
 }
 
+// ================ [source: extension/src/account-keys.ts] ================
+/** Device custody is shared by the extension and attach. Keep this module
+ * valid JavaScript for the standalone generated computer package. */
+
+export const ACK_WRAP_INFO = "pi-remote-ack-wrap-v1";
+
+/** ACK fingerprint: same digest over raw ACK bytes (used for auth_result.ackFp reconciliation and status display, 16 hex chars). */
+export function contentKeyFingerprint(ack) {
+  return crypto.createHash("sha256").update(ack).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
+}
+
+export function b64ToBuffer(v) {
+  if (typeof v !== "string" || !v) return null;
+  try {
+    const b = Buffer.from(v, "base64");
+    return b.length ? b : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Current ACK held locally for an account (only counts when contentKeys decodes to exactly 32 bytes). */
+export function heldContentKey(key, accountId) {
+  if (!key || !key.contentKeys) return null;
+  const buf = b64ToBuffer(key.contentKeys[accountId]);
+  return buf && buf.length === 32 ? buf : null;
+}
+
+/** The previous-slot ACK for an account (Phase 4 slice R-1 dual-key
+ *  transition storage): the key the current slot displaced most recently.
+ *  Same validity bar as heldContentKey -- only exactly 32 bytes counts. */
+export function heldPrevContentKey(key, accountId) {
+  if (!key || !key.contentKeysPrev) return null;
+  const buf = b64ToBuffer(key.contentKeysPrev[accountId]);
+  return buf && buf.length === 32 ? buf : null;
+}
+
+/** Only a confirmed rotation can replace a different current key. A
+ * conflict leaves both slots intact, including any historical room key. */
+function grantPurpose(options) {
+  if (options?.purpose === undefined && options?.supersedes === undefined) return "initial";
+  return options?.purpose === "rotation" && typeof options.supersedes === "string" &&
+    /^[a-f0-9]{16}$/.test(options.supersedes) ? "rotation" : "invalid";
+}
+
+export function planContentKeyInstall(currentFp, newFp, options = Object.create(null)) {
+  const purpose = grantPurpose(options);
+  if (!newFp || purpose === "invalid") return "conflict";
+  if (currentFp === newFp) return "noop";
+  const allowed = purpose === "rotation" ? currentFp === options.supersedes : !currentFp;
+  return allowed ? "current" : "conflict";
+}
+
+function rotationData(value) {
+  return Buffer.from("pi-remote-ack-rotation-v1:" + value, "utf8");
+}
+
+/** Unwrap an ACK grant (§3.2 wrapping format): blob = {nonce, ct}, ct = AES-256-GCM ciphertext || tag.
+ *  Returns null if context mismatches (account/fingerprints/peer box pub) or ciphertext is tampered. */
+export function unwrapAckGrant(key, accountId, grant, granterFp, granterBoxPubB64) {
+  const purpose = grantPurpose(grant);
+  if (purpose === "invalid" || !accountId || !/^[a-f0-9]{16}$/.test(granterFp)) return null;
+  const nonce = b64ToBuffer(grant && grant.nonce);
+  const ct = b64ToBuffer(grant && grant.ct);
+  if (!nonce || nonce.length !== 12 || !ct || ct.length !== 48 ||
+      nonce.toString("base64") !== grant.nonce || ct.toString("base64") !== grant.ct) return null;
+  const granterBoxPubDer = b64ToBuffer(granterBoxPubB64);
+  if (!granterBoxPubDer) return null;
+  let shared;
+  try {
+    const pub = crypto.createPublicKey({ key: granterBoxPubDer, format: "der", type: "spki" });
+    if (pub.asymmetricKeyType !== "ec" || pub.asymmetricKeyDetails?.namedCurve !== "prime256v1") return null;
+    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
+  } catch {
+    return null;
+  }
+  const salt = Buffer.from(String(accountId) + ":" + String(granterFp || "") + ":" + String(key.keyFp), "utf8");
+  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", wrapKey, nonce);
+    if (purpose === "rotation") decipher.setAAD(rotationData(grant.supersedes));
+    decipher.setAuthTag(ct.subarray(ct.length - 16));
+    const ack = Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]);
+    return ack.length === 32 ? ack : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Wrap the account ACK for a requester (Phase 2: this bridge as grant deliverer).
+ *  Exact mirror of unwrapAckGrant: ECDH(own box private key, requester box public
+ *  key) -> HKDF-SHA256(ikm = shared secret, salt = utf8(accountId + ":" + own
+ *  fingerprint + ":" + requester fingerprint), info = "pi-remote-ack-wrap-v1",
+ *  32B) -> AES-256-GCM with a fresh 12B nonce, blob ct = ciphertext || tag (16B).
+ *  Returns the {to, nonce, ct} grant fields (base64) or null on any bad input:
+ *  the requester fingerprint must be the 16-hex roster shape and the requester
+ *  box public key must import as P-256 (a viewer's VBK and a device's DBK are
+ *  both P-256 SPKI, byte-identical in shape). */
+export function wrapAckGrant(key, accountId, ack, recipientFp, recipientBoxPubB64, options = Object.create(null)) {
+  const purpose = grantPurpose(options);
+  if (purpose === "invalid" || !accountId || !Buffer.isBuffer(ack) || ack.length !== 32) return null;
+  if (typeof recipientFp !== "string" || !/^[0-9a-f]{16}$/.test(recipientFp)) return null;
+  const recipientBoxPubDer = b64ToBuffer(recipientBoxPubB64);
+  if (!recipientBoxPubDer) return null;
+  let shared;
+  try {
+    const pub = crypto.createPublicKey({ key: recipientBoxPubDer, format: "der", type: "spki" });
+    const details = pub.asymmetricKeyDetails || {};
+    if (pub.asymmetricKeyType !== "ec" || details.namedCurve !== "prime256v1") return null;
+    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
+  } catch {
+    return null;
+  }
+  const salt = Buffer.from(String(accountId) + ":" + String(key.keyFp) + ":" + recipientFp, "utf8");
+  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
+  try {
+    const nonce = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, nonce);
+    if (purpose === "rotation") cipher.setAAD(rotationData(options.supersedes));
+    const ct = Buffer.concat([cipher.update(ack), cipher.final(), cipher.getAuthTag()]);
+    return { to: recipientFp, nonce: nonce.toString("base64"), ct: ct.toString("base64"),
+      ...(purpose === "rotation" && { purpose, supersedes: options.supersedes }) };
+  } catch {
+    return null;
+  }
+}
+
+// Pi identities also contain wrapped per-room keys. A large library can
+// exceed the ordinary 1 MiB settings limit. Bound reads, use a shared
+// interprocess lock and persist only a rechecked, merged document.
+const IDENTITY_LIMIT = 16 * 1024 * 1024;
+class IdentityError extends Error {
+  constructor(code, message) {
+    super(message);
+    Object.assign(this, { code });
+  }
+}
+
+export function readIdentityDocument(file, io = fs) {
+  const result = readProfileDocument(file, "device identity", io, IdentityError, IDENTITY_LIMIT);
+  return result.existed ? result.data : null;
+}
+
+function checkIdentity(key, doc) {
+  if (!doc || doc.v !== 1 || !key.deviceId || doc.deviceId !== key.deviceId ||
+      !key.signPubB64 || doc.sign?.pub !== key.signPubB64 || !key.boxPubB64 || doc.box?.pub !== key.boxPubB64 ||
+      [doc.contentKeys, doc.contentKeysPrev, doc.roomKeys].some(v =>
+        v !== undefined && (!v || typeof v !== "object" || Array.isArray(v)))) {
+    throw new IdentityError("device_mismatch", "The active device identity changed.");
+  }
+}
+
+function updateIdentity(key, io, apply) {
+  const file = key.filePath;
+  if (!file) throw new IdentityError("device_mismatch", "The active device identity is unavailable.");
+  return editProfileFiles([file], io, IdentityError, tx => {
+    const current = tx.read(file, "device identity").data;
+    checkIdentity(key, current);
+    const next = apply(current);
+    if (next !== current) tx.write(file, next);
+    return next;
+  }, undefined, IDENTITY_LIMIT);
+}
+
+function validAccountSlot(data, accountId) {
+  const current = heldContentKey(data, accountId);
+  if (data.contentKeys && Object.hasOwn(data.contentKeys, accountId) &&
+      (!current || current.toString("base64") !== data.contentKeys[accountId])) {
+    throw new IdentityError("key_mismatch", "The stored account key is invalid.");
+  }
+  return current;
+}
+
+function syncAccountSlots(key, data, accountId) {
+  for (const field of ["contentKeys", "contentKeysPrev"]) {
+    const values = { ...key[field] };
+    if (data[field] && Object.hasOwn(data[field], accountId)) {
+      Object.defineProperty(values, accountId, { value: data[field][accountId], enumerable: true, configurable: true, writable: true });
+    } else delete values[accountId];
+    key[field] = values;
+  }
+}
+
+/** An authenticated sibling can receive the grant at the same time or
+ * update the shared file first. Re-read the disk slots under the lock.
+ * No uncommitted value becomes an authorization report. */
+export function installContentKeyInKeyFile(key, accountId, ack, options = Object.create(null), io = fs) {
+  if (!accountId || !Buffer.isBuffer(ack) || ack.length !== 32) return { action: "error", saved: false, code: "bad_args" };
+  const fp = contentKeyFingerprint(ack);
+  let action = "conflict";
+  let demotedFp = "";
+  try {
+    const saved = updateIdentity(key, io, data => {
+      const previous = validAccountSlot(data, accountId);
+      const currentFp = previous ? contentKeyFingerprint(previous) : null;
+      action = planContentKeyInstall(currentFp, fp, options);
+      if (action !== "current") return data;
+      const next = { ...data, contentKeys: { ...data.contentKeys, [accountId]: ack.toString("base64") } };
+      if (previous) {
+        demotedFp = currentFp || "";
+        next.contentKeysPrev = { ...data.contentKeysPrev, [accountId]: previous.toString("base64") };
+      }
+      return next;
+    });
+    syncAccountSlots(key, saved, accountId);
+    return { action, saved: action !== "conflict", fp, demotedFp: demotedFp || null };
+  } catch (error) {
+    return { action: "error", saved: false, code: error?.code || "internal" };
+  }
+}
+
+/** An explicit local update still requires the expected prior slot. */
+export function storeAckInKeyFile(key, accountId, ack, io = fs) {
+  const held = heldContentKey(key, accountId);
+  const expected = held ? { purpose: "rotation", supersedes: contentKeyFingerprint(held) } : {};
+  return installContentKeyInKeyFile(key, accountId, ack, expected, io).saved;
+}
+
+export function storeRoomKeyInKeyFile(key, roomId, rckWrap, io = fs) {
+  try {
+    const saved = updateIdentity(key, io, data => {
+      const latest = data.roomKeys?.[roomId];
+      if (latest === rckWrap) return data;
+      if (latest !== key.roomKeys?.[roomId]) throw new IdentityError("revision_conflict", "The room key changed.");
+      return { ...data, roomKeys: { ...data.roomKeys, [roomId]: rckWrap } };
+    });
+    key.roomKeys = { ...key.roomKeys, [roomId]: saved.roomKeys[roomId] };
+    return true;
+  } catch { return false; }
+}
+
+export function refreshAccountSlots(key, accountId, io = fs) {
+  const doc = readIdentityDocument(key.filePath, io);
+  checkIdentity(key, doc);
+  const current = validAccountSlot(doc, accountId);
+  syncAccountSlots(key, doc, accountId);
+  return current;
+}
+
+/** The relay stamps the sender's active keys and account. Never infer
+ * those fields from optional untrusted alternatives in a grant. */
+function accountPeer(key, accountId, message) {
+  return !!key && !!accountId && message?.accountId === accountId &&
+    typeof message.from === "string" && /^[a-f0-9]{16}$/.test(message.from) && message.from !== key.keyFp &&
+    typeof message.fromBoxPub === "string" && !!message.fromBoxPub && message.fromBoxPub.length <= 512;
+}
+
+export function acceptAccountGrant(key, accountId, message, io = fs) {
+  if (!accountPeer(key, accountId, message) || message.to !== key.keyFp ||
+      typeof message.nonce !== "string" || message.nonce.length !== 16 ||
+      typeof message.ct !== "string" || message.ct.length !== 64) return null;
+  const ack = unwrapAckGrant(key, accountId, message, message.from, message.fromBoxPub);
+  return ack ? installContentKeyInKeyFile(key, accountId, ack, message, io) : null;
+}
+
+export function answerAccountRequest(key, accountId, message, reported, io = fs) {
+  if (!reported || !accountPeer(key, accountId, message)) return null;
+  let ack;
+  try { ack = refreshAccountSlots(key, accountId, io); } catch { return null; }
+  if (!ack || contentKeyFingerprint(ack) !== reported) return null;
+  return wrapAckGrant(key, accountId, ack, message.from, message.fromBoxPub);
+}
+
+/** Watch the directory because an atomic replacement changes the inode.
+ * No per-key polling loop. A callback from an ended connection is dropped. */
+export function observeIdentityFile(file, changed) {
+  if (!file) return null;
+  const name = path.basename(file);
+  let timer;
+  let watch;
+  const close = () => {
+    clearTimeout(timer);
+    try { watch?.close(); } catch {}
+    watch = null;
+  };
+  try {
+    watch = fs.watch(path.dirname(file), { persistent: false }, (_event, candidate) => {
+      if (!watch || (candidate && candidate !== name)) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { if (watch) changed(); }, 25);
+      timer.unref();
+    });
+    watch.on("error", close);
+    return close;
+  } catch {
+    close();
+    return null;
+  }
+}
+
 // ================ [source: extension/src/crypto.ts] ================
 /* ---------------- Device keys & challenge-signature auth (encryption Phase 1, design A §3.1/§3.2/§3.3) ----------------
  * Key mode is an opt-in branch: enabled only when the key file pointed to by PI_REMOTE_DEVICE_KEY_FILE
@@ -4070,8 +4389,6 @@ export const DEVICE_KEY_FILE_ENV = "PI_REMOTE_DEVICE_KEY_FILE";
 
 export const AUTH_SIGN_DOMAIN = "pi-remote-auth-v1";
 
-export const ACK_WRAP_INFO = "pi-remote-ack-wrap-v1";
-
 /** auth frame clientNonce length (§3.3: 16B; relay nonce length uses protocol limit authNonceBytes=32). */
 export const CLIENT_NONCE_BYTES = 16;
 
@@ -4080,21 +4397,6 @@ export const CLIENT_NONCE_BYTES = 16;
 export function keyFingerprintHex(pub: any): string {
   const buf = Buffer.isBuffer(pub) ? pub : Buffer.from(String(pub), "base64");
   return crypto.createHash("sha256").update(buf).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
-}
-
-/** ACK fingerprint: same digest over raw ACK bytes (used for auth_result.ackFp reconciliation and status display, 16 hex chars). */
-export function contentKeyFingerprint(ack: Buffer): string {
-  return crypto.createHash("sha256").update(ack).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
-}
-
-function b64ToBuffer(v: any): Buffer | null {
-  if (typeof v !== "string" || !v) return null;
-  try {
-    const b = Buffer.from(v, "base64");
-    return b.length ? b : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Key file contents -> key state. An invalid identity cannot authorize a connection.
@@ -4219,10 +4521,8 @@ export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { statu
   });
   let data: any;
   try {
-    const info = fsImpl.lstatSync(file, { throwIfNoEntry: false });
-    if (!info) return { status: "missing", warning: "The configured identity file is missing. Check the Pi profile." };
-    if (!info.isFile()) return blocked("A regular key file is required");
-    data = JSON.parse(fsImpl.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    data = readIdentityDocument(file, fsImpl);
+    if (!data) return { status: "missing", warning: "The configured identity file is missing. Check the Pi profile." };
   } catch {
     return blocked("The key file is damaged or unreadable");
   }
@@ -4232,22 +4532,6 @@ export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { statu
   const envId = String((env && env.PI_REMOTE_DEVICE_ID) || "").trim();
   if (envId && envId !== parsed.key.deviceId) return blocked("The device ID does not match the selected profile");
   return { status: "ok", key: parsed.key };
-}
-
-/** Current ACK held locally for an account (only counts when contentKeys decodes to exactly 32 bytes). */
-export function heldContentKey(key: any, accountId: string): Buffer | null {
-  if (!key || !key.contentKeys) return null;
-  const buf = b64ToBuffer(key.contentKeys[accountId]);
-  return buf && buf.length === 32 ? buf : null;
-}
-
-/** The previous-slot ACK for an account (Phase 4 slice R-1 dual-key
- *  transition storage): the key the current slot displaced most recently.
- *  Same validity bar as heldContentKey -- only exactly 32 bytes counts. */
-export function heldPrevContentKey(key: any, accountId: string): Buffer | null {
-  if (!key || !key.contentKeysPrev) return null;
-  const buf = b64ToBuffer(key.contentKeysPrev[accountId]);
-  return buf && buf.length === 32 ? buf : null;
 }
 
 /** Ordered ACK candidates for opening a wrap (Phase 4 slice R-1,
@@ -4270,30 +4554,6 @@ export function contentKeyCandidates(key: any, accountId: string, ackFpHint?: st
     if (i > 0) out.unshift(out.splice(i, 1)[0]);
   }
   return out;
-}
-
-/** Deterministic install plan for an incoming ACK (Phase 4 slice R-1,
- *  ACK-rotation design section 1.3). Outcomes:
- *    "current" -- the new key takes the current slot; a displaced current
- *                 key with a different fingerprint is demoted into the
- *                 previous slot instead of vanishing.
- *    "noop"    -- the incoming key IS the held key (same fingerprint):
- *                 nothing changes, for legacy and rotation grants alike.
- *    "stash"   -- a rotation grant whose supersedes does not name the
- *                 locally held key (or names nothing usable): the
- *                 current slot is NOT switched; the new key is only
- *                 parked in the previous slot and the divergence is
- *                 surfaced for manual resolution.
- *  Legacy grants (no purpose) always take "current", subject to "noop".
- *  A rotation grant arriving while NO key is held also takes "current":
- *  there is no local key whose claim needs protecting. */
-export function planContentKeyInstall(currentFp: string | null, newFp: string, opts?: { purpose?: string | null; supersedes?: string | null }): "current" | "noop" | "stash" {
-  if (currentFp && currentFp === newFp) return "noop";
-  if (opts && opts.purpose === "rotation" && currentFp) {
-    const supersedes = typeof opts.supersedes === "string" ? opts.supersedes : "";
-    if (supersedes !== currentFp) return "stash";
-  }
-  return "current";
 }
 
 /** Challenge signature (§3.3): Ed25519 sign utf8(domain) || utf8(deviceId) || relayNonce || clientNonce.
@@ -4326,195 +4586,6 @@ export function verifyAuthSignature(signPubB64: any, deviceId: string, relayNonc
   } catch {
     return false;
   }
-}
-
-/** Unwrap an ACK grant (§3.2 wrapping format): blob = {nonce, ct}, ct = AES-256-GCM ciphertext || tag.
- *  Returns null if context mismatches (account/fingerprints/peer box pub) or ciphertext is tampered. */
-export function unwrapAckGrant(key: any, accountId: string, grant: any, granterFp: string, granterBoxPubB64: any): Buffer | null {
-  const nonce = b64ToBuffer(grant && grant.nonce);
-  const ct = b64ToBuffer(grant && grant.ct);
-  if (!nonce || nonce.length !== 12 || !ct || ct.length <= 16) return null;
-  const granterBoxPubDer = b64ToBuffer(granterBoxPubB64);
-  if (!granterBoxPubDer) return null;
-  let shared: Buffer;
-  try {
-    const pub = crypto.createPublicKey({ key: granterBoxPubDer, format: "der", type: "spki" });
-    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
-  } catch {
-    return null;
-  }
-  const salt = Buffer.from(String(accountId) + ":" + String(granterFp || "") + ":" + String(key.keyFp), "utf8");
-  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
-  try {
-    const decipher = crypto.createDecipheriv("aes-256-gcm", wrapKey, nonce);
-    decipher.setAuthTag(ct.subarray(ct.length - 16));
-    const ack = Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]);
-    return ack.length === 32 ? ack : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Wrap the account ACK for a requester (Phase 2: this bridge as grant deliverer).
- *  Exact mirror of unwrapAckGrant: ECDH(own box private key, requester box public
- *  key) -> HKDF-SHA256(ikm = shared secret, salt = utf8(accountId + ":" + own
- *  fingerprint + ":" + requester fingerprint), info = "pi-remote-ack-wrap-v1",
- *  32B) -> AES-256-GCM with a fresh 12B nonce, blob ct = ciphertext || tag (16B).
- *  Returns the {to, nonce, ct} grant fields (base64) or null on any bad input:
- *  the requester fingerprint must be the 16-hex roster shape and the requester
- *  box public key must import as P-256 (a viewer's VBK and a device's DBK are
- *  both P-256 SPKI, byte-identical in shape). */
-export function wrapAckGrant(key: any, accountId: string, ack: any, recipientFp: any, recipientBoxPubB64: any): { to: string; nonce: string; ct: string } | null {
-  if (!Buffer.isBuffer(ack) || ack.length !== 32) return null;
-  if (typeof recipientFp !== "string" || !/^[0-9a-f]{16}$/.test(recipientFp)) return null;
-  const recipientBoxPubDer = b64ToBuffer(recipientBoxPubB64);
-  if (!recipientBoxPubDer) return null;
-  let shared: Buffer;
-  try {
-    const pub = crypto.createPublicKey({ key: recipientBoxPubDer, format: "der", type: "spki" });
-    const details: any = pub.asymmetricKeyDetails || {};
-    if (pub.asymmetricKeyType !== "ec" || details.namedCurve !== "prime256v1") return null;
-    shared = crypto.diffieHellman({ privateKey: key.boxPriv, publicKey: pub });
-  } catch {
-    return null;
-  }
-  const salt = Buffer.from(String(accountId) + ":" + String(key.keyFp) + ":" + recipientFp, "utf8");
-  const wrapKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from(ACK_WRAP_INFO, "utf8"), 32));
-  try {
-    const nonce = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, nonce);
-    const ct = Buffer.concat([cipher.update(ack), cipher.final(), cipher.getAuthTag()]);
-    return { to: recipientFp, nonce: nonce.toString("base64"), ct: ct.toString("base64") };
-  } catch {
-    return null;
-  }
-}
-
-/** Persist ACK back into the key file: read-modify-write (re-read disk, modify only contentKeys, keep all other fields),
- *  using atomic tmp + 0600 + chmod + rename like attach writes .env. Updates in-memory state on success;
- *  returns false on failure (caller keeps in-memory state and warns). */
-export function storeAckInKeyFile(key: any, accountId: string, ack: Buffer, fsImpl: any = fs): boolean {
-  let data: any;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!data || typeof data !== "object") return false;
-  const existing = data.contentKeys && typeof data.contentKeys === "object" ? data.contentKeys : {};
-  data.contentKeys = { ...existing, [accountId]: ack.toString("base64") };
-  const tmp = `${key.filePath}.${process.pid}.tmp`;
-  try {
-    fsImpl.rmSync(tmp, { force: true });
-    fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, key.filePath);
-  } catch {
-    try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-    return false;
-  }
-  key.contentKeys[accountId] = ack.toString("base64");
-  return true;
-}
-
-/** Install an incoming ACK under the R-1 dual-key rules (see
- *  planContentKeyInstall) and persist it. Persistence follows the
- *  storeAckInKeyFile discipline (read-modify-write of the on-disk JSON,
- *  atomic tmp+rename at 0600) and touches only this account's entries in
- *  contentKeys / contentKeysPrev -- every other field and account passes
- *  through verbatim. The slot values themselves are computed from the
- *  in-memory key object, which every writer in this module keeps in sync
- *  with the file. The in-memory object is updated for every non-noop
- *  outcome, including a failed write: a multi-slot update cannot be
- *  half-applied by the caller the way storeAckInKeyFile's single field
- *  could, so a failed write reports saved:false and the caller warns
- *  that the keys live in memory only. Returns the plan outcome, the
- *  write status, the incoming key's fingerprint, and the fingerprint of
- *  a demoted key when one was displaced into the previous slot. */
-export function installContentKeyInKeyFile(
-  key: any,
-  accountId: string,
-  ack: Buffer,
-  opts?: { purpose?: string | null; supersedes?: string | null },
-  fsImpl: any = fs,
-): { action: "current" | "noop" | "stash"; saved: boolean; fp: string; demotedFp: string | null } {
-  const fp = contentKeyFingerprint(ack);
-  const current = heldContentKey(key, accountId);
-  const currentFp = current ? contentKeyFingerprint(current) : null;
-  const action = planContentKeyInstall(currentFp, fp, opts);
-  if (action === "noop") return { action, saved: true, fp, demotedFp: null };
-  const ackB64 = ack.toString("base64");
-  const demotedFp = action === "current" && current && currentFp !== fp ? currentFp : null;
-
-  let saved = false;
-  let data: any = null;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    data = null;
-  }
-  if (data && typeof data === "object") {
-    const cur = data.contentKeys && typeof data.contentKeys === "object" ? { ...data.contentKeys } : {};
-    const prev = data.contentKeysPrev && typeof data.contentKeysPrev === "object" ? { ...data.contentKeysPrev } : {};
-    if (action === "current") {
-      if (demotedFp && current) prev[accountId] = current.toString("base64");
-      cur[accountId] = ackB64;
-      data.contentKeys = cur;
-      if (demotedFp) data.contentKeysPrev = prev;
-    } else {
-      prev[accountId] = ackB64;
-      data.contentKeysPrev = prev;
-    }
-    const tmp = `${key.filePath}.${process.pid}.tmp`;
-    try {
-      fsImpl.rmSync(tmp, { force: true });
-      fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-      fsImpl.chmodSync(tmp, 0o600);
-      fsImpl.renameSync(tmp, key.filePath);
-      saved = true;
-    } catch {
-      try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-      saved = false;
-    }
-  }
-
-  if (!key.contentKeys || typeof key.contentKeys !== "object") key.contentKeys = {};
-  if (!key.contentKeysPrev || typeof key.contentKeysPrev !== "object") key.contentKeysPrev = {};
-  if (action === "current") {
-    if (demotedFp && current) key.contentKeysPrev[accountId] = current.toString("base64");
-    key.contentKeys[accountId] = ackB64;
-  } else {
-    key.contentKeysPrev[accountId] = ackB64;
-  }
-  return { action, saved, fp, demotedFp };
-}
-
-/** Persist one room key wrap into the device key file (read-modify-write,
- *  atomic tmp+rename at 0600, same discipline as storeAckInKeyFile). Only
- *  the ACK-wrapped RCK (rckWrap) is stored -- never the RCK itself. */
-export function storeRoomKeyInKeyFile(key: any, roomId: string, rckWrap: string | null, fsImpl: any = fs): boolean {
-  let data: any;
-  try {
-    data = JSON.parse(fsImpl.readFileSync(key.filePath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!data || typeof data !== "object") return false;
-  const existing = data.roomKeys && typeof data.roomKeys === "object" ? data.roomKeys : {};
-  data.roomKeys = { ...existing, [roomId]: rckWrap };
-  const tmp = `${key.filePath}.${process.pid}.tmp`;
-  try {
-    fsImpl.rmSync(tmp, { force: true });
-    fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    fsImpl.chmodSync(tmp, 0o600);
-    fsImpl.renameSync(tmp, key.filePath);
-  } catch {
-    try { fsImpl.rmSync(tmp, { force: true }); } catch {}
-    return false;
-  }
-  if (!key.roomKeys || typeof key.roomKeys !== "object") key.roomKeys = {};
-  key.roomKeys[roomId] = rckWrap;
-  return true;
 }
 
 /* ---------------- Phase 3: content encryption (design section 4.1, tier b) ----------------
@@ -4751,41 +4822,6 @@ export function shrinkImagesWithBudget(root: any): any {
     return out;
   };
   return rebuild(root);
-}
-
-/** Seal every { type: "text", text } block inside a tool result structure
- *  (tool_execution_update partialResult / tool_execution_end result): each
- *  text becomes a string envelope under the room key and gains enc: 1.
- *  Non-text blocks (images) pass through untouched -- the relay still
- *  applies its image budget to these events since they are not enveloped
- *  whole. Depth-bounded; returns the input by reference when nothing hit. */
-export function encryptTextBlocksDeep(rck: Buffer, root: any, depth = 0): any {
-  if (!root || typeof root !== "object" || depth > 12) return root;
-  if (Array.isArray(root)) {
-    let out: any[] | null = null;
-    for (let i = 0; i < root.length; i++) {
-      const y = encryptTextBlocksDeep(rck, root[i], depth + 1);
-      if (y !== root[i]) {
-        if (!out) out = root.slice();
-        out[i] = y;
-      }
-    }
-    return out || root;
-  }
-  if (root.type === "text" && typeof root.text === "string") {
-    return { ...root, text: encryptTextCt(rck, root.text), enc: 1 };
-  }
-  let out: any = null;
-  for (const k of Object.keys(root)) {
-    const x = root[k];
-    if (!x || typeof x !== "object") continue;
-    const y = encryptTextBlocksDeep(rck, x, depth + 1);
-    if (y !== root[k]) {
-      if (!out) out = { ...root };
-      out[k] = y;
-    }
-  }
-  return out || root;
 }
 
 // ================ [source: extension/src/session-files.ts] ================
@@ -5093,7 +5129,7 @@ function profileIoError(ErrorType, message, error = { code: "" }) {
   return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
 }
 
-function profileBytes(file, label, io, ErrorType) {
+function profileBytes(file, label, io, ErrorType, limit) {
   let st;
   try {
     st = io.lstatSync(file);
@@ -5103,7 +5139,7 @@ function profileBytes(file, label, io, ErrorType) {
   }
   if (st.isSymbolicLink()) throw profileIoError(ErrorType, label + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
   if (!st.isFile() || st.nlink !== 1) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
-  if (st.size > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
+  if (st.size > limit) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
   // Read the file we inspected, with a fixed memory bound even if Pi
   // replaces or extends it between the initial lstat and the last byte.
   const changed = () => new ErrorType("revision_conflict", "Configuration changed. Read it again before editing.");
@@ -5146,8 +5182,8 @@ function profileDocument(bytes, label, ErrorType) {
   return { data, existed: true };
 }
 
-export function readProfileDocument(file, label, io, ErrorType) {
-  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType);
+export function readProfileDocument(file, label, io, ErrorType, limit = PROFILE_FILE_LIMIT) {
+  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit);
   return profileDocument(bytes, label, ErrorType);
 }
 
@@ -5228,12 +5264,12 @@ function syncProfileDirectory(file, io) {
   } finally { if (fd !== undefined) io.closeSync(fd); }
 }
 
-function publishProfileFiles(originals, updates, locks, io, ErrorType, validate) {
+function publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit) {
   const staged = new Map();
   const published = Array(0);
   const verify = (file, expected) => {
     if (!ownsProfileLock(locks.get(file), io)) throw new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
-    const bytes = profileBytes(file, "configuration file", io, ErrorType);
+    const bytes = profileBytes(file, "configuration file", io, ErrorType, limit);
     if (bytes === null ? expected !== null : !expected || !bytes.equals(expected)) {
       throw new ErrorType("revision_conflict", "Configuration changed during this edit. Reload it and try again.");
     }
@@ -5283,7 +5319,7 @@ function publishProfileFiles(originals, updates, locks, io, ErrorType, validate)
 
 /** Lock before reading, in one order for all callers. Stage every output
  * before publishing any. Paths and raw bytes must stay inside the host. */
-export function editProfileFiles(files, io, ErrorType, change, validate = () => {}) {
+export function editProfileFiles(files, io, ErrorType, change, validate = () => {}, limit = PROFILE_FILE_LIMIT) {
   const locks = new Map();
   const originals = new Map();
   const updates = new Map();
@@ -5291,7 +5327,7 @@ export function editProfileFiles(files, io, ErrorType, change, validate = () => 
     for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType));
     const read = (file, label) => {
       if (!locks.has(file)) throw profileIoError(ErrorType, "Configuration file is not locked");
-      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType));
+      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit));
       const doc = profileDocument(originals.get(file), label, ErrorType);
       checkProfileShape(doc.data, label, ErrorType);
       return doc;
@@ -5299,13 +5335,13 @@ export function editProfileFiles(files, io, ErrorType, change, validate = () => 
     const write = (file, data) => {
       if (!originals.has(file)) read(file, "configuration file");
       const bytes = Buffer.from(JSON.stringify(data, null, 2) + "\n");
-      if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, "Configuration would exceed the 1 MiB file limit.");
+      if (bytes.length > limit) throw profileIoError(ErrorType, "Configuration would exceed the " + (limit / 1048576) + " MiB file limit.");
       updates.set(file, bytes);
       return { bytes: bytes.length };
     };
     const result = change({ read, write });
     if (result && typeof result.then === "function") throw profileIoError(ErrorType, "Configuration change must be synchronous");
-    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate);
+    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit);
     return result;
   } finally {
     for (const lock of [...locks.values()].reverse()) {
@@ -6263,7 +6299,8 @@ export function bridgeDialogCancelValue(bridge: any, kind: string): any {
 
 /** Direct remote-answer gate (ask_user / approval gate): does not depend on ctx.ui tap wrapping; active when switch is on, viewers are online, and a room is registered. */
 export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
-  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
+  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId &&
+    (!roomRequiresSealing(bridge, bridge.roomId) || bridge.dialogSealContext()));
 }
 
 /** When the gate flips true (viewer returns, reconnects, or clicks "Enable web answering" on a read-only card),
@@ -6288,7 +6325,7 @@ export function bridgeBeginDialog(
   onSettle?: (reason: string) => void,
   beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
 ): Promise<any> | null {
-  if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
+  if (!bridge.canRemoteAnswerDirect()) return null;
   if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // Failed self-check falls back to local for O2 tap; direct producers don't rely on tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
@@ -6449,11 +6486,11 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
 
 /** (b+) interaction-text seal context (crypto.dialog): non-null only
  *  when this room is the confirmed encrypted room AND the relay declared
- *  crypto.dialog in auth_result. encEntry already gates on content
- *  readiness (key auth + relay crypto.content + held ACK); anything less
- *  and interaction frames go out byte-identical to before (b+). */
+ *  crypto.dialog in auth_result. Without these, private dialogs are
+ *  answered locally and the remote side receives no dialog text. */
 export function bridgeDialogSealContext(bridge: any): { entry: any; ack: Buffer } | null {
-  if (!bridge.relayCaps || !bridge.relayCaps.has("crypto.dialog")) return null;
+  if (!bridge.relayCaps?.has("crypto.dialog") || bridge.encWriteRejected ||
+      (bridge.keyState && bridge.keyState.stage !== "ready") || bridge.keyStaleRooms.has(bridge.roomId)) return null;
   const entry = bridge.encEntry(bridge.roomId);
   if (!entry || !entry.rck) return null;
   const ack = bridge.accountAck();
@@ -6524,14 +6561,13 @@ export function bridgeNoteSealSuccess(bridge: any) {
  *  kept, every text field dropped, no sealed field attached -- and
  *  the failure is recorded through noteSealFailure (D-5: first
  *  failure of an episode is announced loudly, repeats only count).
- *  Plaintext only ever leaves when the seal conditions
- *  themselves do not hold (see dialogSealContext). */
+ *  Only explicitly unencrypted rooms can send plaintext. */
 export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
   if (!ev || typeof ev !== "object") return ev;
   const type = ev.type;
   if (type !== "dialog_open" && type !== "ui_prompt_start" && type !== "ui_prompt_end" && type !== "ext_notify") return ev;
   const ctx = bridge.dialogSealContext();
-  if (!ctx) return ev;
+  if (!ctx) return roomRequiresSealing(bridge, bridge.roomId) ? null : ev;
   try {
     if (type === "dialog_open") {
       // Pack order follows buildDialogOpen's own field order.
@@ -6592,10 +6628,15 @@ export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
  *  fields with sealed ones, is rejected whole: the caller replies
  *  bad_args and ciphertext never reaches pi as a value. */
 export function bridgeOpenSealedAnswer(bridge: any, msg: any): { ok: boolean; msg?: any } {
-  if (msg.valueEnc === undefined && msg.valuesEnc === undefined && msg.noteEnc === undefined) return { ok: true, msg };
+  const encrypted = roomRequiresSealing(bridge, bridge.roomId);
+  const sealed = msg.valueEnc !== undefined || msg.valuesEnc !== undefined || msg.noteEnc !== undefined;
+  if (!encrypted) return sealed ? { ok: false } : { ok: true, msg };
   if (msg.value !== undefined || msg.values !== undefined || msg.note !== undefined) return { ok: false };
-  const entry = bridge.encEntry(bridge.roomId);
+  const entry = bridge.dialogSealContext()?.entry;
   if (!entry || !entry.rck) return { ok: false };
+  // Confirm/deny use an action only. A textual value or reason must
+  // always use the sealed slot, even during a key transition.
+  if (!sealed) return { ok: true, msg };
   const openField = (field: any): string | null => {
     const ct = typeof field === "string"
       ? field
@@ -7423,157 +7464,120 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
 
 }
 
-/** ACK self-custody reconciliation after key auth succeeds (encryption phase 1, section 3.2):
- *  if held -> record ackFp and compare with auth_result.ackFp (warn only on mismatch; formal key_mismatch frame belongs to relay);
- *  if missing -> send content_key_request at most once per connection and wait for an online key holder to grant it.
- *  In this phase the ACK is only held (body encryption is in phase 3), but custody state must be visible in logs. */
+/** The content key belongs to the authenticated account. A keyless
+ * connection stays available only for custody, never plaintext traffic. */
 export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  if (!key || !bridge.authed || bridge.relayAuth !== "key") return;
+  const accountId = msg.accountId;
+  const ws = bridge.ws;
+  bridge.keyState ??= { accountId, stage: "waiting", roomId: null, gen: null };
+  if (ws && key.filePath && !bridge.stopKeyWatch) {
+    bridge.stopKeyWatch = observeIdentityFile(key.filePath, () => {
+      if (bridge.ws !== ws || bridge.deviceKey !== key || !bridge.authed || bridge.relayAuth !== "key") return;
+      bridgeRefreshAccount(bridge);
+    });
+  }
   const ack = heldContentKey(key, accountId);
   if (ack) {
-    const fp = contentKeyFingerprint(ack);
-    log("Key auth succeeded; account ACK is held (ackFp " + fp + ")");
-    if (typeof msg.ackFp === "string" && msg.ackFp && msg.ackFp !== fp) {
-      log("Warning: relay ackFp (" + msg.ackFp + ") does not match local ACK fingerprint (" + fp + "); clients' content keys may have diverged and require re-delivery or rotation");
-    }
+    if (msg.ackFp && msg.ackFp !== contentKeyFingerprint(ack)) bridge.noteKeyMismatch("The current device reports a different key");
     bridge.reportAckFp();
     return;
   }
   if (bridge.ackRequestSent) return;
   bridge.ackRequestSent = true;
-  log("Key auth succeeded; no ACK held for this account yet, sent content_key_request to wait for an online key holder");
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
+  log("Waiting for the account content key. Open a trusted key holder or restore a backup before sharing this session.");
 }
 
-/** Report the held ACK's fingerprint to the relay (ack_report frame, design
- *  section 3.5): the relay reconciles fingerprints across the account's keyed
- *  ends and warns every reporting end with key_mismatch on divergence, but
- *  never sees the ACK itself -- only the 16-hex fingerprint is sent.
- *  Emission rules: key-authed connections only (the relay drops reports from
- *  token connections), only while an ACK is actually held, and at most once
- *  per fingerprint per connection -- a mid-connection ACK change (a grant
- *  replacing the held key) reports the new fingerprint again. */
+export function bridgeStopKeyWatch(bridge: any) {
+  bridge.stopKeyWatch?.();
+  bridge.stopKeyWatch = null;
+  clearTimeout(bridge.grantRetry);
+  bridge.grantRetry = null;
+  bridge.keyState = null;
+}
+
 export function bridgeReportAckFp(bridge: any) {
-  const key = bridge.deviceKey;
-  if (!key || bridge.relayAuth !== "key") return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  const ack = heldContentKey(key, accountId);
+  if (!bridge.deviceKey || !bridge.authed || bridge.relayAuth !== "key") return;
+  const ack = bridge.accountAck();
   if (!ack) return;
   const fp = contentKeyFingerprint(ack);
   if (bridge.ackReportedFp === fp) return;
+  if (bridge.send({ type: "ack_report", ackFp: fp }, { essential: true }) === false) return;
   bridge.ackReportedFp = fp;
-  bridge.send({ type: "ack_report", ackFp: fp }, { essential: true });
-  log("Reported account ACK fingerprint to relay (ackFp " + fp + ") for cross-client reconciliation");
+  bridge.ackRequestSent = false;
+  if (bridge.keyState?.stage === "waiting" && bridge.contentReady()) bridge.keyState.stage = "loading";
 }
 
-/** Handle incoming ACK grant (content_key_grant): accept only grants addressed to this device's fingerprint.
- *  The granter's fingerprint and box public key ride on the frame (from / fromBoxPub, stamped by relay on forward);
- *  if either is missing, unwrapping is impossible so drop and log. After unwrapping, persist into the key file per R-1
- *  dual-key rules (installContentKeyInKeyFile): legacy grants replace the current slot and demote the old key to prev;
- *  purpose:"rotation" grants switch only if supersedes matches the current local key, otherwise stash into prev and report mismatch.
- *  On write failure, keep the key in memory only and warn. */
-export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
+function bridgeRefreshAccount(bridge: any) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  if (typeof msg.to === "string" && msg.to && msg.to !== key.keyFp) {
-    log("Received content_key_grant addressed to another device (to " + msg.to + "); ignored");
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const prior = bridge.ackReportedFp;
+  let ack;
+  try {
+    ack = refreshAccountSlots(key, accountId);
+  } catch {
+    bridge.authFailed = true;
+    log("The device identity is unavailable or changed. Check this profile and restart Pi.");
+    bridge.suspendConnection();
     return;
   }
-  const granterFp = typeof msg.from === "string" ? msg.from : "";
-  const granterBoxPub = typeof msg.fromBoxPub === "string"
-    ? msg.fromBoxPub
-    : typeof msg.boxPub === "string"
-      ? msg.boxPub
-      : msg.from && typeof msg.from === "object" && typeof msg.from.boxPub === "string"
-        ? msg.from.boxPub
-        : "";
-  if (!granterFp || !granterBoxPub) {
-    log("content_key_grant is missing granter fingerprint or box public key; cannot unwrap, dropped");
-    return;
-  }
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  const ack = unwrapAckGrant(key, accountId, msg, granterFp, granterBoxPub);
   if (!ack) {
-    log("Failed to unwrap content_key_grant (account/fingerprint context mismatch or tampered ciphertext); dropped");
+    if (prior) {
+      // A live socket cannot continue to represent a removed key.
+      if (bridge.keyState) bridge.keyState.stage = "waiting";
+      bridge.authed = false;
+      try { bridge.ws?.close(4001, "Account content key unavailable"); } catch {}
+    }
     return;
   }
-  const heldBefore = heldContentKey(key, accountId);
-  const heldBeforeFp = heldBefore ? contentKeyFingerprint(heldBefore) : null;
-  const install = installContentKeyInKeyFile(key, accountId, ack, {
-    purpose: typeof msg.purpose === "string" ? msg.purpose : null,
-    supersedes: typeof msg.supersedes === "string" ? msg.supersedes : null,
-  });
-  if (install.action === "stash") {
-    // A rotation grant that does not supersede the locally held key:
-    // the current slot stays untouched, the incoming key is parked in
-    // the previous slot, and the divergence goes through the existing
-    // key_mismatch presentation for manual resolution (design 1.3).
-    bridge.noteKeyMismatch(
-      "Received rotation grant (ackFp " + install.fp + ", supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "(missing)") +
-        ") does not match current local key (ackFp " + String(heldBeforeFp) + "): kept current key and stashed incoming key in previous slot" +
-        (install.saved ? "" : "; key file write-back also failed, so it is held in memory only"),
-    );
-  } else if (install.action === "noop") {
-    log("Received account ACK grant (ackFp " + install.fp + ") identical to current local key; no change needed");
-  } else {
-    log(
-      "Received account ACK (ackFp " + install.fp + ")" +
-        (install.demotedFp ? ", demoted previous key (ackFp " + install.demotedFp + ") to previous slot" : "") +
-        (install.saved ? " and saved to key file" : "; warning: failed to save key file, ACK is held in memory only and will need re-delivery after restart"),
-    );
-  }
-  // A grant is the one mid-connection event that can create or replace the
-  // held ACK: (re)report its fingerprint so relay-side reconciliation tracks
-  // this end's current copy. reportAckFp itself no-ops unless this
-  // connection is key-authed, and dedupes an unchanged fingerprint.
+  if (contentKeyFingerprint(ack) === prior) return;
   bridge.reportAckFp();
-  // Phase 3: a freshly arrived ACK may be the last missing leg for
-  // content encryption (re-wrap cached room keys under it, offer room
-  // meta for an empty room, or kick off a deferred migration).
-  try { bridge.maybeContentBecameReady(); } catch {}
+  if (!bridge.contentReady() || !bridge.ackReportedFp) return;
+  if (!bridge.authReplayDone && bridge.keyState) {
+    bridge.onAuthSuccess();
+    return;
+  }
+  if (bridge.keyState?.stage === "stale") {
+    bridge.keyState.stage = "probe";
+    bridge.requestSync("restored content key", true);
+    return;
+  }
+  bridge.maybeContentBecameReady();
   bridge.sessionChanged();
 }
 
-/** Answer a content_key_request (Phase 2, design sections 3.2/7): when this
- *  device holds the account ACK, wrap it for the requester and return it as a
- *  content_key_grant via the relay. The relay stamps from/fromBoxPub from the
- *  roster when it forwards a request, so the frame already carries the
- *  requester's fingerprint and box public key (the requester may be another
- *  device or a viewer -- the handling is identical). Requests for a different
- *  account, malformed frames, self-requests, and requests we cannot serve
- *  because no ACK is held stay unanswered: silence on the wire, never a
- *  partial or wrong grant. */
-export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
+export function bridgeAcceptContentKeyGrant(bridge: any, msg: any, attempt = 0) {
   const key = bridge.deviceKey;
-  if (!key) return;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  if (typeof msg.accountId !== "string" || msg.accountId !== accountId) {
-    log("Received content_key_request with mismatched accountId (frame: " + String(msg.accountId || "") + ", local: " + accountId + "); ignored");
+  if (!key || !bridge.authed || bridge.relayAuth !== "key" || bridge.closing) return;
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const result = acceptAccountGrant(key, accountId, msg);
+  if (!result) return;
+  if (!result.saved) {
+    if ((result.code === "busy" || result.code === "revision_conflict") && attempt < 3 && !bridge.grantRetry) {
+      const socket = bridge.ws;
+      bridge.grantRetry = setTimeout(() => {
+        bridge.grantRetry = null;
+        if (bridge.ws === socket && bridge.deviceKey === key) bridgeAcceptContentKeyGrant(bridge, msg, attempt + 1);
+      }, 35 * (attempt + 1));
+      bridge.grantRetry.unref?.();
+      return;
+    }
+    if (result.action === "conflict") bridge.noteKeyMismatch("Delivery conflicted with the stored key. Both local slots were kept.");
+    else log("The account content key could not be saved. Check this device identity and file permissions, then reconnect.");
     return;
   }
-  const requesterFp = typeof msg.from === "string" ? msg.from : "";
-  const requesterBoxPub = typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "";
-  if (!/^[0-9a-f]{16}$/.test(requesterFp) || !requesterBoxPub || requesterFp === key.keyFp) {
-    log("content_key_request is missing a valid requester fingerprint/box public key (or targets this device); ignored");
-    return;
-  }
-  const ack = heldContentKey(key, accountId);
-  if (!ack) {
-    log("Received content_key_request from " + requesterFp + ", but this device does not hold the account ACK (no reply)");
-    return;
-  }
-  const ackFp = contentKeyFingerprint(ack);
-  if (bridge.ackGrantsAnswered.get(requesterFp) === ackFp) return;
-  const grant = wrapAckGrant(key, accountId, ack, requesterFp, requesterBoxPub);
-  if (!grant) {
-    log("Failed to wrap ACK for " + requesterFp + " (requester box public key unavailable); not delivered");
-    return;
-  }
-  bridge.send({ type: "content_key_grant", to: grant.to, nonce: grant.nonce, ct: grant.ct }, { essential: true });
-  bridge.ackGrantsAnswered.set(requesterFp, ackFp);
-  log("Answered content_key_request from " + requesterFp + "; wrapped ACK delivered (ackFp " + ackFp + ")");
+  bridgeRefreshAccount(bridge);
+}
+
+/** The relay coalesces a waiting request for the life of the requesting
+ * socket. A new connection can legitimately ask our existing session. */
+export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
+  if (!bridge.deviceKey || !bridge.authed || bridge.relayAuth !== "key" || bridge.closing) return;
+  const accountId = bridge.keyState?.accountId || deviceIdentity().accountId;
+  const grant = answerAccountRequest(bridge.deviceKey, accountId, msg, bridge.ackReportedFp);
+  if (grant) bridge.send({ type: "content_key_grant", ...grant }, { essential: true });
 }
 
 /** React to a key_mismatch warning (design section 3.5): the relay found this
@@ -7594,7 +7598,7 @@ export function bridgeNoteKeyMismatch(bridge: any, detail: string) {
 /** The ACK this bridge currently holds for its account (32 bytes) or null. */
 export function bridgeAccountAck(bridge: any): Buffer | null {
   if (!bridge.deviceKey) return null;
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  const accountId = bridge.keyState?.accountId || deviceIdentity(process.env, bridge.platform).accountId;
   return heldContentKey(bridge.deviceKey, accountId);
 }
 
@@ -7604,7 +7608,7 @@ export function bridgeAccountAck(bridge: any): Buffer | null {
  *  previous slot). Empty when this bridge holds no usable ACK. */
 export function bridgeAccountAckCandidates(bridge: any, ackFpHint?: string | null): { ack: Buffer; fp: string; prev: boolean }[] {
   if (!bridge.deviceKey) return [];
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
+  const accountId = bridge.keyState?.accountId || deviceIdentity(process.env, bridge.platform).accountId;
   return contentKeyCandidates(bridge.deviceKey, accountId, ackFpHint);
 }
 
@@ -7681,34 +7685,22 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
   return entry;
 }
 
-/** Phase 4 gate A: put a room into key_stale state. The transition is
- *  logged loudly exactly once per episode; while stale, body sends for
- *  the room stop (sendEvent / pushSnapshot enforce it). The current
- *  content key is requested through the existing content_key_request
- *  path -- one request per room per connection -- because the self-heal
- *  for a stale room is a holder answering with the consensus ACK, after
- *  which the room's relay wrap opens again (adoptRoomWrap) and the room
- *  leaves this state via clearRoomKeyStale. */
+/** An old wrap is evidence that the room already has a key. Neither
+ * an ordinary delivery nor creation of a new room key may replace it. */
 export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.has(roomId)) {
     bridge.keyStaleRooms.add(roomId);
-    log("Error: room", roomId, "already has a content key wrap (local key file or relay room meta) that the current ACK cannot open; entered key_stale state: stopping body sends and refusing to mint a new room key (minting and rewriting meta would make encrypted history permanently unreadable). Requesting current content key from online holders.");
+    log("Room", roomId, "is in key_stale state. Check your account content key backup before reopening the session.");
   }
   if (bridge.activeShell && bridge.activeShell.roomId === roomId && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  if (!bridge.deviceKey || !bridge.authed || bridge.staleKeyRequestsSent.has(roomId)) return;
-  bridge.staleKeyRequestsSent.add(roomId);
-  const accountId = deviceIdentity(process.env, bridge.platform).accountId;
-  bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
-  log("Room", roomId, "is in key_stale state; sent content_key_request to ask online key holders for the current content key");
 }
 
 /** A room leaves key_stale once real key material for it is in hand
  *  (key-file wrap recovered, or the relay wrap adopted). */
 export function bridgeClearRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.delete(roomId)) return;
-  bridge.staleKeyRequestsSent.delete(roomId);
   log("Room", roomId, "acquired a usable room key and exited key_stale state");
 }
 
@@ -7747,7 +7739,7 @@ export function bridgeAdoptRoomWrap(bridge: any, roomId: string, rckWrap: any, a
 
 /** The room's live content key entry when bodies must be sealed for it:
  *  content ready, the room is the confirmed live room, and key material
- *  exists. Any other state sends plaintext exactly as before Phase 3. */
+ *  exists. A key-authenticated connection waits for confirmation. */
 export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   if (!roomId || bridge.confirmedRoom !== roomId || !bridge.contentReady()) return null;
   const cached = bridge.roomKeyCache.get(roomId);
@@ -7759,6 +7751,56 @@ export function bridgeEncEntry(bridge: any, roomId: string | null): any {
   // excluded -- their key material is created by migration, not here.
   if (bridge.plainHistoryRooms.has(roomId)) return null;
   return bridge.ensureRoomKey(roomId);
+}
+
+/** Resolve an already stored room wrap before declaring anything.
+ * Missing local room metadata is common after restoring an installation.
+ * Creating a fresh key on the first registration would orphan history. */
+export function bridgeConfirmKeyRoom(bridge: any, msg: any): boolean {
+  const state = bridge.keyState;
+  if (!state) return true;
+  if (state.stage === "waiting" || state.roomId !== bridge.roomId || state.gen !== bridge.gen ||
+      !bridge.contentReady() || !bridge.ackReportedFp) return false;
+  const room = bridge.roomId;
+  if (msg.enc === 1) {
+    bridge.relayEncRooms.add(room);
+    const wrap = msg.keyInfo?.rckWrap;
+    if (bridge.roomKeyCache.get(room)?.rckWrap !== wrap) bridge.roomKeyCache.delete(room);
+    const entry = wrap && bridge.adoptRoomWrap(room, wrap, msg.keyInfo?.ackFp);
+    if (!entry || entry.ackFp !== msg.keyInfo?.ackFp || entry.rckWrap !== wrap ||
+        (msg.keyPending === true && state.stage === "declare")) {
+      state.stage = "stale";
+      bridge.noteRoomKeyStale(room);
+      return false;
+    }
+    if (msg.keyPending === true) {
+      state.stage = "declare";
+      bridge.plainHistoryRooms.delete(room);
+      bridge.requestSync("confirm existing encryption", true);
+      return false;
+    }
+    state.stage = "ready";
+    return true;
+  }
+  if (msg.historyIncomplete || !Number.isSafeInteger(msg.msgCount) || msg.msgCount < 0 || state.stage === "declare") {
+    state.stage = "stale";
+    log("Could not verify the room's encryption metadata. Keep this session local until it can be checked.");
+    return false;
+  }
+  if (msg.msgCount || bridge.migrationPending?.roomId === room) {
+    state.stage = "migrate";
+    bridge.noteRoomCrypto(msg);
+    return false;
+  }
+  // A second registration can declare a room key only for an empty
+  // generation. Wait for its confirmation before sending any bodies.
+  if (!bridge.ensureRoomKey(room)) {
+    state.stage = "stale";
+    return false;
+  }
+  state.stage = "declare";
+  bridge.requestSync("initialize encryption", true);
+  return false;
 }
 
 /** A pending migration owns snapshot delivery until the relay verifies it.
@@ -7910,107 +7952,135 @@ export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any): string |
   return hit && typeof hit.h === "string" ? hit.h : null;
 }
 
-/** Seal or strip body-carrying outgoing events for the live enc room.
- *  Returns null to suppress events whose entire payload is plaintext body
- *  that has no enc wire representation. Metadata-only events (agent_start,
- *  agent_end, agent_settled, turn_start, dialog_open/dialog_close,
- *  ext_status, ext_notify, etc.) pass through by design (tier b / b+). */
+// A 12-byte nonce and 16-byte authentication tag are included in the
+// base64 ceiling. Measure serialized UTF-8, including JSON escaping.
+const SEALED_STATE_BYTES = Math.floor(PROTOCOL.limits.sealedQueueCtMax / 4) * 3 - 28;
+
+function encryptedQueueFrame(rck: Buffer, room: string, event: any) {
+  const { type, rev } = event;
+  if (!Number.isSafeInteger(rev) || rev < 0 || !Array.isArray(event.items)) return null;
+  // A long item stays editable by id and version. Never drop a later
+  // entry to make a previous preview fit. The full-text command still
+  // reads the original object in memory.
+  let items = event.items.map((item: any) => ({
+    ...item,
+    images: Array.isArray(item.images) ? item.images.slice(0, 16).map((img: any) => ({
+      mimeType: String(img.mimeType || "").slice(0, 100), bytes: img.bytes,
+    })) : [],
+    ...(item.error && { error: "Message was not injected", code: remoteErrorCode(item) }),
+  }));
+  let length = 4000;
+  for (;;) {
+    const text = JSON.stringify({ type, room, rev, items });
+    if (Buffer.byteLength(text) <= SEALED_STATE_BYTES) return { type, enc: 1, rev, ct: encryptTextCt(rck, text) };
+    if (!length) return null;
+    length = Math.floor(length / 2);
+    items = items.map((item: any) => {
+      if (typeof item.text !== "string" || item.text.length <= length) return item;
+      return {
+        ...item, text: item.text.slice(0, length).replace(/[\uD800-\uDBFF]$/, ""),
+        truncated: true, textLen: item.textLen ?? item.text.length,
+      };
+    });
+  }
+}
+
+function encryptedStatusFrame(rck: Buffer, room: string, event: any) {
+  const { type, at, tap, switches, statuses, widgets, title, working } = event;
+  let text = JSON.stringify({ type, room, statuses: statuses || {}, widgets: widgets || [], title: title ?? null, working: working ?? null });
+  if (Buffer.byteLength(text) > SEALED_STATE_BYTES) {
+    text = JSON.stringify({ type, room, statuses: {}, widgets: [], title: null, working: null, truncated: true });
+  }
+  return { type, at, tap, switches, statuses: {}, widgets: [], textEnc: { enc: 1, ct: encryptTextCt(rck, text) } };
+}
+
+function eventCounters(event: any, fields: string[]) {
+  const out: any = {};
+  for (const k of fields) {
+    if (Number.isFinite(event[k]) || typeof event[k] === "boolean") out[k] = event[k];
+  }
+  return out;
+}
+
+/** Private tool data frequently lives outside {type:"text"} blocks, in
+ * images, provider-specific fields or error details. Seal each whole
+ * payload. Only routing and compact terminal metadata remain visible. */
+function encryptedToolFrame(rck: Buffer, event: any) {
+  const { type, toolCallId, toolName, parentToolCallId } = event;
+  const out: any = { type, toolCallId, toolName, parentToolCallId,
+    ...eventCounters(event, ["isError", "exit_code", "wall_time_seconds"]) };
+  if (event.termStatus === "timeout" || event.termStatus === "aborted") out.termStatus = event.termStatus;
+  const envelope = (value: any) => ({ enc: 1, ct: encryptTextCt(rck, JSON.stringify(shrinkImagesWithBudget(value))) });
+  if (event.args && typeof event.args === "object" && !Array.isArray(event.args)) out.args = envelope(event.args);
+  if (type === "tool_execution_start") return out;
+  const field = type === "tool_execution_update" ? "partialResult" : "result";
+  const value = event[field];
+  if (typeof value === "string") out[field] = envelope({ content: [{ type: "text", text: value }] });
+  else if (value && typeof value === "object") {
+    if (Array.isArray(value)) out[field] = envelope({ content: value });
+    else {
+      // Keep the same projection for tool-private details as before.
+      const { details, ...result } = value;
+      out[field] = envelope(result);
+    }
+  }
+  return out;
+}
+
+/** Seal or strip body-carrying events for the confirmed room. An
+ * authoritative message_end supplies all final content. Streaming
+ * metadata must never contain the provider's full message or error. */
 export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
   const entry = bridge.encEntry(bridge.roomId);
   if (!entry || !ev || typeof ev.type !== "string") return ev;
   const rck: Buffer = entry.rck;
-  const sealObjEnvelope = (obj: any) => ({
-    enc: 1,
-    ct: encryptTextCt(rck, canonicalJsonOf(shrinkImagesWithBudget(obj))),
-  });
   switch (ev.type) {
     case "message_start":
     case "message_end": {
-      if (!ev.message || typeof ev.message !== "object") return ev;
+      if (!ev.message || typeof ev.message !== "object") return null;
       const shrunk = shrinkImagesWithBudget(ev.message);
       const env = sealBody(rck, shrunk);
       if (ev.type === "message_end" && shrunk && shrunk.role === "user") {
         const echoH = bridge.consumeRemoteEcho(shrunk);
         if (echoH) env.echoH = echoH;
       }
-      return { ...ev, message: env };
+      return { type: ev.type, message: env };
     }
     case "message_update": {
+      const out: any = { type: ev.type };
+      if (ev.stopped === true) out.stopped = true;
+      if (ev.usage && typeof ev.usage === "object") {
+        out.usage = eventCounters(ev.usage, ["input", "output", "cacheRead", "cacheWrite", "totalTokens"]);
+        if (ev.usage.cost) out.usage.cost = eventCounters(ev.usage.cost, ["input", "output", "cacheRead", "cacheWrite", "total"]);
+      }
       const a = ev.assistantMessageEvent;
-      let out = ev;
-      if (a && typeof a === "object") {
-        const nextA: any = { ...a };
-        delete nextA.partial;
+      if (a && typeof a.type === "string") {
+        const next: any = { type: a.type };
+        if (Number.isSafeInteger(a.contentIndex)) next.contentIndex = a.contentIndex;
+        if (typeof a.toolCallId === "string") next.toolCallId = a.toolCallId;
+        if (typeof a.toolName === "string") next.toolName = a.toolName;
+        if (["stop", "length", "toolUse", "aborted", "error"].includes(a.reason)) next.reason = a.reason;
         if ((a.type === "text_delta" || a.type === "thinking_delta") && typeof a.delta === "string") {
-          nextA.delta = encryptTextCt(rck, a.delta);
-          nextA.enc = 1;
-        } else if ((a.type === "text_end" || a.type === "thinking_end") && typeof a.content === "string") {
-          delete nextA.content;
-          nextA.ct = encryptTextCt(rck, a.content);
-          nextA.enc = 1;
-        } else if (a.type === "toolcall_delta" && typeof a.delta === "string") {
-          delete nextA.delta;
-          nextA.ct = encryptTextCt(rck, a.delta);
-          nextA.enc = 1;
-        } else if (a.type === "toolcall_end" && a.toolCall && typeof a.toolCall === "object") {
-          delete nextA.toolCall;
-          nextA.ct = encryptTextCt(rck, JSON.stringify(a.toolCall));
-          nextA.enc = 1;
+          next.delta = encryptTextCt(rck, a.delta);
+          next.enc = 1;
         } else {
-          if (typeof nextA.delta === "string") {
-            nextA.ct = encryptTextCt(rck, nextA.delta);
-            nextA.enc = 1;
-            delete nextA.delta;
-          } else if (typeof nextA.content === "string") {
-            nextA.ct = encryptTextCt(rck, nextA.content);
-            nextA.enc = 1;
-            delete nextA.content;
+          const text = a.type === "toolcall_end" && a.toolCall && typeof a.toolCall === "object"
+            ? JSON.stringify(a.toolCall)
+            : typeof a.delta === "string" ? a.delta : a.content;
+          if (typeof text === "string") {
+            next.ct = encryptTextCt(rck, text);
+            next.enc = 1;
           }
-          if (nextA.toolCall !== undefined) delete nextA.toolCall;
         }
-        out = { ...out, assistantMessageEvent: nextA };
+        out.assistantMessageEvent = next;
       }
-      if (out.message && typeof out.message === "object") {
-        out = { ...out, message: sealBody(rck, shrinkImagesWithBudget(out.message)) };
-      }
+      if (ev.message && typeof ev.message === "object") out.message = sealBody(rck, shrinkImagesWithBudget(ev.message));
       return out;
     }
-    case "tool_execution_start": {
-      const out: any = { ...ev };
-      if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
-        out.args = sealObjEnvelope(out.args);
-      } else {
-        delete out.args;
-      }
-      delete out.input;
-      delete out.result;
-      delete out.partialResult;
-      return out;
-    }
+    case "tool_execution_start":
     case "tool_execution_update":
-    case "tool_execution_end": {
-      const field = ev.type === "tool_execution_update" ? "partialResult" : "result";
-      let out: any = { ...ev };
-      if (typeof out[field] === "string") {
-        out[field] = encryptTextCt(rck, out[field]);
-        out.enc = 1;
-      } else if (out[field] && typeof out[field] === "object") {
-        let sealed = encryptTextBlocksDeep(rck, out[field]);
-        if ("details" in sealed) {
-          sealed = { ...sealed };
-          delete sealed.details;
-        }
-        out[field] = sealed;
-      }
-      if ("args" in out) {
-        if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
-          out.args = sealObjEnvelope(out.args);
-        } else {
-          delete out.args;
-        }
-      }
-      return out;
-    }
+    case "tool_execution_end":
+      return encryptedToolFrame(rck, ev);
     case "tool_call": {
       const out: any = { type: "tool_call" };
       if (ev.toolCallId !== undefined) out.toolCallId = ev.toolCallId;
@@ -8018,29 +8088,38 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       return out;
     }
     case "bash_execution_update": {
-      const out: any = { ...ev };
-      delete out.command;
-      if (typeof out.output === "string" && out.output) {
-        out.output = encryptTextCt(rck, out.output);
-        out.enc = 1;
-      }
-      return out;
+      const delta = typeof ev.delta === "string" ? ev.delta : ev.output;
+      if (typeof delta !== "string") return null;
+      return { type: ev.type, id: ev.id, enc: 1, delta: encryptTextCt(rck, delta) };
     }
     case "user_bash":
       return { type: "user_bash", enc: 1 };
-    case "before_agent_start": {
-      const out: any = { type: "before_agent_start" };
-      if (ev.systemPromptChars !== undefined) out.systemPromptChars = ev.systemPromptChars;
-      if (ev.systemPromptOptions !== undefined) out.systemPromptOptions = ev.systemPromptOptions;
-      return out;
-    }
-    case "turn_end": {
-      const out: any = { ...ev };
-      delete out.message;
-      delete out.toolResults;
-      if (Array.isArray(out.entries)) out.entries = { omitted: true, kind: "array", length: out.entries.length };
-      return out;
-    }
+    case "before_agent_start":
+      return { type: ev.type, ...eventCounters(ev, ["systemPromptChars"]) };
+    case "turn_start":
+    case "turn_end":
+    case "agent_start":
+    case "agent_before_settle":
+    case "agent_end":
+    case "agent_settled":
+      return { type: ev.type, ...eventCounters(ev, ["turnIndex", "messageCount", "timestamp", "willRetry", "aborted", "stopped"]) };
+    case "session_tree":
+      return { type: ev.type, fromExtension: ev.fromExtension === true };
+    case "auto_retry_start":
+    case "auto_retry_end":
+    case "summarization_retry_scheduled":
+    case "summarization_retry_attempt_start":
+    case "summarization_retry_finished":
+      return { type: ev.type, ...eventCounters(ev, ["attempt", "maxAttempts", "delayMs", "success", "aborted"]) };
+    case "session_compact_failed":
+    case "extension_error":
+    case "mcp_servers_change":
+    case "cache_warming_decision":
+      return { type: ev.type };
+    case "agent_state":
+      return { type: ev.type, agents: [] };
+    case "ext_status":
+      return encryptedStatusFrame(rck, bridge.roomId, ev);
     case "entry_appended":
     case "queue_update":
     case "provider_stream_event":
@@ -8057,22 +8136,14 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       }));
       return { type: "task_list_state", tasks, redacted: true };
     }
-    case "remote_queue_state": {
-      const items = Array.isArray(ev.items)
-        ? ev.items.map((it: any) => {
-            if (!it || typeof it !== "object") return it;
-            const copy: any = { ...it, text: "", images: [] };
-            delete copy.preview;
-            return copy;
-          })
-        : [];
-      return { type: "remote_queue_state", rev: ev.rev ?? 0, items, enc: 1 };
-    }
+    case "remote_queue_state":
+      return encryptedQueueFrame(rck, bridge.roomId, ev);
+    case "session_before_compact":
+    case "compaction_start":
     case "compaction_end": {
-      const out: any = { type: "compaction_end" };
-      for (const k of ["aborted", "reason", "willRetry", "errorMessage", "tokensBefore", "estimatedTokensAfter"]) {
-        if (ev[k] !== undefined) out[k] = ev[k];
-      }
+      const out: any = { type: ev.type, ...eventCounters(ev, ["aborted", "willRetry", "tokensBefore", "estimatedTokensAfter"]) };
+      if (["manual", "threshold", "overflow"].includes(ev.reason)) out.reason = ev.reason;
+      if (ev.errorMessage) out.errorMessage = "Compaction failed";
       if (ev.result && typeof ev.result === "object") {
         const safeRes: any = {};
         if (typeof ev.result.tokensBefore === "number" && Number.isFinite(ev.result.tokensBefore)) {
@@ -8088,17 +8159,23 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
     case "session_compact": {
       const out: any = { type: "session_compact" };
       if (ev.fromExtension !== undefined) out.fromExtension = !!ev.fromExtension;
-      if (ev.reason !== undefined) out.reason = ev.reason;
+      if (["manual", "threshold", "overflow"].includes(ev.reason)) out.reason = ev.reason;
       return out;
     }
+    case "dialog_close": {
+      const { note, ...close } = ev;
+      return close;
+    }
+    case "remote_message_failed":
+      return {
+        type: ev.type, enc: 1, code: remoteErrorCode(ev), cid: validCid(ev.cid), at: ev.at,
+        h: typeof ev.h === "string" && /^[a-f0-9]{64}$/.test(ev.h) ? ev.h : undefined,
+      };
     case "remote_message": {
-      if (ev.enc === 1) return ev;
-      if (typeof ev.text === "string") {
-        const out: any = { ...ev, enc: 1, ct: encryptTextCt(rck, ev.text), h: remoteHashOf(rck, ev.text) };
-        delete out.text;
-        return out;
-      }
-      return ev;
+      const out: any = { type: ev.type, enc: 1, cid: validCid(ev.cid), at: ev.at };
+      if (ev.enc === 1 && typeof ev.ct === "string" && typeof ev.h === "string") return { ...out, ct: ev.ct, h: ev.h };
+      if (typeof ev.text !== "string") return null;
+      return { ...out, ct: encryptTextCt(rck, ev.text), h: remoteHashOf(rck, ev.text) };
     }
     default:
       return ev;
@@ -8169,7 +8246,8 @@ export function bridgeRoomPayload(bridge: any) {
   // room.enc / room.ackFp / room.rckWrap, mirroring the store meta
   // record's fields (design section 5). Keep a migration's proposed
   // metadata out of registration, including retries after a lost reply.
-  if (bridge.contentReady() && bridge.roomId && !bridge.plainHistoryRooms.has(bridge.roomId)) {
+  if ((!bridge.keyState || bridge.keyState.stage === "declare" || bridge.keyState.stage === "ready") &&
+      bridge.contentReady() && bridge.roomId && !bridge.plainHistoryRooms.has(bridge.roomId)) {
     const entry = bridge.ensureRoomKey(bridge.roomId);
     if (entry) {
       room.enc = 1;
@@ -8381,9 +8459,23 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
   if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  const state = bridge.keyState;
+  if (state) {
+    if (state.stage === "waiting" || !bridge.contentReady() || !bridge.ackReportedFp) return;
+    if (state.roomId !== bridge.roomId || state.gen !== bridge.gen) {
+      if (!register) return;
+      state.roomId = bridge.roomId;
+      state.gen = bridge.gen;
+      state.stage = "probe";
+      bridge.confirmedRoom = null;
+    }
+    if ((!register && !["ready", "migrate"].includes(state.stage)) ||
+        (register && !["probe", "declare", "ready"].includes(state.stage))) return;
+  }
   bridge.flushPending();
-  if (register) bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true });
-  else bridge.send({ type: "sync", room: bridge.roomId }, { essential: true });
+  const sent = register ? bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true })
+    : bridge.send({ type: "sync", room: bridge.roomId }, { essential: true });
+  if (sent === false) return;
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   const { ws, gen, roomId } = bridge;
   bridge.syncTimer = setTimeout(() => {
@@ -8434,6 +8526,7 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
     // hashOf values in plaintext mode; lastH/firstH/tailHs with h values
     // in enc mode) and align with the matching hash function.
     const enc = bridge.encEntry(bridge.roomId);
+    if (bridge.relayAuth === "key" && !enc) return;
     const norm = {
       ...info,
       msgCount: Number(info.msgCount) || 0,
@@ -8541,6 +8634,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // adds its verification trailer (msgCount + lastHash of the sealed
     // generation) so the relay can verify before deleting plaintext.
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
+    if (bridge.relayAuth === "key" && !enc) return;
     const migrating = bridge.migrationPending?.roomId === room;
     if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
     if (enc) {
@@ -8995,10 +9089,11 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
 /** Register once per authenticated socket before any room data, including
  * session-change hints. A challenge can take an extra round trip. */
 export function bridgeOnAuthSuccess(bridge: any) {
-  if (bridge.authReplayDone) return;
+  if (bridge.authReplayDone || bridge.keyState?.stage === "waiting") return;
   bridge.authReplayDone = true;
   if (!bridge.roomId) return;
   bridge.requestSync("reconnect", true);
+  if (bridge.keyState && bridge.keyState.stage !== "ready") return;
   bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
   bridge._lastUsagePayload = "";
   bridge.pushUsage("reconnect");
@@ -9084,6 +9179,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.answerContentKeyRequest(msg);
     return;
   }
+  if (bridge.keyState && bridge.keyState.stage !== "ready" &&
+      !["migration_result", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
   if (msg.type === "migration_result") {
     // Phase 3 (design section 5): the relay verified the migrated
     // generation (msgCount + lastHash) and -- only on success -- deleted
@@ -9146,10 +9243,20 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "room_registered") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
+    if (bridge.keyState && (bridge.keyState.stage === "waiting" || bridge.keyState.roomId !== bridge.roomId ||
+        bridge.keyState.gen !== bridge.gen || !bridge.ackReportedFp)) return;
     bridge.confirmedRoom = bridge.roomId;
     if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
+    const pending = bridge.keyState && bridge.keyState.stage !== "ready";
+    if (!bridgeConfirmKeyRoom(bridge, msg)) return;
     // A migration offer replaces regular alignment until the relay verifies it.
     if (!bridge.noteRoomCrypto(msg)) bridge.syncSnapshot(msg);
+    if (pending && bridge.keyState?.stage === "ready") {
+      bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
+      bridge._lastUsagePayload = "";
+      bridge.pushUsage("content-ready");
+      bridge.sessionChanged();
+    }
     replayMessageReceipts(bridge);
     // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
     // so they follow the snapshot frame and aren't wiped by relay alignment.
@@ -9258,39 +9365,16 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.noteDialogAnswer(msg);
     return;
   }
-  if (msg.type === "message") {
+  if (msg.type === "message" && bridge.authed) {
     const cid = validCid(msg.cid);
-    // Old room may still be online during session switch: report failure back to original room
-    if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("Ignoring message injection for other session:", msg.room, "!=", bridge.roomId);
-      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room), cid, "session_switched");
+    // A raw text frame has no authenticated command, owner, generation
+    // or retry identity. Encrypted rooms accept only command:prompt.
+    if (roomRequiresSealing(bridge, bridge.roomId) || msg.enc !== undefined || msg.ct !== undefined) {
+      bridge.failRemote("", "Use a protected prompt", null, cid, "crypto_required");
       return;
     }
-    if (msg.enc === 1) {
-      if (typeof msg.ct !== "string" || !msg.ct) {
-        bridge.failRemote("", "Encrypted message is missing ciphertext; message was not injected", null, cid, "bad_args");
-        return;
-      }
-      const enc = bridge.encEntry(bridge.roomId);
-      if (!enc) {
-        bridge.failRemote("", "Content key for the current room is not ready; message was not injected", null, cid, "crypto_required");
-        return;
-      }
-      const text = decryptTextCt(enc.rck, msg.ct);
-      if (text === null) {
-        bridge.failRemote("", "Failed to decrypt encrypted message; message was not injected", null, cid, "bad_args");
-        return;
-      }
-      if (typeof msg.h === "string" && msg.h) {
-        const expectedH = remoteHashOf(enc.rck, text);
-        const a = Buffer.from(expectedH, "utf8");
-        const b = Buffer.from(msg.h, "utf8");
-        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-          bridge.failRemote("", "Failed to verify encrypted message; message was not injected", null, cid, "bad_args");
-          return;
-        }
-      }
-      void bridge.inject(text, cid);
+    if (!msg.room || msg.room !== bridge.roomId) {
+      bridge.failRemote(String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room || ""), cid, "session_switched");
       return;
     }
     void bridge.inject(String(msg.text ?? ""), cid);
@@ -9437,7 +9521,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
         if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
-        else if (expand) log("Expanded command injection failed:", String(e?.message || e));
+        else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
   } catch (e: any) {
@@ -9671,7 +9755,7 @@ export function bridgePublishRemoteQueue(bridge: any) {
   try {
     bridge.forward({ type: "remote_queue_state", rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) }, false);
   } catch (e: any) {
-    log("Failed to broadcast remote queue state:", e?.message);
+    log("Failed to broadcast remote queue state:", remoteErrorCode(e));
   }
 }
 
@@ -9968,7 +10052,7 @@ export function bridgeResetRemoteQueueForSession(bridge: any, error: string, cod
 /** Report injection failure so UI marks the matching bubble failed (otherwise client and host silently diverge).
  *  If target room is no longer current (session-switch window), send as a top-level frame routed by relay to the original room. */
 export function bridgeFailRemote(bridge: any, text: string, error: string, room?: string | null, cid?: string | null, code?: string) {
-  log("Injection failed:", error);
+  log("Injection failed:", remoteErrorCode({ code }));
   const target = room || bridge.roomId;
   if (!target) return;
   // Phase 3 (tier b): for an enc room the failure frame must not carry
@@ -9976,27 +10060,30 @@ export function bridgeFailRemote(bridge: any, text: string, error: string, room?
   // h, mirroring markRemoteFailed's cid-first discipline. The matched
   // echo entry is consumed so a later identical user message cannot
   // inherit its echoH.
-  const encEntry = target === bridge.roomId ? bridge.encEntry(target) : null;
-  if (encEntry) {
+  if (roomRequiresSealing(bridge, target)) {
+    const current = target === bridge.roomId;
+    const entry = bridge.roomKeyCache.get(target);
+    // Do not consume a matching echo from a different room after a switch.
     let i = -1;
-    if (cid) i = bridge.pendingRemoteEchoes.findIndex((p) => p.cid === cid);
-    if (i < 0) {
+    if (current && cid) i = bridge.pendingRemoteEchoes.findIndex((p) => p.cid === cid);
+    if (current && !cid) {
       for (let j = bridge.pendingRemoteEchoes.length - 1; j >= 0; j--) {
         if (remoteEchoMatchesText(bridge.pendingRemoteEchoes[j].text, text)) { i = j; break; }
       }
     }
     const hit = i >= 0 ? bridge.pendingRemoteEchoes.splice(i, 1)[0] : null;
-    const extra: any = { code: code || "internal", enc: 1, h: hit ? hit.h : remoteHashOf(encEntry.rck, text) };
-    if (cid) extra.cid = cid;
-    if (target !== bridge.roomId) {
-      // Failure frames are business traffic too: local bookkeeping (the
-      // echo consumption above) still happens pre-auth, the wire send
-      // waits for auth_result ok.
-      if (bridge.authed) bridge.send({ type: "remote_message_failed", room: target, error, ...extra }, { essential: true });
+    const extra: any = { code: remoteErrorCode({ code }), enc: 1 };
+    if (hit) extra.h = hit.h;
+    else if (entry) extra.h = remoteHashOf(entry.rck, text);
+    if (validCid(cid)) extra.cid = cid;
+    if (!current) {
+      if (bridge.authed && (extra.h || extra.cid)) {
+        bridge.send({ type: "remote_message_failed", room: target, ...extra }, { essential: true });
+      }
       return;
     }
     bridge.flushPending();
-    bridge.sendEvent({ type: "remote_message_failed", error, at: Date.now(), ...extra }, true);
+    bridge.sendEvent({ type: "remote_message_failed", at: Date.now(), ...extra }, true);
     return;
   }
   const extra: any = { code: code || "internal" };
@@ -10210,7 +10297,7 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
     bridge.followUpQueue.length = 0;
     bridge.publishQueue();
   } catch (e: any) {
-    log("Failed to hand back aborted remote queue:", e?.message);
+    log("Failed to hand back aborted remote queue:", remoteErrorCode(e));
   }
 }
 
@@ -10252,6 +10339,129 @@ export async function bridgeCmdAbort(bridge: any) {
   }
 }
 
+// ================ [source: extension/src/room-commands.ts] ================
+const SEALED_ROOM_COMMANDS = new Set<string>(PROTOCOL.sealedRoomCommands);
+const ROOM_MESSAGE_COMMANDS = new Set(["prompt", "steer", "follow_up"]);
+const ROOM_COMMAND_BINDING = /^[a-f0-9]{32}$/;
+const ROOM_COMMAND_KEYS = new Set([
+  "type", "room", "command", "binding", "dedupeKey", "expectedDeviceId",
+  "expectedAccountId", "expectedClearedAt", "expectedAccessRevision", "args",
+]);
+
+function roomCommandObject(v: any) {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Keep only the original key and the public response coordinates. A
+ * successful fork can move the live bridge to a different room before
+ * it replies. The new room must never be used to seal the old reply. */
+export type RoomCommandContext = {
+  room: string;
+  command: string;
+  rck: Buffer;
+  binding: string | null;
+};
+
+export function roomRequiresSealing(bridge: any, room: string): boolean {
+  return !!(bridge.deviceKey || bridge.relayAuth === "key" || bridge.relayEncRooms.has(room) ||
+    bridge.keyStaleRooms.has(room) || bridge.roomKeyCache.has(room));
+}
+
+function roomCommandRck(bridge: any, room: string): Buffer {
+  // Do not mint a new key while receiving a request. Only a verified
+  // registration can authorize access to an existing conversation.
+  const state = bridge.keyState;
+  const key = bridge.roomKeyCache.get(room);
+  if (!bridge.authed || bridge.relayAuth !== "key" || !bridge.contentReady() ||
+      (state && (state.stage !== "ready" || state.gen !== bridge.gen || state.roomId !== room)) ||
+      bridge.confirmedRoom !== room || bridge.keyStaleRooms.has(room) || bridge.encWriteRejected ||
+      !bridge.relayEncRooms.has(room) || !key?.rck) throw new RemoteError("crypto_required");
+  return key.rck;
+}
+
+function checkCommandCiphertext(ct: unknown): asserts ct is string {
+  if (typeof ct !== "string" || ct.length < 40 || ct.length % 4) throw new RemoteError("crypto_required");
+  if (ct.length > PROTOCOL.limits.roomCommandCtMax) throw new RemoteError("payload_too_large");
+  const pad = ct.endsWith("==") ? 2 : ct.endsWith("=") ? 1 : 0;
+  if (ct.length / 4 * 3 - pad > PROTOCOL.limits.roomCommandBytes + 28) throw new RemoteError("payload_too_large");
+  // Buffer.from(base64) tolerates extra characters and non-canonical
+  // padding. Check both before allocating a decoded buffer.
+  if (/[^A-Za-z0-9+/]/.test(ct.slice(0, ct.length - pad)) ||
+      (pad === 2 && !/[AQgw]==$/.test(ct)) || (pad === 1 && !/[AEIMQUYcgkosw048]=$/.test(ct))) {
+    throw new RemoteError("crypto_required");
+  }
+}
+
+export function roomCommandContext(bridge: any, msg: any, room: string, command: string): RoomCommandContext | null {
+  if (!SEALED_ROOM_COMMANDS.has(command) && command !== "queue_cancel") return null;
+  const outer = msg.args;
+  if (!roomRequiresSealing(bridge, room)) {
+    if (outer?.enc !== undefined || outer?.ct !== undefined || outer?.binding !== undefined) {
+      throw new RemoteError("crypto_required");
+    }
+    return null;
+  }
+  const rck = roomCommandRck(bridge, room);
+  if (!room || msg.room !== room || msg.command !== command) throw new RemoteError("session_switched");
+  if (command === "queue_cancel") {
+    if (!roomCommandObject(outer) || Object.keys(outer).length !== 1 ||
+        typeof outer.id !== "string" || !/^rq_[a-f0-9]{12}$/.test(outer.id)) throw new RemoteError("bad_args");
+    return { room, command, rck, binding: null };
+  }
+  if (!roomCommandObject(outer) || outer.enc !== 1 ||
+      typeof outer.binding !== "string" || !ROOM_COMMAND_BINDING.test(outer.binding) ||
+      Object.keys(outer).some(k => k !== "enc" && k !== "ct" && k !== "binding" && k !== "cid") ||
+      (Object.hasOwn(outer, "cid") && (!ROOM_MESSAGE_COMMANDS.has(command) || !validCid(outer.cid)))) {
+    throw new RemoteError("crypto_required");
+  }
+  checkCommandCiphertext(outer.ct);
+  return { room, command, rck, binding: outer.binding };
+}
+
+/** Decrypt only once the serialized operation actually starts. Recheck
+ * the active key, device and account after waiting behind a model call. */
+export function openRoomCommand(bridge: any, msg: any, context: RoomCommandContext): any {
+  const { room, command, rck, binding } = context;
+  if (roomCommandRck(bridge, room) !== rck) throw new RemoteError("session_switched");
+  if (binding === null) return { id: msg.args.id };
+  const identity = deviceIdentity(process.env, bridge.platform);
+  const device = bridge.deviceKey?.deviceId;
+  if (!device || msg.expectedDeviceId !== device || (identity.deviceId && identity.deviceId !== device) ||
+      msg.expectedAccountId !== identity.accountId ||
+      (bridge.keyState && bridge.keyState.accountId !== msg.expectedAccountId) ||
+      !Number.isSafeInteger(msg.expectedClearedAt) || msg.expectedClearedAt < 0 ||
+      (msg.expectedAccessRevision !== undefined && (typeof msg.expectedAccessRevision !== "string" ||
+        !ROOM_COMMAND_BINDING.test(msg.expectedAccessRevision))) ||
+      typeof msg.dedupeKey !== "string" || !msg.dedupeKey || msg.dedupeKey.length > 128) {
+    throw new RemoteError("session_switched");
+  }
+  const text = decryptTextCt(rck, msg.args.ct);
+  if (!text) throw new RemoteError("crypto_required");
+  if (Buffer.byteLength(text) > PROTOCOL.limits.roomCommandBytes) throw new RemoteError("payload_too_large");
+  let value: any;
+  try { value = JSON.parse(text); } catch { throw new RemoteError("crypto_required"); }
+  if (!roomCommandObject(value) || !roomCommandObject(value.args) ||
+      Object.keys(value).some(k => !ROOM_COMMAND_KEYS.has(k)) || value.type !== "room.command" ||
+      value.room !== room || value.command !== command || value.binding !== binding ||
+      value.dedupeKey !== msg.dedupeKey || value.expectedDeviceId !== device ||
+      value.expectedAccountId !== msg.expectedAccountId || value.expectedClearedAt !== msg.expectedClearedAt ||
+      value.expectedAccessRevision !== msg.expectedAccessRevision ||
+      (ROOM_MESSAGE_COMMANDS.has(command) && value.args.cid !== msg.args.cid)) {
+    throw new RemoteError("crypto_required");
+  }
+  return value.args;
+}
+
+export function sealRoomResult(context: RoomCommandContext, data: any): any {
+  const { room, command, rck, binding } = context;
+  if (binding === null) return { ok: true, id: data.id };
+  const text = JSON.stringify({ type: "room.result", room, command, binding, data: data ?? null });
+  if (Buffer.byteLength(text) > PROTOCOL.limits.roomCommandBytes) throw new RemoteError("payload_too_large");
+  const ct = encryptTextCt(rck, text);
+  if (ct.length > PROTOCOL.limits.roomCommandCtMax) throw new RemoteError("payload_too_large");
+  return { enc: 1, binding, ct };
+}
+
 // ================ [source: extension/src/bridge-commands.ts] ================
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
@@ -10276,6 +10486,14 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   }
   if (command === "new_session" && Object.hasOwn(args, "parentSession")) {
     bridge.sendResult(room, id, false, null, "A remote new session cannot supply a parent file path", "bad_args");
+    return;
+  }
+  const gen = bridge.gen;
+  let context;
+  try {
+    context = roomCommandContext(bridge, msg, room, command);
+  } catch (error) {
+    bridge.sendResult(room, id, false, null, undefined, remoteErrorCode(error));
     return;
   }
   // Finish 1.5s before relay's waiter so the host reports a clear timeout reason instead of a generic relay timeout
@@ -10306,7 +10524,10 @@ export function bridgeRunCommand(bridge: any, msg: any) {
           !canShareSession(bridge)) {
         throw new RemoteError("session_switched", "The connection or sharing policy changed before the command could run.");
       }
-      return bridge.executeCommand(command, args);
+      if (gen !== bridge.gen || (!context && roomCommandContext(bridge, msg, room, command))) {
+        throw new RemoteError("session_switched");
+      }
+      return bridge.executeCommand(command, context ? openRoomCommand(bridge, msg, context) : args);
     });
     const reply = bridge.withTimeout(exec, left, command);
     if (queued) {
@@ -10329,18 +10550,30 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
   const current = () => !bridge.shareBlocked && bridge.ws === socket && access === (bridge.shareGeneration || 0);
-  p.then(
-    (data) => current() && bridge.sendResult(room, id, true, data),
-    (e) => current() && bridge.sendResult(room, id, false, null, String((e && e.message) || e), remoteErrorCode(e)),
-  );
+  const fail = (e: any) => {
+    if (!current()) return;
+    const detail = context || roomRequiresSealing(bridge, room) ? undefined : String((e && e.message) || e);
+    bridge.sendResult(room, id, false, null, detail, remoteErrorCode(e));
+  };
+  p.then(data => {
+    if (!current()) return;
+    try {
+      if (!context && roomCommandContext(bridge, msg, room, command)) throw new RemoteError("session_switched");
+      bridge.sendResult(room, id, true, context ? sealRoomResult(context, data) : data);
+    } catch (e) { fail(e); }
+  }, fail);
 }
 
 export function bridgeSendResult(bridge: any, room: any, id: any, ok: boolean, data: any, error?: string, code?: string) {
+  // A thrown error can contain the entire request or a provider response.
+  // Keyed rooms expose a protocol code only, including to diagnostics.
+  const hidden = !ok && roomRequiresSealing(bridge, room);
+  const detail = hidden ? "Execution failed" : error || "Execution failed";
+  const failureCode = remoteErrorCode({ code });
   const frame = ok
     ? { type: "command_result", room, id, ok: true, data: data === undefined ? null : data }
-    : { type: "command_result", room, id, ok: false, error: error || "Execution failed", code: code || "internal" };
-  // Record command failures in the diagnostics ring with protocol code for get_host_diag
-  if (!ok) recordDiagError(frame.error, frame.code);
+    : { type: "command_result", room, id, ok: false, code: failureCode, ...(!hidden && { error: detail }) };
+  if (!ok) recordDiagError(detail, failureCode);
   // Failure replies are essential too: dropping them under backpressure leaves the viewer waiting until timeout
   bridge.send(frame, { essential: true });
 }
@@ -10940,11 +11173,11 @@ export async function bridgeCmdBash(bridge: any, args: any) {
     try {
       const body = "Ran `" + cmd + "`\n```\n" + (tail(output, BASH_CONTEXT_MAX_CHARS) || "(no output)") + "\n```";
       const sr: any = bridge.pi.sendMessage({ customType: "remote-bash", content: body, display: true, details: { command: cmd.slice(0, 2000), exitCode, cancelled } });
-      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("Failed to persist bash output:", e?.message));
+      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("Failed to persist bash output:", remoteErrorCode(e)));
       // When idle, pi writes custom_message directly without emitting message_end to extensions: schedule a sync probe
       bridge.scheduleProbe(200);
     } catch (e: any) {
-      log("Failed to persist bash output:", e?.message);
+      log("Failed to persist bash output:", remoteErrorCode(e));
     }
   }
   // Official response shape (rpc-commands.md §bash): truncated=true when output exceeded 1 MB and was tailed
@@ -12177,6 +12410,7 @@ export function bridgeStop(bridge: any) {
 }
 
 export function bridgeClearTimers(bridge: any) {
+  bridgeStopKeyWatch(bridge);
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   bridge.clearAuthDeadline();
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
@@ -12512,12 +12746,8 @@ export function bridgeSocketGone(bridge: any) {
   bridge.authExpected = null;
   bridge.relayAuth = null;
   bridge.ackRequestSent = false;
-  // Gate A: a key_stale room may ask for the current content key once
-  // per connection; a fresh connection re-arms that request.
-  bridge.staleKeyRequestsSent.clear();
+  bridgeStopKeyWatch(bridge);
   bridge.authReplayDone = false;
-  // Grant-answer dedupe is scoped to the connection session too.
-  bridge.ackGrantsAnswered.clear();
   // The relay drops this end's ackFp report together with the connection,
   // so forget what was reported: the next connection must report again.
   bridge.ackReportedFp = null;
@@ -12620,7 +12850,13 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
       return false;
     }
   }
-  return bridge.sendRaw(payload, opts, obj && obj.type);
+  // A fork can be waiting for the new room's key handshake when the
+  // previous room's command finishes. A protected reply still belongs
+  // to the old request on this same authenticated connection.
+  const protectedReply = obj?.type === "command_result" && bridge.authed &&
+    (obj.ok === false && obj.error === undefined ||
+      obj.ok === true && obj.data?.enc === 1 && typeof obj.data.binding === "string" && typeof obj.data.ct === "string");
+  return bridge.sendRaw(payload, opts, protectedReply ? "protected_reply" : obj && obj.type);
 }
 
 /** Essential frame pushed send buffer past hard cap: disconnect and reconnect (keep backoff; auth success resets it to 1s).
@@ -12642,6 +12878,13 @@ export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: n
 /** Send a pre-serialized JSON string (used for snapshots and large frames to avoid stringify -> parse -> stringify CPU overhead). */
 export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?: boolean }, what?: string): boolean {
   if (!bridge.ws || !bridge.connected) return false;
+  const stage = bridge.keyState?.stage;
+  if (stage && stage !== "ready") {
+    const custody = what === "ack_report" || what === "content_key_request" || what === "content_key_grant";
+    const registration = (stage === "probe" || stage === "declare") && what === "room_register";
+    const migration = stage === "migrate" && (what === "sync" || (what === "snapshot" && bridge.migrationPending));
+    if (!custody && !registration && !migration && !(stage !== "waiting" && what === "protected_reply")) return false;
+  }
   const essential = !!(opts && opts.essential);
   const buffered = Number(bridge.ws.bufferedAmount) || 0;
   // Backpressure: unchecked bufferedAmount on slow networks would grow TUI memory indefinitely
@@ -12711,10 +12954,14 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   // a room already known to be relay-encrypted whose key is not yet ready
   // must never leak plaintext body events. Non-body frames keep flowing.
   const enc = bridge.encEntry(bridge.roomId);
+  // Also protect direct sends, coalesced events, and republished dialogs.
+  ev = bridge.sealInteractionEvent(ev);
+  if (!ev) return;
   if (
     ev &&
     typeof ev.type === "string" &&
-    (bridge.keyStaleRooms.has(bridge.roomId) || (bridge.relayEncRooms.has(bridge.roomId) && !enc)) &&
+    (bridge.keyStaleRooms.has(bridge.roomId) ||
+      ((bridge.relayAuth === "key" || bridge.relayEncRooms.has(bridge.roomId)) && !enc)) &&
     BODY_EVENT_TYPES.has(ev.type)
   ) {
     return;
@@ -12792,7 +13039,6 @@ export function bridgeEmitEvent(bridge: any, ev: any) {
 export function bridgeEmitEventNow(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   ev = bridge.capDeltaEvent(ev);
-  ev = bridge.sealInteractionEvent(ev);
   if (mergeableDelta(ev)) {
     const p = bridge.pendingDelta;
     const a = ev.assistantMessageEvent;
@@ -13223,10 +13469,10 @@ export class Bridge {
    *  exactly once. */
   authReplayDone = false;
 
-  /** Grants already answered on this connection: requester fingerprint -> ackFp
-   *  that was granted. One grant per requester per connection session; only a
-   *  changed ACK (different ackFp, e.g. after a rotation) re-arms an answer. */
-  ackGrantsAnswered = new Map<string, string>();
+  /** Connection-scoped account custody and room registration. */
+  keyState: { accountId: string; stage: string; roomId: string | null; gen: number | null } | null = null;
+  stopKeyWatch: (() => void) | null = null;
+  grantRetry: ReturnType<typeof setTimeout> | null = null;
 
   /** ackFp most recently sent to the relay in an ack_report frame on this
    *  connection; null = nothing reported yet. The relay forgets an end's
@@ -13250,8 +13496,7 @@ export class Bridge {
    *  enc record -- which the currently held ACK cannot open. Minting a
    *  fresh RCK for such a room would orphan its whole encrypted history,
    *  so ensureRoomKey refuses and the room sits in this set instead: body
-   *  sends stop (sendEvent / pushSnapshot) and the current content key is
-   *  requested from the account's key holders (noteRoomKeyStale). A room
+   *  sends stop (sendEvent / pushSnapshot) pending an authorized recovery. A room
    *  leaves the set when real key material for it is recovered. */
   keyStaleRooms = new Set<string>();
 
@@ -13260,10 +13505,6 @@ export class Bridge {
    *  process -- a room never returns to plaintext once enc (generation
    *  resets inherit enc), so entries are never removed. */
   relayEncRooms = new Set<string>();
-
-  /** Rooms for which a key_stale content_key_request already went out on
-   *  this connection; re-armed by socketGone and when a room heals. */
-  staleKeyRequestsSent = new Set<string>();
 
   /** Remote echoes sent for enc rooms, FIFO: { text, h, cid }. Matched
    *  against the superseding user message_end so its envelope can carry

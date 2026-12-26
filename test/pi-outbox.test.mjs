@@ -236,7 +236,7 @@ test("malformed data: bad JSON, wrong version, wrong types, bad entries, and dup
 test("command channel: outbox replay carries its own dedupeKey, preserved when channel resends the frame", () => {
   const frames = []
   const channel = new CommandChannel({ acceptTimeoutMs: 60_000 })
-  channel.attach({ readyState: 1, send: (data) => frames.push(JSON.parse(data)) })
+  channel.attach({ readyState: 1, send: (data) => frames.push(JSON.parse(data)) }, () => ({ deviceId: "pc", accountId: "admin", enc: false }))
   void channel.command("r1", "prompt", { message: "hi", cid: "c1" }, "lost", "ob_k1").catch(() => {})
   void channel.command("r1", "prompt", { message: "hi" }).catch(() => {})
   assert.equal(frames[0].dedupeKey, "ob_k1")
@@ -536,7 +536,7 @@ test("room command preflight accounts for routing fields and never sends the loc
   assert.equal(relayStorageId("wss://demo:pw@example.test/path/?token=private#data"),"wss://example.test/path/");
   const sent = [];
   const socket={readyState:1,send:x=>sent.push(x)};
-  const target={deviceId:"active",accountId:"admin",relayId:"wss://example.test/"};
+  const target={deviceId:"active",accountId:"admin",enc:false,relayId:"wss://example.test/"};
   const channel=new CommandChannel();
   channel.attach(socket,()=>target);
   const request=channel.command("r","prompt",{message:"portable",cid:"m"});

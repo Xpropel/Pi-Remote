@@ -52,7 +52,7 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
     markPicked()
     relay.selectDevice(deviceId)
     if (variant === "phone") {
-      const currentOnDevice = Boolean(relay.roomId) && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
+      const currentOnDevice = Boolean(relay.roomId) && relay.selectedDeviceId === deviceId && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
       if (currentOnDevice) {
         act.openSession()
       } else {
@@ -62,12 +62,12 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       }
       return
     }
-    const currentOnDevice = Boolean(relay.roomId) && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
+    const currentOnDevice = Boolean(relay.roomId) && relay.selectedDeviceId === deviceId && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
     if (currentOnDevice) {
       act.openSession()
       return
     }
-    const liveRoom = relay.rooms.find((r) => r.deviceId === deviceId && r.online && r.id !== relay.lazySession?.id)
+    const liveRoom = relay.rooms.find((r) => r.deviceId === deviceId && r.online && !r.previewOnly)
     if (liveRoom) {
       relay.selectRoom(liveRoom.id)
       act.openSession()

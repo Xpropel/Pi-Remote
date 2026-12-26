@@ -6,7 +6,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObjec
 import { UNDECRYPTABLE_LABEL, decryptCtText, type RoomKeyCache } from "./contentDecrypt.ts"
 import type { RoomInfo, SessionEntry } from "./devices.ts"
 import type { InboxEntry } from "./inbox.ts"
-import { contentKeyRequestFrame } from "./protocol.ts"
 import {
   applyDecryptedPreviewsToInbox,
   applyDecryptedPreviewsToRooms,
@@ -25,8 +24,6 @@ export interface UseRelayCryptoArgs {
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
   syncIdentityState: () => void
-  wsRef: MutableRefObject<WebSocket | null>
-  authedRef: MutableRefObject<boolean>
   currentRoom: string
   rooms: RoomInfo[]
   sessionsByDevice: Record<string, SessionEntry[]>
@@ -40,8 +37,6 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     identityCoreRef,
     ensureIdentityReady,
     syncIdentityState,
-    wsRef,
-    authedRef,
     currentRoom,
     rooms,
     sessionsByDevice,
@@ -77,7 +72,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const roomCryptoEntryOf = useCallback((roomId: string): RoomCryptoEntry => {
     let entry = roomCryptoRef.current.get(roomId)
     if (!entry) {
-      entry = { enc: false, keyInfo: null, status: null, keyWaiters: [], ackRequested: false, deferred: null, drainingDeferred: false }
+      entry = { enc: false, keyInfo: null, status: null, keyWaiters: [], deferred: null, drainingDeferred: false }
       roomCryptoRef.current.set(roomId, entry)
     }
     return entry
@@ -133,10 +128,13 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     (roomId: string, keyInfo: { ackFp: string; rckWrap: string }) => {
       const entry = roomCryptoEntryOf(roomId)
       entry.enc = true
-      entry.keyInfo = keyInfo
+      if (entry.keyInfo?.ackFp !== keyInfo.ackFp || entry.keyInfo.rckWrap !== keyInfo.rckWrap) {
+        entry.keyInfo = keyInfo
+        if (entry.status === "ready") noteRoomCryptoStatus(roomId, "waiting-room-key")
+      }
       wakeRoomKeyWaiters(roomId)
     },
-    [roomCryptoEntryOf, wakeRoomKeyWaiters],
+    [roomCryptoEntryOf, wakeRoomKeyWaiters, noteRoomCryptoStatus],
   )
 
   const noteRoomsCrypto = useCallback(
@@ -169,22 +167,6 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     })
   }, [roomCryptoEntryOf])
 
-  const requestAckForRoom = useCallback(
-    (roomId: string) => {
-      const entry = roomCryptoEntryOf(roomId)
-      if (entry.ackRequested) return
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current) return
-      entry.ackRequested = true
-      try {
-        ws.send(JSON.stringify(contentKeyRequestFrame()))
-      } catch {
-        entry.ackRequested = false
-      }
-    },
-    [authedRef, roomCryptoEntryOf, wsRef],
-  )
-
   const awaitRoomKey = useCallback(
     async (roomId: string, park: boolean): Promise<CryptoKey | null> => {
       const started = epoch.current
@@ -198,29 +180,29 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       if (!entry.keyInfo) {
         if (!core.hasAckFor(accountId)) {
           noteRoomCryptoStatus(roomId, "waiting-ack")
-          requestAckForRoom(roomId)
         } else {
           noteRoomCryptoStatus(roomId, "failed")
         }
         return null
       }
+      // Room history may retain its original wrap across an account
+      // rotation. Only the exact current or previous fingerprint is valid.
       const heldFp = core.ackFpFor(accountId)
-      if (heldFp && entry.keyInfo.ackFp && heldFp !== entry.keyInfo.ackFp) {
-        if (entry.status !== "mismatch") {
+      const header = entry.keyInfo
+      const ackKey = header.ackFp === heldFp ? core.ackCryptoKey(accountId)
+        : await core.ackCryptoKeyForFp(accountId, header.ackFp)
+      if (started !== epoch.current || roomCryptoRef.current.get(roomId) !== entry || entry.keyInfo !== header) return null
+      if (!ackKey) {
+        if (!heldFp) noteRoomCryptoStatus(roomId, "waiting-ack")
+        else if (entry.status !== "mismatch") {
           noteRoomCryptoStatus(roomId, "mismatch")
-          core.noteKeyMismatch([heldFp, entry.keyInfo.ackFp])
+          core.noteKeyMismatch([heldFp, header.ackFp])
           syncIdentityState()
         }
         return null
       }
-      const ackKey = core.ackCryptoKey(accountId)
-      if (!ackKey) {
-        noteRoomCryptoStatus(roomId, "waiting-ack")
-        requestAckForRoom(roomId)
-        return null
-      }
-      const key = await roomKeyCacheRef.current.roomKey(roomId, entry.keyInfo.ackFp, entry.keyInfo.rckWrap, ackKey)
-      if (started !== epoch.current || roomCryptoRef.current.get(roomId) !== entry) return null
+      const key = await roomKeyCacheRef.current.roomKey(roomId, header.ackFp, header.rckWrap, ackKey)
+      if (started !== epoch.current || roomCryptoRef.current.get(roomId) !== entry || entry.keyInfo !== header) return null
       if (!key) {
         noteRoomCryptoStatus(roomId, "failed")
         return null
@@ -228,7 +210,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       noteRoomCryptoStatus(roomId, "ready")
       return key
     },
-    [ensureIdentityReady, identityCoreRef, noteRoomCryptoStatus, requestAckForRoom, roomCryptoEntryOf, roomKeyCacheRef, syncIdentityState],
+    [ensureIdentityReady, identityCoreRef, noteRoomCryptoStatus, roomCryptoEntryOf, roomKeyCacheRef, syncIdentityState],
   )
 
   const kickPreviewDecryption = useCallback(

@@ -2,6 +2,7 @@
 
 const { check, TeamError } = require("./access");
 const { requireAdmin } = require("./members");
+const { readUsage } = require("./usage");
 const { BASE, VERSION, id } = require("./protocol/models.mjs");
 const { operations, validQuery } = require("./protocol/contract.mjs");
 
@@ -68,6 +69,7 @@ const handlers = {
   messages: ({ store, actor, params, query }) => store.history(actor, params.threadId, query),
   deleteThread: ({ store, actor, params, body, outcome }) => store.removeThread(actor, params.threadId, body, outcome),
   summary: ({ store, actor, params }) => store.taskSummary(actor, params.projectId),
+  usage: ({ store, actor, params, query }) => readUsage(store, actor, params.projectId, query),
   active: taskList,
   reviews: taskList,
   history: taskList,

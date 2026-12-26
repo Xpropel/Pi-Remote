@@ -3,18 +3,18 @@ import { ChevronRight, PencilLine, UserPlus } from "lucide-react"
 import { t } from "@/i18n/index"
 import { problemOf, type TeamProblem, type Device, type ProjectOwner, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
-import { permissionList, roleLabel } from "./labels"
+import { memberStatus, permissionList, roleLabel } from "./labels"
 import { usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type Props = {
   client: TeamClient; channel: Channel; project: Device; version: number; latest?: number; close: () => void
-  edit: (memberId: string) => void
+  edit: (memberId: string) => void; invite: () => void
 }
 
 // A contact is selected from effective grants. No changes to permissions,
 // credentials, host registration or active jobs are coupled to this choice.
-export function ProjectAccess({ client, channel, project, version, latest, close, edit }: Props) {
+export function ProjectAccess({ client, channel, project, version, latest, close, edit, invite }: Props) {
   const write = useViewAction(client)
   const pager = usePager()
   const [owner, choose] = useState<ProjectOwner>(project.owner)
@@ -46,7 +46,7 @@ export function ProjectAccess({ client, channel, project, version, latest, close
     }
   }
   if (picking) return <MemberPicker client={client} channel={channel} project={project} version={version}
-    latest={latest} close={() => pick(false)} edit={edit} />
+    latest={latest} close={() => pick(false)} edit={edit} invite={invite} />
   return (
     <Dialog title={t("Project access")} busy={busy} close={close} className="pt-choice-dialog">
       <form className="pt-stack" onSubmit={event => void submit(event)} autoComplete="off">
@@ -102,7 +102,7 @@ export function ProjectAccess({ client, channel, project, version, latest, close
   )
 }
 
-function MemberPicker({ client, channel, project, version, latest, close, edit }: Props) {
+function MemberPicker({ client, channel, project, version, latest, close, edit, invite }: Props) {
   const pager = usePager()
   const { data, error } = useTeamData(client, client.resource("members", {}, pager.query),
     channel.directory, { onData: pager.received })
@@ -126,7 +126,7 @@ function MemberPicker({ client, channel, project, version, latest, close, edit }
                   disabled={own || !person.active || stale || !!error}>
                   <span>
                     <strong><bdi>{person.name}</bdi>{own && <> · {t("You")}</>}</strong>
-                    <small>{!person.active ? t("Disabled") : person.activated ? roleLabel(person.role) : t("Invited")}</small>
+                    <small>{memberStatus(person)}</small>
                   </span>
                   {!own && person.active && <ChevronRight size={16} />}
                 </button>
@@ -134,7 +134,10 @@ function MemberPicker({ client, channel, project, version, latest, close, edit }
             })}
           </div>
         )}
-        <button type="button" className="pt-action" onClick={close}>{t("Back")}</button>
+        <div className="pt-row">
+          <button type="button" className="pt-action" onClick={close}>{t("Back")}</button>
+          <button type="button" className="pt-action primary" disabled={stale} onClick={invite}>{t("Invite member")}</button>
+        </div>
       </div>
     </Dialog>
   )

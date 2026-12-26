@@ -40,9 +40,9 @@ export interface IdentityBridge {
   /** Raw ACK bytes for backup export, or null when no ACK is held. */
   exportAck: () => Promise<Uint8Array | null>
   /** Store an ACK recovered from a backup package. */
-  importAck: (ack: Uint8Array) => Promise<void>
+  importAck: (ack: Uint8Array, expected?: string | null) => Promise<void>
   /** Best-effort: record that a passphrase backup was created at this time. */
-  markBackedUp: (at: number) => Promise<void>
+  markBackedUp: (at: number, fp?: string) => Promise<void>
   /** Raw viewer_list reply, or null when no roster transport exists. */
   listViewers: (() => Promise<unknown>) | null
   /** Revoke one viewer by id, or null when no roster transport exists. */
@@ -131,7 +131,7 @@ export async function loadIdentityBridge(relayLike?: unknown): Promise<IdentityB
     fnOf(relayRecord, ["enableViewerIdentity"]) ??
     fnOf(source, ["enable", "enableViewerIdentity", "enableIdentity", "createViewerIdentity", "generateViewerIdentity"])
   const exportAckFn = fnOf(source, ["exportAck", "exportAckForBackup", "exportAckBytes", "getAckBytes"])
-  const importAckFn = fnOf(source, ["importAck", "importAckBytes", "importAckFromBackup", "setAck"])
+  const importAckFn = fnOf(relayRecord, ["importViewerAck"]) ?? fnOf(source, ["importAck", "importAckBytes", "importAckFromBackup", "setAck"])
   if (!getState || !enable || !exportAckFn || !importAckFn) return null
 
   const markBackedUpFn = fnOf(source, ["markBackedUp", "markIdentityBackedUp", "recordBackupAt"])
@@ -161,11 +161,11 @@ export async function loadIdentityBridge(relayLike?: unknown): Promise<IdentityB
         }
       : null,
     exportAck: async () => ackBytesOf(await exportAckFn()),
-    importAck: async (ack: Uint8Array) => {
-      await importAckFn(ack as never)
+    importAck: async (ack: Uint8Array, expected?: string | null) => {
+      await importAckFn(ack as never, expected as never)
     },
-    markBackedUp: async (at: number) => {
-      if (markBackedUpFn) await markBackedUpFn(at as never)
+    markBackedUp: async (at: number, fp?: string) => {
+      if (markBackedUpFn) await markBackedUpFn(at as never, fp as never)
     },
     listViewers: listViewersFn ? async () => listViewersFn() : null,
     revokeViewer: revokeViewerFn

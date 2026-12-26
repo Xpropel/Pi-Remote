@@ -87,7 +87,9 @@ export function useSessionSidebar({ relay, ui, variant }: PiContainerProps, inpu
         const id = row.deviceId ?? group.deviceId ?? deviceId
         const key = sidebarSessionKeyOf(id, row.id)
         const session = byKey.get(key)
-        const status = sessionStatusLineOf({ room: live.get(key), session, turnEnd: ends.get(row.id), now })
+        const room = live.get(key)
+        const status = sessionStatusLineOf({ room: room?.previewOnly ? null : room, session,
+          turnEnd: room && !room.previewOnly ? ends.get(row.id) : null, now })
         const marker = row.marker === "idle" ? status.tone : row.marker
         return {
           key, id: row.id, title: row.title, source: session,

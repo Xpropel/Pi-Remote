@@ -94,17 +94,22 @@ The supplied templates are `none=0`, `reader=1`, `contributor=7`, `reviewer=35` 
 
 | GET path | Data |
 | --- | --- |
-| `projects` | Paged grants for the signed-in member, with `total` and worker presence |
-| `projects/{projectId}` | The project including `bits`, `owner`, `approval` and `online`, plus allowed file IDs and names |
+| `projects` | Paged grants, filtered project `total`, overall `reviews` count and worker presence |
+| `projects/{projectId}` | The project including `bits`, `owner`, `approval`, `reviewerAvailable` and `online`, plus allowed file IDs and names |
 | `projects/{projectId}/files/{fileId}` | The selected snapshot with `projectId`, `id`, `name` and `content` |
 | `projects/{projectId}/threads` | Session IDs, titles and update timestamps |
 | `projects/{projectId}/tasks/summary` | Active status rows and task counts without prompt text |
+| `projects/{projectId}/usage` | Up to 30 daily rows of completed reply counts, reported tokens and estimated cost |
 
 Open the session list and task summary independently. A shared file link may only resolve to a file ID returned by this project. Ambiguous names require explicit selection. Never interpret a model-supplied path as a host filesystem operation.
 
+For a review inbox, read `projects`. Its top-level `reviews` is the number of pending requests **this member can decide**, across all visible projects and independently of search or pagination. A listed project has its own `reviews` only when the count is positive. A member's own requests never contribute. Use `projects?reviews=pending` to find matching projects, then open that project's reviews page. Fetch prompt text only in the authorized review view.
+
+For a member able to send to an approval project, `reviewerAvailable` indicates whether another activated member has approval rights. Otherwise the field is null. Availability concerns permissions and does not require a connected reviewer. A request submitted without an eligible reviewer stays pending. The author can cancel it while an administrator arranges access.
+
 ## Page and filter collections
 
-Collections return `items` with at most 40 rows and `page` containing nullable `next` and `previous`. Send `?before=<next>` to move forward in display order and `?after=<previous>` to go back. Boundaries are exclusive. Request one direction at a time. Keep each opaque cursor with its authenticated member, collection, parent and exact filter. Every page rechecks current authorization.
+Paged collections return `items` with at most 40 rows and `page` containing nullable `next` and `previous`. Send `?before=<next>` to move forward in display order and `?after=<previous>` to go back. Boundaries are exclusive. Request one direction at a time. Keep each opaque cursor with its authenticated member, collection, parent and exact filter. Every page rechecks current authorization.
 
 Project lists sort by device and name. Threads sort by descending update time and ID. Member lists sort by descending creation time and ID. Task and audit pages sort by descending sequence. Changes can move or remove rows between requests. If a page empties, return to the prior page or restart at the beginning. Keep the selected conversation and its draft independent of the visible list page.
 
@@ -148,7 +153,28 @@ Keep an open review attached to its task ID even if new requests push it off the
 
 On approval projects a different authorized member decides `approve` or `reject`. Approval moves the task to `queued`. The author can `cancel` active work or `dismiss` an unresolved outcome. Cancellation while running records `interrupted` with cause `cancelled`. A stale revision fails if the task started, ended or otherwise changed. Review the latest state before acting again.
 
+Only `reject` accepts an optional `rejectionReason`. Use a single, nonempty line of at most 280 UTF-16 units with no control, formatting or team credential text. The server trims and NFC-normalizes it. A retry must have the same normalized reason. Only the requester can read it through their history page or the retained full prompt. It stays out of receipts, audit records, events, shared messages and model context. Dismissal, a change to the requester's authority, session deletion or worker replacement clears it. A decision receipt retains the digest needed to identify a replay.
+
 The service checks author, approver, project and worker revisions at dispatch and before committing output. Credential and permission changes stop affected work. Running tasks interrupted by a worker disconnect or server restart are never dispatched automatically a second time. A cancellation cannot retract a prompt already sent to a provider.
+
+## Completed reply usage
+
+`GET projects/{projectId}/usage?scope=mine&days=7` returns a report for one project revision. The defaults are `mine` and `7`. Use `days=30` for the longer window. The only scopes are
+
+- `mine` requires permission to send and covers the signed-in member's current authority revision. Key resets and permission changes start a fresh personal total. Signing out and back in with unchanged access preserves it.
+- `project` requires both the administrator role and access to read that project. It aggregates across members and their prior account revisions. A project contact receives no extra rights. Worker replacement starts a new project revision.
+
+The response includes `projectId`, `projectRevision`, `scope`, numeric `days`, `from`, `asOf` and `items`. The interval runs from 00:00 UTC on the first date through the server's current time. It includes today. Each nonempty date appears once, newest first, with `day` set to 00:00 UTC in Unix milliseconds. No cursor is needed. Keep dates in UTC when formatting on a phone or across daylight-saving changes.
+
+| Daily fields | Interpretation |
+| --- | --- |
+| `replies` | Completed, committed replies, including replies that reached the output limit |
+| `reported` | Replies that supplied a valid token breakdown |
+| `priced` | Reported replies with an available positive estimate |
+| `input`, `output`, `cacheRead`, `cacheWrite` | Disjoint token counters. Sum the four for reported tokens. With no reports, show usage as unavailable. |
+| `estimatedUsdMicros` | Sum of reported estimates in millionths of a US dollar. Null if no price was available. |
+
+Show both coverage counts alongside totals. The worker supplies these estimates. Pricing can be absent, incomplete or out of date. Only the provider can confirm charges. Failed, interrupted and discarded results can still incur charges. The server records one daily update in the same transaction as each committed assistant message. Preview frames, duplicate receipts and delayed worker results do not add usage. Deleting a conversation retains its contribution to daily totals. Reports contain no model name, per-member breakdown, prompt, result, session ID or task ID. Read on demand and refresh explicitly.
 
 ## Administrative workflows
 
@@ -157,11 +183,12 @@ All `admin/` operations require a current administrator login. Send the director
 | Operation | Workflow |
 | --- | --- |
 | `GET admin/members` | Read `version`, activated administrator count and a page of entries including activation, grant count, invitation expiry and affected work. |
-| `POST admin/invitations` | Add `name` and privately deliver the returned single-use code. |
+| `POST admin/invitations` | Add `name` and optional `initialGrants`. Verify the returned `grantCount` and privately deliver the single-use code. |
 | `GET admin/members/{memberId}/grants` | Fetch member details and one page of enrolled projects, including zero masks. Use `?access=granted` to list only current grants. Restart pagination when toggling this filter. |
+| `GET admin/members/{memberId}/grants/{projectId}` | Read one enrolled project with its current mask, including zero, the member's impact and the directory version. Use the ordinary member PATCH with one changed project. |
 | `PATCH admin/members/{memberId}` | Send `active`, `role`, the member’s exact `impact` and optional `grantChanges` keyed by project ID. Submit up to 512 explicit changes. Unseen grants remain intact on active accounts. |
 | `POST admin/members/{memberId}/invitations` | Send `impact` to replace a pending invitation or reset an activated member’s key. The account retains its role and grants. |
-| `GET admin/projects` | View enrollment status, expiry, revision, contact and presence. |
+| `GET admin/projects` | View enrollment, expiry, revision, contact and presence. Use `?enrolled=true` to select eligible workspaces. On enrolled approval projects, `reviewers` counts activated members with approval rights. Otherwise it is null. |
 | `GET admin/projects/{projectId}/members` | List activated grant holders and the assigned owner. |
 | `PATCH admin/projects/{projectId}` | Add `projectRevision` and `ownerId`. Choose a current grant holder or null. Ownership identifies a contact and adds no grant. |
 | `POST admin/projects` | Add `device` and `name` to register a project and receive a 24-hour enrollment code. |
@@ -172,13 +199,33 @@ All `admin/` operations require a current administrator login. Send the director
 
 The `impact` object includes `queued`, `running` and a work `revision`. Compare all three. A replaced task can leave both counts unchanged. On a conflict, reload before confirming again. Keep at least one active administrator with an activated key. An administrator cannot self-grant or reset their own key here. Disable an account to withdraw its invitation and clear its grants, administrator role, key and logins. Re-enabling issues a new invitation. Role and grant edits end all of that member’s logins. These changes apply to tasks authored or approved by the affected member.
 
+### Invite with access
+
+Read `GET admin/projects?enrolled=true` and keep the directory `version` and each chosen project's `revision`. Show the exact permissions to the administrator. A request to `POST admin/invitations` can include up to 512 project IDs. For example, this request grants read access to one enrolled workspace and contributor rights to another.
+
+~~~json
+{
+  "version": 18,
+  "proof": "<acting member key>",
+  "name": "Rin",
+  "initialGrants": {
+    "11111111111111111111111111111111": { "projectRevision": 1, "bits": 1 },
+    "22222222222222222222222222222222": { "projectRevision": 3, "bits": 7 }
+  }
+}
+~~~
+
+Omit the map for an invitation with no project access. Each mask must be positive and include all prerequisites. Every invitation starts with the `member` role. The request rejects a role field. A single transaction records the invitation, its grants and audit entries. Any invalid choice, replaced worker or stale directory prevents the entire write. Each `invite_grant` audit entry identifies the workspace and recipient and shares the invitation's request ID.
+
+Access becomes effective on first successful sign-in. An expired or disabled account cannot use a prepared key. Changing permissions before activation invalidates the prepared key, and the member must claim again while the invitation is valid. Issuing a replacement invitation retires the earlier code and key while preserving the current role and grants. Review those grants before renewal. Removing or replacing a project clears its assignments even for members awaiting activation. A future workspace with the same name receives no access from the invitation.
+
 Invitation creation, enrollment and administrative changes do not have durable operation receipts. If a response is lost, re-read current state. Replace an unreceived ticket as needed. The server cannot retrieve previously issued secrets.
 
 ## Viewer events
 
 Connect to `/team/v2/events` without a query or WebSocket subprotocol. Use UTF-8 JSON text frames. Verify the server’s `hello` fields `mode=team`, `channel=viewer`, `version=2` and `teamId`. Send `authenticate` with `token` set to the session token. Wait for `ready` with `seq=0`.
 
-Subscribe after authentication and each selection change. Use a strictly increasing `watchId` on this connection. For the home screen use null IDs and `administration=false`. The administration screen requires an administrator and both IDs null. A thread requires its project. This example resumes a retained prefix.
+Subscribe after authentication and each selection change. Use a strictly increasing `watchId` on this connection. For the home screen use null IDs and `administration=false`. The administration screen requires an administrator and both IDs null. A thread requires its project. Include `devices=true` while displaying signed-in devices and wait for acknowledgement before reading `me/sessions`. The first and last viewer connections on another login of this account then refresh `logins`. Omit the flag when the panel closes. This example resumes a retained prefix.
 
 ~~~json
 {
@@ -203,6 +250,8 @@ Every subsequent server frame advances `seq` by exactly one, including `pulse` a
 
 The remaining `change.resource` values are `projects`, `project`, `threads`, `tasks`, `logins`, `directory` and `audit`. Administrative notices carry no project content. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
 
+A new or withdrawn review can trigger `projects` for eligible home subscriptions. This event carries no project or task identifiers. A change in whether an author has another reviewer triggers `project` for affected open projects.
+
 ## Enroll and operate a worker
 
 Only a local, non-browser worker can call `hosts/` operations or open the worker channel. Requests with an Origin header are rejected. Verify the team via `GET service`, then call `POST hosts/inspections` with `code`. Show the returned `operator`, project, device, team, snapshot names, approval policy and proposed initial grant to the device owner.
@@ -218,11 +267,17 @@ Connect to `/team/v2/worker`. Verify `hello` as above with `channel=worker`. Aut
 3. On `abort` stop execution and return a terminal `result`. Send a `done` result with the complete `text` and optional `stopReason` of `length`, an `interrupted` result, or a `failed` result with the documented issue. Never include raw provider errors.
 4. Wait for `settled`. A disposition of `committed` means the supplied terminal state was recorded. `failed` reports a rejected output and `discarded` reports an obsolete result. Never retry a dispatched provider call because its connection failed.
 
+Only a `done` result may contain `usage`. Include all four disjoint nonnegative integer counters and `estimatedUsdMicros`. At least one counter must be positive. Omit `usage` if counters are absent, all zero or inconsistent. If pricing is missing, nonpositive or outside the supported range, set `estimatedUsdMicros` to null. The included worker rounds positive estimates to the nearest millionth of a US dollar. A rounded zero is unpriced. The limits per counter and per reply are `x-limits.tokensPerComponent` and `x-limits.usdMicrosPerReply`. Example usage object
+
+~~~json
+{"input":118,"output":17,"cacheRead":5,"cacheWrite":0,"estimatedUsdMicros":309}
+~~~
+
 Authenticate within eight seconds. Claim and abort handshakes have 15-second deadlines. Healthy running work has no model timeout. The server sends heartbeats every 25 seconds and terminates slow sockets when a pending frame would take their send backlog over 1.5 MiB. Close code 4001 requires new authentication, 4002 denotes invalid protocol and 4009 indicates a conflicting worker. Use bounded backoff on transient failures.
 
 ## Storage and verification
 
-Schema v4 migrates earlier databases transactionally. Take a private backup before upgrading. Restore rotates identity and clears authority, including old logins, grants and worker keys. Follow the [recovery procedure](90-private-team-mode.md#storage-and-recovery) to re-enroll workers and members.
+Schema v5 migrates versions 1 through 4 transactionally. Existing completed replies with a retained assistant message count as unreported. Take a private backup before upgrading. Restore rotates identity and clears authority, including old logins, grants and worker keys. Follow the [recovery procedure](90-private-team-mode.md#storage-and-recovery) to re-enroll workers and members.
 
 Developers edit [the route table](../team/protocol/contract.mts), [models](../team/protocol/models.mts), [socket frames](../team/protocol/events.mts) and [schema helpers](../team/protocol/schema.mts). Run `node team/protocol/sync.mjs` to regenerate the standalone service JavaScript and browser TypeScript. Check that the exported wire contract, generated copies and handlers agree.
 
@@ -233,3 +288,12 @@ node test/labs/team-scale.mjs --rounds 3
 ~~~
 
 The scale lab creates a disposable database with synthetic members, grants, 55,000 tasks and 12 simultaneous loopback viewers. It validates exact streamed bytes and reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
+
+Run browser measurements from a disposable checkout after building the matching production `ui/`. Provide Playwright Chromium or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to a local Chromium binary. The browser lab uses a 390 × 844 viewport with optional emulated CPU and network limits. Try `markdown`, `code`, `plain` and `unicode` replies. Input and frame observations include automation overhead. Compressed asset sizes are local gzip estimates.
+
+~~~sh
+node test/labs/team-browser.mjs --rounds 2 --cpu 4 --latency 35 --kib 160 --shape markdown
+node test/labs/team-workload.mjs --rounds 3 --cpu 4
+~~~
+
+The workload lab runs six independent synthetic workers and members while a foreground phone types and reads. It checks accepted reply counts and reports latency percentiles. Use `--usage-reads` to include repeated project report requests. These are measurements on the current machine, with no external models or profiles.

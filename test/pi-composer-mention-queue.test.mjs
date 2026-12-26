@@ -97,8 +97,8 @@ describe("mentionPathsIn: files inside session cwd become relative paths", () =>
   })
   test("wiring: ComposerContainer normalizes candidate pool using active session cwd and device platform", () => {
     const src = code(read("pi/containers/ComposerContainer.tsx"))
-    assert.match(src, /const sessionCwd = sessionRoom\?\.cwd \?\? sessionLazy\?\.cwd \?\? ""/)
-    assert.match(src, /mentionPathsIn\(mergeMentionCandidates\(collectTranscriptFiles\(items\), viewedMentionFiles\(roomId\)\)\.map\(\(f\) => f\.path\), sessionCwd, sessionPlatform\)/)
+    assert.match(src, /const sessionCwd = sessionLazy\?\.cwd \?\? sessionRoom\?\.cwd \?\? ""/)
+    assert.match(src, /mentionPathsIn\(mergeMentionCandidates\(collectTranscriptFiles\(items\), viewedMentionFiles\(draftKey\)\)\.map\(\(f\) => f\.path\), sessionCwd, sessionPlatform\)/)
     assert.match(src, /mentionPool=\{mentionPool\}/)
   })
 })

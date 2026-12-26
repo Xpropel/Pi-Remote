@@ -11,7 +11,7 @@ import { t } from "../i18n/index.ts"
 
 export function useRelayDeviceAdmin({
   loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
-  pairLookupStashRef, identityCoreRef, ensureIdentityReady,
+  pairLookupStashRef, identityCoreRef,
 }: {
   loginId: LoginSession["id"]
   loginSession: LoginSession
@@ -22,7 +22,6 @@ export function useRelayDeviceAdmin({
   adminTokenRef: MutableRefObject<string>
   pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
-  ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
 }) {
   const adminRequest = useCallback(async (frame: Record<string, unknown>, lost: string) => {
     if (!authedRef.current || loginSession.id !== loginId) throw new RelayError("offline", t("Connection closed"))
@@ -69,14 +68,20 @@ export function useRelayDeviceAdmin({
     const secret = adminToken.trim()
     if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
     let grant: { to: string; nonce: string; ct: string } | undefined
-    const core = identityCoreRef.current ?? (await ensureIdentityReady())
+    const core = identityCoreRef.current
+    const server = serverRef.current
     const stash = pairLookupStashRef.current
-    if (core && stash && stash.code === code && stash.info.keyFp && stash.info.boxPub) {
-      grant = (await core.wrapAckGrant(core.accountId(), stash.info.keyFp, stash.info.boxPub)) ?? undefined
+    if (server.auth === "key" && core && core.accountId() === server.accountId && core.hasAckFor(server.accountId) &&
+        !core.snapshot().keyMismatch && stash?.code === code && stash.info.keyFp && stash.info.boxPub) {
+      grant = (await core.wrapAckGrant(server.accountId, stash.info.keyFp, stash.info.boxPub)) ?? undefined
+      if (serverRef.current !== server || core !== identityCoreRef.current || stash !== pairLookupStashRef.current ||
+          !grant || grant.to !== stash.info.keyFp || core.snapshot().keyMismatch) {
+        throw new RelayError("key_mismatch", t("Could not verify the content key. Reconnect or restore a backup in Settings."))
+      }
     }
     await adminRequest(pairApproveFrame(code, secret, grant), t("No response received. Linking status is unknown; check the device list to confirm."))
     pairLookupStashRef.current = null
-  }, [adminRequest, ensureIdentityReady, identityCoreRef, pairLookupStashRef])
+  }, [adminRequest, identityCoreRef, pairLookupStashRef, serverRef])
 
   return { createPairCode, revokeDevice, approvePairLink }
 }

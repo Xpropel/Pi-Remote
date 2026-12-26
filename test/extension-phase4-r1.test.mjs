@@ -4,7 +4,7 @@
 // landed, the old one vanished and every wrap sealed under it stopped
 // opening. R-1 adds the previous slot (key file contentKeysPrev),
 // fingerprint-selected unwrapping (current first, previous fallback),
-// demote-on-overwrite for legacy grants, and the deterministic install
+// conflict checks for ordinary grants, and the deterministic install
 // rules for grants carrying the new optional purpose/supersedes fields.
 // Gate A (slice R-0) must keep holding throughout: when NEITHER slot
 // opens an existing wrap, the room goes key_stale and nothing is minted.
@@ -75,9 +75,9 @@ function bridgeWith(key) {
 
 /** Build a real grant frame from a granter device key to a receiver key. */
 function grantFrame(granter, receiverKey, ack, extra = {}) {
-  const g = ext.wrapAckGrant(granter.key, "admin", ack, receiverKey.keyFp, receiverKey.boxPubB64)
+  const g = ext.wrapAckGrant(granter.key, "admin", ack, receiverKey.keyFp, receiverKey.boxPubB64, extra)
   assert.ok(g, "granter must be able to wrap")
-  return { type: "content_key_grant", to: g.to, nonce: g.nonce, ct: g.ct, from: granter.key.keyFp, fromBoxPub: granter.key.boxPubB64, ...extra }
+  return { type: "content_key_grant", accountId: "admin", to: g.to, nonce: g.nonce, ct: g.ct, from: granter.key.keyFp, fromBoxPub: granter.key.boxPubB64, ...extra }
 }
 
 /* ---------- 1) key file: the prev slot parses, validates, roundtrips ---------- */
@@ -125,33 +125,31 @@ test("planContentKeyInstall: every branch of the deterministic rules", () => {
   const C = "cccccccccccccccc"
   assert.equal(ext.planContentKeyInstall(A, A, undefined), "noop")
   assert.equal(ext.planContentKeyInstall(A, A, { purpose: "rotation", supersedes: C }), "noop", "same key is a noop even mid-rotation")
-  assert.equal(ext.planContentKeyInstall(A, B, undefined), "current", "legacy grant overwrites")
+  assert.equal(ext.planContentKeyInstall(A, B, undefined), "conflict", "ordinary delivery cannot replace a held key")
   assert.equal(ext.planContentKeyInstall(A, B, { purpose: "rotation", supersedes: A }), "current", "supersedes names the held key")
-  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "rotation", supersedes: C }), "stash", "supersedes names a third key")
-  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "rotation" }), "stash", "rotation without supersedes cannot switch")
-  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "other", supersedes: C }), "current", "unknown purpose is a legacy grant")
-  assert.equal(ext.planContentKeyInstall(null, B, { purpose: "rotation", supersedes: A }), "current", "nothing held: nothing to protect")
+  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "rotation", supersedes: C }), "conflict", "supersedes names a third key")
+  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "rotation" }), "conflict", "rotation without supersedes cannot switch")
+  assert.equal(ext.planContentKeyInstall(A, B, { purpose: "other", supersedes: C }), "conflict", "unknown purposes never grant access")
+  assert.equal(ext.planContentKeyInstall(null, B, { purpose: "rotation", supersedes: A }), "conflict", "only an ordinary delivery may initialize a key")
   assert.equal(ext.planContentKeyInstall(null, B, undefined), "current")
 })
 
-/* ---------- 4) legacy grant: demote on overwrite ---------- */
+/* ---------- 4) ordinary delivery cannot change a held key ---------- */
 
-test("legacy grant overwrites the current slot and demotes the displaced key into the prev slot", () => {
-  const ackOld = crypto.randomBytes(32)
-  const ackNew = crypto.randomBytes(32)
-  const receiver = loadKey(keyDataFull("dev-legacy", { ack: ackOld }))
+test("a different ordinary delivery preserves current and previous slots and unrelated fields", () => {
+  const ack = crypto.randomBytes(32)
+  const ackPrev = crypto.randomBytes(32)
+  const receiver = loadKey(keyDataFull("dev-current", { ack, ackPrev }))
   const granter = loadKey(makeKeyData("dev-granter"))
   const { bridge } = bridgeWith(receiver.key)
-  bridge.acceptContentKeyGrant(grantFrame(granter, receiver.key, ackNew))
-  assert.deepEqual(ext.heldContentKey(receiver.key, "admin"), ackNew)
-  assert.deepEqual(ext.heldPrevContentKey(receiver.key, "admin"), ackOld, "the displaced key must not vanish")
-  const onDisk = readKeyFile(receiver.file)
-  assert.equal(onDisk.contentKeys.admin, ackNew.toString("base64"))
-  assert.equal(onDisk.contentKeysPrev.admin, ackOld.toString("base64"))
-  assert.equal(onDisk.deviceId, "dev-legacy", "unrelated key-file fields pass through verbatim")
+  const previous = fs.readFileSync(receiver.file)
+  bridge.acceptContentKeyGrant(grantFrame(granter, receiver.key, crypto.randomBytes(32)))
+  assert.equal(ext.heldContentKey(receiver.key, "admin").equals(ack), true)
+  assert.equal(ext.heldPrevContentKey(receiver.key, "admin").equals(ackPrev), true)
+  assert.equal(fs.readFileSync(receiver.file).equals(previous), true)
 })
 
-test("legacy grant of the already-held key is a noop: no prev slot appears", () => {
+test("ordinary grant of the already-held key is a noop: no prev slot appears", () => {
   const ack = crypto.randomBytes(32)
   const receiver = loadKey(keyDataFull("dev-noop", { ack }))
   const granter = loadKey(makeKeyData("dev-granter"))
@@ -162,9 +160,9 @@ test("legacy grant of the already-held key is a noop: no prev slot appears", () 
   assert.equal(readKeyFile(receiver.file).contentKeysPrev, undefined)
 })
 
-/* ---------- 5) rotation grants: switch / stash / empty-hand ---------- */
+/* ---------- 5) rotation grants and conflict safety ---------- */
 
-test("rotation grant with matching supersedes switches and demotes, exactly like a legacy overwrite", () => {
+test("only a rotation naming the current key can switch and demote", () => {
   const ackOld = crypto.randomBytes(32)
   const ackNew = crypto.randomBytes(32)
   const receiver = loadKey(keyDataFull("dev-rot-ok", { ack: ackOld }))
@@ -175,27 +173,28 @@ test("rotation grant with matching supersedes switches and demotes, exactly like
   assert.deepEqual(ext.heldPrevContentKey(receiver.key, "admin"), ackOld)
 })
 
-test("rotation grant with a foreign supersedes does NOT switch: new key is only stashed in the prev slot", () => {
+test("rotation with a foreign supersedes cannot modify either slot", () => {
   const ackOld = crypto.randomBytes(32)
   const ackNew = crypto.randomBytes(32)
-  const receiver = loadKey(keyDataFull("dev-rot-stash", { ack: ackOld }))
+  const ackPrev = crypto.randomBytes(32)
+  const receiver = loadKey(keyDataFull("dev-rot-conflict", { ack: ackOld, ackPrev }))
   const granter = loadKey(makeKeyData("dev-granter"))
   const { bridge } = bridgeWith(receiver.key)
   bridge.acceptContentKeyGrant(grantFrame(granter, receiver.key, ackNew, { purpose: "rotation", supersedes: fp(crypto.randomBytes(32)) }))
   assert.deepEqual(ext.heldContentKey(receiver.key, "admin"), ackOld, "current slot untouched")
-  assert.deepEqual(ext.heldPrevContentKey(receiver.key, "admin"), ackNew, "incoming key parked in the prev slot")
+  assert.deepEqual(ext.heldPrevContentKey(receiver.key, "admin"), ackPrev, "the previous key is still available")
   const onDisk = readKeyFile(receiver.file)
   assert.equal(onDisk.contentKeys.admin, ackOld.toString("base64"))
-  assert.equal(onDisk.contentKeysPrev.admin, ackNew.toString("base64"))
+  assert.equal(onDisk.contentKeysPrev.admin === ackPrev.toString("base64"), true)
 })
 
-test("rotation grant to an end holding nothing installs into the current slot", () => {
+test("rotation requires a current key and cannot initialize an empty slot", () => {
   const ackNew = crypto.randomBytes(32)
   const receiver = loadKey(makeKeyData("dev-rot-empty"))
   const granter = loadKey(makeKeyData("dev-granter"))
   const { bridge } = bridgeWith(receiver.key)
   bridge.acceptContentKeyGrant(grantFrame(granter, receiver.key, ackNew, { purpose: "rotation", supersedes: fp(crypto.randomBytes(32)) }))
-  assert.deepEqual(ext.heldContentKey(receiver.key, "admin"), ackNew)
+  assert.equal(ext.heldContentKey(receiver.key, "admin"), null)
   assert.equal(ext.heldPrevContentKey(receiver.key, "admin"), null)
 })
 
@@ -224,7 +223,7 @@ test("gate A still holds with two slots: a wrap neither key opens goes key_stale
   const { bridge, sent } = bridgeWith(key)
   assert.equal(bridge.ensureRoomKey("roomStale"), null)
   assert.equal(bridge.keyStaleRooms.has("roomStale"), true)
-  assert.ok(sent.some((f) => f.type === "content_key_request"), "the consensus key is requested")
+  assert.ok(!sent.some((f) => f.type === "content_key_request"), "a held account key is never silently replaced")
   assert.equal(readKeyFile(key.filePath ?? bridge.deviceKey.filePath).roomKeys.roomStale, wrap, "the stored wrap is never overwritten by a mint")
 })
 

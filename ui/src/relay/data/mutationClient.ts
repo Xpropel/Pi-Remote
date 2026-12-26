@@ -1,3 +1,4 @@
+import { randomBinding } from "./binding.ts"
 import type { WithdrawHistory } from "./sessionAccess.ts"
 import { t } from "../../i18n/index.ts"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
@@ -27,12 +28,6 @@ type Pending = {
 const MAX_WRITES = 16
 const PROFILE_WRITE_MS = 20_000
 const SESSION_WRITE_MS = 32_000
-
-/** getRandomValues is also available on LAN connections without randomUUID. */
-export function randomBinding(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
-}
 
 export function resultUnknown() {
   return new RelayError("result_unknown", t("Save result could not be confirmed"))

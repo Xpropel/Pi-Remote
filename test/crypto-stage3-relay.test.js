@@ -365,7 +365,7 @@ test("stage3-relay ws: plaintext writes into an enc room are rejected per write;
   assert.equal(plainDev.frames.filter((f) => f.type === "error" && f.room === "w-plain").length, 0);
 });
 
-test("stage3-relay ws: viewer enc message forwards verbatim; enc into plaintext room is bad_args; search marker", async (t) => {
+test("stage3-relay ws: unbound messages are refused in an encrypted room; enc into plaintext room is bad_args; search marker", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   // One local connection owns one room at a time, so each room gets its own
@@ -382,15 +382,14 @@ test("stage3-relay ws: viewer enc message forwards verbatim; enc into plaintext 
   const viewer = await tokenViewer(relay, ["crypto.content", "msg.cid"]);
   t.after(() => viewer.close());
 
-  // Enc message to the enc room: forwarded to the device in envelope form.
   const env = envelope("user", "viewer-msg");
-  viewer.send({ type: "message", id: "m1", room: "w-enc2", enc: { ct: env.ct, h: env.h }, cid: "cid-1" });
-  const fwd = await dev.type("message", (f) => f.room === "w-enc2");
-  assert.equal(fwd.enc, 1);
-  assert.equal(fwd.ct, env.ct);
-  assert.equal(fwd.h, env.h);
-  const ack1 = await viewer.type("ack", (f) => f.id === "m1");
-  assert.equal(ack1.ok, true);
+  for (const extra of [{ enc: { ct: env.ct, h: env.h } }, { text: "do not forward" }]) {
+    viewer.send({ type: "message", id: "m1", room: "w-enc2", ...extra, cid: "cid-1" });
+    const ack = await viewer.type("ack", (f) => f.id === "m1");
+    assert.equal(ack.ok, false);
+    assert.equal(ack.code, "crypto_required");
+  }
+  assert.equal(dev.frames.some(f => f.type === "message"), false);
 
   // Enc envelope aimed at a plaintext room: bad_args.
   viewer.send({ type: "message", id: "m2", room: "w-plain2", enc: { ct: env.ct, h: env.h } });

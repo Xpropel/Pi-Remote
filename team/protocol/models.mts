@@ -1,4 +1,4 @@
-import { array, bool, choice, integer, literal, model, nullable, object, optional, string, type Infer, type Schema } from "./schema.mts"
+import { array, bool, choice, dictionary, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
 
 export const VERSION = 2
 export const BASE = "/team/v2/"
@@ -6,6 +6,7 @@ export const limits = Object.freeze({
   page: 40, active: 100, logins: 32, promptBytes: 32 * 1024, responseBytes: 192 * 1024,
   historyBytes: 512 * 1024, contextBytes: 96 * 1024, fileBytes: 96 * 1024,
   files: 16, snapshotBytes: 384 * 1024, grantChanges: 512, taskPreviewBytes: 512, rejectionUnits: 280,
+  tokensPerComponent: 10_000_000, usdMicrosPerReply: 1_000_000_000,
 })
 
 export const rights = Object.freeze({
@@ -68,7 +69,10 @@ export const device = model("DeviceProject", object({
 }))
 export const snapshot = model("Snapshot", object({ id, name: fileName }))
 export const thread = model("Thread", object({ id, title, updated: timestamp }))
-export const invitation = model("Invitation", object({ id, name, code: credential, expires: timestamp }))
+export const initialGrants = model("InitialGrants", dictionary(id, object({
+  projectRevision: revision, bits: integer(1, 127),
+}), limits.grantChanges))
+export const invitation = model("Invitation", object({ id, name, code: credential, expires: timestamp, grantCount: integer() }))
 export const enrollment = model("Enrollment", object({ id, name, device: name, code: credential, expires: timestamp }))
 export const auditEntry = model("AuditEntry", object({
   seq: revision, created: timestamp, actor: nullable(name), action: string({ min: 1, max: 96 }),
@@ -115,6 +119,31 @@ export const messages = model("Messages", object({
   ...collection(message), thread: object({ id, projectId: id, title }), running: nullable(id),
 }))
 export const receipt = model("Receipt", object({ operationId, resourceId: id, replayed: bool }))
+
+// Pi uses four disjoint counters. Zero in all four means it received no
+// usage report. A missing or zero price is unknown, never a free reply.
+const counters = ["input", "output", "cacheRead", "cacheWrite"] as const
+const counter = integer(0, limits.tokensPerComponent)
+const metering = object({
+  input: counter, output: counter, cacheRead: counter, cacheWrite: counter,
+  estimatedUsdMicros: nullable(integer(1, limits.usdMicrosPerReply)),
+})
+export const workerUsage = model("WorkerUsage", {
+  json: { ...metering.json, anyOf: counters.map(key => ({ properties: { [key]: { minimum: 1 } } })) },
+  is: (value: unknown): value is Infer<typeof metering> => metering.is(value) && counters.some(key => value[key] > 0),
+})
+export const usageScope = model("UsageScope", choice("mine", "project"))
+export const usageDay = model("UsageDay", object({
+  day: timestamp, replies: revision, reported: integer(), priced: integer(),
+  input: integer(), output: integer(), cacheRead: integer(), cacheWrite: integer(),
+  estimatedUsdMicros: nullable(integer(1)),
+}))
+export const usageReport = model("UsageReport", object({
+  projectId: id, projectRevision: revision, scope: usageScope, days: union(literal(7), literal(30)),
+  from: timestamp, asOf: timestamp, items: array(usageDay, 30),
+}))
+export type UsageDay = Infer<typeof usageDay>
+export type UsageScope = Infer<typeof usageScope>
 export const errorCodes = [
   "invalid", "bad_message", "bad_key", "bad_invite", "invalid_host", "invalid_origin", "unauthorized",
   "verify_key", "forbidden", "origin_denied", "last_admin", "self_reset", "self_grant", "self_approval",

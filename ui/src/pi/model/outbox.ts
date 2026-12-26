@@ -188,6 +188,10 @@ export function outboxOf(state: OutboxState, roomId: string | null | undefined, 
     // but never project its text or replay it into an arbitrary copy.
     if (!row.deviceId) return "accessRevision" in target ? [] : [row]
     if (!sameSession(row, target)) return []
+    if (row.enc && target.enc !== true && (row.status === "queued" || row.status === "failed")) {
+      return [{ ...row, status: "failed" as const, unknown: true,
+        error: t("This message was queued for an encrypted session. Reopen that session to send it.") }]
+    }
     if ((target.accessRevision === null || row.accessRevision !== target.accessRevision) &&
         (row.status === "queued" || row.status === "failed")) {
       return [{ ...row, status: "failed" as const, unknown: true,
@@ -351,6 +355,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
     case "retry": {
       const failed = outboxOf(state, action.roomId, action.target).find(entry => entry.cid === action.cid)
       if (!failed || failed.status !== "failed" || (failed.unknown && !action.reviewed) || action.target?.accessRevision === null) return state
+      if (failed.enc && !action.target?.enc) return state
       if (!isCid(action.nextCid) || !DEDUPE_KEY_RE.test(action.nextDedupeKey)) return state
       if (hasId(state, action.nextCid, action.nextDedupeKey)) return state
       return patchEntry(state, action.roomId, action.cid, ["failed", "queued"], (entry) => ({
@@ -421,6 +426,10 @@ function parseEntry(raw: unknown, roomId: string): OutboxEntry | null {
     if (typeof raw.deviceId !== "string" || !raw.deviceId || typeof raw.accountId !== "string" || !raw.accountId || typeof raw.relayId !== "string") return null
     entry.deviceId = raw.deviceId
     entry.accountId = raw.accountId
+    if (raw.enc !== undefined) {
+      if (typeof raw.enc !== "boolean") return null
+      entry.enc = raw.enc
+    }
     if (raw.clearedAt !== undefined) {
       if (typeof raw.clearedAt !== "number" || !Number.isSafeInteger(raw.clearedAt) || raw.clearedAt <= 0) return null
       entry.clearedAt = raw.clearedAt

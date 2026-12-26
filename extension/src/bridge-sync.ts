@@ -1,4 +1,5 @@
-import * as crypto from "node:crypto";
+import { bridgeConfirmKeyRoom } from "./bridge-crypto";
+import { roomRequiresSealing } from "./room-commands";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,7 +8,7 @@ import { canonicalCwd, currentPiVersion, deviceIdentity, log } from "./diag";
 import { replayMessageReceipts } from "./bridge-queue";
 import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./file-prefetch";
 import { NOTIFY_PROJECTED, OVERSIZE_STRING_KEEP, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, shrinkDeep, stoppedMarkable, truncateStringsDeep } from "./event-projection";
-import { contentHashOf, decryptTextCt, remoteHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
+import { contentHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
 import { profileRuntimeOverrides } from "./config-io";
 import { canShareSession } from "./session-files";
 import { settingsAgentDir, settingsFilePath, settingsReadFile } from "./config-bridge";
@@ -39,7 +40,8 @@ export function bridgeRoomPayload(bridge: any) {
   // room.enc / room.ackFp / room.rckWrap, mirroring the store meta
   // record's fields (design section 5). Keep a migration's proposed
   // metadata out of registration, including retries after a lost reply.
-  if (bridge.contentReady() && bridge.roomId && !bridge.plainHistoryRooms.has(bridge.roomId)) {
+  if ((!bridge.keyState || bridge.keyState.stage === "declare" || bridge.keyState.stage === "ready") &&
+      bridge.contentReady() && bridge.roomId && !bridge.plainHistoryRooms.has(bridge.roomId)) {
     const entry = bridge.ensureRoomKey(bridge.roomId);
     if (entry) {
       room.enc = 1;
@@ -251,9 +253,23 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
   if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  const state = bridge.keyState;
+  if (state) {
+    if (state.stage === "waiting" || !bridge.contentReady() || !bridge.ackReportedFp) return;
+    if (state.roomId !== bridge.roomId || state.gen !== bridge.gen) {
+      if (!register) return;
+      state.roomId = bridge.roomId;
+      state.gen = bridge.gen;
+      state.stage = "probe";
+      bridge.confirmedRoom = null;
+    }
+    if ((!register && !["ready", "migrate"].includes(state.stage)) ||
+        (register && !["probe", "declare", "ready"].includes(state.stage))) return;
+  }
   bridge.flushPending();
-  if (register) bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true });
-  else bridge.send({ type: "sync", room: bridge.roomId }, { essential: true });
+  const sent = register ? bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true })
+    : bridge.send({ type: "sync", room: bridge.roomId }, { essential: true });
+  if (sent === false) return;
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   const { ws, gen, roomId } = bridge;
   bridge.syncTimer = setTimeout(() => {
@@ -304,6 +320,7 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
     // hashOf values in plaintext mode; lastH/firstH/tailHs with h values
     // in enc mode) and align with the matching hash function.
     const enc = bridge.encEntry(bridge.roomId);
+    if (bridge.relayAuth === "key" && !enc) return;
     const norm = {
       ...info,
       msgCount: Number(info.msgCount) || 0,
@@ -411,6 +428,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // adds its verification trailer (msgCount + lastHash of the sealed
     // generation) so the relay can verify before deleting plaintext.
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
+    if (bridge.relayAuth === "key" && !enc) return;
     const migrating = bridge.migrationPending?.roomId === room;
     if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
     if (enc) {
@@ -865,10 +883,11 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
 /** Register once per authenticated socket before any room data, including
  * session-change hints. A challenge can take an extra round trip. */
 export function bridgeOnAuthSuccess(bridge: any) {
-  if (bridge.authReplayDone) return;
+  if (bridge.authReplayDone || bridge.keyState?.stage === "waiting") return;
   bridge.authReplayDone = true;
   if (!bridge.roomId) return;
   bridge.requestSync("reconnect", true);
+  if (bridge.keyState && bridge.keyState.stage !== "ready") return;
   bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
   bridge._lastUsagePayload = "";
   bridge.pushUsage("reconnect");
@@ -954,6 +973,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.answerContentKeyRequest(msg);
     return;
   }
+  if (bridge.keyState && bridge.keyState.stage !== "ready" &&
+      !["migration_result", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
   if (msg.type === "migration_result") {
     // Phase 3 (design section 5): the relay verified the migrated
     // generation (msgCount + lastHash) and -- only on success -- deleted
@@ -1016,10 +1037,20 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "room_registered") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
+    if (bridge.keyState && (bridge.keyState.stage === "waiting" || bridge.keyState.roomId !== bridge.roomId ||
+        bridge.keyState.gen !== bridge.gen || !bridge.ackReportedFp)) return;
     bridge.confirmedRoom = bridge.roomId;
     if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
+    const pending = bridge.keyState && bridge.keyState.stage !== "ready";
+    if (!bridgeConfirmKeyRoom(bridge, msg)) return;
     // A migration offer replaces regular alignment until the relay verifies it.
     if (!bridge.noteRoomCrypto(msg)) bridge.syncSnapshot(msg);
+    if (pending && bridge.keyState?.stage === "ready") {
+      bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
+      bridge._lastUsagePayload = "";
+      bridge.pushUsage("content-ready");
+      bridge.sessionChanged();
+    }
     replayMessageReceipts(bridge);
     // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
     // so they follow the snapshot frame and aren't wiped by relay alignment.
@@ -1128,39 +1159,16 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.noteDialogAnswer(msg);
     return;
   }
-  if (msg.type === "message") {
+  if (msg.type === "message" && bridge.authed) {
     const cid = validCid(msg.cid);
-    // Old room may still be online during session switch: report failure back to original room
-    if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("Ignoring message injection for other session:", msg.room, "!=", bridge.roomId);
-      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room), cid, "session_switched");
+    // A raw text frame has no authenticated command, owner, generation
+    // or retry identity. Encrypted rooms accept only command:prompt.
+    if (roomRequiresSealing(bridge, bridge.roomId) || msg.enc !== undefined || msg.ct !== undefined) {
+      bridge.failRemote("", "Use a protected prompt", null, cid, "crypto_required");
       return;
     }
-    if (msg.enc === 1) {
-      if (typeof msg.ct !== "string" || !msg.ct) {
-        bridge.failRemote("", "Encrypted message is missing ciphertext; message was not injected", null, cid, "bad_args");
-        return;
-      }
-      const enc = bridge.encEntry(bridge.roomId);
-      if (!enc) {
-        bridge.failRemote("", "Content key for the current room is not ready; message was not injected", null, cid, "crypto_required");
-        return;
-      }
-      const text = decryptTextCt(enc.rck, msg.ct);
-      if (text === null) {
-        bridge.failRemote("", "Failed to decrypt encrypted message; message was not injected", null, cid, "bad_args");
-        return;
-      }
-      if (typeof msg.h === "string" && msg.h) {
-        const expectedH = remoteHashOf(enc.rck, text);
-        const a = Buffer.from(expectedH, "utf8");
-        const b = Buffer.from(msg.h, "utf8");
-        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-          bridge.failRemote("", "Failed to verify encrypted message; message was not injected", null, cid, "bad_args");
-          return;
-        }
-      }
-      void bridge.inject(text, cid);
+    if (!msg.room || msg.room !== bridge.roomId) {
+      bridge.failRemote(String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room || ""), cid, "session_switched");
       return;
     }
     void bridge.inject(String(msg.text ?? ""), cid);

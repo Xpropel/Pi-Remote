@@ -12,238 +12,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const WebSocket = require("ws");
-const { startRelay } = require("../relay/server.js");
 const { normalizePairCode, newPairCode, pairCheckDigits } = require("../relay/pairing.js");
 const { keyFingerprint } = require("../relay/util.js");
-
-const LOCAL_TOKEN = "stage2-local-token";
-const VIEWER_TOKEN = "stage2-viewer-token";
-const ADMIN_TOKEN = "stage2-admin-token";
-
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-crypto2-"));
-}
-
-async function boot(overrides = {}) {
-  const dir = tmpDir();
-  const relay = await startRelay({
-    localPort: 0,
-    viewerPort: 0,
-    dataDir: dir,
-    quiet: true,
-    exitOnListenError: false,
-    localToken: LOCAL_TOKEN,
-    viewerToken: VIEWER_TOKEN,
-    adminToken: ADMIN_TOKEN,
-    perMessageDeflate: false,
-    ...overrides,
-  });
-  relay.__dir = dir;
-  return relay;
-}
-
-function client(port) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
-  const frames = [];
-  const waiters = [];
-  ws.on("error", () => {});
-  ws.on("message", (data) => {
-    let msg;
-    try {
-      msg = JSON.parse(data.toString("utf8"));
-    } catch {
-      msg = { __raw: data.toString("utf8") };
-    }
-    frames.push(msg);
-    for (const w of [...waiters]) {
-      if (!w.pred(msg)) continue;
-      msg.__taken = true;
-      waiters.splice(waiters.indexOf(w), 1);
-      clearTimeout(w.timer);
-      w.resolve(msg);
-      break;
-    }
-  });
-  const api = {
-    ws,
-    frames,
-    opened: new Promise((resolve, reject) => {
-      ws.once("open", resolve);
-      ws.once("error", reject);
-    }),
-    send(obj) {
-      ws.send(JSON.stringify(obj));
-    },
-    wait(pred, ms = 3000, what = "frame") {
-      const hit = frames.find((f) => !f.__taken && pred(f));
-      if (hit) {
-        hit.__taken = true;
-        return Promise.resolve(hit);
-      }
-      return new Promise((resolve, reject) => {
-        const w = {
-          pred,
-          resolve,
-          timer: setTimeout(() => {
-            waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`timeout waiting for ${what}; got: ${frames.map((f) => f.__raw || f.type).join(",")}`));
-          }, ms),
-        };
-        w.timer.unref();
-        waiters.push(w);
-      });
-    },
-    type(type, extra = () => true, ms) {
-      return api.wait((f) => f.type === type && extra(f), ms, type);
-    },
-    close() {
-      try {
-        ws.terminate();
-      } catch {}
-    },
-  };
-  return api;
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** Viewer keys: BOTH signing (VIK) and box (VBK) are P-256, spki der base64. */
-function genViewerKeys() {
-  const sign = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const box = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  return {
-    signPriv: sign.privateKey,
-    boxPriv: box.privateKey,
-    signPub: sign.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-    boxPub: box.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-  };
-}
-
-/** Device keys (Phase 1 material): Ed25519 signing + P-256 box. */
-function genDeviceKeys() {
-  const sign = crypto.generateKeyPairSync("ed25519");
-  const box = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  return {
-    signPriv: sign.privateKey,
-    boxPriv: box.privateKey,
-    signPub: sign.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-    boxPub: box.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-  };
-}
-
-const signP256 = (keys, payload) =>
-  crypto.sign("sha256", payload, { key: keys.signPriv, dsaEncoding: "ieee-p1363" }).toString("base64");
-
-async function authedViewer(relay, caps) {
-  const v = client(relay.viewerPort);
-  await v.opened;
-  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 };
-  if (caps) frame.caps = caps;
-  v.send(frame);
-  const res = await v.type("auth_result");
-  assert.equal(res.ok, true);
-  return { conn: v, authResult: res };
-}
-
-/** Register a viewer identity over an admin-authorized connection (adminToken track). */
-async function registerViewer(adminConn, { viewerId, keys, admin = false, id }) {
-  adminConn.send({
-    type: "viewer_register",
-    id,
-    adminToken: ADMIN_TOKEN,
-    viewerId,
-    name: "test viewer",
-    signPub: keys.signPub,
-    boxPub: keys.boxPub,
-    admin,
-  });
-  return adminConn.type("ack", (f) => f.id === id);
-}
-
-/**
- * Viewer challenge-response login with NO token anywhere. The signed payload is the
- * shared auth payload with the viewerId as identity:
- * utf8("pi-remote-auth-v1") || utf8(viewerId) || relayNonce || clientNonce.
- */
-async function viewerKeyAuth(relay, viewerId, keys, { signWith = null, keyFp = null } = {}) {
-  const c = client(relay.viewerPort);
-  await c.opened;
-  const clientNonce = crypto.randomBytes(16);
-  c.send({
-    type: "auth",
-    role: "viewer",
-    proto: 5,
-    caps: ["crypto.auth"],
-    viewerId,
-    keyFp: keyFp || keyFingerprint(keys.signPub),
-    clientNonce: clientNonce.toString("base64"),
-  });
-  const first = await c.wait((f) => f.type === "auth_challenge" || f.type === "auth_result", 3000, "auth_challenge/auth_result");
-  if (first.type === "auth_result") return { conn: c, result: first };
-  const payload = Buffer.concat([
-    Buffer.from("pi-remote-auth-v1", "utf8"),
-    Buffer.from(viewerId, "utf8"),
-    Buffer.from(first.nonce, "base64"),
-    clientNonce,
-  ]);
-  c.send({ type: "auth_response", sig: signP256(signWith || keys, payload) });
-  const result = await c.type("auth_result");
-  return { conn: c, result, challenge: first };
-}
-
-/** Device pairing with keys via a manual pair code (Phase 1 flow, condensed). */
-async function pairDeviceWithKeys(relay, adminConn, deviceId, keys) {
-  adminConn.send({ type: "pair_create", id: `pc-${deviceId}`, adminToken: ADMIN_TOKEN });
-  const ack = await adminConn.type("ack", (f) => f.id === `pc-${deviceId}`);
-  assert.equal(ack.ok, true, JSON.stringify(ack));
-  const code = normalizePairCode(ack.data.code);
-  const pop = crypto.sign(null, Buffer.from(code, "utf8"), keys.signPriv).toString("base64");
-  const c = client(relay.localPort);
-  await c.opened;
-  c.send({
-    type: "pair", proto: 5,
-    code: ack.data.code,
-    device: { id: deviceId, name: "key device", platform: "linux" },
-    keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop },
-  });
-  const res = await c.type("pair_result");
-  c.close();
-  assert.equal(res.ok, true, JSON.stringify(res));
-  assert.equal(res.keyRegistered, true);
-  return res;
-}
-
-/** Device challenge-response login (Phase 1 flow, condensed). */
-async function deviceKeyAuth(relay, deviceId, keys) {
-  const c = client(relay.localPort);
-  await c.opened;
-  const clientNonce = crypto.randomBytes(16);
-  c.send({
-    type: "auth",
-    role: "local",
-    proto: 5,
-    caps: ["crypto.auth"],
-    deviceId,
-    keyFp: keyFingerprint(keys.signPub),
-    clientNonce: clientNonce.toString("base64"),
-  });
-  const first = await c.wait((f) => f.type === "auth_challenge" || f.type === "auth_result", 3000, "auth_challenge/auth_result");
-  assert.equal(first.type, "auth_challenge", JSON.stringify(first));
-  const payload = Buffer.concat([
-    Buffer.from("pi-remote-auth-v1", "utf8"),
-    Buffer.from(deviceId, "utf8"),
-    Buffer.from(first.nonce, "base64"),
-    clientNonce,
-  ]);
-  const sig = crypto.sign(null, payload, keys.signPriv).toString("base64");
-  c.send({ type: "auth_response", sig });
-  const result = await c.type("auth_result");
-  assert.equal(result.ok, true, JSON.stringify(result));
-  return { conn: c, result };
-}
+const {
+  ADMIN_TOKEN, tmpDir, boot, client, sleep, genViewerKeys, genDeviceKeys, signP256, authedViewer, registerViewer,
+  viewerKeyAuth, pairDeviceWithKeys, deviceKeyAuth, keyBarrier, reportKey, control, enrollReader,
+} = require("./helpers/key-room.cjs");
 
 /* Independent re-implementation of the pinned adminSig canonicalization:
  * payload = utf8("pi-remote-admin-v1") || utf8(frame.type) || utf8(canonical JSON of
@@ -483,17 +259,15 @@ test("content key request/grant routed device<->viewer with roster stamps intact
   const devFp = keyFingerprint(devKeys.signPub);
   const viewFp = keyFingerprint(viewKeys.signPub);
 
-  // Device asks: the viewer receives the request stamped with the device's roster keys.
-  dev.send({ type: "content_key_request", want: "account" });
+  // The requester arrives first. No polling is needed when the
+  // authenticated holder reports its key on the other connection.
+  dev.send({ type: "content_key_request", id: "need" });
+  assert.equal((await dev.type("error", f => f.id === "need")).code, "offline");
+  view.send({ type: "ack_report", ackFp: "a".repeat(16) });
   const reqAtViewer = await view.type("content_key_request");
+  assert.equal(reqAtViewer.accountId, "admin");
   assert.equal(reqAtViewer.from, devFp);
   assert.equal(reqAtViewer.fromBoxPub, devKeys.boxPub);
-
-  // Viewer asks: the device receives the request stamped with the viewer's roster keys.
-  view.send({ type: "content_key_request", want: "account" });
-  const reqAtDevice = await dev.type("content_key_request");
-  assert.equal(reqAtDevice.from, viewFp);
-  assert.equal(reqAtDevice.fromBoxPub, viewKeys.boxPub);
 
   const nonce = crypto.randomBytes(12).toString("base64");
   const ct = crypto.randomBytes(64).toString("base64");
@@ -508,8 +282,17 @@ test("content key request/grant routed device<->viewer with roster stamps intact
   assert.equal(grantAtDevice.from, viewFp);
   assert.equal(grantAtDevice.fromBoxPub, viewKeys.boxPub);
 
-  // Device grants back to the viewer.
+  assert.equal(grantAtDevice.accountId, "admin");
+  // A fresh browser connection for this identity has no local key.
+  dev.send({ type: "ack_report", ackFp: "a".repeat(16) });
+  const { conn: newView } = await viewerKeyAuth(relay, "viewer-p2", viewKeys);
+  t.after(() => newView.close());
+  newView.send({ type: "content_key_request", id: "asking" });
+  const reqAtDevice = await dev.type("content_key_request");
+  assert.equal(reqAtDevice.from, viewFp);
+  assert.equal(reqAtDevice.fromBoxPub, viewKeys.boxPub);
   dev.send({ type: "content_key_grant", to: viewFp, nonce, ct });
+  assert.equal((await newView.type("content_key_grant")).accountId, "admin");
   const grantAtViewer = await view.type("content_key_grant");
   assert.equal(grantAtViewer.to, viewFp);
   assert.equal(grantAtViewer.from, devFp);
@@ -550,6 +333,7 @@ test("regression: grant built by the real contentKeyGrantFrame passes the relay 
   const nonce = crypto.randomBytes(12).toString("base64");
   const ct = crypto.randomBytes(64).toString("base64");
 
+  view.send({ type: "ack_report", ackFp: "1".repeat(16) });
   const frame = contentKeyGrantFrame({ to: devFp, blob: { nonce, ct } });
   assert.deepEqual(Object.keys(frame).sort(), ["ct", "nonce", "to", "type"], "grant frame must be the flat canonical shape");
   view.send(frame);
@@ -598,6 +382,7 @@ test("regression: grant reaches every same-fingerprint local connection, not jus
   const devFp = keyFingerprint(devKeys.signPub);
   const nonce = crypto.randomBytes(12).toString("base64");
   const ct = crypto.randomBytes(64).toString("base64");
+  view.send({ type: "ack_report", ackFp: "2".repeat(16) });
   view.send({ type: "content_key_grant", to: devFp, nonce, ct });
 
   // The grant must arrive at BOTH connections: delivery is to every matching
@@ -863,14 +648,22 @@ test("sealed previews use the reading socket's key and cannot fall back to a pla
     sessionAccess: "all", id: deviceId, name: "PC", platform: "linux", projects: [cwd], requiresSealedContent: false,
   } });
   await window.type("room_list", f => f.devices.some(entry => entry.id === deviceId && entry.accessRevision));
-  bridge.send({ type: "room_register", room: { id: room, cwd, deviceId, platform: "linux" } });
+  const key = crypto.randomBytes(32);
+  const fp = crypto.hash("sha256", key).slice(0, 16);
+  const register = { type: "room_register", room: { id: room, cwd, deviceId, platform: "linux",
+    enc: 1, ackFp: fp, rckWrap: crypto.randomBytes(60).toString("base64") } };
+  window.send({ type: "ack_report", ackFp: fp });
+  bridge.send(register);
+  assert.equal((await bridge.type("error", f => f.room === room)).code, "crypto_required",
+    "a sibling host's matching report is insufficient to register");
+  assert.equal(!!relay.rooms.peek(room), false);
+  bridge.send({ type: "ack_report", ackFp: fp });
+  bridge.send(register);
   await bridge.type("room_registered");
   assert.ok((await registerViewer(admin, { viewerId, keys: viewKeys, id: "add-viewer" })).ok);
   const { conn: reader, result: auth } = await viewerKeyAuth(relay, viewerId, viewKeys);
   t.after(() => { for (const peer of [reader, bridge, window, admin]) peer.close(); });
   assert.equal(auth.rooms.find(r => r.id === room).requiresSealedContent, true);
-  const key = crypto.randomBytes(32);
-  const fp = crypto.hash("sha256", key).slice(0, 16);
   const data = { name: "report.txt", encoding: "utf8", data: crypto.randomUUID() };
   async function fence(peer) {
     const pong = require("node:events").once(peer.ws, "pong");
@@ -885,8 +678,8 @@ test("sealed previews use the reading socket's key and cannot fall back to a pla
   }
   const report = async (socket, ackFp) => { socket.send({ type: "ack_report", ackFp }); await fence(socket); };
   await report(window, fp);
+  assert.equal((await read("missing")).code, "crypto_required", "reader has not yet reported a key");
   await report(reader, fp);
-  assert.equal((await read("missing")).code, "crypto_required", "a sibling host's matching report is insufficient");
   await report(bridge, "a".repeat(16));
   assert.equal((await read("different")).code, "key_mismatch");
   await report(bridge, fp);
@@ -1057,4 +850,206 @@ test("a paired AttachController commits a sealed MCP field, checks concurrent ed
     assert.equal(fs.readFileSync(path.join(relay.cfg.accountsDir, "operations.sqlite")).includes(value), false);
   }
   assert.equal(relay.rooms.map.size, 0);
+});
+
+function envelope(to) {
+  return { to, nonce: crypto.randomBytes(12).toString("base64"), ct: crypto.randomBytes(48).toString("base64") };
+}
+
+test("a viewer with an account key prevents competing initialization even across restart, without persisting its fingerprint", async t => {
+  const accountsDir = tmpDir();
+  t.after(() => fs.rmSync(accountsDir, { recursive: true, force: true }));
+  const first = await boot({ accountsDir });
+  t.after(() => fs.rmSync(first.__dir, { recursive: true, force: true }));
+  try {
+    const admin = await control(t, first);
+    const registered = await enrollReader(t, first, admin, "first-browser");
+    assert.equal(first.index.hasContentKey("admin"), false, "a new browser alone cannot initialize the account");
+    const fp = crypto.randomBytes(8).toString("hex");
+    await reportKey(registered, fp);
+    first.index.touchAccount("admin");
+    assert.ok(first.index.hasContentKey("admin"));
+    assert.equal(fs.readFileSync(path.join(accountsDir, "index.jsonl")).includes(fp), false);
+  } finally { await first.close(); }
+  const second = await boot({ accountsDir });
+  t.after(async () => {
+    await second.close();
+    fs.rmSync(second.__dir, { recursive: true, force: true });
+  });
+  const admin = await control(t, second);
+  const keys = genDeviceKeys();
+  const pairing = await pairDeviceWithKeys(second, admin, "first-computer", keys);
+  assert.equal(pairing.hasKeyHolder, true);
+  const { conn, result } = await deviceKeyAuth(second, "first-computer", keys);
+  t.after(() => conn.close());
+  assert.equal(result.ackFp, null, "a historical holder is not evidence of an active key");
+  conn.send({ type: "content_key_request", id: "get-key" });
+  assert.equal((await conn.type("error", f => f.id === "get-key")).code, "offline");
+});
+
+test("an authenticated QR approver can supply a grant only to the pending computer, with a server-bound identity", async t => {
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { recursive: true, force: true });
+  });
+  const admin = await control(t, relay);
+  const viewer = await enrollReader(t, relay, admin, "approver");
+  const device = client(relay.localPort);
+  t.after(() => device.close());
+  await device.opened;
+  const key = genDeviceKeys();
+  const code = newPairCode(new Map());
+  device.send({ type: "pair_request", proto: 5, device: { id: "link", name: "Workstation", platform: "linux" }, code, keys: {
+    signPub: key.signPub, boxPub: key.boxPub, pop: crypto.sign(null, Buffer.from(code), key.signPriv).toString("base64"),
+  } });
+  const link = await device.type("pair_request_result");
+  assert.equal(link.ok, true);
+  const grant = envelope(keyFingerprint(key.signPub));
+  const approve = async (id, contentKeyGrant) => {
+    viewer.send({ type: "pair_approve", id, code, adminToken: ADMIN_TOKEN, contentKeyGrant });
+    return viewer.type("ack", f => f.id === id);
+  };
+  assert.equal((await approve("empty", grant)).code, "crypto_required");
+  await reportKey(viewer, "c".repeat(16));
+  assert.equal((await approve("wrong", { ...grant, to: viewer.fp })).code, "bad_args");
+  assert.equal((await approve("rotation", { ...grant, purpose: "rotation", supersedes: "a".repeat(16) })).code, "bad_args");
+  assert.equal(relay.index.getDeviceRow("admin", "link"), null);
+  const ok = await approve("right", { ...grant, from: "ignored", accountId: "ignored", fromBoxPub: key.boxPub });
+  assert.equal(ok.ok, true, ok.code);
+  const paired = await device.type("pair_result");
+  assert.equal(paired.hasKeyHolder, true);
+  assert.deepEqual(paired.contentKeyGrant, { ...grant, from: viewer.fp, accountId: "admin", fromBoxPub: viewer.keys.boxPub });
+  assert.ok(!JSON.stringify(relay.index.getDeviceRow("admin", "link")).includes(grant.ct));
+});
+
+for (const resolution of ["disconnect", "revoke"]) {
+  test("a waiting computer resumes once after conflicting reports resolve by " + resolution, async t => {
+    const relay = await boot();
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(relay.__dir, { recursive: true, force: true });
+    });
+    const admin = await control(t, relay);
+    const a = await enrollReader(t, relay, admin, "holder-a");
+    const b = await enrollReader(t, relay, admin, "holder-b");
+    const keys = genDeviceKeys();
+    await pairDeviceWithKeys(relay, admin, "waiting", keys);
+    const { conn: requester } = await deviceKeyAuth(relay, "waiting", keys);
+    t.after(() => requester.close());
+    const fp = "f".repeat(16);
+    await reportKey(a, fp);
+    await reportKey(b, "e".repeat(16));
+    requester.send({ type: "content_key_request", id: "waiting" });
+    assert.equal((await requester.type("error", f => f.id === "waiting")).code, "key_mismatch");
+    assert.equal(a.frames.some(f => f.type === "content_key_request"), false);
+    assert.equal(b.frames.some(f => f.type === "content_key_request"), false);
+    if (resolution === "disconnect") b.close();
+    else {
+      admin.send({ type: "viewer_revoke", viewerId: b.viewerId, adminToken: ADMIN_TOKEN, id: "revoke" });
+      assert.ok((await admin.type("ack", f => f.id === "revoke")).ok);
+    }
+    const request = await a.type("content_key_request");
+    assert.equal(request.from, keyFingerprint(keys.signPub));
+    await reportKey(a, fp);
+    requester.send({ type: "content_key_request", id: "duplicate" });
+    await keyBarrier(requester);
+    await keyBarrier(a);
+    assert.equal(a.frames.filter(f => f.type === "content_key_request").length, 1);
+    const grant = envelope(request.from);
+    a.send({ type: "content_key_grant", ...grant });
+    assert.equal((await requester.type("content_key_grant")).ct, grant.ct);
+    await reportKey(requester, fp);
+    const c = await enrollReader(t, relay, admin, "holder-c");
+    await reportKey(c, fp);
+    assert.equal(c.frames.some(f => f.type === "content_key_request"), false);
+  });
+}
+
+test("an explicit key rotation keeps its previous-key binding and never overwrites an unrelated or empty slot", async t => {
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { recursive: true, force: true });
+  });
+  const admin = await control(t, relay);
+  const holder = await enrollReader(t, relay, admin, "rotation");
+  const recipient = await enrollReader(t, relay, admin, "recipient");
+  const supersedes = "a".repeat(16);
+  const newFp = "b".repeat(16);
+  const grant = envelope(recipient.fp);
+  async function refuse(id, fields, code) {
+    holder.send({ type: "content_key_grant", id, ...grant, ...fields });
+    assert.equal((await holder.type("error", f => f.id === id)).code, code);
+  }
+  const rotation = { purpose: "rotation", supersedes };
+  await refuse("unreported", {}, "crypto_required");
+  await reportKey(holder, newFp);
+  await refuse("empty", rotation, "key_mismatch");
+  await reportKey(recipient, supersedes);
+  await refuse("conflict", {}, "key_mismatch");
+  await refuse("wrong", { ...rotation, supersedes: "c".repeat(16) }, "key_mismatch");
+  for (const fields of [{ supersedes }, { purpose: "rotation" }, { purpose: "other" }, { nonce: "invalid" }, { ct: "short" }]) {
+    await refuse(crypto.randomUUID(), fields, "bad_args");
+  }
+  assert.equal(recipient.frames.some(f => f.type === "content_key_grant"), false);
+  holder.send({ type: "content_key_grant", ...grant, ...rotation, from: recipient.fp, accountId: "untrusted" });
+  const received = await recipient.type("content_key_grant");
+  assert.equal(received.purpose, "rotation");
+  assert.equal(received.supersedes, supersedes);
+  assert.equal(received.from, holder.fp);
+  assert.equal(received.fromBoxPub, holder.keys.boxPub);
+  assert.equal(received.accountId, "admin");
+  await reportKey(recipient, newFp);
+});
+
+test("one answer per identity when Pi and attach share a key, with immediate failover to a live sibling", async t => {
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { force: true, recursive: true });
+  });
+  const admin = await control(t, relay);
+  const keys = genDeviceKeys();
+  const deviceId = "same-holder";
+  await pairDeviceWithKeys(relay, admin, deviceId, keys);
+  async function computer() {
+    const { conn } = await deviceKeyAuth(relay, deviceId, keys);
+    t.after(() => conn.close());
+    return conn;
+  }
+  const window = await computer();
+  const pi = await computer();
+  const reader = await enrollReader(t, relay, admin, "new-reader");
+  const again = (await viewerKeyAuth(relay, reader.viewerId, reader.keys)).conn;
+  t.after(() => again.close());
+  const fp = "b".repeat(16);
+  await reportKey(window, fp);
+  await reportKey(pi, fp);
+  reader.send({ type: "content_key_request" });
+  await keyBarrier(reader);
+  again.send({ type: "content_key_request" });
+  await keyBarrier(again);
+  const first = await window.type("content_key_request");
+  assert.equal(first.from, reader.fp);
+  await keyBarrier(pi);
+  const count = target => target.frames.filter(f => f.type === "content_key_request").length;
+  assert.equal(count(window), 1);
+  assert.equal(count(pi), 0);
+  const late = await computer();
+  await reportKey(late, fp);
+  assert.equal(count(late), 0);
+  window.close();
+  const replacement = await pi.type("content_key_request");
+  assert.equal(replacement.from, reader.fp);
+  assert.equal(count(pi), 1);
+  const grant = envelope(reader.fp);
+  pi.send({ type: "content_key_grant", ...grant });
+  for (const target of [reader, again]) {
+    assert.equal((await target.type("content_key_grant")).ct, grant.ct);
+    await reportKey(target, fp);
+  }
+  pi.close();
+  await keyBarrier(late);
+  assert.equal(count(late), 0);
 });

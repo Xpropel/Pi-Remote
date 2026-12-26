@@ -1,7 +1,7 @@
 import { t } from "../../i18n/index.ts"
 import { openSealed } from "../contentDecrypt.ts"
 import { RelayError, type Device, type RoomInfo } from "../devices.ts"
-import { randomBinding } from "./mutationClient.ts"
+import { randomBinding } from "./binding.ts"
 import { invalidData } from "./queryClient.ts"
 
 type FileRequest = { command: "get_file"; path: string; forceRefresh?: boolean }

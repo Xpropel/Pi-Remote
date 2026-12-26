@@ -240,7 +240,7 @@ test("H-9: encryptEventForRoom strips/seals all body-bearing events on enc:1 roo
 
   // Metadata-only events still flow
   assert.ok(sent.some((f) => f.event?.type === "agent_start"))
-  assert.ok(sent.some((f) => f.event?.type === "dialog_open" && f.event.title === "Choose option"))
+  assert.ok(!sent.some((f) => f.event?.type === "dialog_open" && f.event.title === "Choose option"))
   // Suppressed events omitted
   assert.equal(sent.some((f) => f.event?.type === "entry_appended"), false)
   assert.equal(sent.some((f) => f.event?.type === "queue_update"), false)
@@ -263,7 +263,7 @@ test("H-9: keyStale and pre-ACK relayEnc rooms block body events and refuse cmdS
   bridge.sendEvent({ type: "tool_execution_start", toolCallId: "t1", args: { cmd: "SECRET" } }, true)
   assert.equal(sent.length, 0, "body-bearing events must not leak for pre-ACK relayEnc room")
   bridge.sendEvent({ type: "dialog_open", id: "d1", kind: "confirm", title: "ok" }, true)
-  assert.equal(sent.length, 1, "dialog_open still flows")
+  assert.equal(sent.length, 0, "an encrypted room must also withhold private dialogs without a key")
 
   assert.throws(
     () => bridge.cmdShellOpen({ cols: 80, rows: 24 }),
@@ -307,36 +307,23 @@ test("H-9: keyStale and pre-ACK relayEnc rooms block body events and refuse cmdS
 
 /* ==================== 3. H-10: Encrypted viewer `message` frame ==================== */
 
-test("H-10: encrypted viewer message decrypts and verifies HMAC before inject; bad HMAC/ct/no-key fails cleanly", () => {
+test("H-10: a raw message cannot bypass target binding in a key-authenticated room", () => {
   const { bridge, sent, roomId } = readyEncBridge("room-h10")
   const entry = bridge.ensureRoomKey(roomId)
   const injected = []
   bridge.inject = async (text, cid) => { injected.push({ text, cid }) }
-
-  const plain = "hello encrypted viewer"
+  const plain = "private viewer marker"
   const ct = refGcmSeal(entry.rck, plain)
-  const goodH = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
-
-  // Valid encrypted message -> decrypted & injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: goodH, cid: "cid-ok" })
-  assert.deepEqual(injected, [{ text: plain, cid: "cid-ok" }])
-
-  // Wrong HMAC -> rejected, not injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: "0".repeat(64), cid: "cid-bad-h" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-bad-h"))
-
-  // Tampered ciphertext -> rejected, not injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct: "AAAA", h: goodH, cid: "cid-bad-ct" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-bad-ct"))
-
-  // Missing room key -> rejected with crypto_required, not injected
-  bridge.relayCaps = new Set(["crypto.auth"]) // contentReady -> false
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: goodH, cid: "cid-nokey" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-nokey" && f.event.code === "crypto_required"))
-
+  const h = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
+  const inputs = [{ text: plain }, { enc: 1, ct, h }, { enc: 1, ct, h: "0".repeat(64) }, { enc: 1, ct: "AAAA", h }]
+  for (const [i, value] of inputs.entries()) {
+    bridge.handle({ type: "message", room: roomId, cid: "cid-" + i, ...value })
+  }
+  const failures = sent.filter(f => f.event?.type === "remote_message_failed")
+  assert.equal(failures.length, inputs.length)
+  assert.ok(failures.every(f => f.event.code === "crypto_required" && !f.event.text))
+  assert.equal(JSON.stringify(sent).includes(plain), false)
+  assert.equal(injected.length, 0)
   bridge.clearTimers()
 })
 
@@ -491,9 +478,10 @@ test("M-9: maybeContentBecameReady preserves existing ackFp/rckWrap for relay-re
 
   // Simulate new ACK arriving via grant
   const granter = loadKeyWithAck(ackNew)
-  const g = ext.wrapAckGrant(granter.key, "admin", ackNew, key.keyFp, key.boxPubB64)
+  const g = ext.wrapAckGrant(granter.key, "admin", ackNew, key.keyFp, key.boxPubB64, { purpose: "rotation", supersedes: origFp })
   bridge.acceptContentKeyGrant({
     type: "content_key_grant",
+    accountId: "admin",
     to: g.to,
     from: granter.key.keyFp,
     fromBoxPub: granter.key.boxPubB64,

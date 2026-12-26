@@ -491,3 +491,52 @@ test("a passive conversation keeps a byte-bounded window with one anchor and can
   assert.deepEqual(restored.map(row => row.seq), rows.map(row => row.seq))
   assert(restored.every((row, i) => row.body === rows[i].body))
 })
+
+test("the browser rejects mixed, impossible or over-disclosing usage reports", async t => {
+  let payload
+  const origin = await endpoint(t, (_req, send) => send(200, payload))
+  const client = clientAt(t, origin)
+  const invalid = err => err instanceof TeamError && err.message === "invalid_response"
+  const day = 86400000
+  const today = Date.UTC(2026, 10, 2)
+  const row = { day: today, replies: 3, reported: 2, priced: 1, input: 200, output: 20, cacheRead: 5, cacheWrite: 3, estimatedUsdMicros: 379 }
+  const params = { projectId: thread.projectId }
+  const valid = { ...params, projectRevision: 1, from: today - 6 * day, asOf: today + 1, scope: "mine", days: 7, items: [row] }
+  payload = valid
+  assert.deepEqual(await client.read("usage", params), valid)
+  for (const bad of [
+    { scope: "project" }, { days: 30 }, { from: today - 7 * day }, { asOf: today - 1 },
+    { items: [row, row] }, { projectId: access.opaqueId() }, { projectRevision: 0 },
+    { items: [{ ...row, day: today - day }, row] }, { items: [{ ...row, day: today - 7 * day }] },
+    ...[
+      { day: today + 1 }, { day: today + day }, { replies: 1 }, { reported: 0 }, { priced: 3 },
+      { estimatedUsdMicros: 0 }, { estimatedUsdMicros: null }, { priced: 0 },
+      { output: 1.7 }, { input: 1500000000 }, { member: member.id }, { model: "Private" },
+      { reported: 0, priced: 0, estimatedUsdMicros: null },
+      { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    ].map(item => ({ items: [{ ...row, ...item }] })),
+  ]) {
+    payload = { ...valid, ...bad }
+    await assert.rejects(client.read("usage", params), invalid)
+  }
+  const revised = { ...valid, scope: "project", days: 30, from: today - 29 * day }
+  payload = revised
+  assert.deepEqual(await client.read("usage", params, { scope: "project", days: "30" }), revised)
+  const ordinary = new TeamClient(origin, team.id, session, { ...member, role: "member" }, true)
+  t.after(() => ordinary.close(false))
+  await assert.rejects(ordinary.read("usage", params, { scope: "project", days: "30" }), invalid)
+})
+
+test("an invitation response must identify the intended recipient and all selected grants", async t => {
+  const data = { name: "Renée", code: access.issue("invite", team.id), id: access.opaqueId(), expires: Date.now() + 60000, grantCount: 1 }
+  let response = data
+  const origin = await endpoint(t, (_req, send) => send(200, response))
+  const client = clientAt(t, origin)
+  const body = { version: 1, proof: key, name: " Rene\u0301e ", initialGrants: { [thread.projectId]: { projectRevision: 1, bits: 7 } } }
+  const send = () => client.write("invite", {}, body)
+  assert.deepEqual(await send(), data)
+  for (const changed of [{ grantCount: 0 }, { name: "Other" }, { grantCount: 2 }, { grantCount: undefined }]) {
+    response = { ...data, ...changed }
+    await assert.rejects(send, error => error instanceof TeamError && error.message === "invalid_response")
+  }
+})

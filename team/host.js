@@ -9,7 +9,7 @@ const { sharedFiles, snapshotName, FILE_LIMIT } = require("./projects");
 const { serverOrigin } = require("./server");
 const { preparePi } = require("./pi");
 const { operations, routePath } = require("./protocol/contract.mjs");
-const { failure, limits, reply } = require("./protocol/models.mjs");
+const { failure, limits, reply, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
 
 function samePath(a, b, platform = process.platform) {
@@ -174,6 +174,7 @@ function runTurn(run, job, send, settle, log) {
         frame.state = "done";
         frame.text = output.text;
         if (output.stopReason === "length") frame.stopReason = "length";
+        if (workerUsage.is(output.usage)) frame.usage = output.usage;
       }
     } else if (!failed && output?.state === "interrupted") frame.state = "interrupted";
     if (frame.state === "failed") {

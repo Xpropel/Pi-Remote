@@ -1,4 +1,4 @@
-// Generated from protocol/personal.mts by protocol/build-data.cjs.
+// Generated from protocol/personal.mts and v5.json by protocol/build-data.cjs.
 /**
  * Canonical v5 personal data protocol. Each codec supplies the runtime
  * check, TypeScript type and JSON Schema for both ends of the connection.
@@ -74,6 +74,7 @@ function object                  (fields   , extensions = false) {
 
 export const DATA_PROTOCOL = 5
 export const DATA_LIMITS = {
+  roomCommandBytes: 8388608, roomCommandCtMax: 11534336,
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
   modelImport: 200, modelPage: 100, modelBytes: 262144,
@@ -748,3 +749,30 @@ export function dataSchema() {
     $defs: definitions,
   }
 }
+
+export const SEALED_ROOM_COMMANDS = [
+  "bash",
+  "clone",
+  "compact",
+  "export_session",
+  "follow_up",
+  "fork",
+  "get_children",
+  "get_entries",
+  "get_entry",
+  "get_fork_messages",
+  "get_host_diag",
+  "get_labels",
+  "get_last_assistant_text",
+  "get_messages",
+  "get_projection",
+  "get_system_prompt",
+  "get_tree",
+  "navigate_tree",
+  "prompt",
+  "queue_edit",
+  "queue_get",
+  "queue_send",
+  "regenerate",
+  "steer"
+]

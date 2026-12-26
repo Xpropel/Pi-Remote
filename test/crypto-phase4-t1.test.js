@@ -145,7 +145,8 @@ test("T-1 view gate: encReason is stripped without crypto.content and kept with 
   const entry = { id: "r1", enc: 0, encReason: "orphan", label: null };
   const legacy = { _state: { caps: new Set(["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule"]) } };
   const [stripped] = roomsViewFor(legacy, [entry]);
-  assert.ok(!("enc" in stripped) && !("encReason" in stripped), "no crypto.content: neither field may leak");
+  assert.equal(stripped.enc, 0, "v5 viewers need an explicit mode before transmitting");
+  assert.ok(!("encReason" in stripped), "missing crypto.content keeps private reasons hidden");
   assert.ok("encReason" in entry, "the view must not mutate the raw entry");
 
   const modern = { _state: { caps: new Set(["crypto.content"]) } };
