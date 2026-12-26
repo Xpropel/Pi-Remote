@@ -23,7 +23,7 @@ import {
   type SystemOpsFacts,
 } from "../../pages/systemOpsLogic.ts"
 import { SystemOpsConfirm } from "../../pages/SystemOpsConfirm.tsx"
-import { useSystemOps, type SystemOpsRelayLike } from "../../pages/useSystemOps.ts"
+import { systemOpsKey, useSystemOps, type SystemOpsRelayLike } from "../../pages/useSystemOps.ts"
 import { MobileCard, MobileGroup, MobileNote, MobilePageBody } from "../atoms.tsx"
 import { t, tpl } from "../../../../i18n/index.ts"
 
@@ -34,7 +34,11 @@ export interface MobileSystemOpsPageProps {
   onBack: () => void
 }
 
-export function MobileSystemOpsPage({ relay, device, rooms, onBack }: MobileSystemOpsPageProps) {
+export function MobileSystemOpsPage(props: MobileSystemOpsPageProps) {
+  return <Operations key={systemOpsKey(props.relay, props.device)} {...props} />
+}
+
+function Operations({ relay, device, rooms, onBack }: MobileSystemOpsPageProps) {
   const ops = useSystemOps(relay, device, rooms)
   const now = useNow(1000)
   const running = ops.status.state === "running"

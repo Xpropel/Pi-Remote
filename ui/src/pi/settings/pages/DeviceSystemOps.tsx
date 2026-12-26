@@ -24,7 +24,7 @@ import {
   type SystemOpsFacts,
 } from "./systemOpsLogic"
 import { SystemOpsConfirm } from "./SystemOpsConfirm"
-import { useSystemOps, type SystemOpsRelayLike } from "./useSystemOps"
+import { systemOpsKey, useSystemOps, type SystemOpsRelayLike } from "./useSystemOps"
 import { t } from "../../../i18n/index.ts"
 
 export interface DeviceSystemOpsProps {
@@ -33,7 +33,11 @@ export interface DeviceSystemOpsProps {
   rooms: readonly RoomBusyLike[]
 }
 
-export function DeviceSystemOps({ relay, device, rooms }: DeviceSystemOpsProps) {
+export function DeviceSystemOps(props: DeviceSystemOpsProps) {
+  return <Operations key={systemOpsKey(props.relay, props.device)} {...props} />
+}
+
+function Operations({ relay, device, rooms }: DeviceSystemOpsProps) {
   const ops = useSystemOps(relay, device, rooms)
   const now = useNow(1000)
   const running = ops.status.state === "running"

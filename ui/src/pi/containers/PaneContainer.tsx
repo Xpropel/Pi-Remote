@@ -80,9 +80,11 @@ export function PaneContainer(props: PiContainerProps) {
 
   const parsedFile = useMemo(() => (ui.file ? parseFileTarget(ui.file) : null), [ui.file])
   const requestPath = parsedFile?.path ?? (ui.file || null)
+  const startLine = parsedFile?.line
+  const endLine = parsedFile?.endLine
   const highlightRange = useMemo(
-    () => (parsedFile?.line ? { start: parsedFile.line, end: parsedFile.endLine ?? parsedFile.line } : undefined),
-    [parsedFile?.line, parsedFile?.endLine],
+    () => startLine ? { start: startLine, end: endLine ?? startLine } : undefined,
+    [startLine, endLine],
   )
   const openFileTarget = useCallback(
     (raw: string) => {

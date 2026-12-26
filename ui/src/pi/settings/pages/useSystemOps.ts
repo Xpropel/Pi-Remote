@@ -26,6 +26,7 @@ import type { DeviceLike } from "./devicesLogic.ts"
 import { notifySettingsPiRestarted } from "./settingsWriteHooks.ts"
 import {
   deviceBusyOf,
+  deviceOpsSupportedOf,
   IDLE_OPERATION_STATUS,
   mergedOperationStatusOf,
   normalizePiUpdateInfo,
@@ -52,6 +53,7 @@ export type SystemOpsRelayLike = Pick<SettingsRelayLike,
 export interface SystemOpsDeviceLike extends DeviceLike {
   id: string
   features?: string[]
+  pairRef?: string
 }
 
 const POLL_MS = 2000
@@ -72,11 +74,17 @@ export interface UseSystemOps {
   reload: () => void
 }
 
+// Reset the entire operation view before rendering a different login or
+// registration, but keep an in-flight restart mounted during a disconnect.
+export function systemOpsKey(relay: SystemOpsRelayLike, device: SystemOpsDeviceLike) {
+  return JSON.stringify([settingsSessionKey(relay), device.id, device.pairRef])
+}
+
 export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceLike, rooms: readonly RoomBusyLike[]): UseSystemOps {
   const deviceId = device.id
   const relayRef = useRef(relay)
   useLayoutEffect(() => { relayRef.current = relay }, [relay])
-  const scopeKey = JSON.stringify([settingsSessionKey(relay), deviceId])
+  const scopeKey = systemOpsKey(relay, device)
   const scope = useMemo(() => ({ key: scopeKey }), [scopeKey])
   const live = useRef<typeof scope | null>(scope)
   const waiting = useRef<typeof scope | null>(null)
@@ -174,15 +182,16 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
     [runCommand, fetchUpdate, isCurrent],
   )
 
-  // Initial load on mount / device change.
+  const readable = device.online && deviceOpsSupportedOf(device) && relay.authed !== false && relay.browserOnline !== false
   useEffect(() => {
-    setLoadPhase("loading")
-    setDiag(null)
-    setUpdate(null)
-    setUpdateCheckError(null)
-    setStatus(IDLE_OPERATION_STATUS)
-    void loadAll(true)
-  }, [loadAll])
+    if (!readable) return
+    // Skip the throwaway subscription during a Strict Mode mount.
+    let active = true
+    void Promise.resolve().then(() => {
+      if (active && isCurrent()) void loadAll(true)
+    })
+    return () => { active = false }
+  }, [readable, loadAll, isCurrent])
 
   // One diag refresh, used when an operation lands: the version block and
   // the availability facts must reflect the post-operation device state.
@@ -244,19 +253,20 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
     }
   }, [running, kind, operationId, runCommand, fetchUpdate, refreshDiag, deviceId, isCurrent])
 
+  const expectedVersion = update?.canUpdate ? update.latestVersion : undefined
   const startOperation = useCallback(
     async (kind: OperationKind) => {
       checkTarget()
       if (confirmKind !== kind || !isCurrent() || !device.online || running || waiting.current === scope) {
         throw new Error(t("The selected computer changed. Review the target before continuing."))
       }
-      if (kind === "update_pi" && (!update?.latestVersion || !update.canUpdate)) {
+      if (kind === "update_pi" && !expectedVersion) {
         throw new Error(t("Check for Pi updates"))
       }
       waiting.current = scope
       let operationId: string | undefined
       try {
-        const args = kind === "update_pi" && update?.latestVersion ? { expectedVersion: update.latestVersion } : undefined
+        const args = kind === "update_pi" ? { expectedVersion } : undefined
         operationId = trackedOperationId(await runCommand(kind, args))
       } catch (error) {
         if (isCurrent() && updateVersionChanged(error)) void fetchUpdate()
@@ -269,7 +279,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
       ++updateSeq.current
       setStatus(operationStartedStatusOf(kind, Date.now(), operationId))
     },
-    [runCommand, update?.latestVersion, update?.canUpdate, fetchUpdate, checkTarget, confirmKind, scope, isCurrent, device.online, running],
+    [runCommand, expectedVersion, fetchUpdate, checkTarget, confirmKind, scope, isCurrent, device.online, running],
   )
 
   const recheckUpdate = useCallback(() => {

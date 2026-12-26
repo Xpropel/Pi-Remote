@@ -44,9 +44,13 @@ export class ProfileRestarts {
     }
   }
 
-  pending(target: string) {
+  pendingAt(target: string) {
     this.marks ??= this.read()
-    return (this.marks[target] ?? 0) > 0
+    return this.marks[target] ?? 0
+  }
+
+  pending(target: string) {
+    return this.pendingAt(target) > 0
   }
 
   set(target: string, pending: boolean, at = Date.now()) {

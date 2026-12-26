@@ -286,6 +286,29 @@ test("compactSystemOpLabelOf and compactSystemOpsSummaryOf: single-line compact 
   )
 })
 
+test("operations follow the reviewed computer and remember a manually dismissed reminder", async () => {
+  const { settingsOpsPanelId: panel } = await import("../ui/src/pi/settings/pages/settingsPiRestart.ts")
+  const available = id => ({ id, online: true, features: ["device.ops"], pairRef: id + "-registered" })
+  const devices = [available("a"), available("b")]
+  const relay = { authed: true, selectedDeviceId: "a", devices }
+  const closed = { scope: "visit", deviceId: null, reminder: 12 }
+  const manual = { ...closed, deviceId: "b", pairRef: "b-registered" }
+  assert.equal(panel(relay, "visit", 0, null), "a")
+  assert.equal(panel(relay, "visit", 12, closed), null)
+  assert.equal(panel(relay, "visit", 0, closed), null)
+  assert.equal(panel(relay, "visit", 13, closed), "a")
+  assert.equal(panel(relay, "visit", 13, manual), "b")
+  assert.equal(panel(relay, "new", 12, manual), "a")
+  assert.equal(panel({ ...relay, selectedDeviceId: null }, "visit", 13, null), null)
+  assert.equal(panel({ ...relay, selectedDeviceId: "gone" }, "visit", 13, null), null)
+  devices[0].online = false
+  assert.equal(panel(relay, "visit", 13, null), "a", "keep the restarting device mounted")
+  devices[1].pairRef = "replacement"
+  assert.equal(panel(relay, "visit", 13, manual), "a")
+  devices[0].features = []
+  assert.equal(panel(relay, "visit", 13, closed), null, "a reminder never falls back to an unrelated device")
+})
+
 test("settings Pi update and system ops wiring guards (including compact horizontal action bar)", () => {
   const sysOpsSrc = read("ui/src/pi/settings/pages/useSystemOps.ts")
   assert.match(sysOpsSrc, /notifySettingsPiRestarted/)
@@ -351,7 +374,7 @@ test("settings Pi update and system ops wiring guards (including compact horizon
   assert.match(actions, /phone \? MobileActionButton : SettingsActionButton/)
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
-  assert.match(devicesSrc, /initialAutoExpandedRef/)
+  assert.match(devicesSrc, /settingsOpsPanelId\(relay, scope, reminder, panel\)/)
   assert.match(devicesSrc, />\{t\("System operations"\)\}</)
 
   const mobileDevicesSrc = read("ui/src/pi/settings/mobile/pages/DevicesPage.tsx")

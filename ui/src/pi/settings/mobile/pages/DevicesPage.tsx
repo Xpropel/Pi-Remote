@@ -117,7 +117,7 @@ export function DevicesPage() {
   const { p, prefs, act } = useSettings()
   const { relay } = p
   const reducedMotion = useReducedMotion()
-  const devices = relay.devices ?? []
+  const devices = relay.devices
   const [armed, setArmed] = useState<string | null>(null)
   const [revoking, setRevoking] = useState<string | null>(null)
   const [probes, setProbes] = useState<Record<string, DeviceProbe>>({})

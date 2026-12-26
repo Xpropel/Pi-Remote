@@ -28,8 +28,12 @@ export function notifySettingsPiRestarted(
 }
 
 export function useSettingsPendingRestart(relay: SettingsRelayLike) {
+  return useSettingsPendingRestartAt(relay) > 0
+}
+
+export function useSettingsPendingRestartAt(relay: SettingsRelayLike) {
   const target = settingsTargetOf(relay)
-  const read = useCallback(() => profileRestarts.pending(target), [target])
+  const read = useCallback(() => profileRestarts.pendingAt(target), [target])
   return useSyncExternalStore(profileRestarts.subscribe, read, read)
 }
 

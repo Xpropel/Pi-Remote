@@ -157,3 +157,36 @@ for (const action of ["finish", "reject"]) {
     await expect(dialog).not.toContainText("Stale error")
   })
 }
+
+for (const layout of ["desktop", "phone"]) {
+  test(layout + " never commits the previous login's versions or downloads its diagnostics", async ({ page }) => {
+    await page.goto("http://127.0.0.1/?case=diag-" + layout)
+    const version = page.locator("#version")
+    const device = page.locator("#versions > :last-child")
+    const save = page.getByRole("button", { name: "Export" })
+    await expect(version).toHaveText("1.10.1")
+    await expect(device).toContainText("1.10.1")
+    const downloads: string[] = []
+    page.on("download", file => downloads.push(file.suggestedFilename()))
+    await page.evaluate(() => { Reflect.get(window, "gate").hold = true })
+    await save.click()
+    await expect(save).toBeDisabled()
+    await page.getByRole("button", { name: "New login" }).click()
+    await expect(version).toHaveText("1.10.2")
+    await expect(device).toContainText("1.10.2")
+    const samples = await page.evaluate(() => Reflect.get(window, "firstView") as string[])
+    expect(samples).toHaveLength(1)
+    expect.soft(samples[0]).not.toContain("1.10.1")
+    await page.evaluate(async () => {
+      Reflect.get(window, "gate").release()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await expect(save).toBeEnabled()
+    expect(downloads).toEqual([])
+    await expect(page.locator("#notice")).toHaveText("")
+    const downloaded = page.waitForEvent("download")
+    await save.click()
+    expect((await downloaded).suggestedFilename()).toContain("diagnostic")
+    expect(downloads).toHaveLength(1)
+  })
+}

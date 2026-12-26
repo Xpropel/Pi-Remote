@@ -177,5 +177,5 @@ test("settings Restart Pi loop wiring: Context / Hooks / feedback bar / rail / c
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
   assert.match(devicesSrc, /useSettingsPendingRestart/)
-  assert.match(devicesSrc, /deviceOpsSupportedOf/)
+  assert.match(devicesSrc, /settingsOpsPanelId/)
 })

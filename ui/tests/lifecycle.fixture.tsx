@@ -1,5 +1,9 @@
-import { StrictMode, useMemo, useState } from "react"
+import { StrictMode, useLayoutEffect, useMemo, useState } from "react"
 import { createRoot } from "react-dom/client"
+import type { Relay } from "../src/relay/useRelay"
+import { DeviceSystemOps } from "../src/pi/settings/pages/DeviceSystemOps"
+import { MobileSystemOpsPage } from "../src/pi/settings/mobile/pages/SystemOpsPage"
+import { useAboutDiagnostics } from "../src/pi/settings/pages/useAboutDiagnostics"
 import { PiLayerProvider } from "../src/components/pi/shared/layers"
 import { settingsPiRestartTargetOf } from "../src/pi/settings/pages/settingsPiRestart"
 import { SettingsWriteNote } from "../src/pi/settings/pages/settingsWriteFeedback"
@@ -117,8 +121,48 @@ function RestartControls() {
   </SettingsProvider>
 }
 
+const firstView: string[] = []
+function Diagnostics({ mobile }: { mobile: boolean }) {
+  const [login, signIn] = useState(1)
+  const relay = useMemo(() => ({
+    ...connection("same-server"), relayUrl: "https://example.invalid",
+    settingsSession: { id: String(login), current: () => true },
+    devices: [{ id: "laptop", name: "Desk", online: true, features: ["device.ops"] }],
+    runDeviceCommand: async (_id: string, command: string) => {
+      const piVersion = "1.10." + login
+      if (command === "get_host_diag") {
+        if (gate.hold) {
+          gate.hold = false
+          await new Promise<void>(resolve => { gate.release = resolve })
+        }
+        return { piVersion, nodeVersion: "24.0.0", platform: "linux" }
+      }
+      return command === "get_pi_update_info" ? { currentVersion: piVersion } : { state: "idle" }
+    },
+  }) as unknown as Relay, [login])
+  const about = useAboutDiagnostics(relay, "3.0.0", () => {})
+  useLayoutEffect(() => {
+    if (login > 1) firstView.push(document.getElementById("versions")!.textContent ?? "")
+  }, [login])
+  const props = { relay, device: relay.devices[0], rooms: [] }
+  return <>
+    <button onClick={() => signIn(n => n + 1)}>New login</button>
+    <button disabled={about.exporting} onClick={about.exportDiagnostics}>Export</button>
+    <output id="notice">{about.exportNotice}</output>
+    <div id="versions">
+      <output id="version">{about.version}</output>
+      {mobile ? <MobileSystemOpsPage {...props} onBack={() => {}} /> : <DeviceSystemOps {...props} />}
+    </div>
+  </>
+}
+
 const scenario = new URLSearchParams(location.search).get("case")
-Object.assign(window, { pending, counts, gate })
+Object.assign(window, { pending, counts, gate, firstView })
 createRoot(document.getElementById("root")!).render(
-  <StrictMode><PiLayerProvider>{scenario === "restart" ? <RestartControls /> : <Settings />}</PiLayerProvider></StrictMode>,
+  <StrictMode>
+    <PiLayerProvider>
+      {scenario === "restart" ? <RestartControls /> : scenario?.startsWith("diag")
+        ? <Diagnostics mobile={scenario === "diag-phone"} /> : <Settings />}
+    </PiLayerProvider>
+  </StrictMode>,
 )
