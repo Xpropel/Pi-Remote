@@ -103,6 +103,15 @@ run_local -i --mount "type=volume,src=$volume,dst=/app/data" "$image" -ec '
   test -n "$(find accounts rooms -type f ! -name .relay.lock -size +0c -print -quit)" || exit 1
   cd /app
   node deploy/docker/pre-upgrade-check.cjs --offline
+  node - <<JS
+try {
+  const held = require("./relay/scheduleRecovery.js").holdAfterRestore("/app/data/accounts");
+  if (held) console.log("Restored schedules on hold " + held + ". Check previous deliveries before scheduling again.");
+} catch {
+  console.error("Could not prepare the restored schedules. No volume was switched.");
+  process.exitCode = 1;
+}
+JS
 ' < "$2"
 printf 'volumes:\n  pi-remote-data:\n    external: true\n    name: "%s"\n' "$volume" > "$partial"
 ln "$partial" "$output"

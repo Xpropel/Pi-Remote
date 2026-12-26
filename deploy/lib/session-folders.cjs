@@ -5,9 +5,10 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { hash } = require("node:crypto");
+const { collect, collectAsync } = require("./session-stream.cjs");
 const { DATA_LIMITS } = require("./contract.generated.mjs");
 const { agentDirectory, piDirectory, normalizeDir, samePinnedDir, unsafePath } = require("./attach-env.cjs");
-const { encodeCwdDir, encodePinnedCwd, insideDir, locateForRemoval, readSessionHeader } = require("./attach-launch.cjs");
+const { encodeCwdDir, encodePinnedCwd, insideDir, locateForRemovalSteps, readSessionHeader } = require("./attach-launch.cjs");
 const { attachReadJsonObjectFile } = require("./config-bridge.cjs");
 const { sessionProjectKey, pinnedSessionProjects } = require("./config-io.cjs");
 const { filesInFolder, sessionFolders, sessionIdFromFileName } = require("../session-library.cjs");
@@ -308,9 +309,21 @@ function coverage(scope) {
   return tree ? (flat ? "both" : "tree") : flat ? "flat" : "listed";
 }
 
+// Writes retain a synchronous, uninterrupted check. A read-only export
+// can use the same directory and header checks in cancellable slices.
 function locate(scope, id, hint, empty = false) {
+  return collect(locateSteps(scope, id, hint, empty));
+}
+
+function locateAsync(scope, id, hint, current) {
+  return collectAsync(locateSteps(scope, id, hint, false), current, 3);
+}
+
+function* locateSteps(scope, id, hint, empty) {
   const failed = { ok: false, code: "session_switched", error: "Could not verify this session. Check the Pi history folder on the computer." };
   if (!/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) || scope.incomplete) return failed;
+  const suffix = id + ".jsonl";
+  let visited = 0;
   if (scope.allowed || scope.destinations?.size) {
     // Look only in the selected storage directories, then recheck each
     // matching identity against its actual header. Unrelated projects can
@@ -319,7 +332,8 @@ function locate(scope, id, hint, empty = false) {
       let found = null;
       let incomplete = false;
       for (const file of files(scope, () => { incomplete = true; })) {
-        if (sessionIdFromFileName(file) !== id) continue;
+        if (++visited % 256 === 0) yield;
+        if (!file.endsWith(suffix) || sessionIdFromFileName(file) !== id) continue;
         const project = projectOf(file, scope);
         if (project === null) continue;
         const owners = scope.flat.get(path.dirname(file));
@@ -333,7 +347,7 @@ function locate(scope, id, hint, empty = false) {
   }
   if (!scope.flat.size && scope.tree) {
     if (empty && !fs.lstatSync(scope.tree, { throwIfNoEntry: false })) return { ok: true, file: null };
-    return locateForRemoval(scope.tree, id, hint, scope.platform, scope.excluded);
+    return yield* locateForRemovalSteps(scope.tree, id, hint, scope.platform, scope.excluded);
   }
   try {
     let found = null;
@@ -341,15 +355,17 @@ function locate(scope, id, hint, empty = false) {
     if (scope.tree) {
       if (!fs.lstatSync(scope.tree, { throwIfNoEntry: false })) missing = true;
       else {
-        const legacy = locateForRemoval(scope.tree, id, null, scope.platform, scope.excluded);
+        const legacy = yield* locateForRemovalSteps(scope.tree, id, null, scope.platform, scope.excluded);
         if (!legacy.ok) return legacy;
         found = legacy.file;
       }
     }
     for (const [dir, owners] of scope.flat) {
+      yield;
       if (!fs.lstatSync(dir, { throwIfNoEntry: false })) { missing = true; continue; }
       for (const name of fs.readdirSync(dir)) {
-        if (!name.endsWith(".jsonl")) continue;
+        if (++visited % 256 === 0) yield;
+        if (!name.endsWith(suffix)) continue;
         if (sessionIdFromFileName(name) !== id) {
           if (name.endsWith("_" + id + ".jsonl")) return failed;
           continue;
@@ -390,4 +406,4 @@ function find(ctl, id) {
   return { id: String(id), path: result.file, cwd: String(header.cwd), deleted: false };
 }
 
-module.exports = { environment, selection, containsSource, sources, allows, folders, forRecord, forRecords, files, covers, coverage, locate, flatFile, find, projectOf, headerProject };
+module.exports = { environment, selection, containsSource, sources, allows, folders, forRecord, forRecords, files, covers, coverage, locate, locateAsync, flatFile, find, projectOf, headerProject };

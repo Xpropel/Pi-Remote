@@ -1,22 +1,16 @@
 /**
  * Browser-side helpers shared by Settings v2 Data & Privacy and About pages.
  *
- * Boundaries:
- *   - Touches **local caches only** (draft cache, command usage counts, this app's CacheStorage entries);
- *   - Never touches tokens, accounts, legacy pref keys, `pi_remote_pi_settings_v2`, or outbox (pending offline sends are not cache);
- *   - Data export runs only on explicit user click, never logs or uploads; session index keeps only id / title / timestamp / device / online state,
- *     never cwd, paths, body content, or credentials;
- *   - Pure functions (parse / pack / measure) have zero React or DOM deps and load directly in node --test.
+ * Command suggestion counts are disposable. Drafts, attachments, offline
+ * work, login records and other applications' caches are not. Keep exports
+ * explicit and local. Never log their contents.
  */
+import { SLASH_USAGE_EVENT, SLASH_USAGE_STORAGE_KEY } from "../../../chat/slashUsage.ts"
 import { DEFAULT_SETTINGS_PREFS, normalizeSettingsPrefs } from "../model.ts"
 import type { SettingsPrefs } from "../types.ts"
 import { t, tpl } from "../../../i18n/index.ts"
 
-/** Clearable cache keys in localStorage; excludes settings, tokens, outbox, and sidebar pins/archives. */
-export const LOCAL_CACHE_KEYS = ["pi_remote_drafts_v1", "pi_remote_slash_usage_v1"] as const
-
-/** Clearable cache keys in sessionStorage. */
-export const SESSION_CACHE_KEYS = ["pi_remote_draft_images_v1", "pi_remote_tab_drafts_v1"] as const
+export const CACHE_HINT = t("Clear command suggestion counts in this browser. Drafts, attachments and queued messages stay intact.")
 
 /** Import file size cap: settings JSON is normally < 100KB, so 1MB is already abnormal. */
 export const SETTINGS_IMPORT_MAX_CHARS = 1_000_000
@@ -26,100 +20,43 @@ export interface CacheStorageLike {
   removeItem(key: string): void
 }
 
-function storageGet(storage: CacheStorageLike | null | undefined, key: string): string | null {
-  if (!storage) return null
+function cacheStorage(): CacheStorageLike | null {
   try {
-    return storage.getItem(key)
+    return typeof window === "undefined" ? null : window.localStorage
   } catch {
     return null
   }
 }
 
-function storageRemove(storage: CacheStorageLike | null | undefined, key: string): boolean {
-  if (!storage) return false
+/** Count exactly the data the clear action owns. Never scan same-origin
+ * CacheStorage buckets looking for names similar to the application. */
+export function measureCacheBytes(storage: CacheStorageLike | null = cacheStorage()): number | null {
+  if (!storage) return null
   try {
-    if (storage.getItem(key) == null) return false
-    storage.removeItem(key)
-    return true
+    const raw = storage.getItem(SLASH_USAGE_STORAGE_KEY)
+    return raw == null ? 0 : new TextEncoder().encode(SLASH_USAGE_STORAGE_KEY + raw).length
   } catch {
-    return false
+    return null
   }
 }
 
-/** Approximate UTF-8 byte length; localStorage stores UTF-16 internally, normalized to UTF-8 to match file sizes. */
-function byteLength(text: string): number {
+/** null means the operation could not be verified, false means empty. */
+export function clearCacheStorage(storage: CacheStorageLike | null = cacheStorage()): boolean | null {
+  if (!storage) return null
   try {
-    return new TextEncoder().encode(text).length
+    if (storage.getItem(SLASH_USAGE_STORAGE_KEY) == null) return false
+    storage.removeItem(SLASH_USAGE_STORAGE_KEY)
+    if (storage.getItem(SLASH_USAGE_STORAGE_KEY) != null) return null
   } catch {
-    return text.length
+    return null
   }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(SLASH_USAGE_EVENT))
+  return true
 }
 
-/** Total local cache size (excludes settings / tokens / outbox). */
-export function measureCacheBytes(
-  local: CacheStorageLike | null | undefined,
-  session: CacheStorageLike | null | undefined,
-): number {
-  let total = 0
-  for (const key of LOCAL_CACHE_KEYS) {
-    const value = storageGet(local, key)
-    if (value != null) total += byteLength(key) + byteLength(value)
-  }
-  for (const key of SESSION_CACHE_KEYS) {
-    const value = storageGet(session, key)
-    if (value != null) total += byteLength(key) + byteLength(value)
-  }
-  return total
-}
-
-/** Clear local caches; returns whether at least one entry was removed. */
-export function clearCacheStorage(
-  local: CacheStorageLike | null | undefined,
-  session: CacheStorageLike | null | undefined,
-): boolean {
-  let removed = false
-  for (const key of LOCAL_CACHE_KEYS) removed = storageRemove(local, key) || removed
-  for (const key of SESSION_CACHE_KEYS) removed = storageRemove(session, key) || removed
-  return removed
-}
-
-/** CacheStorage buckets owned by this app (names containing pi-remote / pi_remote); leaves other origins untouched. */
-function isOwnedCacheName(name: string): boolean {
-  return /pi[-_]?remote/i.test(name)
-}
-
-/** Total size of this app's CacheStorage buckets; returns 0 if unavailable (no API / read error). */
-export async function measureBrowserCacheBytes(): Promise<number> {
-  try {
-    if (typeof caches === "undefined") return 0
-    let total = 0
-    for (const name of await caches.keys()) {
-      if (!isOwnedCacheName(name)) continue
-      const cache = await caches.open(name)
-      for (const request of await cache.keys()) {
-        const response = await cache.match(request)
-        if (!response) continue
-        total += (await response.clone().blob()).size
-      }
-    }
-    return total
-  } catch {
-    return 0
-  }
-}
-
-/** Delete this app's CacheStorage buckets; returns whether at least one bucket was deleted. */
-export async function clearBrowserCaches(): Promise<boolean> {
-  try {
-    if (typeof caches === "undefined") return false
-    const names = (await caches.keys()).filter(isOwnedCacheName)
-    if (names.length === 0) return false
-    const results = await Promise.all(names.map((name) => caches.delete(name)))
-    return results.some(Boolean)
-  } catch {
-    // CacheStorage may be unavailable in private browsing: ignore.
-    return false
-  }
+export function cacheNotice(removed: boolean | null) {
+  if (removed === null) return t("Could not clear command counts. Check browser storage.")
+  return removed ? t("Local cache cleared") : t("Local cache is already empty")
 }
 
 /** Cache size label: 0 -> "~0 KB"; <1MB -> KB; otherwise MB. Null (unknown) -> "—". */

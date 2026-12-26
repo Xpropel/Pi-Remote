@@ -121,19 +121,21 @@ const SCHEDULE_INTERVAL_CHIPS = [5, 10, 20, 30, 60]
 export function ScheduleCreateForm({
   variant,
   segment,
+  review,
   onCreate,
   onClose,
 }: {
   variant: CVariant
   segment: "steer" | "follow_up"
+  review?: { id: string; text: string }
   onCreate: (input: ScheduleCreateInput) => Promise<unknown>
   onClose: () => void
 }) {
   const phone = variant === "phone"
   const t = rowText(variant)
-  const [text, setText] = useState("")
+  const [text, setText] = useState(review?.text ?? "")
   const [kind, setKind] = useState<"once" | "every">("once")
-  const [when, setWhen] = useState(() => toLocalInputValue(Date.now() + 10 * 60 * 1000))
+  const [when, setWhen] = useState(() => review ? "" : toLocalInputValue(Date.now() + 10 * 60 * 1000))
   const [occurrence, setOccurrence] = useState("")
   const times = kind === "once" ? localScheduleTimes(when) : []
   const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
@@ -185,7 +187,7 @@ export function ScheduleCreateForm({
       return
     }
     const now = Date.now()
-    const input: ScheduleCreateInput = { text: body, segment, kind }
+    const input: ScheduleCreateInput = { text: body, segment, kind, ...(review && { replaces: review.id }) }
     if (kind === "once") {
       if (when && !times.length) {
         setError(__piT("This time does not exist in your time zone. Choose another time."))
@@ -252,6 +254,9 @@ export function ScheduleCreateForm({
   }
   return (
     <fieldset disabled={saving} data-slot="pi-schedule-form" className="m-0 flex min-w-0 flex-col gap-2 border-0 px-0 py-2" onChange={() => setError(null)}>
+      {review && <p className={cn(t.sub, C_SECONDARY)}>
+        {__piT("Choose a new time or interval. The previous schedule will not resume.")}
+      </p>}
       <textarea
         data-cw-id="pi-schedule-text"
         aria-label={__piT("Scheduled message content")}
@@ -513,6 +518,7 @@ export function PiQueuePanel({
   const outboxItems = outbox?.items ?? []
   const scheduleItems = schedules ?? []
   const armedSchedules = scheduleItems.filter((s) => s.state === "armed").length
+  const heldSchedules = scheduleItems.filter((s) => s.state === "held").length
   const [scheduleFormOpen, setScheduleFormOpen] = useState(false)
   // Entering edit mode (panel "Edit" or transcript queued-bubble "Edit"), finishing full-text load, or returning after save error: focus editor and place caret at end
   // (the clicked "Edit" button was replaced by the editor, so without this focus falls back to body).
@@ -524,7 +530,7 @@ export function PiQueuePanel({
     el.focus()
     el.setSelectionRange(el.value.length, el.value.length)
   }, [editReadyId])
-  const pending = remote.items.filter((i) => i.status === "pending").length + host.steering.length + host.followUp.length + outboxItems.length + armedSchedules
+  const pending = remote.items.filter((i) => i.status === "pending").length + host.steering.length + host.followUp.length + outboxItems.length + armedSchedules + heldSchedules
   const rowY = phone ? "py-2" : "py-1.5"
   // Section headers are small gray text; non-first sections get a hairline divider above (same as menu separators, spanning card width on desktop).
   const sectionHead = (label: ReactNode, first: boolean) => (
@@ -662,7 +668,7 @@ export function PiQueuePanel({
       {!bare && (
         <div className={cn("flex items-center justify-between pb-1", t.main)}>
           <span className="font-(--cw-weight-semibold) text-(--cw-text)">{__piT("Queue")}</span>
-          <span className={cn(t.sub, C_SECONDARY)}>{queueSummary(pending, outboxItems.filter(item => item.status === "failed").length, armedSchedules)}</span>
+          <span className={cn(t.sub, C_SECONDARY)}>{queueSummary(pending, outboxItems.filter(item => item.status === "failed").length + heldSchedules, armedSchedules)}</span>
         </div>
       )}
       {outboxItems.length > 0 && (
@@ -700,13 +706,16 @@ export function PiQueuePanel({
               const cancel = scheduleCancelAction(s)
               return (
                 <div key={s.id} data-slot="pi-schedule-row" data-state={s.state} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
-                  <ScheduleBody entry={s} phone={phone} fetchText={isStatic ? undefined : fetchScheduleText} className={t.main}>
-                    {!phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                  <ScheduleBody entry={s} phone={phone} fetchText={isStatic ? undefined : fetchScheduleText} className={t.main}
+                    review={s.state === "held" && !isStatic && onScheduleCreate ? (text, close) =>
+                      <ScheduleCreateForm variant={variant} segment={s.segment} review={{ id: s.id, text }}
+                        onCreate={onScheduleCreate} onClose={close} /> : undefined}>
+                    {!phone && (s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
                       <IconAction icon={X} label={cancel.label} title={cancel.title} onClick={() => onScheduleCancel(s.id)} />
                     )}
                   </ScheduleBody>
                   <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
-                  {phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                  {phone && (s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
                     <div className={cn("-mr-2 flex justify-end", t.sub)}>
                       <TextButton variant={variant} label={cancel.label} onClick={() => onScheduleCancel(s.id)}>{cancel.text}</TextButton>
                     </div>

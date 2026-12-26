@@ -28,10 +28,10 @@ import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
 import {
-  clearBrowserCaches,
+  CACHE_HINT,
+  cacheNotice,
   clearCacheStorage,
   formatCacheSize,
-  measureBrowserCacheBytes,
   measureCacheBytes,
 } from "./dataTools"
 import "./about.css"
@@ -68,24 +68,13 @@ function AboutValueRow({
   )
 }
 
-function initialCacheBytes(): number | null {
-  try {
-    if (typeof window === "undefined") return null
-    return measureCacheBytes(window.localStorage, window.sessionStorage)
-  } catch {
-    return null
-  }
-}
-
 export function AboutPage() {
   const { p, act, setPage } = useSettings()
   const { relay } = p
   const restart = useSettingsPiRestart(relay, act.notify)
   const piUpdate = useSettingsPiUpdate(relay, act.notify)
   const now = useNow(piUpdate.running ? 1000 : 60_000)
-  // Measure synchronous localStorage cache first; effect fills in CacheStorage so first paint avoids "Loading...".
-  const [cacheBytes, setCacheBytes] = useState<number | null>(initialCacheBytes)
-  const [clearing, setClearing] = useState(false)
+  const [cacheBytes, setCacheBytes] = useState<number | null>(measureCacheBytes)
   const [licensesOpen, setLicensesOpen] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateText, setUpdateText] = useState("")
@@ -102,43 +91,12 @@ export function AboutPage() {
     }
   }, [relay.serverProto, relay.authed, relay.relayUrl, relay.transportUrl])
 
-  const refreshCache = async () => {
-    let local = 0
-    try {
-      local = measureCacheBytes(window.localStorage, window.sessionStorage)
-    } catch {
-      local = 0
-    }
-    const extra = await measureBrowserCacheBytes()
-    return local + extra
-  }
-
-  useEffect(() => {
-    let alive = true
-    void refreshCache().then((bytes) => {
-      if (alive) setCacheBytes(bytes)
-    })
-    return () => {
-      alive = false
-    }
-    // Measure once on mount; clear action refreshes it directly.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
   const { exporting, exportDiagnostics, exportNotice, clearExportNotice, diagDeviceId, loading, version } = useAboutDiagnostics(relay, relayHealthVersion, act.notify)
 
-  const clearCache = async () => {
-    if (clearing) return
-    setClearing(true)
-    try {
-      clearCacheStorage(window.localStorage, window.sessionStorage)
-    } catch {
-      // Privacy mode / disabled storage: still clear CacheStorage even if localStorage clearing throws.
-    }
-    await clearBrowserCaches()
-    setCacheBytes(await refreshCache())
-    setClearing(false)
-    act.notify(t("Local cache cleared. Session records on the device are unaffected."))
+  const clearCache = () => {
+    const removed = clearCacheStorage()
+    setCacheBytes(measureCacheBytes())
+    act.notify(cacheNotice(removed), removed === null ? "warn" : undefined)
   }
 
   const checkUpdate = async () => {
@@ -240,20 +198,17 @@ export function AboutPage() {
         <div className="settings-about-row settings-about-row--desc">
           <span className="settings-about-text">
             <span className="settings-about-kd">
-              <SettingsHoverTitle tooltip={t("Clearing only removes this browser’s local cache and does not affect session records on the device")}>{t("Local cache")}</SettingsHoverTitle>
+              <SettingsHoverTitle tooltip={CACHE_HINT}>{t("Local cache")}</SettingsHoverTitle>
             </span>
           </span>
           <span className="settings-about-row-end">
-            <span className="settings-about-value">{cacheBytes == null ? t("Loading…") : formatCacheSize(cacheBytes)}</span>
+            <span className="settings-about-value">{formatCacheSize(cacheBytes)}</span>
             <button
               type="button"
               className="settings-about-button"
-              disabled={clearing}
-              onClick={() => {
-                void clearCache()
-              }}
+              onClick={clearCache}
             >
-              {clearing ? t("Clearing…") : t("Clear cache")}
+              {t("Clear cache")}
             </button>
           </span>
         </div>

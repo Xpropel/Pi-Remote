@@ -151,7 +151,7 @@ test("all settings pages remove obvious filler copy and keep 1.5s hover tooltips
     ["IdentitySection.tsx", "IDENTITY_PHASE_NOTE"],
     ["NotificationsPage.tsx", "Send system notifications through the browser"],
     ["PrivacyPage.tsx", "modify device data"],
-    ["AboutPage.tsx", "Clearing only removes this browser"],
+    ["AboutPage.tsx", "CACHE_HINT"],
   ]) {
     const d = read(`ui/src/pi/settings/pages/${page}`)
     const m = read(`ui/src/pi/settings/mobile/pages/${page}`)

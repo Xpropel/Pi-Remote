@@ -143,6 +143,8 @@ sh data.sh restore ./backup/relay.tgz ./backup/recovered.yml --expect SAVED_SHA2
 docker compose -f docker-compose.yml -f backup/recovered.yml config --quiet
 ```
 
+The helper leaves active schedules on hold in the **new** volume. A normal restart of the original volume still resumes them. In the recovered session queue, dismiss the message or review it and choose a new time or interval. A raw tar extraction skips this protection.
+
 After the check succeeds, stop the old relay and keep the Pi computers disconnected. Review any registrations that were revoked after the backup and any scheduled messages that may already have been sent. Keep the service on loopback while selecting the recovered volume. Check the account and grants before reconnecting one trusted computer to verify the expected sessions and a test reply.
 
 ```sh

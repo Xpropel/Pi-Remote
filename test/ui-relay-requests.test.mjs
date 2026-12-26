@@ -78,6 +78,11 @@ function readWindow(query, cached, mode = "refresh", signal = new AbortControlle
 test("authentication requires v5 and a complete single-account roster before the connection is live", () => {
   const auth = { type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, boot: "test", accountId: owner.accountId, caps: [], ...roster(1) }
   assert.deepEqual(viewerHandshake(auth).roster, roster(1))
+  assert.equal(viewerHandshake(auth).server.transcriptPersistence, undefined)
+  for (const transcriptPersistence of [true, false]) {
+    assert.equal(viewerHandshake({ ...auth, transcriptPersistence }).server.transcriptPersistence, transcriptPersistence)
+  }
+  assert.equal(viewerHandshake({ ...auth, transcriptPersistence: "false" }), null)
   assert.equal(viewerHandshake(auth, "key"), null)
   assert.equal(viewerHandshake({ ...auth, auth: "key" }, "token"), null)
   const key = { ...auth, auth: "key", viewerId: "viewer-key", viewerAdmin: true, requireAdminForCommands: true }

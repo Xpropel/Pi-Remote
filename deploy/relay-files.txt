@@ -64,6 +64,7 @@ roster.js
 schedule.js
 scheduleHandoff.js
 scheduleRecord.js
+scheduleRecovery.js
 scheduleStore.js
 sendLedger.js
 server.js

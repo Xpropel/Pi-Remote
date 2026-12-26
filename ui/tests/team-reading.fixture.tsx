@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useState, useLayoutEffect } from "react"
+import { addHistory, taskData, taskReads } from "./team-reading.tasks"
 import { createRoot } from "react-dom/client"
 import "../src/pi/styles/tokens.local.css"
 import "../src/pi/styles/tokens.css"
@@ -7,19 +8,22 @@ import "../src/pi/team/team.css"
 import { PiRoot } from "../src/components/pi/shared/PiRoot"
 import { PiLayerProvider } from "../src/components/pi/shared/layers"
 import { usePiDevice } from "../src/pi/hooks/usePiDevice"
-import { ProjectView } from "../src/pi/team/ProjectView"
+import { loadCatalog } from "../src/i18n"
 import { TeamDrafts } from "../src/pi/team/drafts"
 import { TeamPreview } from "../src/pi/team/stream"
 import { messageLiteral } from "../src/pi/team/generated/models"
 import type { SessionRef, TeamClient, History } from "../src/pi/team/api"
 import type { Channel } from "../src/pi/team/useTeam"
 
+await loadCatalog()
+const { ProjectView } = await import("../src/pi/team/ProjectView")
+
 // Mount the normal project reader with a local member and several pages of hits.
 // Any extra lookup is visible to the test even when it returns the same data.
 const sessions = [{ id: "plans", title: "发布计划" }, { id: "notes", title: "Project notes" }]
 const archive = { id: "retrospective", title: "回顾 · Retrospective" }
 const reads: string[] = []
-Object.assign(window, { reads })
+Object.assign(window, { reads, taskReads })
 const paragraph = "交付时间 · Review the dates and confirm the estimates. **最新进展** 🧑🏽‍💻\n\n"
 const long = "项目".repeat(9500) + "a".repeat(110000)
 const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
@@ -32,16 +36,18 @@ const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
   }
 })
 const history = (id: string, projectId: string, end: number): History => ({
-  thread: { id, projectId, title: "Team" }, running: null, more: end > 40,
+  thread: { id, projectId, title: "Team" }, running: channel.preview.get()?.id ?? null, more: end > 40,
   messages: id === "plans" ? messages.slice(Math.max(0, end - 40), end) : [],
 })
 const client = {
   account: { role: "member" },
   drafts: new TeamDrafts(),
-  resource: (key: string, { projectId }: { projectId: string }) => ({
-    key, read: async () => key === "threads"
-      ? { projectId, items: projectId === "Archive" ? [archive] : sessions, page: {} }
-      : { total: 0, pending: [] },
+  resource: (key: string, { projectId, taskId }: { projectId: string; taskId?: string }, query = {}) => ({
+    key: JSON.stringify([key, projectId, taskId, query]), read: async () => {
+      if (key === "threads") return { projectId, items: projectId === "Archive" ? [archive] : sessions, page: {} }
+      if (projectId === "Archive") return { total: 0, pending: [] }
+      return taskData(key, taskId, query)
+    },
   }),
   transcript: (id: string, project: string) => ({ key: id, read: async () => history(id, project, messages.length) }),
   matchedPage: async (id: string, project: string, hit: { seq: number }) => {
@@ -63,10 +69,23 @@ const client = {
       page: { next: start > rows.length ? String(start - rows.length) : null } }
   },
 } as unknown as TeamClient
-const channel = { connected: true, threadReady: true, messages: 1, threads: 1, tasks: 1, preview: new TeamPreview() } as Channel
+const channel = { connected: true, connection: 1, threadReady: true, messages: 1, threads: 1, tasks: 1, preview: new TeamPreview() } as Channel
 
 export function Reader() {
   const device = usePiDevice()
+  const [generation, update] = useState(1)
+  const [messages, publish] = useState(1)
+  useLayoutEffect(() => {
+    Object.assign(window, {
+      addTasks: (count: number) => { addHistory(count); update(n => n + 1) },
+      appendReply: (text: string) => {
+        const preview = channel.preview
+        const offset = preview.get()?.bytes ?? 0
+        preview.append("Studio", "plans", { taskId: "live", text, offset }, false)
+        if (!offset) publish(n => n + 1)
+      },
+    })
+  }, [])
   const [thread, select] = useState<SessionRef | undefined>(sessions[0])
   const [name, change] = useState("Studio")
   const project = { id: name, name, device: "Lab", bits: 3, online: true, revision: 1, owner: null, approval: false, reviewerAvailable: null }
@@ -75,9 +94,10 @@ export function Reader() {
       <PiLayerProvider>
         <div className="pt-app"><div className="pt-shell">
           <header className="pt-header">
+            <button className="pt-link" onClick={() => select(undefined)}>List</button>
             <button className="pt-link" onClick={() => { change("Archive"); select(archive) }}>Switch project</button>
           </header>
-          <ProjectView key={project.id} client={client} project={project} channel={channel} phone={!device.desktop}
+          <ProjectView key={project.id} client={client} project={project} channel={{ ...channel, tasks: generation, messages }} phone={!device.desktop}
             thread={thread} select={select} inbox={false} clearInbox={() => {}} />
         </div></div>
       </PiLayerProvider>

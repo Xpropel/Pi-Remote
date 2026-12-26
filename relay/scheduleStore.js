@@ -75,7 +75,7 @@ class ScheduleStore {
         // run. Count read retries from recovery, not from creation.
         entry._checkReceiptUntil = now + SCHEDULE_CONFIRM_MS;
       }
-      if (entry.state !== "armed") entry._restoreAlert = true;
+      if (entry.state !== "armed" && entry.state !== "held") entry._restoreAlert = true;
       bucket.set(entry.id, entry);
       if (recovered) this._noteDirty(entry);
     }
@@ -101,6 +101,7 @@ class ScheduleStore {
       const record = persistOf(entry);
       // Only the store needs a retry key. Never include it in lists, updates or acks.
       if (entry.creationKey) record.creationKey = entry.creationKey;
+      if (entry.replaces) record.replaces = entry.replaces;
       if (entry._accessRevision) record.accessRevision = entry._accessRevision;
       // Disk only. A crash or a failed post-dispatch write must not replay a
       // prompt that may already have reached the host.
@@ -288,6 +289,16 @@ class ScheduleStore {
       if (!access.shared) return null;
       if (access.revision) entry._accessRevision = access.revision;
     }
+    // Replacing an offline recovery copy must commit both states at once.
+    // Retain the earlier creation key so a replay can only reconcile it.
+    const held = fields.replaces && bucket.get(fields.replaces);
+    let retired;
+    if (fields.replaces) {
+      if (!held || held.state !== "held" || held.roomId !== entry.roomId || held.deviceId !== entry.deviceId) return null;
+      retired = { ...held, state: "retired", retireReason: "replaced", stateAt: now };
+      bucket.set(held.id, retired);
+      entry.replaces = held.id;
+    }
     if (fields.creationKey) entry.creationKey = fields.creationKey;
     if (fields.kind === "once") entry.at = fields.at;
     else entry.intervalMs = fields.intervalMs;
@@ -296,6 +307,7 @@ class ScheduleStore {
     const commit = {};
     if (!this._persist(accountId, commit)) {
       bucket.delete(entry.id);
+      if (held) bucket.set(held.id, held);
       if (!commit.installed) return null;
       // The rename happened but directory sync failed. Try to restore
       // the previous table before reporting a failed creation. If even
@@ -306,6 +318,7 @@ class ScheduleStore {
       this._pendingWrites.add(accountId);
       if (rollback.installed) return null;
       entry._uncertainCreation = true;
+      if (held) bucket.set(held.id, retired);
       bucket.set(entry.id, entry);
     }
     this._noteDirty(entry);
@@ -401,7 +414,7 @@ class ScheduleStore {
     const bucket = this._load(accountId);
     const out = [];
     for (const entry of bucket.values()) {
-      if (entry.roomId !== roomId || entry.retireReason === "access_changed") continue;
+      if (entry.roomId !== roomId || entry.retireReason === "access_changed" || entry.retireReason === "replaced") continue;
       if (pastRetention(entry, now)) continue;
       out.push(wireOf(entry));
     }
@@ -415,16 +428,16 @@ class ScheduleStore {
     for (const accountId of this._knownAccounts()) {
       for (const entry of this._accounts.get(accountId).values()) {
         if (entry.retireReason === "access_changed") continue;
-        if (entry.state === "armed" || (includePending && entry.deliveryPending) || (includeRecovery && (entry._checkReceiptUntil || entry._restoreAlert))) out.push(entry);
+        if (entry.state === "armed" || (includePending && entry.deliveryPending) || (includeRecovery && (entry.state === "held" || entry._checkReceiptUntil || entry._restoreAlert))) out.push(entry);
       }
     }
     return out;
   }
 
-  armedCount(accountId, roomId = null) {
+  armedCount(accountId, roomId = null, includeHeld = false) {
     let armed = 0;
     for (const entry of this._load(accountId).values()) {
-      if (entry.state !== "armed") continue;
+      if (entry.state !== "armed" && !(includeHeld && entry.state === "held")) continue;
       if (roomId && entry.roomId !== roomId) continue;
       armed += 1;
     }
@@ -435,7 +448,7 @@ class ScheduleStore {
     for (const accountId of this._knownAccounts()) {
       for (const entry of this._accounts.get(accountId).values()) {
         if (entry.roomId !== room.id || pastRetention(entry, now)) continue;
-        if (entry.state === "armed" || (awaitingReceipt(entry) && matchesTarget(entry, room))) return true;
+        if (entry.state === "armed" || entry.state === "held" || (awaitingReceipt(entry) && matchesTarget(entry, room))) return true;
       }
     }
     return false;

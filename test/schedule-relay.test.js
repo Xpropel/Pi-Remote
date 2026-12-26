@@ -976,3 +976,88 @@ test("a replay burst chooses the first definite result ahead of an uncertain one
   assert.equal(room.finalFrames.get(cid).disposition, "canceled");
   assert.equal(room.finalFrames.get("second").disposition, "failed");
 });
+
+test("restoring an earlier personal backup never dispatches an old schedule, even after another restart", async t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const service = path.join(root, "app"), backup = path.join(root, "copy"), recovered = path.join(root, "recovered");
+  const begin = base => boot({ dataDir: path.join(base, "rooms"), accountsDir: path.join(base, "accounts"),
+    scheduleTickMs: 600000 });
+  const run = (...args) => require("../deploy/personal.cjs").configure({ root: service, env: {}, args, write() {} });
+  const raw = path.join(service, "data");
+  const initial = await begin(raw);
+  const at = Date.now() + 90000;
+  const once = { type: "schedule_create", roomId: R1, text: "saved once", segment: "steer", kind: "once", at,
+    creationKey: "private-creation-once" };
+  const repeating = { type: "schedule_create", roomId: R1, text: "saved repeat", segment: "follow_up", kind: "every",
+    intervalMs: 60000, creationKey: "private-creation-every" };
+  let single, again;
+  try {
+    await extensionRoom(initial, R1);
+    const { v } = await viewer(initial, CAPS);
+    single = (await query(v, once)).data;
+    again = (await query(v, repeating)).data;
+    assert.ok(single.id && again.id);
+  } finally { await initial.close(); }
+  const created = run("--backup", backup);
+  const original = await begin(raw);
+  try {
+    const host = await extensionRoom(original, R1);
+    original.schedule.tick(at + 1);
+    for (const entry of [single, again]) {
+      const cmd = await host.type("command", f => f.args?.cid === entry.id + "_1");
+      host.send({ type: "command_result", id: cmd.id, room: R1, ok: true, data: { disposition: "started" } });
+    }
+    const view = await viewer(original, CAPS);
+    await query(view.v, { type: "schedule_list", roomId: R1 });
+  } finally { await original.close(); }
+
+  const ready = run("--restore-backup", backup, "--expect", created.sha256, "--out", recovered);
+  const restored = await begin(recovered);
+  try {
+    const host = await extensionRoom(restored, R1);
+    restored.schedule.tick(at + 2);
+    // Synchronize on the same socket so an earlier dispatch cannot hide
+    // behind the separate viewer request.
+    host.send({ type: "sync", room: R1 });
+    await host.type("room_registered");
+    assert.equal(host.frames.filter(f => f.type === "command").length, 0, "a previously executed message was resent");
+    assert.equal(created.armedSchedules, 2);
+    assert.equal(ready.heldSchedules, 2);
+    assert.equal(ready.armedSchedules, 0);
+    assert.equal(ready.backupSha256, created.sha256);
+    assert.notEqual(ready.sha256, created.sha256);
+    assert.equal(run("--verify-backup", backup, "--expect", created.sha256).armedSchedules, 2);
+    const { v } = await viewer(restored, CAPS);
+    const list = await query(v, { type: "schedule_list", roomId: R1 });
+    assert.deepEqual(list.data.schedules.map(s => s.state), ["held", "held"]);
+    const retry = await query(v, once);
+    assert.equal(retry.data.state, "held", "retrying an earlier creation cannot resume it");
+    assert.equal(retry.data.id, single.id);
+    assert.equal((await query(v, { type: "schedule_text", scheduleId: single.id })).data.text, once.text);
+  } finally { await restored.close(); }
+
+  const reopened = await begin(recovered);
+  try {
+    const host = await extensionRoom(reopened, R1);
+    const { v } = await viewer(reopened, CAPS);
+    const presented = await query(v, { type: "schedule_list", roomId: R1 });
+    assert.deepEqual(presented.data.schedules.map(s => s.state), ["held", "held"]);
+    const replacement = { ...once, replaces: single.id, creationKey: "after-review-0001", text: "reviewed", at: at + 5000 };
+    const approved = await query(v, replacement);
+    assert.ok(approved.ok, approved.error);
+    assert.notEqual(approved.data.id, single.id);
+    assert.equal(approved.data.state, "armed");
+    assert.equal((await query(v, replacement)).data.id, approved.data.id);
+    const conflict = await query(v, { ...replacement, creationKey: "other-review-0002" });
+    assert.equal(conflict.ok, false);
+    assert.equal((await query(v, { type: "schedule_cancel", scheduleId: again.id })).data.state, "retired");
+    reopened.schedule.tick(at + 5001);
+    const delivered = await host.type("command", f => f.args?.cid === approved.data.id + "_1");
+    assert.equal(delivered.args.message, "reviewed");
+    host.send({ type: "command_result", id: delivered.id, room: R1, ok: true, data: { disposition: "started" } });
+    host.send({ type: "sync", room: R1 });
+    await host.type("room_registered");
+    assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+  } finally { await reopened.close(); }
+});

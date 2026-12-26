@@ -37,7 +37,8 @@ import { readOnlyHintOf, useSettingsDocument, useSettingsWriter } from "./settin
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
 import {
   buildDataExport,
-  clearBrowserCaches,
+  CACHE_HINT,
+  cacheNotice,
   clearCacheStorage,
   downloadTextFile,
   parseSettingsImport,
@@ -61,7 +62,6 @@ export function PrivacyPage() {
   const blockImages = effectiveSettingsBoolOf(settingsDoc.data, writer.applied, "images.blockImages")
   const fileInput = useRef<HTMLInputElement | null>(null)
   const [exporting, setExporting] = useState(false)
-  const [clearing, setClearing] = useState(false)
 
   const ready =
     relay.authed &&
@@ -126,18 +126,9 @@ export function PrivacyPage() {
     act.notify(t("Local settings imported"))
   }
 
-  const clearCache = async () => {
-    if (clearing) return
-    setClearing(true)
-    let removed = false
-    try {
-      removed = clearCacheStorage(window.localStorage, window.sessionStorage)
-    } catch {
-      removed = false
-    }
-    const browserCleared = await clearBrowserCaches()
-    setClearing(false)
-    act.notify(removed || browserCleared ? t("Local cache and index cleared") : t("No cache to clear on this device"))
+  const clearCache = () => {
+    const removed = clearCacheStorage()
+    act.notify(cacheNotice(removed), removed === null ? "warn" : undefined)
   }
 
   return (
@@ -146,7 +137,6 @@ export function PrivacyPage() {
 
       <SettingsGroup
         label={t("Privacy")}
-        tooltip={t("Pi-Remote only mirrors device sessions to this browser; the relay server does not store session content")}
         first
       >
         <SettingsRow
@@ -236,14 +226,11 @@ export function PrivacyPage() {
             }}
           />
           <SettingsActionButton
-            title={t("Clear local cache and index")}
-            label={clearing ? t("Clearing…") : t("Clear cache")}
-            hint={t("Does not delete original session history on the device")}
+            title={t("Clear cache")}
+            label={t("Clear cache")}
+            hint={CACHE_HINT}
             tone="danger"
-            disabled={clearing}
-            onClick={() => {
-              void clearCache()
-            }}
+            onClick={clearCache}
           />
         </SettingsActionBar>
       </SettingsGroup>

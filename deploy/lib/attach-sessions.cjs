@@ -27,8 +27,12 @@ function failure(code) {
 }
 
 function current(ctl, op) {
-  return ctl.authed && !ctl.closing && ctl.ws === op.socket && ctl.manifestBatch === op.connection &&
-    ctl.sessionFiles.get(op.frame.requestId) === op;
+  if (!ctl.authed || ctl.closing || ctl.ws !== op.socket || ctl.manifestBatch !== op.connection) return false;
+  if (!op.sharedRead) return ctl.sessionFiles.get(op.frame.requestId) === op;
+  // The request map is the owner. Cancelling the last reader retires
+  // the shared file read, even when its first requester left earlier.
+  for (const member of ctl.sessionFiles.values()) if (member.read === op) return true;
+  return false;
 }
 
 function running(ctl, id) {
@@ -41,29 +45,49 @@ function running(ctl, id) {
   return false;
 }
 
-function verify(ctl, op) {
+function selected(ctl, op, scope) {
   if (!current(ctl, op)) throw failure("device_offline");
   const { frame } = op;
-  const scope = history.folders(ctl);
   const mode = library.contentMode(ctl);
   if (frame.op === EXPORT) {
-    if (mode.tag === "locked" || !!mode.key !== !!frame.binding) throw failure("crypto_required");
-    if (op.mode && op.mode.tag !== mode.tag) throw failure("key_mismatch");
+    if (mode.tag === "locked" || (!op.sharedRead && !!mode.key !== !!frame.binding)) throw failure("crypto_required");
+    if (op.contentTag && op.contentTag !== mode.tag) throw failure("key_mismatch");
   }
   const { record, code } = library.authorized(ctl, scope, frame.sessionId, frame.fileRevision, mode);
   if (code) throw failure(code);
   // An external copy may have appeared after the last acknowledged scan.
   // A file hint or a path supplied by the caller never selects the target.
   if (scope.incomplete) throw failure("busy");
-  const found = history.locate(scope, frame.sessionId, null);
+  if (op.record && op.record.file !== record.file) throw failure("revision_conflict");
+  return { record, mode };
+}
+
+function checkedPath(ctl, record, found) {
   if (!found.ok || !found.file || !samePinnedDir(record.file, found.file, ctl.platform)) {
     throw failure("revision_conflict");
   }
+}
+
+function verify(ctl, op) {
+  const scope = history.folders(ctl);
+  const result = selected(ctl, op, scope);
+  checkedPath(ctl, result.record, history.locate(scope, op.frame.sessionId, null));
+  const { frame } = op;
   if ((frame.op === RENAME || frame.op === DELETE) && running(ctl, frame.sessionId)) {
     throw failure("session_running");
   }
-  if (op.record && op.record.file !== record.file) throw failure("revision_conflict");
-  return { record, mode };
+  return result;
+}
+
+async function verifyExport(ctl, op) {
+  const scope = history.folders(ctl);
+  const { record } = selected(ctl, op, scope);
+  const found = await history.locateAsync(scope, op.frame.sessionId, null, () => current(ctl, op));
+  checkedPath(ctl, record, found);
+  // A scope change, account switch or local edit can arrive while the
+  // directory scan yields. Re-evaluate the selected file before using it.
+  if (history.selection(ctl) !== op.selection) throw failure("revision_conflict");
+  return selected(ctl, op, history.forRecord(ctl, record));
 }
 
 function lockFile(ctl, record) {
@@ -110,30 +134,78 @@ async function confirm(ctl, op) {
   return item.row;
 }
 
-async function execute(ctl, op) {
-  const { frame } = op;
-  const { deviceId, sessionId, fileRevision } = frame;
-  const target = { deviceId, sessionId, fileRevision };
+async function ready(ctl, op) {
   if (ctl.libraryScan) await ctl.libraryScan.promise;
   if (!current(ctl, op)) throw failure("device_offline");
   if (ctl.librarySequence === 1) await library.runScan(ctl, true);
-  const { record, mode } = verify(ctl, op);
+}
+
+async function readExport(ctl, task) {
+  // Allow requests already received in this turn to join or cancel.
+  await yieldTurn();
+  await ready(ctl, task);
+  const { record } = await verifyExport(ctl, task);
+  task.record = record;
+  const data = await exportSessionFileAsync(record.file, task.frame.format, {
+    sessionId: task.frame.sessionId, current: () => current(ctl, task),
+  });
+  await verifyExport(ctl, task);
+  return data;
+}
+
+function exportTag(ctl, binding) {
+  const mode = library.contentMode(ctl);
+  if (mode.tag === "locked" || !!mode.key !== !!binding) throw failure("crypto_required");
+  return mode.tag;
+}
+
+async function exportFor(ctl, op) {
+  const { deviceId, sessionId, fileRevision, format = "text", binding } = op.frame;
+  const selection = history.selection(ctl);
+  op.contentTag = exportTag(ctl, binding);
+  for (const member of ctl.sessionFiles.values()) {
+    const task = member.read;
+    if (task && task.socket === op.socket && task.connection === op.connection &&
+        task.selection === selection && task.contentTag === op.contentTag &&
+        task.frame.sessionId === sessionId && task.frame.fileRevision === fileRevision && task.frame.format === format) {
+      op.read = task;
+      break;
+    }
+  }
+  if (!op.read) {
+    // Only a currently requested computation is shared. No export
+    // text, viewer identifier or binding is placed in a persistent cache.
+    op.read = { sharedRead: true, selection, contentTag: op.contentTag, socket: op.socket, connection: op.connection,
+      frame: { op: EXPORT, sessionId, fileRevision, format } };
+    op.read.promise = readExport(ctl, op.read);
+  }
+  const { bytes, chars, text } = await op.read.promise;
+  if (!current(ctl, op)) throw failure("device_offline");
+  if (history.selection(ctl) !== selection) throw failure("revision_conflict");
+  op.record = op.read.record;
+  const { mode: confirmed } = selected(ctl, op, history.forRecord(ctl, op.record));
+  const target = { deviceId, sessionId, fileRevision };
+  const reply = { ...target, format, bytes, chars };
+  if (!confirmed.key) return { ...reply, text };
+  const body = { type: "session.export", ...target, format, binding, text };
+  return { ...reply, text: { enc: 1, ct: sealAckText(confirmed.key, JSON.stringify(body)) } };
+}
+
+async function execute(ctl, op) {
+  const { frame } = op;
+  if (frame.op === EXPORT) return exportFor(ctl, op);
+  const { deviceId, sessionId, fileRevision } = frame;
+  const target = { deviceId, sessionId, fileRevision };
+  await ready(ctl, op);
+  const { record } = verify(ctl, op);
   op.record = record;
-  op.mode = mode;
   const file = record.file;
-  if (frame.op !== EXPORT) op.lock = lockFile(ctl, record);
+  op.lock = lockFile(ctl, record);
   const options = {
     sessionId, current: () => current(ctl, op), ensureCurrent: () => verify(ctl, op),
     committed: (id, saved) => watchCommit(ctl, op, id, saved),
   };
   switch (frame.op) {
-    case EXPORT: {
-      const { format, bytes, chars, text } = await exportSessionFileAsync(file, frame.format, options);
-      const reply = { ...target, format, bytes, chars };
-      if (!mode.key) return { ...reply, text };
-      const body = { type: "session.export", ...target, format, binding: frame.binding, text };
-      return { ...reply, text: { enc: 1, ct: sealAckText(mode.key, JSON.stringify(body)) } };
-    }
     case RENAME: {
       await renameSessionFileAsync(file, frame.name, options);
       const row = await confirm(ctl, op);

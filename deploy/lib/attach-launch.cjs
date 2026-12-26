@@ -11,7 +11,7 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 
-const { readHeader } = require("./session-stream.cjs");
+const { readHeader, collect } = require("./session-stream.cjs");
 const { manifestRow, sessionIdFromFileName } = require("../session-library.cjs");
 const {
   agentDirectory,
@@ -210,13 +210,19 @@ function readSessionHeader(file) {
  * A partial scan is not proof that the original has disappeared. The hint
  * can rule out a deletion, but is never used as a deletion target. */
 function locateForRemoval(root, id, hint, platform = HOST_PLATFORM, excluded) {
+  return collect(locateForRemovalSteps(root, id, hint, platform, excluded));
+}
+
+function* locateForRemovalSteps(root, id, hint, platform = HOST_PLATFORM, excluded) {
   const changed = { ok: false, code: "session_switched", error: "The selected session file has changed. Refresh the list and try again." };
   const outside = { ok: false, code: "bad_args", error: "Session path is out of bounds" };
   try {
     const realRoot = fs.realpathSync.native(root);
     let found;
-    let possibleSuffix = false;
+    const suffix = id + ".jsonl";
+    let possibleSuffix = false, visited = 0;
     for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
+      yield;
       if (excluded?.has(dir.name)) continue;
       if (!dir.isDirectory() && !dir.isSymbolicLink()) continue;
       const folder = path.join(root, dir.name);
@@ -225,7 +231,8 @@ function locateForRemoval(root, id, hint, platform = HOST_PLATFORM, excluded) {
         if (!fs.statSync(folder).isDirectory()) continue;
       }
       for (const name of fs.readdirSync(folder)) {
-        if (!name.endsWith(".jsonl")) continue;
+        if (++visited % 256 === 0) yield;
+        if (!name.endsWith(suffix)) continue;
         if (sessionIdFromFileName(name) !== id) {
           if (name.endsWith("_" + id + ".jsonl")) possibleSuffix = true;
           continue;
@@ -932,6 +939,7 @@ module.exports = {
   findSessionFile,
   findSessionFileAnywhere,
   locateForRemoval,
+  locateForRemovalSteps,
   sessionIdFromFileName,
   readSessionHeader,
   defaultSessionFindAnywhere,

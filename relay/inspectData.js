@@ -9,13 +9,23 @@ const { inspectCredentials } = require("./credentialFiles");
 const { inspectCatalog, inspectLegacyCatalog } = require("./catalogDatabase");
 const rosters = new Map([["device-tokens.jsonl", "token"], ["viewers.jsonl", "viewer"], ["devices.jsonl", "device"]]);
 
-function inspectDataFile(relative, file) {
+function inspectDataFile(relative, file, counts) {
   if (relative === "rooms/.pi-remote-profile.json") {
     try { return readBinding(file) ? "owner" : "invalid_owner"; }
     catch { return "invalid_owner"; }
   }
   if (!relative.startsWith("accounts/")) return null;
   const parts = relative.split("/");
+  if (parts.length === 3 && parts[2] === "schedules.json") {
+    try {
+      const { armed, held } = require("./scheduleRecovery").inspectSchedules(file);
+      if (counts) {
+        counts.armedSchedules += armed;
+        counts.heldSchedules += held;
+      }
+      return "schedules";
+    } catch { return "invalid_schedules"; }
+  }
   if (parts.length === 4 && parts[2] === "sessions") {
     if (/\.sqlite-(?:journal|shm|wal)$/.test(parts[3])) return "invalid_catalog";
     try {

@@ -1082,3 +1082,69 @@ for (const stage of ["dispatch", "queued", "restart"]) {
     assert.equal(w.deliveries.length, 1);
   });
 }
+
+test("a recovered timer holds its slot and its body until a reviewed replacement commits", t => {
+  const { holdAfterRestore, inspectSchedules } = require("../relay/scheduleRecovery");
+  const { safeKey } = require("../relay/index");
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("selected");
+  const saved = [];
+  for (let i = 0; i < 10; i++) {
+    saved.push(createOnce(w, "selected", T0 + 150000, { creationKey: "key-number-" + i }));
+  }
+  const file = path.join(w.accountsDir, safeKey(ACCT), "schedules.json");
+  const original = JSON.parse(fs.readFileSync(file, "utf8"));
+  original.entries[0].inFlight = true;
+  original.entries[0].handoff = "a".repeat(32);
+  fs.writeFileSync(file, JSON.stringify(original));
+  assert.equal(holdAfterRestore(w.accountsDir), 10);
+  assert.equal(holdAfterRestore(w.accountsDir), 0);
+  assert.deepEqual(inspectSchedules(file), { armed: 0, held: 10 });
+  const held = fs.readFileSync(file, "utf8");
+  assert.doesNotMatch(held, /handoff|inFlight/);
+  let now = Date.now() + 7 * 86400000;
+  const store = new ScheduleStore(w.accountsDir, { now: () => now });
+  const engine = new ScheduleEngine({ store, now: () => now });
+  const room = w.rooms.get("selected");
+  engine.bindHost({ peekRoom: id => w.rooms.get(id), deliver: () => assert.fail("a held message was sent") });
+  store.primeAll();
+  engine.tick();
+  assert.equal(store.listRoom(ACCT, room.id).length, 10, "a normal expiration sweep cannot silently clear a held copy");
+  const create = { kind: "once", roomId: room.id, at: now + 120000, segment: "steer", text: "Review it" };
+  assert.equal(engine.create(ACCT, create).code, "queue_locked");
+  const request = { ...create, creationKey: "reviewed-creation", replaces: saved[0].id };
+  assert.equal(engine.create(ACCT, { ...request, creationKey: undefined }).code, "bad_args");
+  w.addRoom("unrelated");
+  assert.equal(engine.create(ACCT, { ...request, roomId: "unrelated" }).code, "not_found");
+  const realDevice = room.deviceId;
+  room.deviceId = "desk-new";
+  assert.equal(engine.create(ACCT, request).code, "not_found");
+  room.deviceId = realDevice;
+
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, target) => {
+    if (target === file) throw Object.assign(new Error("simulated full disk"), { code: "ENOSPC" });
+    return rename(src, target);
+  });
+  try { assert.equal(engine.create(ACCT, request).code, "server_error"); }
+  finally { fault.mock.restore(); }
+  assert.equal(store.get(ACCT, saved[0].id).state, "held");
+  assert.equal(fs.readFileSync(file, "utf8"), held, "a failed review keeps every recovered body");
+  const replacement = engine.create(ACCT, request).entry;
+  assert.ok(replacement && replacement.id !== saved[0].id);
+  assert.equal(store.armedCount(ACCT), 1);
+  assert.deepEqual(inspectSchedules(file), { armed: 1, held: 9 });
+  const again = new ScheduleStore(w.accountsDir, { now: () => now });
+  const next = new ScheduleEngine({ store: again, now: () => now });
+  next.bindHost({ peekRoom: id => w.rooms.get(id) });
+  assert.equal(next.create(ACCT, request).entry.id, replacement.id);
+  assert.equal(next.create(ACCT, { ...request, replaces: saved[1].id }).code, "bad_args");
+  assert.equal(next.create(ACCT, { ...request, creationKey: "different-operation" }).code, "not_found");
+  assert.equal(again.listRoom(ACCT, room.id).length, 10);
+  assert.equal(again.listRoom(ACCT, room.id).some(item => item.id === saved[0].id), false);
+  assert.equal(next.cancel(ACCT, saved[1].id).state, "retired");
+  assert.equal(next.create(ACCT, create).entry.state, "armed");
+  now += 1000;
+  assert.deepEqual(inspectSchedules(file), { armed: 2, held: 8 });
+});

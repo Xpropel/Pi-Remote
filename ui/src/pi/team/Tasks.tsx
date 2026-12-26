@@ -1,6 +1,6 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Check, X } from "lucide-react"
-import { t } from "@/i18n/index"
+import { getLanguage, t } from "@/i18n/index"
 import {
   describe, has, problemOf, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
   type TaskSummary, type TeamClient, type TeamProblem,
@@ -8,13 +8,16 @@ import {
 import { Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
 import type { Result } from "./generated/contract"
-import { hasTeamCredential, limits } from "./generated/models"
+import { activeStates, hasTeamCredential, historyStates, limits } from "./generated/models"
 import { draftLimitMessage, taskIssues, taskNames } from "./labels"
-import { usePager } from "./Pager"
+import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
-type TaskProps = { client: TeamClient; channel: Channel; project: Granted; open: (session: SessionRef) => void }
-const active = (item: Pending) => ["queued", "approval", "running"].includes(item.state)
+type TaskProps = {
+  client: TeamClient; channel: Channel; project: Pick<Granted, "id" | "revision" | "bits">
+  open: (session: SessionRef) => void
+}
+const active = (item: Pending) => activeStates.some(state => state === item.state)
 
 export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary: TaskSummary; startReviews: boolean }) {
   const counts = { active: summary.pending.length, reviews: summary.reviews, history: summary.history }
@@ -44,26 +47,53 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
   section: Section; total: number
 }) {
   const pager = usePager()
-  const list = useRef<HTMLElement>(null)
   const [focus, inspect] = useState<{ item: Pending; explain: boolean }>()
-  const priorScroll = useRef(0)
+  const [status, filter] = useState<Pending["state"] | "">("")
+  const hide = useRef<HTMLButtonElement>(null)
   const { data, error, generation } = useTeamData(client, focus ? undefined :
     client.resource(section, { projectId: project.id }, pager.query), channel.tasks, { onData: pager.received })
-  const lastPosition = useRef(pager.position)
-  const loaded = data !== undefined
+  // A new task can shift every row while the reader has the complete
+  // request open. Restore the invoking control on the refreshed page.
+  const { frame: list, remember } = useListReturn(JSON.stringify([pager.query, status]), !focus && !!data)
+  const lastPage = useRef(pager.position)
   useLayoutEffect(() => {
-    if (pager.position !== lastPosition.current) priorScroll.current = 0
-    lastPosition.current = pager.position
-    if (list.current) list.current.scrollTop = focus ? 0 : priorScroll.current
-  }, [pager.position, focus, loaded])
+    list.current?.scrollTo(0, 0)
+    if (lastPage.current !== pager.position) list.current?.focus({ preventScroll: true })
+    lastPage.current = pager.position
+    if (focus) hide.current?.focus({ preventScroll: true })
+  }, [pager.position, focus, status, list])
+  // The server pages whole sections. Do not fetch other pages or imply
+  // the counts below cover the entire project.
+  const states = section === "active" ? activeStates : historyStates
+  const items = data?.items ?? []
+  const visible = status ? items.filter(item => item.state === status) : items
+  const filterable = section !== "reviews" && data && (status || data.page.next || data.page.previous ||
+    items.some(item => item.state !== items[0].state))
   const title = section === "active" ? t("My active tasks") : section === "reviews" ? t("Review requests") : t("Task history")
-  const refresh = () => channel.changed(project.id, "tasks")
-  const close = () => inspect(undefined)
+  // Workspace callbacks change as other resources arrive. Rows only need
+  // the latest handlers on a click, not a new render of every task preview.
+  const { id, revision, bits } = project
+  const cardProject = useMemo(() => ({ id, revision, bits }), [id, revision, bits])
+  const handlers = useRef({ open, changed: channel.changed, remember })
+  useLayoutEffect(() => { handlers.current = { open, changed: channel.changed, remember } })
+  const actions = useMemo(() => ({
+    open: (session: SessionRef) => handlers.current.open(session),
+    refresh: () => handlers.current.changed(id, "tasks"),
+    show: (item: Pending, button: HTMLButtonElement, explain: boolean) => {
+      handlers.current.remember(button, true)
+      inspect({ item, explain })
+    },
+  }), [id])
+  const close = () => {
+    list.current?.focus({ preventScroll: true })
+    inspect(undefined)
+  }
   return (
-    <section className="pt-stack pt-scroll pt-task-list" data-task-section={section} ref={list} aria-label={title}>
+    <section className="pt-stack pt-scroll pt-task-list" data-task-section={section} ref={list} aria-label={title}
+      tabIndex={0} aria-busy={!focus && !error && generation !== channel.tasks}>
       <div className="pt-row pt-task-head">
         <h3>{title} · {data?.total ?? total}</h3>
-        {focus ? <button className="pt-link" type="button" onClick={close}>{t("Hide full request")}</button>
+        {focus ? <button ref={hide} className="pt-link" type="button" onClick={close}>{t("Hide full request")}</button>
           : pager.controls(data?.page)}
       </div>
       {focus ? (
@@ -71,13 +101,25 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
       ) : (
         <>
           {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
-          {!data && !error && <p>{t("Loading…")}</p>}
-          {data?.items.map(item => (
-            <TaskCard key={item.id + item.revision} item={item} client={client} project={project} open={open}
-              current={!error && generation === channel.tasks} refresh={refresh} show={explain => {
-                priorScroll.current = list.current?.scrollTop ?? 0
-                inspect({ item, explain })
-              }} />
+          {!data && !error && <p role="status">{t("Loading…")}</p>}
+          {filterable && (
+            <div className="pt-stack compact pt-task-filter">
+              <label>
+                <span>{t("Status on this page")}</span>
+                <select value={status} onChange={event => filter(event.currentTarget.value as Pending["state"] | "")}>
+                  <option value="">{t("All")} · {items.length}</option>
+                  {states.map(state => (
+                    <option key={state} value={state}>{taskNames[state]} · {items.filter(item => item.state === state).length}</option>
+                  ))}
+                </select>
+              </label>
+              {status && <small role="status">{visible.length
+                ? t("Showing {0} of {1} tasks", [visible.length, items.length]) : t("No matching results")}</small>}
+            </div>
+          )}
+          {visible.map(item => (
+            <TaskCard key={item.id + item.revision} item={item} client={client} project={cardProject}
+              current={!error && generation === channel.tasks} {...actions} />
           ))}
         </>
       )}
@@ -125,8 +167,14 @@ function TaskDetail({ item, client, channel, project, open, close, explain }: Ta
   )
 }
 
-function TaskCard({ item, client, project, current, refresh, open, detail, show, completed }: Omit<TaskProps, "channel"> & {
-  item: Pending; current: boolean; refresh: () => void; detail?: Detail; show?: (explain: boolean) => void; completed?: () => void
+const taskDate = new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium", timeStyle: "long" })
+const TaskStamp = memo(function TaskStamp({ state, time }: { state: Pending["state"]; time: number }) {
+  return <small>{taskNames[state]} · <time dateTime={new Date(time).toISOString()}>{taskDate.format(time)}</time></small>
+})
+
+const TaskCard = memo(function TaskCard({ item, client, project, current, refresh, open, detail, show, completed }: Omit<TaskProps, "channel"> & {
+  item: Pending; current: boolean; refresh: () => void; detail?: Detail; completed?: () => void
+  show?: (item: Pending, button: HTMLButtonElement, explain: boolean) => void
 }) {
   const [busy, setBusy] = useState(false)
   const [reason, explain] = useState<string | null>(detail?.explain ? "" : null)
@@ -178,7 +226,7 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
         <strong><bdi>{item.title}</bdi> · <bdi>{item.author}</bdi></strong>
         <button type="button" className="pt-link pt-open-thread" disabled={busy} onClick={showThread}>{t("Open session")}</button>
       </div>
-      <small>{taskNames[item.state]} · <time dateTime={new Date(time).toISOString()}>{new Date(time).toLocaleString()}</time></small>
+      <TaskStamp state={item.state} time={time} />
       {item.issue && <small>{taskIssues[item.issue]}</small>}
       {sensitive && <small className="pt-error">{t("Remove team keys and codes before sharing this text.")}</small>}
       <p data-preview={separate && !complete || undefined} data-full={!!complete || undefined}>
@@ -190,7 +238,8 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
           {detail?.error ? (
             <button type="button" className="pt-link" onClick={detail.retry}>{detail.error} · {t("Retry")}</button>
           ) : detail ? <small>{t("Loading…")}</small>
-            : <button type="button" className="pt-link" disabled={busy} onClick={() => show?.(false)}>{t("View full request")}</button>}
+            : <button type="button" className="pt-link" disabled={busy} data-list-row={item.id}
+                onClick={event => show?.(item, event.currentTarget, false)}>{t("View full request")}</button>}
         </div>
       )}
       {item.rejectionReason && (
@@ -214,7 +263,7 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
         </div>
       ) : !needsPrompt && (
         <button className="pt-link pt-note-toggle" disabled={busy || !current}
-          onClick={() => detail ? explain("") : show?.(true)}>{t("Add a reason")}</button>
+          data-list-row={item.id} onClick={event => detail ? explain("") : show?.(item, event.currentTarget, true)}>{t("Add a reason")}</button>
       ))}
       {problem && <Problem problem={problem} />}
       {confirming && <small>{t("Remove this task, its saved request and any rejection reason from your history?")}</small>}
@@ -244,4 +293,4 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
       </div>
     </div>
   )
-}
+})

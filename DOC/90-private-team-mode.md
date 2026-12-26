@@ -175,7 +175,11 @@ The server asks for the acting member’s own key to confirm administrative writ
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
 - A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
 
+Filter tasks by status on the current page. Turning a page keeps the filter. When you return from a full request, the app restores the selected task if it is still on that page.
+
 ### Check usage
+
+Choose **Usage details** to expand the daily token breakdown. Dates use UTC, including the year when the range crosses New Year.
 
 On the project's session list, select **Usage** and choose **7 days** or **30 days**. Members who can send messages can view their own totals. An administrator with permission to read the project can also view combined totals for the project. The report contains no per-member ranking or conversation text. Select **Refresh** for a newer reading.
 

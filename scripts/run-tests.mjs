@@ -17,9 +17,11 @@ function main() {
   const args = process.argv.slice(2)
   const supplied = args.includes("--built-web")
   const flags = args.filter(arg => arg !== "--built-web")
-  const env = { ...process.env, PI_GALLERY: "0" }
+  // Scope every child fixture to one disposable tree, even when the web
+  // bundle is prebuilt. Keep the prefix short for Unix socket paths.
+  const scratch = mkdtempSync(join(tmpdir(), "pr-"))
+  const env = { ...process.env, PI_GALLERY: "0", TMPDIR: scratch, TEMP: scratch, TMP: scratch }
   const ui = join(root, "ui")
-  let fresh
   try {
     // The production bundle is part of the UI contract. On a fresh
     // checkout build it away from the installed personal web app.
@@ -31,7 +33,7 @@ function main() {
     } else {
       const vite = join(ui, "node_modules/vite/bin/vite.js")
       if (!existsSync(vite)) throw new Error("Install the UI dependencies first with npm --prefix ui ci")
-      fresh = mkdtempSync(join(tmpdir(), "pi-remote-test-web-"))
+      const fresh = join(scratch, "web")
       env.PI_REMOTE_TEST_WEB = fresh
       const status = run(ui, [vite, "build", "--outDir", fresh, "--logLevel", "warn"], env)
       if (status) return status
@@ -44,7 +46,7 @@ function main() {
     }
     return 0
   } finally {
-    if (fresh) rmSync(fresh, { recursive: true, force: true, maxRetries: 3 })
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 })
   }
 }
 

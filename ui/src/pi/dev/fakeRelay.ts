@@ -36,6 +36,7 @@ function defaults(): Relay {
     logout: noop,
     authError: "",
     serverProto: 5,
+    transcriptPersistence: null,
     canSealCredentials: false,
     historyEpoch: 0,
     sealedSearch: true,

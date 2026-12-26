@@ -9,7 +9,7 @@ import { translate as __piT, tpl } from "../i18n/index.ts"
 
 export type ScheduleSegment = "steer" | "follow_up"
 export type ScheduleKind = "once" | "every"
-export type ScheduleState = "armed" | "retired" | "failed"
+export type ScheduleState = "armed" | "held" | "retired" | "failed"
 export type ScheduleRetireReason = "canceled" | "session_ended" | "expired" | "max_fires" | "missed" | "delivery_failed" | "confirmed_late"
 
 export type ScheduleEntry = {
@@ -54,6 +54,7 @@ export type ScheduleEntry = {
 /** Params for schedule_create (roomId filled with current room by useRelay). */
 export type ScheduleCreateInput = {
   creationKey?: string
+  replaces?: string
   text: string
   segment: ScheduleSegment
   kind: ScheduleKind
@@ -65,7 +66,7 @@ export type ScheduleCreateInput = {
 
 const SEGMENTS: ReadonlySet<string> = new Set(["steer", "follow_up"])
 const KINDS: ReadonlySet<string> = new Set(["once", "every"])
-const STATES: ReadonlySet<string> = new Set(["armed", "retired", "failed"])
+const STATES: ReadonlySet<string> = new Set(["armed", "held", "retired", "failed"])
 const REASONS: ReadonlySet<string> = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"])
 const ID_RE = /^sch_[a-z0-9]{8,32}$/
 const CID_RE = /^(sch_[a-z0-9]{8,32})_(\d{1,9})$/
@@ -139,6 +140,9 @@ export function scheduleDisplayText(entry: ScheduleEntry): string {
 /** Once a run is at the host, stopping the timer only prevents future runs. */
 export function scheduleCancelAction(entry: ScheduleEntry) {
   const preview = scheduleDisplayText(entry)
+  if (entry.state === "held") {
+    return { text: __piT("Dismiss"), label: tpl`Dismiss restored message: ${preview}`, title: __piT("Dismiss") }
+  }
   if (entry.kind === "every" && (entry.dispatching || entry.deliveryPending)) {
     return { text: __piT("Stop timer"), label: tpl`Stop timer for ${preview}`, title: __piT("Stop timer") }
   }
@@ -285,6 +289,7 @@ const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
 
 /** Schedule card status line: armed reports cadence and next fire time; terminal states report outcome (§3.7 one-line format). */
 export function scheduleStatusLine(entry: ScheduleEntry, now: number): string {
+  if (entry.state === "held") return __piT("On hold after restore. Check the conversation before scheduling again.")
   if (entry.state === "failed") {
     if (entry.deliveryUnknown) return __piT("Delivery unconfirmed. Check the session before retrying.")
     return entry.lastError ? tpl`Delivery failed · ${localizeServerMessage(entry.lastError)}` : RETIRE_TEXT.delivery_failed

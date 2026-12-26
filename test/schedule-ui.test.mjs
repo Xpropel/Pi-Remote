@@ -184,3 +184,11 @@ test("local schedule minutes reject gaps and preserve both offsets including hal
     else process.env.TZ = tz
   }
 })
+
+test("a held copy remains reviewable and never advertises a future dispatch", () => {
+  const [restored] = parseScheduleEntries([entry({ state: "held", kind: "every", intervalMs: 60000 })])
+  assert.equal(restored.state, "held")
+  assert.match(scheduleStatusLine(restored, NOW), /On hold after restore/)
+  assert.equal(scheduleCancelAction(restored).text, "Dismiss")
+  assert.equal(scheduleCancelAction(restored).label, "Dismiss restored message: Remember weekly report")
+})

@@ -4755,6 +4755,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     logout,
     authError,
     serverProto: server.proto,
+    transcriptPersistence: authed ? server.transcriptPersistence ?? null : null,
     canSealCredentials: server.auth === "key" && selectedDevice?.auth === "key" && viewerIdentity.hasAck && !viewerIdentity.keyMismatch,
     sealedSearch: server.auth !== "token" || selectedDevice?.requiresSealedContent !== false,
     serverCaps: server.caps,

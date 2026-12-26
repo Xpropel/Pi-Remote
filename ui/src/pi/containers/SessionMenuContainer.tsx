@@ -60,7 +60,7 @@ function targetOf(p: PiContainerProps, rowId: string | undefined, syncDeleteSess
   // Scheduled message count (D-§3.7): schedules bucketed by room (relay.schedulesByRoom), armed only
   const scheduleCount = relay.serverCaps.includes("room.schedule") &&
     relay.rooms.some(room => room.id === row.id && room.deviceId === row.deviceId && !room.previewOnly)
-    ? (relay.schedulesByRoom[effectiveRow.id] ?? []).filter((s) => s.state === "armed").length
+    ? (relay.schedulesByRoom[effectiveRow.id] ?? []).filter((s) => s.state === "armed" || s.state === "held").length
     : undefined
   return {
     row: effectiveRow,
@@ -206,8 +206,11 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
             const cancel = scheduleCancelAction(s)
             return (
               <div key={s.id} className="flex min-w-0 flex-col gap-1 py-2">
-                <ScheduleBody entry={s} phone={phone} fetchText={relay.fetchScheduleText} className="text-(length:--cw-text-md)">
-                  {s.state === "armed" && !(s.kind === "once" && s.dispatching) && (
+                <ScheduleBody entry={s} phone={phone} fetchText={relay.fetchScheduleText} className="text-(length:--cw-text-md)"
+                  review={available && s.state === "held" ? (text, close) =>
+                    <ScheduleCreateForm variant={phone ? "phone" : "desktop"} segment={s.segment} review={{ id: s.id, text }}
+                      onCreate={input => relay.createSchedule(input, t.row.id)} onClose={close} /> : undefined}>
+                  {(s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && (
                     <button
                       type="button"
                       className={cn("shrink-0 rounded-md px-2 text-(length:--cw-text-sm) text-(--cw-text-2) hover:underline", phone ? "min-h-11 min-w-11" : "min-h-8")}

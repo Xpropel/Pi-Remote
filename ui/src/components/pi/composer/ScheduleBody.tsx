@@ -7,11 +7,12 @@ import { scheduleDisplayText, type ScheduleEntry } from "@/relay/schedule"
 export type FetchScheduleText = (id: string) => Promise<string | null>
 
 /** Rows are keyed by schedule id. Full text stays in the expanded row and is discarded on collapse. */
-export function ScheduleBody({ entry, fetchText, className, phone, children }: {
+export function ScheduleBody({ entry, fetchText, className, phone, children, review }: {
   entry: ScheduleEntry
   fetchText?: FetchScheduleText
   phone?: boolean
   children?: ReactNode
+  review?: (text: string, close: () => void) => ReactNode
   className?: string
 }) {
   const preview = scheduleDisplayText(entry)
@@ -52,11 +53,11 @@ export function ScheduleBody({ entry, fetchText, className, phone, children }: {
         {children}
       </div>
       {status === "error" && <span role="alert" className="text-(--cw-pi-error)">{t("Could not load the message. Select it to retry.")}</span>}
-      {expanded && (
+      {expanded && (review && entry.state === "held" ? review(body, () => setBody(null)) : (
         <div className="max-h-48 overflow-y-auto overscroll-contain rounded-md bg-(--cw-bg) p-2 whitespace-pre-wrap [overflow-wrap:anywhere] select-text" tabIndex={0}>
           {body}
         </div>
-      )}
+      ))}
     </div>
   )
 }

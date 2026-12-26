@@ -371,3 +371,136 @@ test("a malformed unrelated JSONL document cannot suppress a confirmed targeted 
   assert.equal((await invoke("delete", { requireTrash: false })).ok, true);
   assert.deepEqual(frames.filter(x => x.removed).map(x => x.removed), [[id]]);
 });
+
+const exportRows = () => [
+  message("q", null, "user", "Opening question"),
+  message("tool", "q", "toolResult", "tool output ".repeat(12000)),
+  message("draft", "q", "assistant", "Other branch"),
+  message("a", "tool", "assistant", "Visible answer 🎯"),
+];
+const visible = "[User]: Opening question\n\n[Assistant]: Visible answer 🎯";
+
+// Schedule ordinary UI actions when the first data block has been read.
+// The much smaller header checks are independent of the export body.
+function observeExport(t, during) {
+  const read = fs.readSync;
+  let count = 0;
+  t.mock.method(fs, "readSync", (...args) => {
+    const n = read(...args);
+    if (n >= 65536 && args[4] === 0 && ++count === 1 && during) setImmediate(during);
+    return n;
+  });
+  return () => count;
+}
+
+test("simultaneous exports read once and seal each remaining viewer's own request after the first leaves", async t => {
+  const key = crypto.randomBytes(32);
+  const { ctl, request, frames, invoke } = await fixture(t, { key, rows: exportRows() });
+  const input = ["a", "b", "c"].map(letter => request("export", { binding: letter.repeat(32) }));
+  const reads = observeExport(t, () => ctl.handleMessage({
+    type: "session_file_cancel", deviceId: ctl.deviceId, requestId: input[0].requestId,
+  }));
+  await Promise.all(input.map(frame => ctl.handleMessage(frame)));
+  assert.equal(reads(), 1);
+  const replies = frames.filter(frame => frame.type === "session_file_result");
+  assert.equal(replies.length, 2);
+  const { openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  for (const expected of input.slice(1)) {
+    const reply = replies.find(x => x.requestId === expected.requestId);
+    assert.ok(reply?.ok);
+    assert.equal(reply.data.text.enc, 1);
+    const body = openAckJson(key, reply.data.text.ct);
+    assert.equal(body.binding, expected.binding);
+    assert.equal(body.text, visible);
+    assert.equal(body.fileRevision, expected.fileRevision);
+  }
+  assert.equal(ctl.sessionFiles.size, 0);
+  assert.ok((await invoke("export", { binding: "d".repeat(32) })).ok);
+  assert.equal(reads(), 2, "a completed export is not retained");
+});
+
+test("plain text and JSONL exports preserve independent contents, original line endings and active branch", async t => {
+  const { ctl, request, frames, file } = await fixture(t, { rows: exportRows() });
+  const original = "\uFEFF" + fs.readFileSync(file, "utf8").replaceAll("\n", "\r\n") + "\r\n";
+  fs.writeFileSync(file, original);
+  await ctl.rescanOnce();
+  const reads = observeExport(t);
+  const messages = [request("export", { format: "text" }), request("export", { format: "jsonl" })];
+  await Promise.all(messages.map(frame => ctl.handleMessage(frame)));
+  assert.equal(reads(), 2);
+  for (const frame of messages) {
+    const result = frames.find(value => value.requestId === frame.requestId);
+    assert.ok(result?.ok, result?.code);
+    assert.equal(result.data.format, frame.format);
+    assert.equal(result.data.text, frame.format === "text" ? visible : original);
+  }
+  assert.equal(ctl.sessionFiles.size, 0);
+});
+
+test("the last viewer closing a download clears every pending export without a late result", async t => {
+  const { ctl, request, frames } = await fixture(t, { rows: exportRows() });
+  const input = [request("export"), request("export")];
+  const reads = observeExport(t, () => {
+    for (const { requestId, deviceId } of input) ctl.handleMessage({ type: "session_file_cancel", requestId, deviceId });
+  });
+  await Promise.all(input.map(frame => ctl.handleMessage(frame)));
+  assert.equal(reads(), 1);
+  assert.equal(ctl.sessionFiles.size, 0);
+  assert.equal(frames.some(f => f.type === "session_file_result"), false);
+});
+
+test("closing the computer during an export releases its readers", async t => {
+  const { ctl, request, frames } = await fixture(t, { rows: exportRows() });
+  const reads = observeExport(t, () => ctl.shutdown());
+  await Promise.all([request("export"), request("export")].map(frame => ctl.handleMessage(frame)));
+  assert.equal(reads(), 1);
+  assert.equal(ctl.sessionFiles.size, 0);
+  assert.equal(frames.some(f => f.type === "session_file_result"), false);
+});
+
+test("a local project history move during export is observed before replying to either reader", async t => {
+  const { ctl, cwd, config, invoke } = await fixture(t, { rows: exportRows(), project: true });
+  fs.mkdirSync(path.join(cwd, "recent"));
+  const reads = observeExport(t, () => fs.writeFileSync(config, JSON.stringify({ sessionDir: "recent" })));
+  const results = await Promise.all([invoke("export"), invoke("export")]);
+  for (const result of results) {
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "session_outside_root");
+    assert.equal(result.data, undefined);
+  }
+  assert.equal(reads(), 1);
+  assert.equal(ctl.sessionFiles.size, 0);
+  fs.writeFileSync(config, JSON.stringify({ sessionDir: "history" }));
+  assert.equal((await invoke("export")).data.text, visible);
+  assert.equal(reads(), 2);
+});
+
+test("leaving a multi-chunk text export closes the file without reading its tail", async t => {
+  const rows = exportRows();
+  rows[1].message.content = "earlier output ".repeat(100000);
+  const { ctl, request, frames, file } = await fixture(t, { rows });
+  const size = fs.statSync(file).size;
+  const start = request("export");
+  const read = fs.readSync, close = fs.closeSync;
+  let active, consumed = 0, stopped = false;
+  t.mock.method(fs, "readSync", (fd, ...args) => {
+    const n = read(fd, ...args);
+    if (n >= 65536 && !active) {
+      active = fd;
+      setImmediate(() => ctl.handleMessage({
+        type: "session_file_cancel", deviceId: ctl.deviceId, requestId: start.requestId,
+      }));
+    }
+    if (fd === active) consumed += n;
+    return n;
+  });
+  t.mock.method(fs, "closeSync", fd => {
+    if (fd === active) stopped = true;
+    return close(fd);
+  });
+  await ctl.handleMessage(start);
+  assert.ok(consumed > 0 && consumed < size);
+  assert.ok(stopped);
+  assert.equal(ctl.sessionFiles.size, 0);
+  assert.equal(frames.some(frame => frame.requestId === start.requestId), false);
+});

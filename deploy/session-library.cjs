@@ -72,8 +72,8 @@ function plainTextOf(message) {
  * strict=true is used for disk writes/exports (any corrupt line or missing header throws a structured error);
  * strict=false is used for fault-tolerant scanning in readArchive.
  */
-function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) {
-  const lines = String(raw || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+function* parseSessionRaw(raw, { strict = false, action = "read session", textOnly = false } = {}) {
+  const source = String(raw || "").replace(/^\uFEFF/, "");
   let header = null;
   let sawFirst = false;
   let name = "";
@@ -82,8 +82,14 @@ function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) 
   const byId = new Map();
   const labels = new Map();
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+  // Parse incrementally. A single split of a dense conversation can
+  // allocate tens of thousands of strings before cancellation can run.
+  for (let i = 0, start = 0; start < source.length; i++) {
+    if (i && i % 128 === 0) yield;
+    const newline = source.indexOf("\n", start);
+    const end = newline < 0 ? source.length : newline;
+    const line = source.slice(start, end);
+    start = end + 1;
     if (!line.trim()) continue;
     let entry;
     try {
@@ -115,6 +121,10 @@ function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) 
       if (typeof entry.leafId === "string" && entry.leafId) leafId = entry.leafId;
       continue;
     }
+    // A text export needs branch links for tool messages, never their
+    // potentially large contents. Keep original entries for all edits.
+    if (textOnly && entry.type === "message" && entry.message?.role !== "user" &&
+        entry.message?.role !== "assistant") entry.message = undefined;
     entries.push(entry);
     if (entry.type === "leaf" && typeof (entry.leafId || entry.leaf) === "string") {
       leafId = String(entry.leafId || entry.leaf);
@@ -156,7 +166,7 @@ function hasTreeEntries(entries) {
 }
 
 /** Walk parentId back to root from leafId and reverse to root->leaf; falls back to sequential order for legacy/test entries without parentId or id. */
-function buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
+function* buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
   if (!Array.isArray(entries) || !entries.length) return [];
   const hasTree = hasTreeEntries(entries);
   if (!hasTree) return [...entries];
@@ -181,6 +191,7 @@ function buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
   while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
     seen.add(cur.id);
     out.push(cur);
+    if (out.length % 512 === 0) yield;
     cur = cur.parentId ? map.get(String(cur.parentId)) || null : null;
   }
   return out.reverse();
@@ -219,7 +230,7 @@ function* readStrictFile(file, action) {
   } catch (err) {
     throw fsToDiskError(err, action);
   }
-  return { stat, parsed: { ...parseSessionRaw(raw, { strict: true, action }), endsWithNewline: raw.endsWith("\n") } };
+  return { stat, parsed: { ...(yield* parseSessionRaw(raw, { strict: true, action })), endsWithNewline: raw.endsWith("\n") } };
 }
 
 function trimNonEmpty(raw, maxLen = 200) {
@@ -307,13 +318,13 @@ function* archiveSteps(file, options) {
   } else {
     const raw = yield* stream.contents(file, stat, false, options.admit);
     if (raw === null) return null;
-    parsed = parseSessionRaw(raw, { strict: false });
+    parsed = yield* parseSessionRaw(raw, { strict: false });
   }
   const { header, entries, byId, leafId, name } = parsed;
   if (options.requireHeader && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
     throw diskError("bad_args", "Missing Pi session header");
   }
-  const branch = buildActiveBranch(entries, { byId, leafId });
+  const branch = yield* buildActiveBranch(entries, { byId, leafId });
   const { lastModel, lastThinkingLevel } = extractSessionModelMeta(branch);
   const messages = [];
   let messageCount = 0, firstMessage = null;
@@ -387,9 +398,11 @@ function* archiveSteps(file, options) {
 
 // Text export is the visible conversation. Tool payloads, attachments,
 // internal instructions and summaries belong only in an explicit raw export.
-function conversationTextFromEntries(branch) {
+function* conversationTextFromEntries(branch) {
   const parts = [];
+  let visited = 0;
   for (const entry of branch) {
+    if (++visited % 512 === 0) yield;
     if (entry?.type !== "message") continue;
     const role = entry.message?.role;
     if (role !== "user" && role !== "assistant") continue;
@@ -513,7 +526,7 @@ function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
 }
 
 function exportSessionFileAsync(file, format, options) {
-  return stream.collectAsync(exportSteps(file, format, options), options.current);
+  return stream.collectAsync(exportSteps(file, format, options), options.current, 3);
 }
 
 function* exportSteps(file, format = "text", options) {
@@ -522,14 +535,20 @@ function* exportSteps(file, format = "text", options) {
   if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
   const limit = format === "jsonl" ? SESSION_FILE_EXPORT_DEFAULT_BYTES : SESSION_FILE_TEXT_READ_MAX_BYTES;
   if (stat.size > limit) throw diskError("payload_too_large", "Session exceeds the export limit");
-  const raw = yield* stream.contents(file, stat, true);
-  const parsed = parseSessionRaw(raw, { strict: true, action: "export" });
+  // Even on a warm disk let an in-flight download close between 256 KiB reads.
+  const raw = yield* stream.contents(file, stat, true, undefined, true);
+  // Make cancellation observable after reading a large body even if
+  // the disk supplied every chunk in less than one scheduler slice.
+  if (stat.size >= 65536) yield true;
+  const parsed = yield* parseSessionRaw(raw, { strict: true, action: "export", textOnly: format === "text" });
   if (options.sessionId && options.sessionId !== parsed.header.id) {
     throw diskError("session_switched", "The selected session changed");
   }
-  const text = format === "jsonl"
-    ? raw
-    : conversationTextFromEntries(buildActiveBranch(parsed.entries, { byId: parsed.byId, leafId: parsed.leafId }));
+  let text = raw;
+  if (format === "text") {
+    const branch = yield* buildActiveBranch(parsed.entries, parsed);
+    text = yield* conversationTextFromEntries(branch);
+  }
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > SESSION_FILE_EXPORT_DEFAULT_BYTES) throw diskError("payload_too_large", "Export exceeds 512 KiB");
   options.ensureCurrent?.();
@@ -580,7 +599,7 @@ function* forkSteps(file, options) {
       pathEntries = traceBranchToId(parsed.byId, targetEntry.id);
     }
   } else {
-    pathEntries = buildActiveBranch(parsed.entries, { byId: parsed.byId, leafId: parsed.leafId });
+    pathEntries = yield* buildActiveBranch(parsed.entries, { byId: parsed.byId, leafId: parsed.leafId });
   }
 
   const isMessageEntry = (e) => e && e.type === "message" && e.message && (e.message.role === "user" || e.message.role === "assistant");

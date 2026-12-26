@@ -66,7 +66,7 @@ function readHeader(fd, size) {
   return null;
 }
 
-function* contents(file, stat, strict = false, admit) {
+function* contents(file, stat, strict = false, admit, pauseBetweenReads = false) {
   const fd = open(file, stat);
   try {
     const size = Number(stat.size);
@@ -79,7 +79,7 @@ function* contents(file, stat, strict = false, admit) {
       const n = fs.readSync(fd, bytes, offset, Math.min(CHUNK, size - offset), offset);
       if (!n) throw new Error("Session changed during read");
       offset += n;
-      if (offset < size) yield;
+      if (offset < size) yield pauseBetweenReads;
     }
     check(fd, stat);
     return strict ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString("utf8");
@@ -337,13 +337,14 @@ function collect(iterator) {
   }
 }
 
-async function collectAsync(iterator, current = () => true) {
+// A yielded true explicitly hands control back between costly stages.
+async function collectAsync(iterator, current = () => true, turnMs = 7) {
   let started = performance.now();
   try {
     for (;;) {
       const step = iterator.next();
       if (step.done) return step.value;
-      if (performance.now() - started >= 7) {
+      if (step.value === true || performance.now() - started >= turnMs) {
         await nextTurn();
         if (!current()) throw new Error("Session scan superseded");
         started = performance.now();

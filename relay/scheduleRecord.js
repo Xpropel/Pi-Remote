@@ -30,8 +30,8 @@ const SCHEDULE_AT_TOLERANCE_MS = 10 * 1000;
 
 const SEGMENTS = new Set(["steer", "follow_up"]);
 const KINDS = new Set(["once", "every"]);
-const STATES = new Set(["armed", "retired", "failed"]);
-const RETIRE_REASONS = new Set(["access_changed", "canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"]);
+const STATES = new Set(["armed", "held", "retired", "failed"]);
+const RETIRE_REASONS = new Set(["access_changed", "replaced", "canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"]);
 const SAVE_ERROR = "Failed to save scheduled message";
 const CANCEL_ERROR = "Cancellation could not be saved. Retry before restarting the relay or the message may still be sent.";
 // The extension and the viewer stop waiting for a delivery verdict at ten minutes.
@@ -71,7 +71,7 @@ function matchesTarget(entry, room) {
 }
 
 function pastRetention(entry, now) {
-  return entry.state !== "armed" && now - entry.stateAt > SCHEDULE_RETAIN_MS;
+  return entry.state !== "armed" && entry.state !== "held" && now - entry.stateAt > SCHEDULE_RETAIN_MS;
 }
 
 function awaitingReceipt(entry) {
@@ -79,7 +79,7 @@ function awaitingReceipt(entry) {
 }
 
 function sameRequest(previous, fields) {
-  const identical = ["roomId", "deviceId", "text", "segment", "kind", "at", "intervalMs", "maxFires", "expireAt"]
+  const identical = ["roomId", "deviceId", "text", "segment", "kind", "at", "intervalMs", "maxFires", "expireAt", "replaces"]
     .every(field => previous[field] === fields[field]);
   return identical ? { entry: previous } : { code: "bad_args", error: "This schedule request was already used with different settings." };
 }
@@ -114,6 +114,10 @@ function cleanEntry(raw) {
     if (typeof raw.accessRevision !== "string" || !/^[a-f0-9]{32}$/.test(raw.accessRevision)) return null;
     entry._accessRevision = raw.accessRevision;
   }
+  if (raw.replaces !== undefined) {
+    if (typeof raw.replaces !== "string" || !ID_RE.test(raw.replaces) || raw.replaces === raw.id || !raw.creationKey) return null;
+    entry.replaces = raw.replaces;
+  }
   if (raw.creationKey != null) {
     if (!cleanCid(raw.creationKey)) return null;
     entry.creationKey = raw.creationKey;
@@ -131,7 +135,7 @@ function cleanEntry(raw) {
     entry.maxFires = raw.maxFires;
   }
   if (raw.retireReason != null) {
-    if (!RETIRE_REASONS.has(raw.retireReason) || state === "armed") return null;
+    if (!RETIRE_REASONS.has(raw.retireReason) || state === "armed" || state === "held") return null;
     entry.retireReason = raw.retireReason;
   }
   for (const flag of ["deliveryPending", "inFlight", "lastConfirmed", "lastCanceled", "canceledBeforeAck"]) {
@@ -243,7 +247,7 @@ function wireOf(entry) {
   // A failed cancel is paused here, but the last durable version is still armed.
   // Keep the cancel action available until a retry commits the new state.
   if (entry._cancelPending) {
-    wire.state = "armed";
+    wire.state = entry._cancelPending === "held" ? "held" : "armed";
     delete wire.retireReason;
     wire.lastError = CANCEL_ERROR;
   }
@@ -278,6 +282,10 @@ function validateScheduleInput(raw, now) {
   if (!kind) return bad("Invalid schedule mode (once / every)");
   if (raw.creationKey !== undefined && !cleanCid(raw.creationKey)) return bad("Invalid schedule parameters");
   const fields = { roomId, text, segment, kind };
+  if (raw.replaces !== undefined) {
+    if (typeof raw.replaces !== "string" || !ID_RE.test(raw.replaces) || !raw.creationKey) return bad("Invalid schedule to replace");
+    fields.replaces = raw.replaces;
+  }
   if (kind === "once") {
     const at = Number(raw.at);
     if (!validTimestamp(at) || at <= 0) return bad("One-time schedule requires a target time");

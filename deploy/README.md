@@ -167,11 +167,17 @@ The tool acquires both relay locks before copying. It checks registrations, the 
 
 Back up the original Pi sessions, Pi configuration, installation settings, private credentials and browser identities separately. Keep the release used to make the backup. A failed copy can contain private data. Keep it isolated and retry with a fresh destination. Never point the relay into the backup itself or remove an incomplete-restore marker.
 
+### Scheduled messages on recovery
+
+A normal restart resumes active schedules. On a restore, the tool verifies a byte-for-byte copy first. It then marks active messages as `held` in the new copy, verifies their tables again and reports the number awaiting review. The backup keeps its original schedules. When this changes the copy, JSON output includes both `backupSha256` for the original and `sha256` for the recovered data. A fingerprint from the backup is never a claim that a message still needs to be sent.
+
+Open each affected session and review the earlier delivery in Pi. Dismiss any message no longer needed. To send a message again, expand it in the queue and choose a new time or interval. Replacing it commits a fresh schedule and closes the earlier one together. An old browser request cannot silently resume a held message. The backup must be restored through the tool for this protection to apply.
+
 ### Switch to a verified copy
 
 A restore prepares `accounts/` and `rooms/` under the new output directory. It leaves the running configuration and original data alone. Check the copy on an isolated machine with no computers connected. Review both viewer and device access, grants that may have since been revoked, and scheduled messages that may already have run. An earlier receipt ledger cannot establish what happened after the backup.
 
-Keep the service stopped while switching. On the standard layout, rename the original `data/` to a fresh private sibling on the same filesystem. Move the verified output directory into place as `data/`. Check the owner, permissions and systemd write paths. For a custom layout, set both directory variables to the recovered pair instead. Start on loopback, confirm the intended account and permissions, and reconnect one trusted computer. Check the expected session and a new reply before enabling other connections. Keep the original until satisfied.
+Keep the service stopped while switching. On the standard layout, move the original `data/` to a new private location outside the application on the same filesystem. Move the verified output directory into place as `data/`. Check the owner, permissions and systemd write paths. For a custom layout, set both directory variables to the recovered pair instead. Start on loopback, confirm the intended account and permissions, and reconnect one trusted computer. Check the expected session and a new reply before enabling other connections. Keep the original until satisfied.
 
 ## 8. Rollback
 

@@ -57,7 +57,7 @@ async function smoke() {
     assert.equal(fs.existsSync(file), false, file);
   }
   const mode = process.argv[2];
-  assert.ok(mode === "first" || mode === "restart");
+  assert.ok(mode === "first" || mode === "restart" || mode === "recovered");
   const base = "http://127.0.0.1:7002";
   const health = await ready(base + "/healthz");
   assert.ok(health.ok && health.proto === 5);
@@ -83,7 +83,7 @@ async function smoke() {
     }, "session_manifest_applied");
     assert.ok(published.ok, published.code);
   }
-  const app = await peer(7002, "viewer", process.env.PI_REMOTE_VIEWER_TOKEN);
+  const app = await peer(7002, "viewer", process.env.PI_REMOTE_VIEWER_TOKEN, ["room.schedule"]);
   const accessRevision = app.auth.devices.find(row => row.id === deviceId)?.accessRevision;
   assert.ok(accessRevision);
   const catalog = await app({ type: "query", id: "check-catalog", op: "sessions.list",
@@ -104,6 +104,17 @@ async function smoke() {
   const snap = await app({ type: "subscribe", id: "read-private", room, expectedDeviceId: deviceId,
     expectedAccessRevision: accessRevision, expectedAccountId: app.auth.accountId, expectedClearedAt: 0 }, "snapshot");
   assert.deepEqual(snap.messages, [message]);
+  if (mode === "first") {
+    const created = await app({ type: "schedule_create", id: "make-timer", roomId: room, expectedDeviceId: deviceId,
+      expectedAccessRevision: accessRevision, expectedAccountId: app.auth.accountId, expectedClearedAt: 0,
+      kind: "every", segment: "follow_up", text: "Review offline recovery", intervalMs: 3600000,
+      creationKey: "container-schedule" }, "ack");
+    assert.ok(created.ok);
+  }
+  const list = await app({ type: "schedule_list", id: "read-timers", roomId: room }, "ack");
+  assert.ok(list.ok);
+  assert.equal(list.data.schedules.length, 1);
+  assert.equal(list.data.schedules[0].state, mode === "recovered" ? "held" : "armed");
   console.log("Personal relay " + mode + " verified");
 }
 

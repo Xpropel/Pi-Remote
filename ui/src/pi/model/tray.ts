@@ -106,7 +106,11 @@ export function trayItemsOf(input: PiTrayInput): PiTrayItem[] {
       title: "Running subagent — click to jump to live activity",
     })
   }
-  const { total: queued, review, localPending } = queueStats(input)
+  const stats = queueStats(input)
+  const held = typeof input.scheduled === "number" ? 0 : (input.scheduled ?? []).filter(item => item.state === "held").length
+  const { localPending } = stats
+  const review = stats.review + held
+  const queued = stats.total + held
   const scheduled = scheduledCountOf(input)
   if (queued > 0 || scheduled > 0) {
     const suffix = localPending && waitingForLink(input.linkOk, input.deviceOnline) ? " · " + t("Reconnecting") : ""

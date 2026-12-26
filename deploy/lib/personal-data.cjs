@@ -28,6 +28,7 @@ const messages = {
   files: "A linked or unsupported data file was found. Use a private directory containing only regular files and folders.",
   owner: "Cannot verify the account that owns these transcripts. Keep the original profile binding.",
   credentials: "Registration records could not be verified. Keep the original files and run personal --diagnose.",
+  schedules: "A scheduled message table is incomplete or belongs to another account. Preserve the original data.",
   catalog: "A session database is incomplete or cannot be verified. Keep the original database and any journal together.",
   integrity: "Backup contents or timestamps differ from the recorded fingerprint. Use a verified copy.",
   io: "The operation did not finish. Check disk space and file permissions. Keep any unfinished copy private.",
@@ -148,7 +149,7 @@ function copyFile(file, version, output, buffer, hash) {
 }
 
 function inspect(name, file, stats) {
-  const result = inspectDataFile(name, file);
+  const result = inspectDataFile(name, file, stats);
   if (result?.startsWith("invalid_")) fail(result.slice(8));
   if (result === "catalog" || result === "legacy") stats.catalogs++;
   if (result === "interrupted") stats.interrupted++;
@@ -165,7 +166,7 @@ function mirror(roots, dest, { held = false, validate = false, createdAt, versio
   const observe = (name, st) => versions?.update(JSON.stringify(
     [name, st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, st.nlink],
   ) + "\n");
-  const stats = { files: 0, directories: 0, bytes: 0, catalogs: 0, registries: 0, interrupted: 0 };
+  const stats = { files: 0, directories: 0, bytes: 0, catalogs: 0, registries: 0, interrupted: 0, armedSchedules: 0, heldSchedules: 0 };
   function walk(dir, relative, level) {
     const before = fs.lstatSync(dir);
     if (!before.isDirectory() || level > 40) fail("files");
@@ -235,7 +236,12 @@ function verify(backup, expected) {
   const roots = layout(directory(path.join(backup, "data"), "incomplete"));
   const result = stableMirror(roots, null, { validate: true, createdAt: note.createdAt });
   if (!sameRevision(stat, fs.lstatSync(manifest))) fail("changed");
-  if (Object.entries(result).some(([key, value]) => note[key] !== value)) fail("integrity");
+  for (const [key, value] of Object.entries(result)) {
+    // Earlier manifests lack these derived counts. Always recompute both
+    // from the verified contents before the recovered copy can be used.
+    if ((key === "armedSchedules" || key === "heldSchedules") && !Object.hasOwn(note, key)) continue;
+    if (note[key] !== value) fail("integrity");
+  }
   return { roots, result, createdAt: note.createdAt };
 }
 
@@ -272,12 +278,21 @@ function restore(snapshot, out) {
   syncParent(pending);
   const copied = mirror(snapshot.roots, out, { createdAt: snapshot.createdAt });
   if (copied.sha256 !== snapshot.result.sha256) fail("changed");
-  const result = stableMirror({ accounts: path.join(out, "accounts"), rooms: path.join(out, "rooms") }, null, { validate: true, createdAt: snapshot.createdAt });
+  const restored = { accounts: path.join(out, "accounts"), rooms: path.join(out, "rooms") };
+  const check = () => stableMirror(restored, null, { validate: true, createdAt: snapshot.createdAt });
+  let result = check();
   if (result.sha256 !== copied.sha256) fail("integrity");
+  if (result.armedSchedules) {
+    const changed = require("../../relay/scheduleRecovery").holdAfterRestore(restored.accounts);
+    if (changed !== result.armedSchedules) fail("changed");
+    const expected = changed + result.heldSchedules;
+    result = check();
+    if (result.armedSchedules || result.heldSchedules !== expected) fail("schedules");
+  }
   fs.unlinkSync(pending);
   syncParent(pending);
   syncParent(out);
-  return { format: FORMAT, createdAt: snapshot.createdAt, ...result };
+  return { format: FORMAT, createdAt: snapshot.createdAt, backupSha256: copied.sha256, ...result };
 }
 
 function run({ args, root, env, write }) {
@@ -300,7 +315,12 @@ function run({ args, root, env, write }) {
       const status = op === "backup" ? "Backup created and verified" :
         op === "verify-backup" ? "Backup verified" : "Restored to a new data directory and verified";
       write(status + ". " + report.files + " files, " + report.bytes + " bytes, " + report.catalogs + " session catalogs.");
-      write("SHA-256 " + report.sha256);
+      if (report.backupSha256 && report.backupSha256 !== report.sha256) {
+        write("Source backup SHA-256 " + report.backupSha256);
+        write("Recovered data SHA-256 " + report.sha256);
+      } else write("SHA-256 " + report.sha256);
+      if (report.armedSchedules) write(report.armedSchedules + " active schedules will be held for review on restore.");
+      if (report.heldSchedules) write(report.heldSchedules + " schedules are on hold. Check past deliveries before scheduling again.");
       if (report.interrupted) write("An interrupted activity record was preserved. Run personal --diagnose before returning to service.");
       if (op !== "verify-backup") write("Keep the copy private. Pi sessions, server configuration and browser keys need separate backups.");
       if (op === "restore-backup") write("No installation was changed. Review registrations and scheduled messages before switching directories.");
@@ -308,6 +328,7 @@ function run({ args, root, env, write }) {
     return result;
   } catch (error) {
     if (error instanceof DataError) throw error;
+    if (error.code === "INVALID_SCHEDULES") fail("schedules");
     if (error.code === "BACKUP_DIRECTORY") fail("backup_source");
     if (error.code === "RESTORE_INCOMPLETE") fail("incomplete");
     fail(error.code === "LOCK_BUSY" ? "running" : error.code === "EEXIST" ? "destination" : "io");

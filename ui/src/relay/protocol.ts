@@ -25,6 +25,7 @@ export type ServerInfo = {
   requireAdminForCommands: boolean
   viewerId?: string
   viewerAdmin?: boolean
+  transcriptPersistence?: boolean
   accountId: string
   boot: string
   caps: string[]
@@ -168,6 +169,7 @@ export function viewerHandshake(msg: Record<string, unknown>, expected?: "token"
   if (msg.type !== "auth_result" || msg.ok !== true || proto !== PROTO ||
       (auth !== "token" && auth !== "key") || (expected !== undefined && expected !== auth) ||
       typeof requireAdminForCommands !== "boolean" ||
+      (msg.transcriptPersistence !== undefined && typeof msg.transcriptPersistence !== "boolean") ||
       typeof accountId !== "string" || !accountId.trim() || accountId !== accountId.trim() ||
       typeof boot !== "string" || !boot.trim() || !Array.isArray(caps) ||
       !caps.every(cap => typeof cap === "string" && !!cap)) return null
@@ -184,6 +186,7 @@ export function viewerHandshake(msg: Record<string, unknown>, expected?: "token"
     server.viewerId = viewerId
     server.viewerAdmin = viewerAdmin
   }
+  if (typeof msg.transcriptPersistence === "boolean") server.transcriptPersistence = msg.transcriptPersistence
   if (typeof serverName === "string" && serverName.trim()) {
     server.serverName = serverName.replace(/[^\x20-\x7e\u0080-\uffff]/g, "").trim().slice(0, 64)
   }

@@ -382,7 +382,7 @@ function useQueue(relay: Relay) {
       relay.queue.steering.length +
       relay.queue.followUp.length +
       (data.outbox?.items.length ?? 0) +
-      relay.schedules.filter((s) => s.state === "armed").length,
+      relay.schedules.filter((s) => s.state === "armed" || s.state === "held").length,
     editing: editing ? { id: editing.id, text: editing.text, phase: editing.phase, conflict: editing.conflict, note: editing.note } : null,
     beginEdit,
     onEditChange: (text: string) => editing && patch(editing.id, { text, note: editing.conflict ? editing.note : null }),
@@ -1534,7 +1534,7 @@ export function ComposerSheets(p: PiContainerProps) {
     sheet = (
       <PiSheet
         title={t("Queue")}
-        subtitle={queueSummary(queue.count, queue.outbox?.items.filter(item => item.status === "failed").length ?? 0, armedScheduleCount) || undefined}
+        subtitle={queueSummary(queue.count, (queue.outbox?.items.filter(item => item.status === "failed").length ?? 0) + queue.schedules.filter(s => s.state === "held").length, armedScheduleCount) || undefined}
         size="half"
         bodyClassName="px-4"
         onOpenChange={onOpenChange}

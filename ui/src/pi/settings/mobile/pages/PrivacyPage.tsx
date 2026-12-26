@@ -20,7 +20,8 @@ import {
 } from "../../types.ts"
 import {
   buildDataExport,
-  clearBrowserCaches,
+  CACHE_HINT,
+  cacheNotice,
   clearCacheStorage,
   downloadTextFile,
   parseSettingsImport,
@@ -157,7 +158,7 @@ export function PrivacyPage() {
       </MobileGroup>
       <MobileSettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
-      <MobileGroup label={t("Data storage")} tooltip={t("Pi-Remote only mirrors device sessions to this browser; the relay server does not store session content")}>
+      <MobileGroup label={t("Data storage")}>
         <MobileReadOnlyRow title={t("Session history")} value={t("On the connected device")} />
       </MobileGroup>
 
@@ -211,15 +212,13 @@ export function PrivacyPage() {
             }}
           />
           <MobileActionButton
-            title={t("Clear local cache and index")}
+            title={t("Clear cache")}
             label={t("Clear cache")}
-            hint={t("Does not delete original session history on the device")}
+            hint={CACHE_HINT}
             tone="danger"
             onClick={() => {
-              const cleared = clearCacheStorage(window.localStorage, window.sessionStorage)
-              void clearBrowserCaches().then((browserCleared) => {
-                act.notify(cleared || browserCleared ? t("Local cache and index cleared") : t("Local cache is already empty"))
-              })
+              const removed = clearCacheStorage()
+              act.notify(cacheNotice(removed), removed === null ? "warn" : undefined)
             }}
           />
         </MobileActionBar>

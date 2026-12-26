@@ -132,10 +132,18 @@ class ScheduleEngine {
     }
     const fields = { ...validated.fields, deviceId: room ? (room.deviceId || UNREGISTERED_DEVICE) : null };
     if (previous) return this._resolveCreation(previous, fields);
-    if (this.store.armedCount(accountId, validated.fields.roomId) >= SCHEDULE_ROOM_ARMED_MAX) {
+    if (fields.replaces) {
+      const held = this.store.get(accountId, fields.replaces);
+      if (!held || held.state !== "held" || held.roomId !== fields.roomId || held.deviceId !== fields.deviceId) {
+        return { code: "not_found", error: "This schedule is no longer awaiting review." };
+      }
+    }
+    // A held message occupies one slot until dismissed or replaced.
+    const replacing = fields.replaces ? 1 : 0;
+    if (this.store.armedCount(accountId, validated.fields.roomId, true) - replacing >= SCHEDULE_ROOM_ARMED_MAX) {
       return { code: "queue_locked", error: `This session has reached the scheduled message limit (${SCHEDULE_ROOM_ARMED_MAX})` };
     }
-    if (this.store.armedCount(accountId) >= SCHEDULE_ACCOUNT_ARMED_MAX) {
+    if (this.store.armedCount(accountId, null, true) - replacing >= SCHEDULE_ACCOUNT_ARMED_MAX) {
       return { code: "queue_locked", error: `Total scheduled message limit reached (${SCHEDULE_ACCOUNT_ARMED_MAX})` };
     }
     const entry = this.store.create(accountId, { ...fields, creationKey: key }, now);
@@ -160,11 +168,12 @@ class ScheduleEngine {
   /** Cancel or retry an uncommitted cancellation. Never confirm a memory-only change. */
   cancel(accountId, id, now = this._now(), stopTimer = false) {
     const entry = typeof id === "string" ? this.store.get(accountId, id) : null;
-    if (!entry || (entry.state !== "armed" && !entry._cancelPending)) return null;
+    if (!entry || (entry.state !== "armed" && entry.state !== "held" && !entry._cancelPending)) return null;
     // Once the frame was sent, only the host can cancel its queued copy.
     if (entry._firing && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
+    const prior = entry._cancelPending || entry.state;
     const saved = this._retire(entry, "canceled", now);
-    if (!saved) entry._cancelPending = true;
+    if (!saved) entry._cancelPending = prior;
     this._changed();
     return saved ? entry : { code: "server_error", error: CANCEL_ERROR };
   }
@@ -418,6 +427,10 @@ class ScheduleEngine {
     this.store.expireRetained(now);
     this.store.retryWrites();
     for (const entry of this.store.armedEntries(true, true)) {
+      if (entry.state === "held") {
+        if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+        continue;
+      }
       if (entry._checkReceiptUntil) this._recoverReceipt(entry, now);
       if (entry._restoreAlert) this._restoreAlert(entry, now);
       if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);

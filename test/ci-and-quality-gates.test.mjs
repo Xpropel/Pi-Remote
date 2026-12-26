@@ -117,3 +117,48 @@ test("the test plan rejects an omitted, duplicate, absent or unrecognized test",
   assert.throws(() => load({ parallel: [...parallel, "test/absent.test.js"] }), /missing from checkout/);
   assert.throws(() => load({ unrecognized: [] }), /Unknown test group/);
 });
+
+test("the test runner owns temporary data on success, failure and a prebuilt web run", async t => {
+  const { tmpdir } = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "test-run-"));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const tmp = path.join(dir, "private");
+  for (const d of ["test", "scripts", "web", "ui/node_modules/vite/bin", "private"]) {
+    fs.mkdirSync(path.join(dir, d), { recursive: true });
+  }
+  for (const file of ["run-tests.mjs", "test-plan.mjs"]) {
+    fs.copyFileSync(path.join(ROOT, "scripts", file), path.join(dir, "scripts", file));
+  }
+  fs.writeFileSync(path.join(tmp, "keep"), "not part of the test");
+  fs.writeFileSync(path.join(dir, "web/index.html"), "prebuilt");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node scripts/run-tests.mjs" } }));
+  fs.writeFileSync(path.join(dir, "test/suite.json"), JSON.stringify({
+    isolated: ["test/isolated.test.cjs"], parallel: ["test/other.test.cjs"],
+  }));
+  fs.writeFileSync(path.join(dir, "ui/node_modules/vite/bin/vite.js"), `
+    const fs = require("node:fs");
+    fs.mkdirSync(process.env.PI_REMOTE_TEST_WEB, { recursive: true });
+    fs.writeFileSync(require("node:path").join(process.env.PI_REMOTE_TEST_WEB, "index.html"), "rebuilt");
+    if (process.env.TEST_CASE === "build") process.exit(7);
+  `);
+  for (const testCase of ["isolated", "other"]) {
+    fs.writeFileSync(path.join(dir, "test/" + testCase + ".test.cjs"), `
+      const fs = require("node:fs");
+      const tmp = require("node:os").tmpdir();
+      const path = require("node:path");
+      fs.writeFileSync(path.join(tmp, "leftover-${testCase}"), "mock data");
+      require("node:assert/strict").equal(fs.readFileSync(path.join(process.env.PI_REMOTE_TEST_WEB, "index.html"), "utf8"), process.env.SITE);
+      if (process.env.TEST_CASE === "${testCase}") process.exitCode = 1;
+    `);
+  }
+  for (const failure of ["", "build", "isolated", "other"]) {
+    const built = failure === "" || failure === "isolated";
+    const env = { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp, TEST_CASE: failure, SITE: built ? "prebuilt" : "rebuilt" };
+    delete env.NODE_TEST_CONTEXT;
+    const run = spawnSync(process.execPath, ["scripts/run-tests.mjs", ...(built ? ["--built-web"] : [])],
+      { cwd: dir, encoding: "utf8", env });
+    assert.equal(run.status, failure === "build" ? 7 : failure ? 1 : 0, run.stdout + run.stderr);
+    assert.deepEqual(fs.readdirSync(tmp), ["keep"], "remove only the runner's own temporary data");
+    assert.equal(fs.readFileSync(path.join(dir, "web/index.html"), "utf8"), "prebuilt");
+  }
+});

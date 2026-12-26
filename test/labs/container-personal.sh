@@ -85,7 +85,8 @@ grep -q ', 1 session catalogs\.' result.txt
 grep -q 'verification passed' result.txt
 startRelay -f compose.yml -f restored.yml
 test "$volume" = "$recovered"
-exercise restart
+grep -q "Restored schedules on hold 1" result.txt
+exercise recovered
 docker compose stop relay
 
 # Simulate lost storage on the disposable recovery volume. A valid tar

@@ -10,7 +10,7 @@ const { inspectDataFile } = require("../../relay/inspectData.js");
 const { sameRevision } = require("../../relay/metadata.js");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const counts = { files: 0, bytes: 0, registries: 0, catalogs: 0 };
+const counts = { files: 0, bytes: 0, registries: 0, catalogs: 0, armedSchedules: 0, heldSchedules: 0 };
 const warnings = new Set();
 const failures = new Set();
 let busy = false;
@@ -55,7 +55,10 @@ function checkLock(dir, label) {
 }
 
 function inspect(relative, file) {
-  switch (inspectDataFile(relative, file)) {
+  switch (inspectDataFile(relative, file, counts)) {
+    case "invalid_schedules":
+      failures.add("A scheduled message table is invalid or belongs to another account.");
+      break;
     case "invalid_owner":
       failures.add("The transcript owner binding cannot be verified. Restore the original profile marker.");
       break;
@@ -141,6 +144,9 @@ function main() {
   }
   console.log("[check] " + counts.files + " files, " + counts.bytes + " bytes, " +
     counts.registries + " registration files, " + counts.catalogs + " session catalogs.");
+  if (counts.armedSchedules || counts.heldSchedules) {
+    console.log("[check] Schedules active " + counts.armedSchedules + ", held for review " + counts.heldSchedules + ".");
+  }
   for (const message of warnings) console.log("[check] WARNING: " + message);
   if (busy && offline) failures.add("An offline check requires a stopped relay.");
   if (failures.size) {

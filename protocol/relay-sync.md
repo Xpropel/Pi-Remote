@@ -197,6 +197,13 @@ The following table describes an ordinary request without the lookup flag.
   injected or canceled in the host queue. If it missed an interval, its next deadline is one
   interval after the verdict. After ten minutes without a verdict, the timer stops and reports
   `deliveryUnknown`. Late confirmation can correct its outcome without restarting the timer.
+- A verified personal backup restore changes each active schedule to `state:"held"` in the recovered
+  copy. These records occupy their original slots but cannot fire, even after a later restart. Use
+  `schedule_text` for explicit review, `schedule_cancel` to dismiss, or `schedule_create` with
+  `replaces` set to the held ID, a fresh `creationKey` and a new complete schedule. Account, computer,
+  room and current access must match. Replacement and retirement commit together. Only the new ID
+  can dispatch. A retry of the same request returns the original decision. A competing replacement
+  cannot create another timer.
 - The schedule form uses an independent `creationKey` for each new request. When `schedule.createKey`
   is advertised, reusing the key and all settings (including the original absolute expiry) returns
   the original schedule for as long as it is retained, including after cancellation. A changed target
