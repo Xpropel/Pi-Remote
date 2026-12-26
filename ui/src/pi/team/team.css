@@ -282,6 +282,9 @@
 .pt-file, .pt-task { padding: 15px; background: var(--cw-bg); border-radius: 12px; }
 .pt-file { font-size: 13px; }
 .pt-file mark { color: inherit; background: color-mix(in srgb, var(--pt-brand) 22%, transparent); }
+.pt-task-head { flex-wrap: wrap; position: sticky; top: 0; z-index: 1; background: var(--cw-surface); }
+.pt-task-head h3 { flex: 1; }
+.pt-task-head .pt-link { min-height: 42px; }
 .pt-task p { color: var(--cw-text) !important; max-height: 25vh; }
 
 .pt-project { display: grid; grid-template-columns: clamp(240px,25%,330px) minmax(0,1fr); min-height: 0; }

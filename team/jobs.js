@@ -76,16 +76,54 @@ class TeamStore extends Projects {
     });
   }
 
-  pending(actor, projectId) {
+  // A member can have at most 100 live jobs across the team. Always include
+  // all of theirs, independent of approval volume and undismissed failures.
+  taskOverview(actor, projectId) {
     const project = this.project(actor, projectId);
-    const canApprove = permits(project.bits, "approve");
-    // Pending text is private to its author and a distinct authorized reviewer.
-    return this.db.all(`SELECT j.id,j.member,j.thread,j.state,j.due,j.created,j.prompt,m.name AS author,t.title
-       FROM jobs j JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
-       WHERE j.project=? AND t.deleted IS NULL AND (
-        (j.member=? AND j.member_rev=? AND j.state IN ('queued','approval','running','interrupted','failed','rejected','missed')) OR
-        (j.member!=? AND ? AND j.state='approval')) ORDER BY j.seq DESC LIMIT 200`,
-      projectId, actor.id, actor.revision, actor.id, Number(canApprove)).map(row => ({
+    const own = this.taskRows(actor, project,
+      "j.member=? AND j.member_rev=? AND j.state IN ('queued','approval','running')",
+      [actor.id, actor.revision]);
+    const reviews = permits(project.bits, "approve") ? this.pageFor(actor, project, "reviews")
+      : { items: [], total: 0, next: null };
+    const history = this.pageFor(actor, project, "history");
+    return {
+      pending: [...own, ...reviews.items, ...history.items],
+      pendingTotal: own.length + reviews.total + history.total,
+      reviews: { total: reviews.total, next: reviews.next },
+      history: { total: history.total, next: history.next },
+    };
+  }
+
+  taskPage(actor, projectId, section, before) {
+    check(section === "reviews" || section === "history");
+    const project = this.project(actor, projectId, section === "reviews" ? "approve" : "view");
+    return this.pageFor(actor, project, section, before);
+  }
+
+  pageFor(actor, project, section, before = Number.MAX_SAFE_INTEGER) {
+    const review = section === "reviews";
+    const where = review ? "j.member!=? AND j.state='approval'" :
+      "j.member=? AND j.member_rev=? AND j.state IN ('interrupted','failed','rejected','missed')";
+    const args = review ? [actor.id] : [actor.id, actor.revision];
+    const items = this.taskRows(actor, project, where, args, before);
+    const more = items.length > 40;
+    if (more) items.pop();
+    const next = more ? items.at(-1).seq : null;
+    const total = next === null && before === Number.MAX_SAFE_INTEGER ? items.length :
+      this.db.one(`SELECT count(*) AS n FROM jobs j JOIN threads t ON t.id=j.thread
+        WHERE j.project=? AND j.project_rev=? AND t.deleted IS NULL AND ${where}`,
+        project.id, project.revision, ...args).n;
+    return { items, total, next };
+  }
+
+  taskRows(actor, project, where, args, before = null) {
+    // Only static predicates from the two callers above can enter the SQL.
+    const tail = before === null ? "ORDER BY (j.state='running') DESC,j.seq DESC" :
+      "AND j.seq<? ORDER BY j.seq DESC LIMIT 41";
+    return this.db.all(`SELECT j.seq,j.id,j.member,j.thread,j.state,j.due,j.created,j.prompt,m.name AS author,t.title
+      FROM jobs j JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
+      WHERE j.project=? AND j.project_rev=? AND t.deleted IS NULL AND ${where} ${tail}`,
+      project.id, project.revision, ...args, ...(before === null ? [] : [before])).map(row => ({
         ...row, own: row.member === actor.id,
       }));
   }

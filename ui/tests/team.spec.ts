@@ -583,3 +583,33 @@ test("administrator can replace a lost device without losing conversations", asy
   await expect(button(page, "Replace device")).toBeVisible()
   expect((await f.owner.call("projects/" + p.id)).threads.map((x: { title: string }) => x.title)).toEqual(["Keep our work"])
 })
+
+test("a phone reviewer can reach and approve the oldest of 201 requests", async ({page}) => {
+  const f = await setup()
+  const p = await f.project("Desk", true)
+  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Review" })
+  let n = 0
+  for (const name of ["First","Second","Third"]) {
+    const member = await f.member(name)
+    await f.owner.edit(member.member.id, { [p.id]: 3 })
+    const author = await f.login(member.key)
+    const count = n ? 100 : 1
+    for (let i=0; i<count; i++) {
+      await author.call("sessions/" + thread.id + "/messages", {request: crypto.randomUUID(), message: "Request " + (++n)})
+    }
+  }
+  await page.setViewportSize({width:390,height:844})
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button",{name:/Workspace/}).click()
+  await page.getByRole("button",{name:/Tasks 201/}).click()
+  const list = dialog(page).locator('[data-task-section="reviews"]')
+  for (const first of [201,161,121,81,41,1]) {
+    await expect(list.getByText("Request " + first, {exact:true})).toBeVisible()
+    if (first !== 1) await button(page,"Older").click()
+  }
+  await confirm(page,"Approve")
+  await expect(list).toContainText("Review requests · 200")
+  await expect(list.getByText("Request 41", {exact:true})).toBeVisible()
+  expect((await f.owner.call("projects/" + p.id)).reviews.total).toBe(200)
+})

@@ -336,11 +336,14 @@ function route(store, live, limiter, req, url, body, context) {
   }
   if (resource === "projects") {
     if (operation === undefined) {
-      if (method === "GET") return { ...store.overview(actor, target), pending: store.pending(actor, target) };
+      if (method === "GET") return { ...store.overview(actor, target), ...store.taskOverview(actor, target) };
       if (method === "DELETE") return policy(store.removeProject(actor, target, body));
     }
     if (method === "POST" && operation === "reset-host" && child === undefined) return policy(store.resetHost(actor, target, body));
     if (method === "POST" && operation === "renew" && child === undefined) return policy(store.renewProject(actor, target, body));
+    if (method === "GET" && (operation === "reviews" || operation === "history") && child === undefined) {
+      return store.taskPage(actor, target, operation, cursor(url));
+    }
     if (method === "GET" && operation === "files" && /^[a-f0-9]{32}$/.test(child)) return store.file(actor, target, child);
     if (method === "POST" && operation === "sessions" && child === undefined) return update(target, store.start(actor, target, body));
   }

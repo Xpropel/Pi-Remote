@@ -18,10 +18,12 @@ export type Pending = {
   id: string; author: string; own: boolean; thread: string; title: string; prompt: string; due: number | null
   state: "approval" | "queued" | "running" | "interrupted" | "failed" | "missed" | "rejected"
 }
+export type TaskPageInfo = { total: number; next: number | null }
+export type TaskPage = TaskPageInfo & { items: Pending[] }
 export type Overview = {
   threads: { id: string; title: string; updated: number }[]
   files: { id: string; name: string }[]
-  pending: Pending[]
+  pending: Pending[]; pendingTotal?: number; reviews?: TaskPageInfo; history?: TaskPageInfo
 }
 export type History = {
   thread: { id: string; title: string; project: string }

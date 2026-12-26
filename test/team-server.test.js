@@ -348,3 +348,70 @@ test("CSP, case-insensitive local host check, and Vary: Origin merging work clea
   assert.match(built, /connect-src 'self' wss:\/\/group\.example https:\/\/viewer\.example wss:\/\/viewer\.example https: wss: http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\* http:\/\/\[::1\]:\* ws:\/\/localhost:\* ws:\/\/127\.0\.0\.1:\* ws:\/\/\[::1\]:\*/);
   assert.doesNotMatch(built, /connect-src[^;]*\s(?:http:|ws:|\*)(?:\s|;|$)/);
 });
+
+test("own active jobs survive history pagination, review pages check current grants and never expose history", async t => {
+  const f = await service(t);
+  const p = await f.project("Pager", true);
+  const path = "projects/" + p.id;
+  const reviewer = await f.member("Reviewer");
+  await f.owner.edit(reviewer.member.id,{[p.id]:35});
+  const approver = await f.login(reviewer.key);
+  const writer = await f.member("Writer");
+  await f.owner.edit(writer.member.id,{[p.id]:3});
+  const guest = await f.login(writer.key);
+  const thread = await chat(f,p);
+  const scheduled = await post(f.owner,thread,{message:"later",due:Date.now()+600000});
+  await approver.call("jobs/"+scheduled.id,{action:"approve"});
+  const rejected = new Set();
+  for (let n=0;n<201;n++) {
+    const job = await post(f.owner,thread,{message:"past "+n});
+    await approver.call("jobs/"+job.id,{action:"reject"});
+    rejected.add(job.id);
+  }
+  const first = await f.owner.call(path);
+  assert.equal(first.pendingTotal,202);
+  assert.equal(first.history.total,201);
+  assert.equal(first.pending[0].id,scheduled.id);
+  assert.equal(first.pending[0].state,"queued");
+  const seen = new Set();
+  let page = {items:first.pending.slice(1),next:first.history.next};
+  for (;;) {
+    assert(page.items.length<=40);
+    for (const item of page.items) {
+      assert.equal(item.state,"rejected");
+      assert(!seen.has(item.id));
+      seen.add(item.id);
+    }
+    if (!page.next) break;
+    page = await f.owner.call(path+"/history?before="+page.next);
+  }
+  assert.deepEqual(seen,rejected);
+  assert.equal((await approver.call(path+"/history")).total,0);
+  await guest.call(path+"/reviews",null,403);
+  await approver.call(path+"/reviews?before=bad",null,400);
+  assert.equal((await approver.call(path+"/reviews")).total,0);
+  await f.owner.call("jobs/"+scheduled.id,{action:"cancel"});
+  assert.equal((await f.owner.call(path)).pendingTotal,201);
+});
+
+test("removing a reviewer's permissions notifies the submitting member without a page reload", async t => {
+  const f = await service(t);
+  const p = await f.project("Notifications", true);
+  const thread = await chat(f,p);
+  const member = await f.member("Author");
+  const reviewer = await f.member("Reviewer");
+  await f.owner.edit(member.member.id,{[p.id]:3});
+  await f.owner.edit(reviewer.member.id,{[p.id]:35});
+  const author = await f.login(member.key);
+  const approver = await f.login(reviewer.key);
+  const viewer = await f.connect(author.session);
+  const job = await post(author, thread);
+  await viewer.wait("refresh");
+  await approver.call("jobs/"+job.id,{action:"approve"});
+  await viewer.wait("refresh");
+  const state = async () => (await author.call("projects/"+p.id)).pending[0].state;
+  assert.equal(await state(),"queued");
+  await f.owner.edit(reviewer.member.id,{}, {impact:{running:0,queued:1}});
+  await viewer.wait("refresh");
+  assert.equal(await state(),"interrupted");
+});

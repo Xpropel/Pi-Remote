@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Check, Clock3, MessageSquare, Plus, X } from "lucide-react"
 import { t } from "@/i18n/index"
 import { FileTypeIcon } from "@/components/kit"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "@/components/pi/conversation/actions"
 import { parseFileTarget } from "@/shell/filePreview"
-import { describe, has, type Granted, type Overview, type Pending, type TeamClient } from "./api"
+import { describe, has, type Granted, type Overview, type Pending, type TaskPage, type TeamClient } from "./api"
 import { Dialog } from "./controls"
 import { taskNames } from "./labels"
 import { Conversation } from "./Conversation"
@@ -105,7 +105,7 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
     }
   }, [data?.files])
   const selected = data?.threads.find(item => item.id === thread)
-  const count = data?.pending.length || 0
+  const count = data?.pendingTotal ?? data?.pending.length ?? 0
   const close = () => { show(undefined); setTitle(""); setFailure("") }
   useEffect(() => {
     if (data && generation === channel.revision && thread && !selected) select("")
@@ -230,12 +230,66 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       {panel === "work" && (
         <Dialog title={t("Tasks")} close={close}>
           <div className="pt-stack">
-            {!count && <p>{t("No pending tasks")}</p>}
-            {data?.pending.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
+            {error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>
+              : !data ? <p>{t("Loading…")}</p>
+              : !count ? <p>{t("No pending tasks")}</p>
+              : <Tasks client={client} channel={channel} path={path} data={data} />}
           </div>
         </Dialog>
       )}
     </main>
+  )
+}
+
+type TaskProps = { client: TeamClient; channel: Channel; path: string; data: Overview }
+const active = (item: Pending) => ["queued", "approval", "running"].includes(item.state)
+
+function Tasks(props: TaskProps) {
+  const { data, client, channel } = props
+  const mine = data.pending.filter(item => item.own && active(item))
+  return (
+    <>
+      {mine.length > 0 && <>
+        <h3>{t("My active tasks")} · {mine.length}</h3>
+        {mine.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
+      </>}
+      <TaskSection {...props} section="reviews" />
+      <TaskSection {...props} section="history" />
+    </>
+  )
+}
+
+function TaskSection({ client, channel, path, data, section }: TaskProps & { section: "reviews" | "history" }) {
+  const [cursors, setCursors] = useState<number[]>([])
+  const heading = useRef<HTMLDivElement>(null)
+  const before = cursors.at(-1)
+  const page = useTeamData<TaskPage>(client, before ? `${path}/${section}?before=${before}` : "", channel.revision)
+  const first = data.pending.filter(item => section === "reviews" ? !item.own : item.own && !active(item))
+  const total = data[section]?.total ?? first.length
+  const rows = before ? page.data?.items : first
+  const next = before ? page.data?.next : data[section]?.next
+  const lastBefore = useRef(before)
+  useLayoutEffect(() => {
+    if (before !== lastBefore.current) heading.current?.scrollIntoView({ block: "start" })
+    lastBefore.current = before
+  }, [before])
+  useEffect(() => {
+    if (before && (total === 0 || (page.data && !page.data.items.length))) {
+      setCursors(prev => total ? prev.slice(0, -1) : [])
+    }
+  }, [before, page.data, total])
+  if (!total) return null
+  return (
+    <section className="pt-stack" data-task-section={section}>
+      <div ref={heading} className="pt-row pt-task-head">
+        <h3>{section === "reviews" ? t("Review requests") : t("Task history")} · {total}</h3>
+        {before && <button className="pt-link" onClick={() => setCursors(prev => prev.slice(0, -1))}>{t("Newer")}</button>}
+        {next && <button className="pt-link" onClick={() => setCursors(prev => [...prev, next])}>{t("Older")}</button>}
+      </div>
+      {page.error && <button className="pt-link" onClick={channel.refresh}>{page.error} · {t("Retry")}</button>}
+      {!rows && !page.error && <p>{t("Loading…")}</p>}
+      {rows?.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
+    </section>
   )
 }
 
@@ -251,7 +305,7 @@ function Task({ item, client, refresh }: { item: Pending; client: TeamClient; re
     } catch (err) { setError(describe(err)) }
     finally { setBusy(false) }
   }
-  const pending = ["queued","approval","running"].includes(item.state)
+  const pending = active(item)
   return (
     <div className="pt-task pt-stack compact">
       <strong><bdi>{item.title}</bdi> · <bdi>{item.author}</bdi></strong>
