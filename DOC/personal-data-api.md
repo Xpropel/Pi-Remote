@@ -12,6 +12,7 @@ Read the capability list in `auth_result` and intersect it with the list sent in
 | --- | --- | --- |
 | `session.pages` | Viewer and relay | One `session_list` with a `truncated` flag |
 | `session.changes` with `session.pages` | Viewer and relay | Conditional refresh followed by regular pages on change |
+| `session.search` with `session.pages` | Viewer and relay | Local matches and manual page loading |
 | `room.delta` | Viewer and relay | Full `room_list` on each broadcast |
 | `session.batch` with `session.resync` | Attach or extension and relay | Individual truncated uploads, with no inference of deletion across pages |
 | `session.preview-status` with `session.preview` | Negotiated independently on viewer and attach links | Original selected preview or bounded legacy replay |
@@ -63,6 +64,18 @@ For example, a client that read two rows sends a conditional request. The first 
 Check `baseRevision` and `baseCount` against the local window. Remove the IDs in `removed` and all IDs that have an upsert. Keep the remaining rows in order. Insert each upsert at its final zero-based `index`. Verify unique IDs, ascending positions, bounds and result length before committing. A complete window stays complete. A partial window retains the smaller of its old count and the new total. An ID leaving a page is **not** a deletion notice. Only the existing session removal protocol can clear drafts and unsent messages.
 
 The relay retains ID and version metadata for at most 32 revisions and 32,768 rows in total. A window above 16,384 rows, a missing baseline, a different device, too many edits or an excessive payload falls back to normal paging. Each changeset carries at most 100 removals and 100 upserts, further restricted by the requested page limit. No old titles, paths or message bodies are kept in this revision cache.
+
+## Searching the session index
+
+When the user chooses **Search older sessions**, send the current device's first unread cursor with the search term. Omit the cursor to start at the first row. Search terms are literal, case-insensitive substrings with a maximum length of 100 UTF-16 code units. Empty or whitespace-only queries are invalid. The relay checks the title, canonical working directory and unsealed first-message preview. Encrypted previews and transcript bodies never participate in this lookup. A registered computer may be offline.
+
+```json
+{"type":"search_sessions","id":"match1","deviceId":"desk","query":"notebook","cursor":"exampleRevision1.100","limit":40}
+```
+
+The reply is `session_matches{id,deviceId,revision,sessions,truncated,nextCursor}`. Match its request ID, device and connection before accepting results. Retain the query locally. A maximum of 40 rows fit in each reply. Both `maxSessionsListed` and the viewer byte budget can further reduce that count. One request scans at most 8,192 rows and up to 4,194,304 UTF-16 code units of metadata, always inspecting at least one row if available. An empty result with a continuation can therefore be valid. Continue with the same query and its own `nextCursor`, stopping at null. On `stale_cursor`, discard the old matches and restart once without a cursor.
+
+Search neither extends the `get_sessions` window nor changes its revision. Keep matches separate from the session cache, remove duplicates and apply the local visibility and retention settings. Cancel a pending search when the term, device, connection or page boundary changes. Opening an unloaded match uses the ordinary preview path. Body search is a separate device command with its own limits and availability.
 
 ## Updating rooms, devices and the inbox
 
@@ -117,6 +130,6 @@ node test/labs/session-window.mjs
 npm --prefix ui run test:queue
 ```
 
-The first lab optionally accepts a path to a trusted older checkout with dependencies installed. It compares uncompressed JSON bytes for repeated reads and broadcasts. The second lab compares paging with and without change support on the same relay. Timings depend on local load and are not performance guarantees.
+The first lab optionally accepts a path to a trusted older checkout with dependencies installed. It compares uncompressed JSON bytes for repeated reads and broadcasts. The second lab locates the oldest title after one normal page and compares paging with and without change support on the same relay. Timings depend on local load and are not performance guarantees.
 
 For an optional real Pi round trip on Linux or macOS, install the Pi CLI and Chromium for Playwright, build the UI, then run `node test/labs/personal-pi.mjs`. It registers an isolated attach window, loads the extension in Pi, sends one browser message to a local model fixture and verifies history, usage and reload without another generation. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an installed Chromium binary.

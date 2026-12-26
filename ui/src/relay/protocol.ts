@@ -15,6 +15,7 @@ export const PROTO = 4
  *  - session.preview-status: correlate unloaded-session reads and expose failures without launching Pi.
  *  - usage.cancel: withdraw the final outstanding read when leaving usage settings.
  *  - session.changes: refresh a previously loaded window from a small change set.
+ *  - session.search: search indexed metadata beyond a loaded page.
  *  - session.pages: read stable pages and validate cached device session lists.
  *  - room.activity: design D §2.3 room lastEvent summary for busy status phrases (falls back to "Running");
  *  - session.purge: P9 B server-copy purge after delete (broadcasts session_removed);
@@ -25,7 +26,7 @@ export const PROTO = 4
  *  - room.schedule: design D §3 scheduled/heartbeat messages (schedules, schedule_update, schedule_create/cancel/list).
  *  Declarations must ship with implementation so relay capability gating never strips active features.
  *  room.label / sync.v3 / session.files / fs.browse are local / device-channel capabilities not declared by web. */
-export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.delta", "room.dialogs", "room.activity", "session.cleanup", "session.pages", "session.changes", "session.preview", "session.preview-status", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay", "usage.cancel"] as const
+export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.delta", "room.dialogs", "room.activity", "session.cleanup", "session.pages", "session.changes", "session.search", "session.preview", "session.preview-status", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay", "usage.cancel"] as const
 
 export const CLIENT_VERSION = "4.0.0"
 
@@ -46,6 +47,7 @@ export type Cap =
   | "session.cleanup"
   | "session.pages"
   | "session.changes"
+  | "session.search"
   | "session.purge"
   | "prefs.confirm"
   | "prefs.sync"

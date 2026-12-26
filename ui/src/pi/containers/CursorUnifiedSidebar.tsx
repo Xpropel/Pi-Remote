@@ -31,6 +31,8 @@ import {
 import { MoreVerticalIcon } from "@/pi/sidebar/components/icons"
 import { presetNewSession, resetNewSessionSelection } from "./NewSessionContainer"
 import { useNow } from "@/pi/hooks/useNow"
+import { useOlderSessionSearch } from "@/pi/hooks/useOlderSessionSearch"
+import { sidebarSearchSessionsOf } from "@/pi/model/sidebarSearch"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import type { SidebarDrawerControl } from "@/pi/hooks/useSidebarDrawer"
@@ -121,12 +123,13 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   const settingsPrefs = usePiSettingsPrefs()
   // Body search (A-3): search message bodies on the selected device while sidebar search is open; hits feed data.search.body
   const bodySearch = useBodySearch(relay, ui.search ?? "", ui.search != null)
+  const older = useOlderSessionSearch(relay, ui.search)
 
   const data = useMemo<PiSidebarData>(() => {
     const base = sidebarDataOf({
       devices: relay.devices,
       rooms: relay.rooms,
-      sessionsByDevice: relay.sessionsByDevice,
+      sessionsByDevice: older.sessionsByDevice,
       roomId: relay.roomId,
       dialogs: relay.dialogs,
       uiPrompt: relay.uiPrompt,
@@ -156,7 +159,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       base.devices.map((d) => ({ id: d.id, name: d.name, online: d.online, platform: d.platform, current: d.id === relay.selectedDeviceId })),
       relay.selectedDeviceId ?? null,
     )
-    const sessionIds = new Map(sessions.map((s) => [s.id, s]))
+    const sessionIds = new Map(sessions.map((s) => [sidebarSessionKeyOf(s.deviceId, s.id), s]))
     // Design D section 2.2: inputs for single-line live status (roomStatusLine) -- rooms indexed by id, unread turn ends by roomId
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
     const turnEndByRoom = new Map(relay.roomTurnEnds.map((t) => [t.roomId, t]))
@@ -176,9 +179,9 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       // Expand all groups in archive view (typically short); also expand the group containing the static menu target row
       const collapsed = !isFlat && !archiveView && scopeState.folders[group.key] !== false && !group.rows.some((row) => row.id === menuTargetId)
       const sessions: PiSidebarSession[] = group.rows.map((row) => {
-        const session = sessionIds.get(row.id)
         const devId = row.deviceId ?? deviceId
         const key = sidebarSessionKeyOf(devId, row.id)
+        const session = sessionIds.get(key)
         // Status line recomputes with this container's 30s tick (useNow) and roster broadcasts (design D section 2.2 adds no new timer)
         const status = sessionStatusLineOf({ room: roomById.get(row.id), session, turnEnd: turnEndByRoom.get(row.id), now })
         return {
@@ -218,6 +221,8 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       }
     })
     const overlaid = sidebarGroupsWithOverlay({ groups, pins: scopeState.pins, archives: effectiveArchives, archiveView, folders: scopeState.folders })
+    const shownGroups = overlaid.filter((g) => g.sessions.length > 0 || g.kind === "pinned" || (!archiveView && g.kind === "workspace" && Boolean(g.cwd)))
+    const results = ui.search?.trim() ? sidebarSearchSessionsOf(shownGroups, ui.search, row => sessionIds.get(row.key)?.firstMessage) : undefined
     // Body match section (A-3): omit sessions already matched by title; status text follows searchModel honest copy
     const bodyBlock = ((): PiSidebarData["search"]["body"] => {
       const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
@@ -245,17 +250,17 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       selectedDeviceId: relay.selectedDeviceId ?? null,
       sessionPage,
       deviceMenuOpen,
-      groups: overlaid.filter((g) => g.sessions.length > 0 || g.kind === "pinned" || (!archiveView && g.kind === "workspace" && Boolean(g.cwd))),
+      groups: shownGroups,
       newSessionLabel: __piT("New session"),
       width: clampSidebarWidth(ui.prefs.sidebarWidth),
       collapsed,
-      search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
+      search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock, results, older: older.phase },
       // Count exactly the rows the user can see on the Pending page,
       // including offline alerts and the current session.
       inboxCount: relay.inbox.length,
       now,
     }
-  }, [relay, ui.prefs.grouping, ui.prefs.sidebarWidth, collapsed, ui.expanded, ui.search, scopeState, localStore.workspaceName, settingsPrefs.autoArchive, settingsPrefs.retention, now, deviceMenuOpen, account, deviceId, bodySearch, resolvedTheme, archiveView, menuTargetId])
+  }, [relay, older.sessionsByDevice, older.phase, ui.prefs.grouping, ui.prefs.sidebarWidth, collapsed, ui.expanded, ui.search, scopeState, localStore.workspaceName, settingsPrefs.autoArchive, settingsPrefs.retention, now, deviceMenuOpen, account, deviceId, bodySearch, resolvedTheme, archiveView, menuTargetId])
 
   // New sessions often land in a collapsed default group where the selected row is hidden: expand it if never manually toggled
   const currentGroupId = data.groups.find((g) => g.kind === "workspace" && g.sessions.some((s) => s.selected))?.id
@@ -265,7 +270,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   }, [isStatic, archiveView, currentGroupId, revealFolder])
 
   const openRowByKey = (key: string) => {
-    const session = sidebarRowForKey(relay.devices, relay.rooms, relay.sessionsByDevice, key)
+    const session = sidebarRowForKey(relay.devices, relay.rooms, older.sessionsByDevice, key)
     if (session) {
       act.setSearch(null)
       openSessionRow(relay, session, act.openSession)
@@ -276,7 +281,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
     if (state.phase !== "done" || bodyDeviceId == null) return
     const base = sidebarDataOf({
-      devices: relay.devices, rooms: relay.rooms, sessionsByDevice: relay.sessionsByDevice, roomId: relay.roomId,
+      devices: relay.devices, rooms: relay.rooms, sessionsByDevice: older.sessionsByDevice, roomId: relay.roomId,
       dialogs: relay.dialogs, uiPrompt: relay.uiPrompt, turnEnd: relay.turnEnd, roomTurnEnds: relay.roomTurnEnds, inbox: relay.inbox, selectedDevice: relay.selectedDevice,
     })
     const query = (ui.search ?? "").trim()
@@ -303,6 +308,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   const actions: PiSidebarActions = {
     selectSession: leave(openRowByKey),
     loadMoreSessions: relay.loadMoreSessions,
+    searchOlderSessions: older.run,
     selectBodyHit: leave(openBodyHitById),
     newSession: leave(() => {
       resetNewSessionSelection()

@@ -26,10 +26,18 @@ export type SessionListReply = {
   unchanged?: true
   changes?: unknown
 }
+export type SessionSearchRequest = {
+  type: "search_sessions"; deviceId: string; query: string; cursor?: string
+}
+export type SessionMatchesReply = {
+  type: "session_matches"; deviceId: string; revision: string; sessions: unknown[]
+  nextCursor: string | null; truncated: boolean
+}
 export type UsageRequest = { type: "usage_get"; deviceId: string; force?: boolean }
 
 type RelayQuery =
   | SessionListRequest
+  | SessionSearchRequest
   | UsageRequest
   | { type: "pair_lookup"; code: string }
   | { type: "dialog_answer"; room: string; dialogId: string; action: string }
@@ -42,6 +50,7 @@ type RelayQuery =
 
 type Reply<F extends RelayQuery> =
   F extends SessionListRequest ? SessionListReply :
+  F extends SessionSearchRequest ? SessionMatchesReply :
   F extends UsageRequest ? UsageSnapshotFrame :
   F extends { type: "pair_lookup" } ? { type: "pair_lookup_result" } :
   { type: "ack"; ok: true; data?: unknown }
@@ -71,6 +80,13 @@ function validReply(p: Pending, msg: Record<string, unknown>): boolean {
           msg.unchanged === true ? msg.sessions === undefined :
           Array.isArray(msg.sessions) && msg.sessions.every(row =>
             row && typeof row.id === "string" && row.id && matchesDevice(row.deviceId, p.deviceId)))
+    case "search_sessions":
+      return msg.type === "session_matches" && msg.deviceId === p.deviceId &&
+        typeof msg.revision === "string" && !!msg.revision &&
+        (msg.nextCursor === null || (typeof msg.nextCursor === "string" && !!msg.nextCursor)) &&
+        msg.truncated === (msg.nextCursor !== null) && msg.changes === undefined && msg.unchanged === undefined &&
+        Array.isArray(msg.sessions) && msg.sessions.length <= 40 && msg.sessions.every(row =>
+          row && typeof row.id === "string" && row.id.trim() && (row.deviceId === undefined || row.deviceId === p.deviceId))
     case "usage_get": {
       if (msg.type !== "usage_snapshot" || !matchesDevice(msg.deviceId, p.deviceId) ||
           (msg.stale !== undefined && typeof msg.stale !== "boolean") ||
@@ -90,7 +106,7 @@ function validReply(p: Pending, msg: Record<string, unknown>): boolean {
 }
 
 function readOnly(p: Pending): boolean {
-  return p.type === "get_sessions" || p.type === "usage_get" || p.type === "pair_lookup" || p.type === "schedule_text"
+  return p.type === "get_sessions" || p.type === "search_sessions" || p.type === "usage_get" || p.type === "pair_lookup" || p.type === "schedule_text"
 }
 
 function invalidReply(p: Pending): RelayError {

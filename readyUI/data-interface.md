@@ -230,8 +230,9 @@ All envelopes consumed by the UI are JSON text frames (see §3):
 | `room_state` / `room_list` / `room_offline` | Room metadata (busy/idle, online, room add/remove) | §4 |
 | `usage_state` | Live terminal footer data (cumulative tokens/cost/cache/context, split by kind and model) | §4.7.1 |
 | `command_accepted` / `ack` | Command acceptance receipt (with authoritative timeout) and return value (model switch, thinking level, regenerate, settings...) | §4.9 / §4.11 |
-| `session_list` | Device session index, available even if attach is offline | `4.2.1 |
-| `room_delta` | Negotiated roster patch with a required base revision | `4.2 |
+| `session_list` | Device session index, available even if attach is offline | §4.2.1 |
+| `session_matches` | Temporary title, workspace and plaintext preview search results | [Personal data API](../DOC/personal-data-api.md#searching-the-session-index) |
+| `room_delta` | Negotiated roster patch with a required base revision | §4.2 |
 | `session_preview_status` / `session_archive` | On-demand file preview progress, failure or contents | [Personal data API](../DOC/personal-data-api.md) |
 
 Local->relay frames `device_register` and `session_manifest`, relay->local `resend_snapshot`, and unimplemented `device_detach` are not UI envelopes; see §4.12.
@@ -389,6 +390,7 @@ Follow the exact wire shape for each case rather than normalizing them into one:
 - The relay reads its index directly. Match the authenticated socket, request ID, reply type and target device. The web client bounds the wait for a query reply.
 - `online` is true for a matching live room. A registered device can still have live Pi rooms after its attach window closes.
 - Tombstones and pending removals are excluded before sorting by `updatedAt` descending and ID ascending. Legacy viewers receive one capped response. With `session.pages`, follow `nextCursor` until null. Conditional versions can omit `sessions` for `unchanged:true` or `changes`. See [the response variants](../DOC/personal-data-api.md).
+- With both `session.search` and `session.pages`, `search_sessions` can start at the first unread row of a device. Keep its `session_matches` cursor separate from the ordinary list.
 - Rows include `deleted` (`false` for live rows); deleted IDs never appear in `sessions`.
 - The device-level `command` allowlist also lists a same-named `get_sessions` (§4.11.1). Doc 50 omitted args/response for `{type:"command", command:"get_sessions"}`, so this spec neither invents those fields nor assigns precedence between the two.
 

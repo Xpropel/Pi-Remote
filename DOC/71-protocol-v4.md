@@ -209,7 +209,7 @@ Machine-readable definitions for capabilities, error codes, and limits are regis
 
 #### Directory and preview
 
-The [personal data API](personal-data-api.md) defines `room.delta`, `session.pages`, `session.changes`, `session.batch`, `session.preview-status` and `usage.cancel`. Negotiate each capability before sending the corresponding frames.
+The [personal data API](personal-data-api.md) defines `room.delta`, `session.pages`, `session.changes`, `session.search`, `session.batch`, `session.preview-status` and `usage.cancel`. Negotiate each capability before sending the corresponding frames.
 
 The device publishes `session_manifest`. Only a complete device scan with `scope="device"` can infer removals within the observed root and folder depths. Independent truncated pages only upsert records. A complete `session.batch` transfer is applied as one verified scan after the last part. Missing, duplicated or inconsistent parts cannot authorize removal.
 

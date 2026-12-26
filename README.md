@@ -238,6 +238,8 @@ If you need a separate disk copy of the messages, set `persistTranscripts` to `t
 
 Choose a device and select **Load older sessions** at the end of the sidebar, phone list or search results. The counter shows how much of that device's library has loaded. Your current selection and search stay open. If you still see a limited list, update the relay, computer launcher, extension and web or mobile client together. Older clients retain their original limit.
 
+To find an older conversation, type a keyword in **Search sessions** and choose **Search older sessions**. This checks the selected device's indexed titles, working directories and unencrypted first-message previews. You can search the index while the computer is offline. Full message search and uncached previews require the computer.
+
 Select an unloaded session to read a preview without starting Pi. Updated clients request the selected preview on demand. Large histories show recent messages and the number omitted. The original Pi file keeps the full conversation and its branches. If a read fails, choose **Retry preview** to read the file again without sending a message. Reconnect an offline computer first.
 
 | Action | What happens | How to reverse it |

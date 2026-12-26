@@ -26,7 +26,8 @@
   color: var(--pm-text-2);
 }
 .pi-older-sessions > svg { flex: none; }
-.pi-older-sessions .pi-older-count {
+.pi-older-sessions .pi-older-count,
+[data-more-matches] .pi-older-count {
   margin-inline-start: auto;
   color: var(--sb-t3, currentColor);
   font-variant-numeric: tabular-nums;
@@ -36,3 +37,34 @@
 .pi-older-sessions:not(:disabled):hover { background: var(--sb-hover-bg, transparent); }
 .pi-older-sessions:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .pi-older-sessions:disabled { opacity: 0.65; cursor: default; }
+.sb-root .pi-older-search,
+.pi-mobile .pi-older-search {
+  margin-block: 6px;
+  padding-block: 9px;
+  color: var(--sb-t1, var(--pm-text-1, currentColor));
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  font-weight: 500;
+}
+.pi-mobile .pi-older-search {
+  margin-inline: 12px;
+  width: calc(100% - 24px);
+  padding-inline: 12px;
+}
+.pi-older-search small {
+  display: block;
+  margin-top: 2px;
+  color: var(--sb-t3, var(--pm-text-2, currentColor));
+  font-size: 0.89em;
+  font-weight: 400;
+}
+.pi-older-finished {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 10px 6px;
+  color: var(--sb-t3, var(--pm-text-2, currentColor));
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pi-older-finished svg { flex: none; }
+.pi-mobile .pi-older-finished { margin-inline: 20px; }

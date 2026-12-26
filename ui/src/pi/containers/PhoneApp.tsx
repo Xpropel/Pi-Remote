@@ -6,6 +6,7 @@ import { changesOfSessionCached, createChangesCache } from "@/components/pi/comp
 import { MobileInboxPage, MobileNavShell, PI_MOBILE_METRICS, useMobileSidebarData, type MobileInboxGroup } from "@/pi/mobile"
 import { PI_SIDEBAR_COPY, type PiSidebarActions } from "@/pi/sidebar"
 import { useNow } from "@/pi/hooks/useNow"
+import { useOlderSessionSearch } from "@/pi/hooks/useOlderSessionSearch"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { filterSessionsByRetention } from "@/pi/model/settingsHost"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
@@ -211,6 +212,7 @@ function CursorMobileShell({
   const shellTheme = mobileThemeOf(theme)
   // Body search (A-3): when mobile search page is open, search bodies on the selected device and store results in search.body
   const bodySearch = useBodySearch(relay, ui.search ?? "", ui.search != null)
+  const older = useOlderSessionSearch(relay, ui.search)
   const bodyBlock = ((): PiSidebarSearchBody | undefined => {
     const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
     if (state.phase === "idle" || bodyDeviceId == null) return undefined
@@ -220,7 +222,7 @@ function CursorMobileShell({
     if (state.phase === "error") return { deviceName, phase: "error", hits: [], note: state.text }
     const query = (ui.search ?? "").trim()
     const visibleSessions = filterSessionsByRetention(
-      sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
+      sidebarSessionsOf(relay.devices, relay.rooms, older.sessionsByDevice),
       settingsPrefs.retention,
       now,
       relay.roomId,
@@ -238,7 +240,8 @@ function CursorMobileShell({
     style: "cursor",
     theme: shellTheme,
     listHome: page !== "chat",
-    search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
+    search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock, older: older.phase },
+    sessionsByDevice: older.sessionsByDevice,
     archiveView,
   })
   const currentGroupId = mobileSide.data.groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id
@@ -247,7 +250,7 @@ function CursorMobileShell({
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
   const selectSession = (key: string) => {
-    const row = sidebarRowForKey(relay.devices, relay.rooms, relay.sessionsByDevice, key)
+    const row = sidebarRowForKey(relay.devices, relay.rooms, older.sessionsByDevice, key)
     if (!row) return
     openSessionRow(relay, row, () => {
       act.openSession()
@@ -258,7 +261,7 @@ function CursorMobileShell({
     const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
     if (state.phase !== "done" || bodyDeviceId == null) return
     const query = (ui.search ?? "").trim()
-    const titleMatched = searchSessions(sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice), query)
+    const titleMatched = searchSessions(sidebarSessionsOf(relay.devices, relay.rooms, older.sessionsByDevice), query)
     const hits = paletteBodyHitsOf(state.page, { id: bodyDeviceId, name: deviceName }, titleMatched.map((s) => ({ id: s.id, path: s.path })))
     const hit = hits.find((h) => h.id === hitId)
     if (hit) {
@@ -271,6 +274,7 @@ function CursorMobileShell({
   const mobileActions: PiSidebarActions = {
     selectSession,
     loadMoreSessions: relay.loadMoreSessions,
+    searchOlderSessions: older.run,
     selectBodyHit,
     newSession: () => {
       resetNewSessionSelection()

@@ -1,4 +1,5 @@
-import { OlderSessions } from "../sidebar/components/OlderSessions"
+import { useSearchWindow } from "../sidebar/components/useSearchWindow"
+import { OlderSessions, SearchOlderSessions } from "../sidebar/components/OlderSessions"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSession } from "../sidebar/types.ts"
@@ -21,6 +22,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
     const byKey = new Map(all.map((session) => [session.key, session]))
     return results.flatMap((result) => (result.kind === "session" ? (byKey.get(result.id) ?? []) : []))
   }, [data.groups, data.search.results, query])
+  const windowed = useSearchWindow(sessions, query, data.selectedDeviceId)
   const inputRef = useRef<HTMLInputElement>(null)
   const setQuery = (next: string) => {
     setLocalQuery(next)
@@ -78,12 +80,13 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
           ) : null}
         </label>
       </header>
-      <div className="pm-search-results">
+      <div className="pm-search-results" onScroll={windowed.onScroll}>
+        <SearchOlderSessions data={data} actions={actions} />
         {sessions.length === 0 && !data.search.body ? (
           <p className="pm-home-note">{query ? t("No matching sessions") : t("No sessions yet")}</p>
         ) : (
           <>
-            {sessions.map((session) => (
+            {windowed.rows.map((session) => (
               <button
                 key={session.key}
                 type="button"
@@ -103,6 +106,12 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
                 {session.timeLabel ? <span className="pm-search-row-time" title={session.dateTimeLabel}>{session.timeLabel}</span> : null}
               </button>
             ))}
+            {windowed.more ? (
+              <button type="button" className="pi-older-sessions" data-more-matches="" onClick={windowed.reveal}>
+                {t("Show more matches")}
+                <span className="pi-older-count">{windowed.rows.length} / {sessions.length}</span>
+              </button>
+            ) : null}
             {data.search.body ? (
               <>
                 <p className="pm-search-bodyhead">{tpl`Body matches ${data.search.body.deviceName ? ` · ${data.search.body.deviceName}` : ""}`}</p>

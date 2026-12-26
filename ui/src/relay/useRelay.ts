@@ -256,7 +256,7 @@ import { useFileLimit } from "./useFileLimit"
 import { useRelayCrypto } from "./useRelayCrypto"
 import { decryptShellOutputEvent, useRelayShellCrypto } from "./useRelayShellCrypto"
 import { createRosterSync } from "./rosterSync.ts"
-import { SessionPageLoader, sessionChangesEnabled, type SessionLoad, type SessionPageState } from "./sessionPages.ts"
+import { SessionPageLoader, sessionChangesEnabled, readSessionMatches, type SessionLoad, type SessionPageState } from "./sessionPages.ts"
 import { RelayQueries } from "./relayQueries.ts"
 import { sendUsageQueryFrame } from "./useRelayUsage"
 import { useRelayTranscriptBatch } from "./useRelayTranscriptBatch"
@@ -2510,7 +2510,7 @@ export function useRelay(landing?: RelayLanding) {
         channel.accepted(msg.id, msg.timeoutMs, msg)
         return
       }
-      if (type === "session_list" || type === "pair_lookup_result") {
+      if (type === "session_list" || type === "session_matches" || type === "pair_lookup_result") {
         settleQuery(typeof msg.id === "string" ? msg.id : "", msg, null)
         return
       }
@@ -3154,6 +3154,17 @@ export function useRelay(landing?: RelayLanding) {
         updatePages()
       })
   }, [pageLoader, updatePages, sendQuery, setNotice, relayId])
+  const searchOlderSessions = useCallback(async (deviceId: string, query: string, cursor: string, signal: AbortSignal) => {
+    const valid = () => !signal.aborted && authedRef.current && selectedDeviceRef.current === deviceId &&
+      serverRef.current === server && hasCap(server, "session.search") && hasCap(server, "session.pages")
+    if (!valid()) throw new DOMException("Aborted", "AbortError")
+    const matches = await readSessionMatches(sendQuery, deviceId, query, cursor, signal)
+    if (!valid()) throw new DOMException("Aborted", "AbortError")
+    const owner = { deviceId, relayId, accountId: server.accountId || "admin" }
+    const visible = withoutDeletedSessions(matches.sessions, hiddenFor(readDeletedSessions(deletedStorage(), Date.now()), owner))
+    const sessions = withoutPurgedSessions(visible, purgedIdsOf(purgedSessionsRef.current, deviceId)) as SessionEntry[]
+    return { ...matches, sessions }
+  }, [sendQuery, relayId, server])
   const loadMoreSessions = useCallback((deviceId: string) => loadSessions(deviceId, "more"), [loadSessions])
 
   const clearPending = useCallback((deviceId: string, keepResolved = false) => {
@@ -4825,6 +4836,7 @@ export function useRelay(landing?: RelayLanding) {
     sessionsLoading,
     sessionPages,
     loadMoreSessions,
+    searchOlderSessions: authed && hasCap(server, "session.search") ? searchOlderSessions : undefined,
     sessionsTruncated,
     pendingStarts,
     pendingStart,

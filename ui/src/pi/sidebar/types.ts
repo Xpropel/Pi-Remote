@@ -214,6 +214,7 @@ export interface PiSidebarSearchState {
   open: boolean
   query: string
   results?: PiSidebarSearchResult[]
+  older?: "ready" | "loading" | "more" | "done" | "error"
   /** A-3: body match blocks (supplied by host after searching bodies on selected device; omitted = no body group) */
   body?: PiSidebarSearchBody
 }
@@ -278,6 +279,7 @@ export interface PiSidebarActions {
   openSearch: () => void
   closeSearch: () => void
   setSearchQuery?: (query: string) => void
+  searchOlderSessions?: () => void
   /** A-3: open a body match (by hit id; host retains last page of hits and navigates to session) */
   selectBodyHit?: (hitId: string) => void
   openSettings: () => void

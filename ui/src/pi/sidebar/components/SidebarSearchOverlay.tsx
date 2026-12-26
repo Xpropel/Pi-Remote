@@ -1,4 +1,5 @@
-import { OlderSessions } from "./OlderSessions"
+import { useSearchWindow } from "./useSearchWindow"
+import { OlderSessions, SearchOlderSessions } from "./OlderSessions"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { FolderClosedIcon, SearchIcon } from "./icons"
 import type { PiSessionTone, PiSidebarActions, PiSidebarData, PiSidebarSearchResult } from "../types"
@@ -41,14 +42,18 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
     }
     return out.slice(0, 20)
   }, [data.groups, query])
-  const results = data.search.results && data.search.results.length > 0 ? data.search.results : localResults
+  const results = data.search.results !== undefined
+    ? [...data.search.results, ...localResults.filter(row => row.kind === "workspace")]
+    : localResults
   const body = data.search.body
   const toneOf = useMemo(() => {
     const map = new Map<string, PiSessionTone>()
     for (const group of data.groups) for (const session of group.sessions) map.set(session.key, session.status.tone)
     return map
   }, [data.groups])
-  const sessions = results.filter((result) => result.kind !== "workspace")
+  const matches = results.filter(result => result.kind !== "workspace")
+  const windowed = useSearchWindow(matches, query, data.selectedDeviceId)
+  const sessions = windowed.rows
   const workspaces = results.filter((result) => result.kind === "workspace")
   const openResult = (result: PiSidebarSearchResult) => {
     if (result.kind === "workspace") {
@@ -62,6 +67,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
   }
   const options: Option[] = [
     ...sessions.map((result) => ({ id: `sb-search-s-${result.id}`, run: () => openResult(result) })),
+    ...(windowed.more ? [{ id: "sb-search-more", run: windowed.reveal }] : []),
     ...workspaces.map((result) => ({ id: `sb-search-w-${result.id}`, run: () => openResult(result) })),
     ...(body?.hits ?? []).map((hit) => ({
       id: `sb-search-b-${hit.id}`,
@@ -142,7 +148,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
           <kbd className="sb-kbd">Esc</kbd>
         </button>
       </div>
-      <div className="sb-search-body" ref={listRef}>
+      <div className="sb-search-body" ref={listRef} onScroll={windowed.onScroll}>
+        <SearchOlderSessions data={data} actions={actions} />
         {query === "" ? (
           <p className="sb-search-empty">{t("Enter keywords to search session titles, workspaces, and directories")}</p>
         ) : (
@@ -161,6 +168,12 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                         </span>
                       </div>
                     ))}
+                    {windowed.more ? (
+                      <div className="sb-search-result" data-more-matches="" {...optionProps("sb-search-more", windowed.reveal)}>
+                        {t("Show more matches")}
+                        <span className="pi-older-count">{sessions.length} / {matches.length}</span>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 {workspaces.length > 0 ? (

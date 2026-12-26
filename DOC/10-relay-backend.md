@@ -102,7 +102,7 @@ data/accounts/<accountId>/sessions/<deviceId>.jsonl   Session rows (kind=session
 
 1. Resolve the authenticated account and read the registered device. Return `no_device` on absence and `server_error` on a read failure.
 2. Reuse the device's ordered index until a write or eviction. Filter deleted rows and pending removals before paging. Derive `online` from a live room owned by this device and account.
-3. Match each `session_list` to its original `id` and `deviceId`. A registered device can be offline. With `session.pages` the client can request older pages, revalidate a revision, and optionally request `session.changes` for the entire loaded window.
+3. Match each `session_list` to its original `id` and `deviceId`. A registered device can be offline. With `session.pages` the client can request older pages, revalidate a revision, and optionally request `session.changes` for the entire loaded window. With `session.search`, `search_sessions` can read matching metadata past that window without extending it.
 4. See the [personal data API](personal-data-api.md) for the full wire contract, invalidation rules and recovery tests.
 
 ## 4. Frame Handling Design (local channel in `local.js`, viewer channel in `viewer.js`)

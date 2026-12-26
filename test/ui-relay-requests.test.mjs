@@ -10,7 +10,7 @@ import { resolveLazySessionWithCache } from "../ui/src/relay/relayHelpers.ts"
 import { lazyRoomFromRow } from "../ui/src/relay/lazySession.ts"
 import { SessionPreview } from "../ui/src/relay/sessionPreview.ts"
 import { archiveView } from "../ui/src/relay/sessionArchive.ts"
-import { sessionChangesEnabled, SessionPageLoader } from "../ui/src/relay/sessionPages.ts"
+import { sessionChangesEnabled, SessionPageLoader, readSessionMatches } from "../ui/src/relay/sessionPages.ts"
 import { sendUsageQueryFrame } from "../ui/src/relay/useRelayUsage.ts"
 import { USAGE_VIEWER_TIMEOUT_MS } from "../ui/src/pi/usage/types.ts"
 import {
@@ -197,7 +197,7 @@ test("session pages honor smaller server pages, retain deep cursors on unchanged
   }
   const first = await readWindow(loader, "ensure", send)
   assert.equal(first.sessions.length, 70)
-  assert.deepEqual(loader.snapshot().d, { loaded: 70, total: 259, hasMore: true, loading: false })
+  assert.deepEqual(loader.snapshot().d, { loaded: 70, total: 259, hasMore: true, loading: false, olderCursor: "A.70" })
   await readWindow(loader, "more", send)
   const cached = await readWindow(loader, "refresh", send)
   assert.equal(cached.sessions.length, 140)
@@ -987,4 +987,45 @@ test("page pacing is cancellable and cannot slow down a different socket", async
   await resumed
   t.mock.timers.tick(2000)
   assert.equal(reads, 2)
+})
+
+test("index matches have a distinct envelope, bounded results and cancellable reader", async () => {
+  const { send, ws, reply, queries } = transport()
+  const base = { type: "session_matches", deviceId: "pc", revision: "a", truncated: false, nextCursor: null, sessions: [{ id: "one" }] }
+  const start = () => readSessionMatches(send, "pc", "find", "a.100", new AbortController().signal)
+  for (const wrong of [
+    { type: "session_list" }, { revision: "" }, { truncated: true }, { deviceId: "laptop" },
+    { nextCursor: "a.100", truncated: true }, { nextCursor: "x" }, { sessions: [{ id: "x" }, { id: "x" }] },
+    { sessions: [{ id: "x", deviceId: "other" }] }, { sessions: sessionRows(41) }, { changes: {} },
+  ]) {
+    const task = start()
+    const request = ws.sent.at(-1)
+    assert.equal(request.type, "search_sessions")
+    assert.equal(request.cursor, "a.100")
+    reply(request, { ...base, ...wrong })
+    await rejected(task, "invalid_response")
+    assert.equal(queries.size, 0)
+  }
+  const signal = new AbortController()
+  const obsolete = readSessionMatches(send, "pc", "find", "a.100", signal.signal)
+  const request = ws.sent.at(-1)
+  signal.abort()
+  await assert.rejects(obsolete, { name: "AbortError" })
+  reply(request, base)
+  assert.equal(queries.size, 0)
+  const next = start()
+  queries.settle(ws.sent.at(-1).id, null, new RelayError("stale_cursor", "changed"))
+  await flush()
+  assert.equal(ws.sent.at(-1).cursor, undefined)
+  reply(ws.sent.at(-1), { ...base, revision: "b" })
+  const result = await next
+  assert.equal(result.restarted, true)
+  assert.equal(result.sessions[0].id, "one")
+  const fail = start()
+  for (let i = 0; i < 2; i++) {
+    queries.settle(ws.sent.at(-1).id, null, new RelayError("stale_cursor", "changed"))
+    if (!i) await flush()
+  }
+  await rejected(fail, "stale_cursor")
+  assert.equal(queries.size, 0)
 })

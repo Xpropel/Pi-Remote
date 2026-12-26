@@ -35,6 +35,7 @@ export interface MobileSidebarDataInput {
   style: PiSidebarStyle
   theme: PiSidebarTheme
   search?: PiSidebarSearchState
+  sessionsByDevice?: VariantAppProps["relay"]["sessionsByDevice"]
   localPages?: PiSidebarLocalPage[]
   deviceMenuOpen?: boolean
   /** Archive view: list only locally archived rows with all groups expanded (matches desktop sidebar) */
@@ -79,7 +80,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
     const base = sidebarDataOf({
       devices: relay.devices,
       rooms: relay.rooms,
-      sessionsByDevice: relay.sessionsByDevice,
+      sessionsByDevice: input.sessionsByDevice ?? relay.sessionsByDevice,
       roomId: relay.roomId,
       dialogs: relay.dialogs,
       uiPrompt: relay.uiPrompt,
@@ -116,7 +117,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
     // selected device — only its folders, headers without the device
     // prefix. No selection yet -> no filter.
     const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: p.ui.prefs.grouping, filter: relay.selectedDeviceId ?? null, expanded: p.ui.expanded, ...limits })
-    const sessionOf = new Map(sessions.map((session) => [session.id, session]))
+    const sessionOf = new Map(sessions.filter(session => !deviceId || session.deviceId === deviceId).map((session) => [session.id, session]))
     // Design D §2.2: inputs for one-line live status (roomStatusLine) -- rooms indexed by id, unread turn ends by roomId
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
     const turnEndByRoom = new Map(relay.roomTurnEnds.map((t) => [t.roomId, t]))

@@ -1,11 +1,11 @@
 import { t } from "../i18n/index.ts"
 import { errorCode, parseSessionList, RelayError, type SessionEntry } from "./devices.ts"
 import { hasCap, type ServerInfo } from "./protocol.ts"
-import type { SendRelayQuery, SessionListReply, SessionListRequest } from "./relayQueries.ts"
+import type { SendRelayQuery, SessionListReply } from "./relayQueries.ts"
 
 const PAGE_LIMIT = 100
 const CHANGE_LIMIT = 100 // protocol/v4.json limits.sessionChangesMax
-export type SessionPageState = { loaded: number; total: number; hasMore: boolean; loading: boolean; expanded?: boolean }
+export type SessionPageState = { loaded: number; total: number; hasMore: boolean; loading: boolean; expanded?: boolean; olderCursor?: string }
 export type SessionLoad = "ensure" | "refresh" | "more"
 type IndexWindow = {
   sessions: SessionEntry[]
@@ -119,16 +119,35 @@ function waitForRefill(ms: number, signal: AbortSignal): Promise<void> {
 
 /** Retry only a paged read that the relay explicitly declined before
  * dispatch. Keep the same cursor and allow a small refill margin. */
-async function requestPage(send: SendRelayQuery, frame: SessionListRequest, signal: AbortSignal) {
+async function requestPage<T>(read: () => Promise<T>, signal: AbortSignal) {
   for (let retry = 0; ; retry++) {
     if (signal.aborted) throw new DOMException("Aborted", "AbortError")
     try {
-      return await send(frame, signal)
+      return await read()
     } catch (error) {
       if (retry >= 2 || !(error instanceof RelayError) || error.code !== "rate_limited" || !error.retryAfterMs) throw error
       await waitForRefill(error.retryAfterMs + 25, signal)
     }
   }
+}
+
+/** Search results never move the ordinary cursor or extend the delta
+ * baseline. A concurrently edited library permits one fresh search. */
+export async function readSessionMatches(
+  send: SendRelayQuery, deviceId: string, query: string, cursor: string, signal: AbortSignal,
+) {
+  const load = (start?: string) => requestPage(() => send({
+    type: "search_sessions", deviceId, query, ...(start && { cursor: start }),
+  }, signal), signal)
+  let restarted = false
+  const page = await load(cursor).catch(error => {
+    if (signal.aborted || errorCode(error) !== "stale_cursor") throw error
+    restarted = true
+    return load()
+  })
+  const sessions = parseSessionList(page.sessions)
+  if (sessions.length !== page.sessions.length || page.nextCursor === cursor) invalid()
+  return { sessions, revision: page.revision, nextCursor: page.nextCursor, restarted }
 }
 
 /** Assemble an entire window before publishing it. An interrupted refresh,
@@ -156,10 +175,10 @@ async function readWindow(
     const loaded = read.changes && ifRevision && depth > 0 ? depth : undefined
     const pause = read.pace.next - performance.now()
     if (pause > 0) await waitForRefill(Math.ceil(pause), signal)
-    const msg = await requestPage(send, {
+    const msg = await requestPage(() => send({
       type: "get_sessions", deviceId, limit: PAGE_LIMIT,
       ...(cursor ? { cursor } : ifRevision ? { ifRevision, ...(loaded && { loaded }) } : {}),
-    }, signal)
+    }, signal), signal)
     const hint = msg.nextReadAfterMs
     if (typeof hint === "number" && Number.isSafeInteger(hint) && hint > 0 && hint <= 1000) {
       read.pace.next = Math.max(read.pace.next, performance.now() + hint + 2)
@@ -240,6 +259,7 @@ export class SessionPageLoader {
       if (page) entries.set(id, {
         loaded: sessions.length, total: page.total, hasMore: !!page.nextCursor, loading: false,
         ...(this.expanded.has(id) && { expanded: true }),
+        ...(page.nextCursor && { olderCursor: page.nextCursor }),
       })
     }
     for (const [id, read] of this.active) {

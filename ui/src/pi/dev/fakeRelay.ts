@@ -42,6 +42,7 @@ function defaults(): Relay {
     sessionsLoading: false,
     sessionPages: {},
     loadMoreSessions: noop,
+    searchOlderSessions: undefined,
     sessionsTruncated: false,
     pendingStarts: {},
     pendingStart: null,

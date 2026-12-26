@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import { openDataRelay, sessionRows } from "../../test/helpers/data-relay.mjs"
 
-async function library(page: Page) {
+async function library(page: Page, titlePrefix = "") {
   const { relay, connect, close } = await openDataRelay()
   try {
     const deviceId = "desk"
@@ -9,7 +9,7 @@ async function library(page: Page) {
     source.send({ type: "device_register", device: { id: deviceId, name: "My device", platform: "linux", projects: ["/work"] } })
     await expect.poll(() => relay.index.getDeviceRow("admin", deviceId)?.name).toBe("My device")
     const rows = sessionRows(259).map((row, i) => ({
-      ...row, cwd: "/work", updatedAt: Date.now() - 10000 - i, name: "Notebook " + i,
+      ...row, cwd: "/work", updatedAt: Date.now() - 10000 - i, name: titlePrefix + "Notebook " + i,
     }))
     const publish = (sessions: typeof rows, full = false) =>
       source.send({ type: "session_manifest", deviceId, full, scope: "device", root: "/sessions", updatedAt: Date.now(), sessions })
@@ -25,7 +25,7 @@ async function library(page: Page) {
       publish([{ ...rows[i], updatedAt: Date.now(), name }])
       await expect.poll(() => relay.index.getSession("admin", deviceId, rows[i].id)?.name).toBe(name)
     }
-    return { login, rename, close, source }
+    return { login, rename, close, source, relay, connect }
   } catch (error) {
     await close()
     throw error
@@ -157,3 +157,240 @@ test("preview retry reads the file without sending a prompt or starting Pi", asy
     await host.close()
   }
 })
+
+for (const mobile of [false, true]) {
+  test((mobile ? "phone" : "desktop") + " can open the oldest title with one search and no intervening pages", async ({ page }) => {
+    if (mobile) await page.setViewportSize({ width: 320, height: 720 })
+    await page.addInitScript(() => localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme: "light", mobileNav: "list" })))
+    const host = await library(page)
+    const searches: string[] = []
+    let pages = 0, starts = 0
+    page.on("websocket", ws => ws.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(String(payload))
+      if (frame.type === "get_sessions") pages++
+      if (frame.type === "search_sessions") searches.push(frame.query)
+      if (frame.command === "harness_start" || frame.type === "message") starts++
+    }))
+    try {
+      await host.login()
+      const initial = pages
+      await page.getByRole("button", { name: mobile ? "Search" : /Search sessions/ }).first().click()
+      const query = page.getByLabel("Search sessions", { exact: true }).filter({ visible: true }).last()
+      await query.fill("Notebook 258")
+      const control = page.locator("[data-search-older-sessions]:visible")
+      await expect(control).toBeEnabled()
+      expect(searches).toEqual([])
+      await control.click()
+      const hit = page.locator(mobile ? ".pm-search-row" : ".sb-search-result", { hasText: "Notebook 258" })
+      await expect(hit).toHaveCount(1)
+      await expect(page.locator(".pi-older-finished")).toBeVisible()
+      await expect(page.locator("[data-load-older-sessions]:visible").last()).toContainText("100 / 259")
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+      expect(searches).toEqual(["Notebook 258"])
+      expect(pages).toBe(initial)
+      if (mobile) await hit.click()
+      else await query.press("Enter")
+      const preview = await host.source.next((m: { type: string; legacy?: boolean }) => m.type === "session_preview" && !m.legacy)
+      expect(preview.sessionId).toBe("session-00258")
+      host.source.send({ type: "session_archive", deviceId: "desk", previewId: preview.previewId,
+        session: { id: preview.sessionId, messages: [{ role: "user", text: "Preview of the oldest record" }] } })
+      await expect(page.getByText("Preview of the oldest record", { exact: true })).toBeVisible()
+      expect(starts).toBe(0)
+    } finally {
+      await page.close()
+      await host.close()
+    }
+  })
+}
+
+test("changing a search discards a delayed match, and continuing a search does not extend the sidebar", async ({ page }) => {
+  const host = await library(page)
+  let release: (() => void) | undefined
+  try {
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const server = client.connectToServer()
+      server.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "session_matches" && !release) { release = () => client.send(raw); return }
+        client.send(raw)
+      })
+    })
+    await host.login()
+    await page.getByRole("button", { name: /Search sessions/ }).first().click()
+    const input = page.locator('input[aria-label="Search sessions"]:visible')
+    const find = page.locator("[data-search-older-sessions]:visible")
+    await input.fill("Notebook 258")
+    await find.click()
+    await expect.poll(() => !!release).toBe(true)
+    await input.fill("Notebook 1")
+    await find.click()
+    await expect(find).toContainText("Continue searching")
+    const hits = page.locator(".sb-search-result")
+    await expect(hits).toHaveCount(51)
+    release!()
+    await find.click()
+    await expect(hits).toHaveCount(91)
+    await find.click()
+    await expect(hits).toHaveCount(111)
+    await expect(hits.filter({ hasText: "Notebook 258" })).toHaveCount(0)
+    await input.fill("Notebook 258")
+    await expect(hits).toHaveCount(0)
+    await input.press("Escape")
+    await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 259")
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a previous device's pending search cannot populate a second device using the same query", async ({ page }) => {
+  const host = await library(page, "Desk only · ")
+  let release: (() => void) | undefined
+  try {
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const server = client.connectToServer()
+      server.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "session_matches" && frame.deviceId === "desk") { release = () => client.send(raw); return }
+        client.send(raw)
+      })
+    })
+    await host.login()
+    const other = await host.connect(["session.preview"], "local")
+    other.send({ type: "device_register", device: { id: "office", name: "Office", platform: "linux", projects: ["/office"] } })
+    const sessions = sessionRows(144).map((row, i) => ({
+      ...row, cwd: "/office", id: "office-" + i, name: "Office " + i,
+      firstMessage: i === 143 ? "Notebook 258 is in a preview" : "Other text",
+    }))
+    other.send({ type: "session_manifest", deviceId: "office", full: true, sessions, updatedAt: Date.now() })
+    await expect.poll(() => host.relay.index.listSessions("admin", "office").total).toBe(144)
+    const search = async () => {
+      await page.getByRole("button", { name: /Search sessions/ }).first().click()
+      await page.locator('input[aria-label="Search sessions"]:visible').fill("Notebook 258")
+      await page.locator("[data-search-older-sessions]:visible").click()
+    }
+    await search()
+    await expect.poll(() => !!release).toBe(true)
+    await page.getByRole("button", { name: "Close search" }).click()
+    await page.getByRole("button", { name: /Device:/ }).first().click()
+    await page.getByRole("menuitem", { name: /Office/ }).click()
+    await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")
+    await search()
+    await expect(page.locator(".sb-search-result")).toContainText("Office 143")
+    release!()
+    await page.getByRole("button", { name: "Close search" }).click()
+    await search()
+    await expect(page.locator(".sb-search-result")).toHaveCount(1)
+    await expect(page.locator(".sb-search-result")).toContainText("Office 143")
+    // The input and the sidebar search trigger intentionally repeat the query.
+    // Only a result from the first device can contain this title prefix.
+    await expect(page.locator(".sb-search-result-label")).toHaveText(["Office 143"])
+    await expect(page.getByText("Desk only · Notebook 258", { exact: true })).toHaveCount(0)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a relay without the index search capability keeps manual paging and sees no new request type", async ({ page }) => {
+  const host = await library(page)
+  let extra = 0
+  try {
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const server = client.connectToServer()
+      client.onMessage(raw => {
+        if (JSON.parse(String(raw)).type === "search_sessions") extra++
+        server.send(raw)
+      })
+      server.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type !== "auth_result") return client.send(raw)
+        frame.caps = frame.caps.filter((cap: string) => cap !== "session.search")
+        client.send(JSON.stringify(frame))
+      })
+    })
+    await host.login()
+    await page.getByRole("button", { name: /Search sessions/ }).first().click()
+    await page.locator('input[aria-label="Search sessions"]:visible').fill("Notebook 258")
+    await expect(page.locator("[data-search-older-sessions]")).toHaveCount(0)
+    const more = page.locator("[data-load-older-sessions]:visible").last()
+    await more.click()
+    await expect(more).toContainText("200 / 259")
+    await more.click()
+    await expect(page.locator(".sb-search-result")).toContainText("Notebook 258")
+    expect(extra).toBe(0)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("an older match hidden in another tab is withdrawn and stays hidden on a fresh index search", async ({ page, context }) => {
+  const host = await library(page)
+  const peer = await context.newPage()
+  try {
+    await host.login()
+    await page.getByRole("button", { name: /Search sessions/ }).first().click()
+    await page.locator('input[aria-label="Search sessions"]:visible').fill("Notebook 258")
+    const search = page.locator("[data-search-older-sessions]:visible")
+    await search.click()
+    const row = page.locator(".sb-search-result", { hasText: "Notebook 258" })
+    await expect(row).toBeVisible()
+    await peer.goto(new URL("/healthz", page.url()).href)
+    await peer.evaluate(() => localStorage.setItem("pi_remote_deleted_sessions",
+      JSON.stringify({ "session-00258": Date.now() + 3600000 })))
+    await expect(row).toHaveCount(0)
+    await search.click()
+    await expect(page.locator(".pi-older-finished")).toBeVisible()
+    await expect(row).toHaveCount(0)
+    expect(host.relay.index.getSession("admin", "desk", "session-00258").deleted).toBe(false)
+    await peer.evaluate(() => localStorage.removeItem("pi_remote_deleted_sessions"))
+    await expect(search).toBeEnabled()
+    await search.click()
+    await expect(row).toBeVisible()
+  } finally {
+    await peer.close()
+    await page.close()
+    await host.close()
+  }
+})
+
+for (const mobile of [false, true]) {
+  test((mobile ? "phone" : "desktop") + " reveals broad local matches as you scroll without another server read", async ({ page }) => {
+    if (mobile) await page.setViewportSize({ width: 390, height: 844 })
+    const host = await library(page)
+    let requests = 0
+    page.on("websocket", ws => ws.on("framesent", ({ payload }) => {
+      if (["get_sessions", "search_sessions"].includes(JSON.parse(String(payload)).type)) requests++
+    }))
+    try {
+      await host.login()
+      await page.getByRole("button", { name: mobile ? "Search" : /Search sessions/ }).first().click()
+      const input = page.locator('input[aria-label="Search sessions"]:visible')
+      await input.fill("Notebook 258")
+      const next = page.locator("[data-load-older-sessions]:visible").last()
+      await next.click()
+      await expect(next).toContainText("200 / 259")
+      await next.click()
+      const hits = page.locator(mobile ? ".pm-search-row" : ".sb-search-result-label")
+      await expect(hits).toHaveCount(1)
+      const count = requests
+      await input.fill("Notebook")
+      await expect(hits).toHaveCount(120)
+      const scroll = () => page.locator(mobile ? ".pm-search-results" : ".sb-search-body").evaluate(el => { el.scrollTop = el.scrollHeight })
+      await scroll()
+      await expect(hits).toHaveCount(240)
+      await scroll()
+      await expect(hits).toHaveCount(259)
+      await expect(hits.last()).toContainText("Notebook 258")
+      await input.fill("Notebook 258")
+      await expect(hits).toHaveCount(1)
+      await input.fill("Notebook")
+      await expect(hits).toHaveCount(120)
+      expect(requests).toBe(count)
+    } finally {
+      await page.close()
+      await host.close()
+    }
+  })
+}
