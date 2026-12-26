@@ -9,6 +9,7 @@ const { entryJson, fileStamp, sameVersion, recoverable, isUnsupportedDirSyncErro
  */
 const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRetry, replacementTarget, verifyTarget } = require("./active-file");
 const removal = require("./removal");
+const { sourceProblem } = require("./migration");
 const { visitReverse, snapshotReadLimit } = require("./reverse");
 const { noteHash } = require("./recovery");
 const fs = require("node:fs");
@@ -50,6 +51,35 @@ const {
 
 // Do not wait for 200 records when a batch contains large messages.
 const FLUSH_BATCH_BYTES = 8 * 1024 * 1024;
+
+// Only the sending computer knows which copy entered Pi. A terminal
+// user message may be local or expanded from a template. New events
+// without a cid can only settle an old, unidentified echo. Earlier disk
+// records lacked an explicit decision, so recover their original FIFO
+// behavior when rebuilding the index.
+function echoIndex(room, message, cid, historic = false) {
+  if (!room.pendingRemotes.length || message.role !== "user") return -1;
+  const pending = room.pendingRemotes;
+  if (cid !== undefined) {
+    const id = cleanCid(cid);
+    return id ? pending.findIndex(row => row.cid === id) : -1;
+  }
+  const eligible = row => (historic || !row.cid) && !room.superseded.has(row.seq);
+  if (message.enc === 1) {
+    const h = cleanEchoH(message.echoH) || cleanEchoH(message.h);
+    return h ? pending.findIndex(row => eligible(row) && row.enc === 1 && row.h === h) : -1;
+  }
+  const body = contentText(message);
+  return pending.findIndex(row => eligible(row) && typeof row.text === "string" && remoteEchoMatches(row.text, body));
+}
+
+// A private sequence reference survives a lost trailing drop record.
+// Zero is an explicit non-match. Keep it separate from the Pi message,
+// encrypted payload, snapshot projection and history anchors.
+function echoField(room, message, index) {
+  if (message.role !== "user" || !room.pendingRemotes.length) return "";
+  return `"echoRef":${index < 0 ? 0 : room.pendingRemotes[index].seq},`;
+}
 
 const writeMethods = {
   // ---------- Tool-end metadata ----------
@@ -144,26 +174,12 @@ const writeMethods = {
     room.superseded = new Set(sequenceNumbers.slice(sequenceNumbers.length - max));
   },
 
-  /** One user message supersedes only the earliest unsuperseded matching remote echo (index path; no drop line). */
-  _supersedePending(room, text) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => !room.superseded.has(pendingRemote.seq) && typeof pendingRemote.text === "string" && remoteEchoMatches(pendingRemote.text, text));
-    if (pendingIndex < 0) return false;
-    room.superseded.add(room.pendingRemotes[pendingIndex].seq);
-    room.pendingRemotes.splice(pendingIndex, 1);
-    this._trimSuperseded(room);
-    return true;
-  },
-
-  /** Enc rooms (index path): a user envelope supersedes the earliest pending
-   *  remote envelope with the same keyed h (design section 4.1 — the HMAC
-   *  equality check replaces the text comparison; same FIFO order). */
-  _supersedePendingByH(room, contentHash) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => !room.superseded.has(pendingRemote.seq) && pendingRemote.enc === 1 && pendingRemote.h === contentHash);
-    if (pendingIndex < 0) return false;
-    room.superseded.add(room.pendingRemotes[pendingIndex].seq);
-    room.pendingRemotes.splice(pendingIndex, 1);
-    this._trimSuperseded(room);
-    return true;
+  _indexEcho(room, record, message) {
+    if (message.role !== "user" || !room.pendingRemotes.length) return;
+    const index = Object.hasOwn(record, "echoRef")
+      ? (record.echoRef > 0 ? room.pendingRemotes.findIndex(row => row.seq === record.echoRef) : -1)
+      : echoIndex(room, message, undefined, true);
+    if (index >= 0) this._dropRemote(room, index, false);
   },
 
   // ---------- Buffering, flush, fsync, sealing, and cap enforcement ----------
@@ -200,19 +216,24 @@ const writeMethods = {
 
   /** Store one encrypted message record (design section 4.1): the envelope is
    *  written verbatim — nonce/ct are never re-generated relay-side — the room
-   *  anchors track its keyed h, and a user envelope supersedes the earliest
-   *  pending remote with the same h. */
-  _pushEnvelope(room, envelope) {
+   *  anchors track its keyed h. The delivery tag belongs only to the live event. */
+  _pushEnvelope(room, envelope, cid) {
+    const match = echoIndex(room, envelope, cid);
     room.seq += 1;
-    const entry = { k: "msg", seq: room.seq, h: envelope.h, json: envelopeFrameJson(envelope) };
+    const json = envelopeFrameJson(envelope);
+    const entry = { k: "msg", seq: room.seq, h: envelope.h, json };
     this._cachePush(room, entry);
     noteHash(room, envelope.h);
     room.msgCount += 1;
     const echoH = cleanEchoH(envelope.echoH);
-    const record = { k: "msg", seq: room.seq, enc: 1, role: envelope.role, h: envelope.h, ct: envelope.ct };
-    if (echoH) record.echoH = echoH;
-    this._writeLine(room, JSON.stringify(record));
-    if (envelope.role === "user") this._supersedeRemoteByH(room, echoH || envelope.h);
+    // The public cached JSON already contains the correctly escaped wire
+    // fields in disk order. Serialize the ciphertext only once. echoH is
+    // private supersession metadata and must never enter the viewer copy.
+    if (this.persist) {
+      const fields = echoH ? json.slice(1, -1) + ',"echoH":' + JSON.stringify(echoH) + "}" : json.slice(1);
+      this._writeLine(room, `{"k":"msg","seq":${room.seq},` + echoField(room, envelope, match) + fields);
+    }
+    if (match >= 0) this._dropRemote(room, match);
     return entry;
   },
 
@@ -222,16 +243,16 @@ const writeMethods = {
     return isEnvelope(item) ? this._pushEnvelope(room, item) : this._pushMsg(room, item);
   },
 
-  _pushMsg(room, message, json) {
+  _pushMsg(room, message, cid) {
+    const match = echoIndex(room, message, cid);
     room.seq += 1;
-    const serializedJson = json || JSON.stringify(message);
+    const serializedJson = JSON.stringify(message);
     const entry = { k: "msg", seq: room.seq, json: serializedJson };
     this._cachePush(room, entry);
     noteHash(room, hashOf(message));
     room.msgCount += 1;
-    this._writeLine(room, `{"k":"msg","seq":${room.seq},"m":${serializedJson}}`);
-    // User messages appended from snapshots must also supersede remote echoes when message_end was lost
-    if (message && message.role === "user") this._supersedeRemote(room, contentText(message));
+    this._writeLine(room, `{"k":"msg","seq":${room.seq},${echoField(room, message, match)}"m":${serializedJson}}`);
+    if (match >= 0) this._dropRemote(room, match);
     return entry;
   },
 
@@ -802,6 +823,8 @@ const writeMethods = {
   /** Reset room storage (called on session switch / branch jump): clear memory and disk, mint new rev, await seed.
    *  Returns false without mutating memory if truncating the old file fails so callers refuse to mix two generations. */
   reset(roomId) {
+    this.migrations.cancel(roomId);
+    this.sources.cancel(roomId);
     if (this._closed) return false;
     const room = this.rooms.get(roomId);
     if (room?._indexFailed) return this._isolateHistory(room);
@@ -912,9 +935,9 @@ const writeMethods = {
         // declaration, so the version gates engage instead of leaking ciphertext
         // to incapable viewers as if it were a message.
         if (!encMetaOf(room.metaExtra)) this._markEncUnknown(room);
-        this._pushEnvelope(room, event.message);
+        this._pushEnvelope(room, event.message, event.cid);
       } else {
-        this._pushMsg(room, event.message);
+        this._pushMsg(room, event.message, event.cid);
       }
       return room.seq;
     }
@@ -948,8 +971,12 @@ const writeMethods = {
       }
       return room.seq;
     }
-    if (event.type === "remote_message_failed") {
-      this.markRemoteFailed(roomId, typeof event.text === "string" ? event.text : null, event.cid, event.enc === 1 ? event.h : null);
+    // A terminal receipt can be the only event that survives a reconnect.
+    // Settle only that identified echo, even when no message_end reached us.
+    if (event.type === "remote_message_failed" || event.type === "remote_message_canceled" ||
+        event.type === "remote_message_delivered") {
+      const id = cleanCid(event.cid);
+      if (id) this.settleRemote(roomId, id);
     }
     return 0;
   },
@@ -989,12 +1016,12 @@ const writeMethods = {
   /** Encrypted-generation migration (design section 5). The candidate history
    *  is verified against the trailer before staging. Keep the live room
    *  (including any buffered writes) intact until the replacement commits. */
-  migrateRoom(roomId, messages, trailer, meta, { hasLiveWriter = false } = {}) {
+  migrateRoom(roomId, messages, trailer, meta, { hasLiveWriter = false, snapshotBytes = Infinity, allowRotation = false } = {}) {
     const fail = (reason, extra) => ({ ok: false, reason, ...(extra || {}) });
     const room = this._room(roomId, { create: true });
     if (!room) return fail("bad_room");
-    if (room._indexFailed || room.indexPartial) return fail("history_incomplete");
-    if (room._indexing) return fail("indexing");
+    const problem = sourceProblem(room);
+    if (problem) return fail(problem);
     if (hasLiveWriter) return fail("live_writer");
     const cleaned = cleanEncMeta(meta);
     if (!cleaned) return fail("bad_enc_meta");
@@ -1006,6 +1033,9 @@ const writeMethods = {
     if (!candidates.length || candidates.some((message) => !isEnvelope(message) || message.role === "system")) {
       return fail("not_envelopes");
     }
+    const current = encMetaOf(room.metaExtra);
+    if (current && (!allowRotation || current.ackFp === cleaned.ackFp)) return fail("already_encrypted");
+    if (this.migrations.jobs.has(roomId)) return fail("live_writer");
     const lastHash = candidates[candidates.length - 1].h;
     if (candidates.length !== trailer.msgCount || lastHash !== trailer.lastHash) {
       return fail("trailer_mismatch", { landed: { msgCount: candidates.length, lastHash } });
@@ -1019,7 +1049,10 @@ const writeMethods = {
     next.metaExtra = cleaned;
     next._staging = true;
     try {
-      for (const message of candidates) this._pushEnvelope(next, message);
+      for (const message of candidates) {
+        if (entryBytes(this._pushEnvelope(next, message)) > snapshotBytes) return fail("snapshot_cap");
+      }
+      if (!this.persist && next.recent.length !== next.msgCount) return fail("file_cap");
       if (this.persist) {
         const data = Buffer.from(next.buf.join("\n") + "\n", "utf8");
         if (this.maxRoomFileBytes > 0 && data.length > this.maxRoomFileBytes) return fail("file_cap");
@@ -1035,6 +1068,11 @@ const writeMethods = {
       console.warn("[store] migration failed:", roomId, error.message);
       return fail("write_failed");
     }
+    return this._activateMigration(room, next);
+  },
+
+  _activateMigration(room, next) {
+    const roomId = room.id;
     next._staging = false;
     next.buf = [];
     next.bufBytes = 0;
@@ -1044,7 +1082,7 @@ const writeMethods = {
     this._encProbeCache.delete(roomId);
     this._capProbeCache.delete(roomId);
     this._noteCapWarn(next);
-    return { ok: true, msgCount: candidates.length, lastHash };
+    return { ok: true, msgCount: next.msgCount, lastHash: next.lastMsgHash };
   },
 
   // ---------- Anchor queries, seed/append, pending remote ----------
@@ -1350,32 +1388,37 @@ const writeMethods = {
   },
 
   /** Drop the i-th pending remote echo from replay and persist a drop line (survives restarts). */
-  _dropRemote(room, pendingIndex) {
+  _dropRemote(room, pendingIndex, persist = true) {
     const sequenceNumber = room.pendingRemotes[pendingIndex].seq;
     room.pendingRemotes.splice(pendingIndex, 1);
     if (room.superseded.has(sequenceNumber)) return true;
     room.superseded.add(sequenceNumber);
     this._trimSuperseded(room);
-    this._writeLine(room, JSON.stringify({ k: "drop", seq: 0, ref: sequenceNumber }));
+    if (persist) this._writeLine(room, JSON.stringify({ k: "drop", seq: 0, ref: sequenceNumber }));
     return true;
   },
 
-  /** Supersede a remote echo with pi's user message (FIFO on duplicate text so queued copies remain). */
-  _supersedeRemote(room, text) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => typeof pendingRemote.text === "string" && remoteEchoMatches(pendingRemote.text, text));
-    return pendingIndex >= 0 ? this._dropRemote(room, pendingIndex) : false;
+  // A receipt can survive a crash that loses its buffered drop line.
+  // Restore the batch in one pass, in order with writes arriving during
+  // indexing. Do not mutate a different owner or a partial index.
+  settleRestored(roomId, ids, current) {
+    if (!ids.size || !current()) return;
+    const room = this._room(roomId);
+    if (!room || room._indexFailed || room.indexPartial) return;
+    if (this._journalIfIndexing(room, { op: "settleRestored", ids, current })) return;
+    for (let i = room.pendingRemotes.length - 1; i >= 0; i--) {
+      const candidate = room.pendingRemotes[i];
+      if (candidate.cid && ids.has(candidate.cid)) this._dropRemote(room, i);
+    }
   },
 
-  /** Enc rooms (live path): same FIFO supersede as _supersedeRemote, keyed on h. */
-  _supersedeRemoteByH(room, contentHash) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => pendingRemote.enc === 1 && pendingRemote.h === contentHash);
-    return pendingIndex >= 0 ? this._dropRemote(room, pendingIndex) : false;
+  settleRemote(roomId, cid) {
+    const id = cleanCid(cid);
+    return id ? this.markRemoteFailed(roomId, null, id) : false;
   },
 
-  /**
-   * Remote injection failed: remove its echo from replay so resubscribing does not make it look delivered.
-   * When cid is provided, match strictly by cid; legacy extensions without cid fall back to latest matching text.
-   */
+  // The unkeyed forms remain available for old local store records only.
+  // Network handlers must use settleRemote with a validated cid.
   markRemoteFailed(roomId, text, cid, h) {
     const room = this.rooms.get(roomId);
     if (!room) return false;

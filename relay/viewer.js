@@ -1,4 +1,5 @@
 "use strict";
+const { acceptsReceipt } = require("./receipts");
 /** viewer channel (7002): web UI + WebSocket */
 const http = require("node:http");
 const path = require("node:path");
@@ -18,6 +19,7 @@ const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf } = require("./acktrack");
+const { validPromptArgs } = require("./promptArgs");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { ViewerQueries } = require("./api/queries");
@@ -330,52 +332,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   let lastCapLog = 0;
 
   /**
-   * Forward an ordinary message without a command result channel.
-   * Acknowledge only after delivery to the local socket. For an identified
-   * message the queue first waits for its durable handoff record.
-   */
-  function forwardToLocal(socket, room, outboundFrame, requestFrame, failText, cid) {
-    const local = room.local;
-    if (!local || local.readyState !== 1) {
-      send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.offline, code: "room_offline" }), config);
-      return false;
-    }
-    const handoff = prepareSend(socket, room, cid, requestFrame.id);
-    if (!handoff) return false;
-    if (handoff.ready) return { handoff, dispatch };
-    return dispatch();
-
-    function dispatch() {
-      if (handoff.ready && (room.sealing || room.contentKeyHost || store.encInfo(room.id))) {
-        handoff.onResult({ ok: false, code: "crypto_required" });
-        send(socket, ackFrame(requestFrame.id, false, { room: room.id, code: "crypto_required" }), config);
-        return;
-      }
-      if (handoff.ready && rejectChangedTarget(socket, requestFrame, room, requestFrame.id)) {
-        handoff.onResult({ ok: false, code: "session_switched" });
-        return;
-      }
-      const max = (config && config.viewerMaxBufferBytes) || DEFAULT_CONFIG.viewerMaxBufferBytes;
-      const backlogged = Number(local.bufferedAmount) > max;
-      if (send(local, outboundFrame, config)) {
-        send(socket, ackFrame(requestFrame.id, true, { room: room.id }), config);
-        return;
-      }
-      handoff.onResult?.({ ok: false, code: "offline" });
-      // Re-check readyState after send failure: backpressure -> busy, closed socket -> room_offline.
-      const offline = local.readyState !== 1;
-      const reason = offline && !backlogged ? "peer_offline" : "peer_backpressure";
-      log(reason === "peer_offline" ? "local channel closed; not forwarded:" : "local channel congested; not forwarded:", room.id, outboundFrame.type);
-      if (reason === "peer_offline") {
-        send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.offline, code: "room_offline" }), config);
-      } else {
-        send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.backpressure, code: "busy" }), config);
-      }
-      return false;
-    }
-  }
-
-  /**
    * Keep in-flight commands in commandWaiters after viewer disconnect so late results still run onResult
    * with a cleanup timer after timeout and reconcile grace.
    */
@@ -440,7 +396,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // Only a successful reservation may cross the socket boundary. The
   // terminal receipt is still the only proof that the message ran.
   function prepareSend(socket, room, cid, id) {
-    if (!cid) return {};
     if (unforwardedByRoom.get(room)?.cid === cid) unforwardedByRoom.delete(room);
     const claim = rooms.receipts.reserveSend(room, cid, true);
     if (claim.state === "reserved") return claim;
@@ -474,8 +429,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       ? dedupeKeyOf(scope, cmdName, commandArgs, frame.dedupeKey)
       : null;
     const ackExtra = { room: room && room.id, deviceId: extra.deviceId };
-    if (MESSAGE_COMMANDS.has(cmdName) && commandArgs.cid != null && !cleanCid(commandArgs.cid)) {
-      send(socket, ackFrame(origId, false, { ...ackExtra, error: "Invalid cid", code: "bad_args" }), config);
+    if (MESSAGE_COMMANDS.has(cmdName) && (typeof frame.id !== "string" || !origId || origId.length > 128 ||
+        (extra.encrypted ? !cleanCid(commandArgs.cid) : !validPromptArgs(cmdName, commandArgs)))) {
+      send(socket, ackFrame(origId, false, { ...ackExtra, error: "Check the message, attachments and request identifiers.", code: "bad_args" }), config);
       return;
     }
     if (dedupeKey) {
@@ -1318,53 +1274,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (previous) rooms.broadcastRoomList();
             break;
           }
-          case "history": {
-            // Pagination is deprecated (full-mirror semantics); reply explicitly instead of dropping silently
-            send(socket, ackFrame(frame.id, false, { error: "history pagination is deprecated; use the snapshot returned on subscribe", code: "unsupported" }), config);
-            break;
-          }
-          case "message": {
-            const room = ownRoom(frame.room);
-            if (!room) {
-              send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, frame.id)) return;
-            const cid = cleanCid(frame.cid);
-            if (frame.cid != null && !cid) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "Invalid cid", code: "bad_args" }), config);
-              return;
-            }
-            // A bare message has no binding to a command, device or
-            // session generation. Encrypted rooms exclusively use the
-            // authenticated prompt/steer/follow_up envelopes.
-            if (room.contentKeyHost || store.encInfo(room.id)) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, code: "crypto_required",
-                error: "Send a sealed prompt command to this session" }), config);
-              return;
-            }
-            if (frame.enc != null) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is not encrypted; cannot send an enc envelope", code: "bad_args" }), config);
-              return;
-            }
-            if (plaintextPolicy() !== "allow") {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
-              return;
-            }
-            // Never silently truncate: half-sentences become bogus instructions (maxPayloadBytes bounds size)
-            const text = String(frame.text ?? "");
-            if (!text.trim()) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "Message is empty", code: "bad_args" }), config);
-              return;
-            }
-            // Include room so extensions reject delivery to a room left during session switching
-            const outboundFrame = { type: "message", room: room.id, text };
-            if (cid && hasCap(room.local, "msg.cid")) outboundFrame.cid = cid;
-            return forwardToLocal(socket, room, outboundFrame, frame, {
-              offline: "Host is not connected; message could not be delivered",
-              backpressure: "Host message channel is congested; message could not be sent. Please try again later.",
-            }, cid);
-          }
           case "command": {
             const device = frame.deviceId !== undefined;
             const roomCommand = ROOM_COMMANDS.has(frame.command);
@@ -1425,15 +1334,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               }
             }
             if (roomCmdName === "queue_cancel") {
-              // Earlier bridges emit an empty queue and a successful reply,
-              // but no cancel event. Only a matching positive result from the
-              // original host is proof. Disappearance alone is not a receipt.
+              // A matching positive response from the same computer can
+              // arrive before the separate event. A missing item alone
+              // cannot confirm cancellation.
               const id = frame.args?.id;
               const cid = room.remoteQueue?.items?.find(item => item.id === id && item.status === "pending")?.cid;
               const owner = room.local;
               if (cid) extra.onResult = result => {
-                if (!result.ok || !result.data?.ok || result.data.id !== id || room.local !== owner || room.finalFrames?.has(cid)) return;
+                if (!result.ok || !result.data?.ok || result.data.id !== id || room.local !== owner || !acceptsReceipt(room, cid, "canceled")) return;
                 const at = Date.now();
+                store.settleRemote(room.id, cid);
                 rooms.rememberFinal(room, cid, "canceled", at);
                 rooms.schedule?.noteRemoteCanceled(cid, at, room);
                 const viewers = store.encInfo(room.id) ? [...room.viewers].filter(v => hasCap(v, "crypto.content")) : room.viewers;

@@ -5,11 +5,23 @@ const room = "local-queue-test"
 const deviceId = "desktop"
 const box = (p: Page) => p.locator('textarea[data-cw-id="pi-composer-input"]')
 
+type Submitted = {
+  command: "prompt" | "steer" | "follow_up"
+  id: string
+  args: { message: string; cid: string; expandPromptTemplates?: boolean }
+}
+
+type ReceiptProbe = {
+  send?: (frame: object) => void
+  resources: boolean
+  requests: Submitted[]
+}
+
 type ReconnectGate = { attempts: number; release?: () => void; receivedOn: number[] }
 
 /** Exercise the compiled UI, shared storage and separate page event loops.
  * The fixture only acknowledges synthetic messages, with both response orders. */
-async function open(context: BrowserContext, first: Page, gate?: ReconnectGate) {
+async function open(context: BrowserContext, first: Page, gate?: ReconnectGate, probe?: ReceiptProbe) {
   const received: { text: string; id: string }[] = []
   await context.addInitScript(id => {
     sessionStorage.setItem("pi_room", id)
@@ -18,12 +30,13 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate) 
   await context.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, socket => {
     let connection = 0
     const send = (frame: object) => socket.send(JSON.stringify(frame))
+    if (probe) probe.send = send
     socket.onMessage(raw => {
       const msg = JSON.parse(String(raw))
       const id = msg.id
       if (msg.type === "auth") {
         const accept = () => send({ ...viewerHello, boot: "queue-fixture",
-          caps: ["err.v5", "sync.v3", "device.token", "msg.cid"],
+          caps: ["err.v5", "sync.v3", "device.token"],
           devices: [{ ...historyGrant, id: deviceId, name: "Local device", online: true, platform: "linux" }],
           rooms: [{ enc: 0, id: room, busy: false, label: "Test", name: "Test", online: true, deviceId, accountId: "admin", cwd: "/work" }] })
         if (gate) connection = ++gate.attempts
@@ -35,6 +48,16 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate) 
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({ type: "snapshot", room, rev: "initial", seq: 0, busy: false, messages: [], truncated: false })
       } else if (msg.type === "command") {
+        if (probe && msg.command === "get_commands") {
+          probe.resources = true
+          return send({ type: "ack", room, id, ok: true, data: { commands: [
+            { name: "inspect", source: "extension" }, { name: "rubric", source: "prompt" },
+          ] } })
+        }
+        if (probe && ["prompt", "steer", "follow_up"].includes(msg.command)) {
+          probe.requests.push(msg)
+          return
+        }
         const cid = msg.args?.cid
         const answer = () => send({ type: "ack", id, room, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
         if (!cid) return answer()
@@ -231,3 +254,243 @@ for (const signal of ["online", "pageshow", "visibilitychange"] as const) {
     await expect(box(page)).toHaveValue("Unsent edit")
   })
 }
+
+async function manualReceipts(context: BrowserContext, page: Page) {
+  const probe: ReceiptProbe = { resources: false, requests: [] }
+  await open(context, page, undefined, probe)
+  await expect.poll(() => probe.resources).toBe(true)
+  const send = (frame: object) => probe.send!({ room, ...frame })
+  const event = (event: object) => send({ type: "room_event", event })
+  const step = (n: number, disposition: string) => {
+    const { id, args } = probe.requests[n]
+    send({ type: "ack", id, ok: true, data: { disposition, ...(args.expandPromptTemplates && { expanded: true }) } })
+  }
+  const snapshot = (rev = "initial") => send({ type: "snapshot", rev, seq: 0, busy: false, messages: [] })
+  const receipt = (cid: string, disposition: string) => {
+    send({ type: "delivery_receipts", finalFrames: [{ cid, disposition, at: Date.now() }] })
+  }
+  const requests = probe.requests
+  const submitted = async (n: number) => {
+    await expect.poll(() => requests.length).toBe(n)
+    const prompt = requests[n - 1]
+    expect(prompt.id).toMatch(/^[a-zA-Z0-9_-]{1,64}$/)
+    expect(prompt.args.cid).toMatch(/^[a-zA-Z0-9_-]{1,64}$/)
+    return prompt.args.cid
+  }
+  const submit = async (text: string) => {
+    const n = requests.length + 1
+    await box(page).fill(text)
+    await box(page).press("Enter")
+    return submitted(n)
+  }
+  return { event, step, snapshot, receipt, requests, submit, submitted }
+}
+
+test("a started prompt stays visible until a terminal receipt, even across queue removal and a full resync", async ({ page, context }) => {
+  const host = await manualReceipts(context, page)
+  const rows = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Original question" })
+  const text = "Original question"
+  const cid = await host.submit(text)
+  host.step(0, "started")
+  await expect(rows).toHaveAttribute("data-status", "awaiting")
+  host.snapshot()
+  await expect(rows).toHaveAttribute("data-status", "awaiting")
+  host.event({ type: "remote_queue_state", rev: 1, items: [
+    { id: "busy", cid, status: "pending", segment: "steer", text, at: Date.now(), images: [] },
+  ] })
+  await expect(rows).toHaveAttribute("data-status", "queued")
+  host.event({ type: "remote_queue_state", rev: 2, items: [] })
+  await expect(rows).toHaveAttribute("data-status", "awaiting")
+  host.event({ type: "remote_message", cid, text })
+  await expect(rows).toHaveAttribute("data-status", "echoed")
+  await expect(rows.getByText("Waiting for Pi to confirm receipt")).toBeVisible()
+  host.receipt("another-id", "failed")
+  host.receipt(cid, "failed")
+  await expect(rows).toHaveAttribute("data-status", "failed")
+  host.event({ type: "remote_message", cid, text })
+  host.snapshot()
+  await expect(rows).toHaveAttribute("data-status", "failed")
+  host.snapshot("different-branch")
+  await expect(rows).toHaveCount(0)
+  expect(host.requests).toHaveLength(1)
+})
+
+test("offline handoff survives an accepted command and only its own late receipt removes the saved copy", async ({ page, context }) => {
+  const host = await manualReceipts(context, page)
+  await context.setOffline(true)
+  await box(page).fill("Queue this question")
+  await box(page).press("Enter")
+  await expect.poll(() => saved(page)).toEqual(["Queue this question"])
+  await context.setOffline(false)
+  const cid = await host.submitted(1)
+  host.step(0, "started")
+  const row = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Queue this question" })
+  await expect(row).toHaveAttribute("data-status", "awaiting")
+  host.event({ type: "remote_message", cid, text: "Queue this question" })
+  host.receipt("other", "delivered")
+  await expect(row).toHaveAttribute("data-status", "echoed")
+  expect(await saved(page)).toEqual(["Queue this question"])
+  host.receipt(cid, "delivered")
+  await expect.poll(() => saved(page)).toEqual([])
+  await expect(row).toHaveAttribute("data-status", "delivered")
+  expect(host.requests).toHaveLength(1)
+})
+
+test("explicit extension commands, template retries and /follow keep their own receipt and intent", async ({ page, context }) => {
+  const host = await manualReceipts(context, page)
+  const rows = page.locator('[data-pi-part="user-turn"]')
+  const id = await host.submit("/inspect item")
+  expect(host.requests[0].args).toEqual({ message: "/inspect item", cid: id, expandPromptTemplates: true })
+  await box(page).fill("Already typing the next draft")
+  host.step(0, "dispatched")
+  await expect(rows.filter({ hasText: "/inspect" })).toHaveCount(0)
+  await expect(box(page)).toHaveValue("Already typing the next draft")
+  const failed = await host.submit("/rubric chapter one")
+  host.step(1, "started")
+  await expect(rows).toHaveAttribute("data-status", "awaiting")
+  host.receipt(failed, "failed")
+  await expect(rows).toHaveAttribute("data-status", "failed")
+  await rows.getByText("Retry", { exact: true }).click()
+  const cid = await host.submitted(3)
+  expect(cid).not.toBe(failed)
+  expect(host.requests[2].args).toEqual({ message: "/rubric chapter one", cid, expandPromptTemplates: true })
+  host.step(2, "started")
+  host.receipt(cid, "delivered")
+  host.event({ type: "message_end", cid, message: { role: "user", content: "Expanded chapter one", timestamp: Date.now() } })
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText("Expanded chapter one")
+  const follow = await host.submit("/follow do this later")
+  expect(host.requests[3].command).toBe("follow_up")
+  expect(host.requests[3].args).toEqual({ message: "do this later", cid: follow })
+  host.step(3, "queued")
+  host.receipt(follow, "canceled")
+  await expect(rows.filter({ hasText: "do this later" })).toHaveCount(0)
+  expect(new Set(host.requests.map(item => item.args.cid)).size).toBe(4)
+})
+
+test("a lazy retry keeps its model and the next draft through startup and model setup failures", async ({ page }) => {
+  const sessionId = "sleeping"
+  const record = {
+    id: sessionId, path: "/work/session.jsonl", name: "Sleeping session", fileRevision: "first", firstMessage: "",
+    parentSession: null, cwd: "/work", messageCount: 5, sizeBytes: 1250, updatedAt: Date.now(), active: false, online: false,
+  }
+  const devices = [{ ...historyGrant, id: deviceId, name: "Office", platform: "linux", online: true, requiresSealedContent: false }]
+  const rooms = [{ id: sessionId, label: record.name, cwd: record.cwd, deviceId, accountId: "admin", enc: 0, busy: false, online: true }]
+  const selected = { provider: "local", modelId: "careful" }
+  let starts = 0
+  const models: object[] = []
+  const sends: Submitted[] = []
+  let final!: (cid: string) => void
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, socket => {
+    const send = (frame: object) => socket.send(JSON.stringify(frame))
+    final = cid => send({ type: "room_event", room: sessionId, event: { type: "remote_message_delivered", cid } })
+    socket.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      const { op, command, id, type } = frame
+      const data = (data: object) => send({ type: "result", id, op, ok: true, data })
+      const answer = (data: object) => send({ type: "ack", id, ok: true, room: frame.room, data })
+      if (type === "auth") return send({ ...viewerHello, devices, rooms: [] })
+      if (type === "ping") return send({ type: "pong" })
+      if (type === "query") {
+        if (op === "sessions.list") return data({
+          kind: "page", deviceId, revision: "1".repeat(16), total: 1, sessions: [record], truncated: false, nextCursor: null,
+        })
+        if (op === "sessions.preview") return data({ deviceId, sessionId, state: "loading" })
+        if (op === "models.list") return data({
+          deviceId, revision: "b".repeat(32), total: 1, catalog: "installed", nextCursor: null,
+          models: [{ id: selected.modelId, provider: selected.provider, available: true, editable: false }],
+        })
+        return send(emptyData(frame))
+      }
+      if (type === "subscribe") {
+        send({ type: "subscribed", id, room: sessionId, online: true, busy: false })
+        return send({ type: "snapshot", room: sessionId, rev: "fresh", seq: 0, busy: false, messages: [] })
+      }
+      if (type !== "command") return
+      if (command === "harness_start") {
+        if (++starts === 1) return send({ type: "ack", id, ok: false, code: "busy", error: "Please retry" })
+        answer({ status: "started", roomId: sessionId })
+        return send({ type: "update", op: "roster", data: {
+          kind: "snapshot", rosterRev: 2, devices, rooms, inbox: [], cleanupPending: false,
+        } })
+      }
+      if (command === "set_model") {
+        models.push(frame.args)
+        if (models.length === 1) return send({ type: "ack", room: sessionId, id, ok: false, code: "result_unknown" })
+        return answer({ model: selected })
+      }
+      if (["prompt", "steer", "follow_up"].includes(command)) {
+        sends.push(frame)
+        return answer({ disposition: "started" })
+      }
+      answer({ available: [], commands: [] })
+    })
+  })
+  await page.goto("/")
+  await page.getByLabel("Viewer token", { exact: true }).fill("test")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  const folder = page.getByRole("button", { name: "work", exact: true })
+  if (await folder.getAttribute("aria-expanded") === "false") await folder.click()
+  await page.locator('[data-pi-row-key="sleeping"]').first().click()
+  await box(page).fill("/model local/careful")
+  await box(page).press("Enter")
+  await expect(box(page)).toHaveValue("")
+  await box(page).fill("Original message")
+  await box(page).press("Enter")
+  const bubble = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Original message" })
+  await expect(bubble).toHaveAttribute("data-status", "failed")
+  expect(starts).toBe(1)
+  expect(models).toEqual([])
+  await box(page).fill("Next draft")
+  await bubble.getByText("Retry", { exact: true }).click()
+  await expect.poll(() => starts).toBe(2)
+  await expect.poll(() => models.length).toBe(1)
+  await expect(bubble).toHaveAttribute("data-status", "failed")
+  await expect(bubble.locator('[data-slot="delivery-review"]')).toHaveCount(0)
+  expect(sends).toEqual([])
+  await expect(box(page)).toHaveValue("Next draft")
+  await bubble.getByText("Retry", { exact: true }).click()
+  await expect.poll(() => sends.length).toBe(1)
+  expect(models).toEqual([selected, selected])
+  const [request] = sends
+  expect(request.args).toMatchObject({ message: "Original message", expectedSelection: { model: selected } })
+  expect(request.args.cid).toMatch(/^[a-zA-Z0-9_-]{1,64}$/)
+  await expect(bubble).toHaveAttribute("data-status", "awaiting")
+  final(request.args.cid)
+  await expect(bubble).toHaveAttribute("data-status", "delivered")
+  await expect(box(page)).toHaveValue("Next draft")
+})
+
+test("uncertain sends require review, then yield to late success, failure or cancellation", async ({ page, context }) => {
+  const host = await manualReceipts(context, page)
+  const id = await host.submit("Review this first")
+  const row = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Review this first" })
+  const review = row.locator('[data-slot="delivery-review"]')
+  host.event({ type: "remote_message_unknown", cid: id, at: Date.now() })
+  host.step(0, "started")
+  await expect(review).toContainText("Check the session")
+  host.snapshot()
+  await review.getByRole("button", { name: "Retry" }).click()
+  await expect(review).toContainText("may run the same task twice")
+  expect(host.requests).toHaveLength(1)
+  host.receipt(id, "delivered")
+  host.receipt(id, "unknown")
+  await expect(row).toHaveAttribute("data-status", "delivered")
+  await expect(review).toHaveCount(0)
+  const second = await host.submit("One more")
+  const next = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "One more" })
+  host.step(1, "queued")
+  host.receipt(second, "unknown")
+  await expect(next.locator('[data-slot="delivery-review"]')).toBeVisible()
+  host.receipt(second, "failed")
+  host.receipt(second, "unknown")
+  await expect(next.locator('[data-slot="delivery-review"]')).toHaveCount(0)
+  await expect(next).toHaveAttribute("data-status", "failed")
+  const third = await host.submit("Do not repeat")
+  host.step(2, "queued")
+  host.receipt(third, "unknown")
+  host.receipt(third, "canceled")
+  host.event({ type: "remote_message", cid: third, text: "Do not repeat" })
+  await expect(page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Do not repeat" })).toHaveCount(0)
+  expect(host.requests).toHaveLength(3)
+})

@@ -7,6 +7,7 @@ const { sessionContentTag, sessionFileRevision } = require("./read-file.cjs");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { readLibraryMetadata, readLibraryPreview, sessionIdFromFileName } = require("../session-library.cjs");
 const history = require("./session-folders.cjs");
+const { previewRead, previewCancel } = require("./contract.generated.mjs");
 const { SessionIndexes, LARGE } = require("./session-stream.cjs");
 const catalog = require("./attach-catalog.cjs");
 const { stamp, version } = require("./attach-rows.cjs");
@@ -403,6 +404,7 @@ function sendArchiveBody(ctl, archive, read, key) {
   };
   const limit = ctl.manifestBatch.pageBytes - wireBytes(frame) + 4;
   const body = ctl.archiveWire(archive, limit, key);
+  if (read.requireSealed && body.enc !== 1) return "crypto_required";
   if (wireBytes(body) > limit || (archive.messages?.length && body.omitted >= archive.messages.length + (archive.omitted || 0))) {
     return "payload_too_large";
   }
@@ -419,7 +421,7 @@ async function readPreview(ctl, id, read, current) {
       (read.fileRevision && read.fileRevision !== prior.row.fileRevision))) await ctl.libraryScan.promise;
   if (!current()) return null;
   const mode = contentMode(ctl);
-  if (mode.tag === "locked") return "crypto_required";
+  if (mode.tag === "locked" || (read.requireSealed && !mode.key)) return "crypto_required";
   const { record, code } = authorized(ctl, history.forRecord(ctl, ctl.publishedSessions.get(id)), id, read.fileRevision, mode);
   if (code) return code === "revision_conflict" ? "session_switched" : "not_found";
   const index = prepareIndex(ctl, record, mode.tag, record.stamp);
@@ -432,12 +434,10 @@ async function readPreview(ctl, id, read, current) {
 
 // A viewer never supplies a path and a preview never starts Pi.
 async function preview(ctl, frame) {
-  const { deviceId, sessionId: id, previewId, fileRevision } = frame;
-  if (deviceId !== ctl.deviceId || !validId(id) || typeof previewId !== "string" || !previewId ||
-      previewId.length > 128 || (fileRevision !== undefined &&
-        (typeof fileRevision !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(fileRevision)))) return;
+  if (!ctl.authed || !previewRead.is(frame) || frame.deviceId !== ctl.deviceId) return;
+  const { deviceId, sessionId: id, previewId, fileRevision, requireSealed } = frame;
   const reads = ctl.previewReads;
-  const read = { previewId, fileRevision, socket: ctl.ws };
+  const read = { previewId, fileRevision, requireSealed, socket: ctl.ws };
   reads.set(id, read);
   const current = () => reads.get(id) === read && ctl.authed && read.socket === ctl.ws;
   try {
@@ -452,7 +452,7 @@ async function preview(ctl, frame) {
 }
 
 function cancelPreview(ctl, frame) {
-  if (frame.deviceId !== ctl.deviceId || typeof frame.previewId !== "string") return;
+  if (!previewCancel.is(frame) || frame.deviceId !== ctl.deviceId) return;
   const read = ctl.previewReads.get(frame.sessionId);
   if (read?.socket === ctl.ws && read?.previewId === frame.previewId) ctl.previewReads.delete(frame.sessionId);
 }

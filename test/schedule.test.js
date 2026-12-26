@@ -1036,3 +1036,49 @@ test("a partial file cannot replace a schedule, late directory errors roll back 
   assert.equal(reopened.findCreation(ACCT, "new", T0).id, acknowledged.id);
   assert.equal(reopened.listRoom(ACCT, "r").length, 2);
 });
+
+for (const stage of ["dispatch", "queued", "restart"]) {
+  test("an uncertain " + stage + " receipt stops repeats, allows late correction and never reschedules", t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1");
+    let task = createEvery(w, "r1", 60000);
+    const cid = scheduleCid(task, 1);
+    let { engine, store } = w;
+    w.advance(60000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 1);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), { ...room, deviceId: "other" }), false);
+    assert.equal(engine.noteRemoteUnknown(scheduleCid(task, 2), w.now(), room), false);
+    if (stage === "queued") w.deliveries[0].done({ ok: true, pending: true });
+    if (stage === "restart") {
+      store = new ScheduleStore(w.accountsDir, { now: w.now });
+      engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now, startGraceMs: 0 });
+      engine.bindHost({
+        peekRoom: () => room,
+        deliver() { assert.fail("a recovered uncertain run was sent again"); },
+        lookupReceipt: () => ({ disposition: "unknown", at: w.now() }),
+      });
+      task = store.get(ACCT, task.id);
+      engine.tick();
+    } else {
+      assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), true);
+    }
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), false);
+    if (stage === "dispatch") w.deliveries[0].done({ ok: true, pending: true });
+    assert.equal(task.state, "failed");
+    assert.equal(store.listRoom(ACCT, "r1")[0].deliveryUnknown, true);
+    assert.equal(task.deliveryPending, undefined);
+    assert.equal(w.inboxEntries().length, 1);
+    w.advance(60000);
+    engine.tick();
+    engine.noteRemoteDelivered(cid, w.now(), room);
+    assert.equal(task.retireReason, "confirmed_late");
+    assert.equal(task.firedCount, 1);
+    assert.equal(w.inboxEntries().length, 0);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), false);
+    w.advance(120000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 1);
+  });
+}

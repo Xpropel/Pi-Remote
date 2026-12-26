@@ -13,6 +13,16 @@ const digest = bytes => bytes === null ? null : createHash("sha256").update(byte
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const scriptName = /^deploy\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:cjs|js|mjs|ps1|cmd|sh|html)$/;
 const allowed = name => name === extension || support.has(name) || scriptName.test(name);
+// Incoming archives also carry team, server and setup tools. Those do
+// not belong to a running workstation and may target another service
+// version. Keep the broader 'allowed' check above for journal recovery.
+function component(name) {
+  if (support.has(name) || name === extension) return true;
+  if (name.startsWith("deploy/lib/")) {
+    return !/^deploy\/lib\/(?:personal-|web-releases\.|relay-release\.)/.test(name);
+  }
+  return /^deploy\/(?:(?:linux|darwin)\/(?:device\.(?:cjs|sh)|supervise-attach\.sh)|attach\.(?:cjs|cmd|sh)|start-pi\.(?:cmd|sh)|sync-extension\.(?:ps1|sh)|(?:session-library|run-pi-hidden|qr|cloudflared)\.cjs|qrcode\.js)$/.test(name);
+}
 const MAX_FILES = 512;
 const MAX_BYTES = 32 * 1024 * 1024;
 
@@ -41,6 +51,7 @@ function filesUnder(root, strict) {
   const names = [];
   let size = 0;
   const add = name => {
+    if (!component(name)) return;
     const file = target({ root }, name);
     const info = stat(file);
     if (!info) return;
@@ -72,7 +83,7 @@ function filesUnder(root, strict) {
 }
 
 // Check data and shell dependencies that a require() of attach cannot see.
-// Older kits do not all carry a protocol block or use a shell handoff.
+// All four runtime copies must agree before setup or a component swap.
 function validateRuntime(root) {
   const text = name => regular(target({ root }, name)).bytes?.toString("utf8");
   const scripts = ["deploy/start-pi.sh", "deploy/linux/supervise-attach.sh", "deploy/darwin/supervise-attach.sh"];
@@ -90,13 +101,19 @@ function validateRuntime(root) {
     catch { throw new Error("Invalid protocol data in the device package."); }
   };
   const equal = require("node:util").isDeepStrictEqual;
-  const proto = source == null ? null : parse(source);
-  if (relay != null && !equal(proto, parse(relay))) throw new Error("Device and relay protocol files differ.");
-  if (/^\/\/ @@PROTOCOL_(?:BEGIN|END)/m.test(ext)) {
-    const block = /^\/\/ @@PROTOCOL_BEGIN[^\n]*\nconst PROTOCOL = ([\s\S]*?) as const;\r?\n\/\/ @@PROTOCOL_END\s*$/m.exec(ext);
-    if (!block || !proto || ext.match(/^\/\/ @@PROTOCOL_(?:BEGIN|END)/gm)?.length !== 2 || !equal(proto, parse(block[1]))) {
-      throw new Error("Device and extension protocol files differ. Restore them from the same release.");
-    }
+  if (!source || !relay) throw new Error("The device package is missing a required protocol file.");
+  const proto = parse(source);
+  if (!equal(proto, parse(relay))) throw new Error("Device and relay protocol files differ.");
+  if (proto?.proto !== 5 || proto.minProto !== 5) {
+    throw new Error("This installation requires a complete protocol 5 device package.");
+  }
+  const contract = text("deploy/lib/contract.generated.mjs");
+  if (!contract || !/^export const DATA_PROTOCOL = 5;?\r?$/m.test(contract)) {
+    throw new Error("Missing or incompatible device data contract. Restore the complete release.");
+  }
+  const block = /^\/\/ @@PROTOCOL_BEGIN[^\n]*\nconst PROTOCOL = ([\s\S]*?) as const;\r?\n\/\/ @@PROTOCOL_END\s*$/m.exec(ext);
+  if (!block || ext.match(/^\/\/ @@PROTOCOL_(?:BEGIN|END)/gm)?.length !== 2 || !equal(proto, parse(block[1]))) {
+    throw new Error("Device and extension protocol files differ. Restore them from the same release.");
   }
 }
 
@@ -105,16 +122,15 @@ function validatePackage(root, source) {
   if (!incoming.includes("deploy/attach.cjs") || !incoming.includes(extension)) {
     throw new Error("The device package is missing deploy/attach.cjs or extension/pi-remote-sync.ts");
   }
-  // Older bundles contain only part of deploy/. Verify the installed tree
-  // plus exactly the incoming runtime files, without loading user settings.
+  // Verify the incoming runtime alone. A healthy older install must not
+  // conceal a missing import. The destination is touched only by prepare().
   const scratch = fs.mkdtempSync(path.join(path.dirname(source), "verify-"));
   try {
-    for (const [base, names] of [[root, filesUnder(root, false)], [source, incoming]]) {
-      for (const name of names) {
-        const file = path.join(scratch, name);
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.copyFileSync(path.join(base, name), file);
-      }
+    for (const name of incoming) {
+      const file = path.join(scratch, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.copyFileSync(target({ root: source }, name), file);
+      target({ root }, name);
     }
     validateRuntime(scratch);
     const parse = [
@@ -122,6 +138,7 @@ function validatePackage(root, source) {
       'const js = require("node:module").stripTypeScriptTypes(src, { mode: "transform" })',
       'new (require("node:vm").SourceTextModule)(js)',
       'if (!/^export default /m.test(js)) process.exitCode = 1',
+      'if (require("./deploy/lib/contract.generated.mjs").DATA_PROTOCOL !== 5) process.exitCode = 1',
       'if (typeof require("./deploy/attach.cjs").AttachController !== "function") process.exitCode = 1',
     ].join("; ");
     const check = spawnSync(process.execPath, ["--permission", "--allow-fs-read=" + fs.realpathSync(scratch),

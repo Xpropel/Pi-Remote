@@ -282,39 +282,50 @@ test("remote echo: enc frame carries ct+h (no text); the superseding user messag
   assert.equal(refOpenText(rck, echo.event.ct), "remote line")
   assert.equal(echo.event.h, refRemoteH(rck, "remote line"))
 
-  bridge.sendEvent(userEnd("remote line", 1000), true)
+  bridge.sendEvent({ ...userEnd("remote line", 1000), cid: "cid-9" }, true)
   const end = eventsOf(sent, "message_end")[0]
   assert.equal(end.event.message.echoH, echo.event.h, "the user envelope must carry the echo's h so the relay can retire the remote record by equality")
   assert.equal(end.event.message.h, refH(rck, userEnd("remote line", 1000).message), "the envelope h stays the canonical body hash")
+  assert.equal(end.event.cid, "cid-9")
+  assert.equal(end.event.delivery.enc, 1)
+  assert.ok(end.event.delivery.ct.length <= ext.PROTOCOL.limits.messageDeliveryCtMax)
+  const bound = JSON.parse(refOpenText(rck, end.event.delivery.ct))
+  const bodyHash = crypto.createHash("sha256").update(end.event.message.ct, "ascii").digest("hex")
+  assert.deepEqual(bound, { type: "message.delivery", room: bridge.roomId, cid: "cid-9", bodyHash })
+  assert.deepEqual(refOpen(rck, end.event.message), userEnd("remote line", 1000).message)
 })
 
-test("remote echo: duplicate texts retire FIFO; an unmatched user message gets no echoH", () => {
+test("remote echo: identical prompts match their original ids and leave a terminal user entry alone", () => {
   const { bridge, sent } = readyBridge()
   bridge.echoRemote("ok", "c1")
   bridge.echoRemote("ok", "c2")
-  const echos = eventsOf(sent, "remote_message")
-  assert.equal(echos.length, 2)
-  assert.equal(echos[0].event.h, echos[1].event.h, "identical texts share one h value (that is why retirement is FIFO)")
+  const echoes = eventsOf(sent, "remote_message")
+  assert.equal(echoes.length, 2)
+  assert.equal(echoes[0].event.h, echoes[1].event.h)
   bridge.sendEvent(userEnd("ok", 1), true)
-  bridge.sendEvent(userEnd("ok", 2), true)
-  bridge.sendEvent(userEnd("ok", 3), true)
+  assert.equal(bridge.pendingRemoteEchoes.length, 2)
+  bridge.sendEvent({ ...userEnd("ok", 2), cid: "c2" }, true)
+  assert.deepEqual(bridge.pendingRemoteEchoes.map(e => e.cid), ["c1"])
+  bridge.sendEvent({ ...userEnd("ok", 3), cid: "c1" }, true)
   const ends = eventsOf(sent, "message_end")
-  assert.equal(ends[0].event.message.echoH, echos[0].event.h)
-  assert.equal(ends[1].event.message.echoH, echos[0].event.h)
-  assert.equal(ends[2].event.message.echoH, undefined, "queue drained: the third identical message must not inherit an echo h")
+  assert.equal(ends[0].event.message.echoH, undefined)
+  assert.equal(ends[0].event.delivery, undefined)
+  assert.equal(ends[1].event.message.echoH, echoes[0].event.h)
+  assert.equal(ends[2].event.message.echoH, echoes[1].event.h)
+  assert.equal(bridge.pendingRemoteEchoes.length, 0)
   bridge.sendEvent(userEnd("never echoed", 4), true)
   assert.equal(eventsOf(sent, "message_end")[3].event.message.echoH, undefined)
 })
 
 test("remote echo: the [Image ...] suffix rule still matches (user text = remote text + image hint lines)", () => {
   const { bridge, sent } = readyBridge()
-  bridge.echoRemote("how about this", "c7")
+  bridge.echoRemote("how about this")
   const echo = eventsOf(sent, "remote_message")[0]
   bridge.sendEvent(userEnd("how about this\n\n[Image: /tmp/shot.png]", 5), true)
   const end = eventsOf(sent, "message_end")[0]
   assert.equal(end.event.message.echoH, echo.event.h)
   // A non-image suffix must NOT match.
-  bridge.echoRemote("another line", "c8")
+  bridge.echoRemote("another line")
   bridge.sendEvent(userEnd("another line\n\nplain suffix", 6), true)
   assert.equal(eventsOf(sent, "message_end")[1].event.message.echoH, undefined)
 })
@@ -400,6 +411,13 @@ const MIG_MSGS = [
   { role: "assistant", timestamp: 1002, content: [{ type: "text", text: "Migration reply one" }] },
   { role: "user", timestamp: 1003, content: "Migration prompt two" },
 ]
+function migrationRegistration(room, rows = MIG_MSGS) {
+  const tailHashes = rows.map(row => ext.hashOf(row))
+  const rev = "abcdef123456", seq = rows.length
+  const migrationSource = { rev, seq, count: rows.length, nonce: crypto.randomBytes(16).toString("hex"), hints: [] }
+  return { type: "room_registered", room, rev, seq, migrationSource, enc: 0, msgCount: rows.length,
+    firstHash: tailHashes[0], lastHash: tailHashes.at(-1), tailHashes: tailHashes.slice(-8) }
+}
 function migrationBridge() {
   const ctx = readyBridge("room-mig-1")
   ctx.bridge.mirror = () => MIG_MSGS.map((m) => structuredClone(m))
@@ -409,7 +427,8 @@ function migrationBridge() {
 test("migration: send the full declaration and trailer together without resetting the branch", () => {
   const { bridge, sent, ack, roomId } = migrationBridge()
   const gen = bridge.gen
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
+  const registered = migrationRegistration(roomId)
+  bridge.handle(registered)
   assert.equal(bridge.gen, gen)
   assert.equal(sent.some((f) => f.type === "room_register"), false)
   assert.ok(bridge.migrationPending, "migration must be pending after a plaintext-history registration")
@@ -421,22 +440,23 @@ test("migration: send the full declaration and trailer together without resettin
   assert.equal(snap.enc, 1)
   assert.equal(snap.ackFp, ext.contentKeyFingerprint(ack))
   assert.deepEqual(ext.unwrapRoomKey(ack, snap.rckWrap), rck)
-  assert.deepEqual(snap.migration, { msgCount: MIG_MSGS.length, lastHash: bridge.migrationPending.lastHash })
+  const sourceDigest = migrationDigest(registered, MIG_MSGS)
+  assert.deepEqual(snap.migration, { msgCount: MIG_MSGS.length, lastHash: bridge.migrationPending.lastHash, sourceDigest })
   assert.ok(!JSON.stringify(snap).includes("Migration prompt one"), "the migrated history must not cross as plaintext")
   assert.equal(snap.messages.length, MIG_MSGS.length)
   snap.messages.forEach((env, i) => assert.deepEqual(refOpen(rck, env), MIG_MSGS[i]))
 
-  bridge.handle({ type: "migration_result", room: roomId, ok: true })
+  bridge.handle({ type: "migration_result", room: roomId, ok: true, ...snap.migration })
   assert.equal(bridge.migrationPending, null)
   assert.equal(bridge.plainHistoryRooms.has(roomId), false)
 })
 
 test("migration: a failed verification keeps the pending state (re-entrant) and re-offers the trailer; a busy room defers", async () => {
   const { bridge, sent, roomId } = migrationBridge()
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
+  bridge.handle(migrationRegistration(roomId))
   await new Promise((r) => setTimeout(r, 30))
   assert.ok(bridge.migrationPending)
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
+  bridge.handle(migrationRegistration(roomId))
   assert.equal(sent.filter((f) => f.type === "snapshot" && f.migration).length, 1, "trailer offered once")
   bridge.handle({ type: "migration_result", room: roomId, ok: false, reason: "count_mismatch" })
   assert.ok(bridge.migrationPending, "verify failure must keep the migration pending for re-entry")
@@ -445,7 +465,7 @@ test("migration: a failed verification keeps the pending state (re-entrant) and 
   assert.equal(bridge.roomPayload().enc, undefined, "no proposed metadata on reconnect before verification")
   bridge.sendEvent({ type: "message_end", message: MIG_MSGS[0] }, true)
   assert.equal(sent.some((f) => f.event?.type === "message_end"), false, "no live bodies mixed into the old generation")
-  bridge.handle({ type: "room_registered", room: roomId, msgCount: MIG_MSGS.length })
+  bridge.handle(migrationRegistration(roomId))
   const snaps = sent.filter((f) => f.type === "snapshot")
   assert.equal(snaps.length, 2, "the next idle probe re-offers the migration after rejection")
   assert.ok(snaps[1].migration && snaps[1].rckWrap)
@@ -460,7 +480,7 @@ test("migration: a failed verification keeps the pending state (re-entrant) and 
   // Busy room: migration refuses to start while live traffic is in flight.
   const busy = migrationBridge()
   busy.bridge.busy = true
-  busy.bridge.handle({ type: "room_registered", room: busy.roomId, msgCount: MIG_MSGS.length })
+  busy.bridge.handle(migrationRegistration(busy.roomId))
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(busy.bridge.migrationPending, null, "no migration while the room is busy")
   assert.equal(busy.bridge.plainHistoryRooms.has(busy.roomId), true)
@@ -468,7 +488,7 @@ test("migration: a failed verification keeps the pending state (re-entrant) and 
 
 test("migration: empty or oversized mirrors cannot replace history and a later complete offer can retry", () => {
   const { bridge, sent, roomId } = migrationBridge()
-  const anchor = { type: "room_registered", room: roomId, msgCount: MIG_MSGS.length }
+  const anchor = migrationRegistration(roomId)
   const mirror = bridge.mirror
   bridge.mirror = () => []
   bridge.handle(anchor)
@@ -482,7 +502,7 @@ test("migration: empty or oversized mirrors cannot replace history and a later c
   assert.equal(bridge.migrationTrailerSent, false)
   assert.equal(sent.some(f => f.type === "snapshot"), false)
   bridge.serializeSnapshot = serialize
-  bridge.handle(anchor)
+  bridge.handle(migrationRegistration(roomId))
   assert.ok(sent.some(f => f.type === "snapshot" && f.migration))
 })
 
@@ -604,9 +624,20 @@ test("migration wire: a key-authenticated Bridge preserves readable history unti
   send({ ...candidate, migration: { ...candidate.migration, msgCount: 99 } })
   const refused = await next("migration_result")
   assert.equal(refused.ok, false)
-  assert.equal(refused.reason, "trailer_mismatch")
+  assert.equal(refused.reason, "source_changed", "the rejected plaintext attempt also invalidated the source challenge")
   checkOriginal()
   bridge.handle(refused)
+  bridge.requestSync("fresh source")
+  send(sent.at(-1))
+  bridge.handle(await next("room_registered"))
+  const second = sent.filter(f => f.migration).at(-1)
+  assert.ok(second && second.migration.sourceDigest !== candidate.migration.sourceDigest)
+  send({ ...second, migration: { ...second.migration, msgCount: 99 } })
+  const mismatch = await next("migration_result")
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.reason, "trailer_mismatch")
+  checkOriginal()
+  bridge.handle(mismatch)
   bridge.requestSync("retry")
   assert.equal(sent.at(-1).type, "sync")
   send(sent.at(-1))
@@ -677,4 +708,385 @@ test("private task labels and external IDs stay in Pi. A protected session can s
   bridge.encWriteRejected = true
   bridge.sendEvent(event, true)
   assert.equal(eventsOf(sent, event.type).length, 1)
+})
+
+function migrationDigest(registered, rows) {
+  const { room, rev, migrationSource: { nonce } } = registered
+  const hash = crypto.createHash("sha256").update("pi-remote-migration-source-v1\n" + room + "\n" + rev + "\n" + nonce + "\n")
+  for (const item of rows) hash.update(refCanonical(item)).update("\n")
+  return hash.digest("hex")
+}
+
+function migrationRows(bridge, messages) {
+  const index = new Map()
+  const rows = []
+  const append = message => {
+    const entry = { type: "message", id: "e" + rows.length, parentId: rows.at(-1)?.id ?? null, message }
+    rows.push(entry)
+    index.set(entry.id, entry)
+  }
+  for (const item of messages) append(item)
+  delete bridge.mirror
+  bridge.ctx = {
+    isIdle: () => !bridge.busy,
+    sessionManager: {
+      getCwd: () => TMP, getSessionFile: () => undefined, getSessionId: () => bridge.roomId,
+      getEntry: id => index.get(id), getEntryCount: () => rows.length, getEntries: () => rows.slice(),
+      getLeafId: () => rows.at(-1)?.id, getLeafEntry: () => rows.at(-1), getBranch: () => rows.slice(),
+    },
+  }
+  return { rows, index, append }
+}
+
+async function untilMigration(testReady) {
+  const deadline = Date.now() + 5000
+  while (!testReady()) {
+    if (Date.now() > deadline) throw new Error("migration did not advance within the test window")
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+test("migration: every comparison uses a fresh registration, matching count, revision and valid transformation hints", () => {
+  const invalid = [
+    frame => { delete frame.migrationSource }, frame => { frame.migrationBlocked = true },
+    frame => { frame.migrationSource.rev = "a".repeat(12) }, frame => { frame.migrationSource.count++ },
+    frame => { frame.migrationSource.seq++ }, frame => { frame.migrationSource.nonce = "" },
+    frame => { frame.migrationSource.hints = [{ index: 1, timestamp: 24 }] },
+    frame => { frame.migrationSource.hints = [{ index: 3, truncated: true }] },
+    frame => { frame.migrationSource.hints = [{ index: 2 }, { index: 1 }] },
+    frame => { frame.migrationSource.hints = [{ index: 1, unconditional: true }] },
+    frame => { frame.migrationSource.hints = [{ index: 0, omitted: [0, 0] }] },
+    frame => { frame.migrationSource.hints = [{ index: 0, unaddressed: [1] }] },
+    frame => { frame.migrationSource.hints = [{ index: 1, omitted: Array.from({ length: 50000 }, (_, i) => i) }] },
+  ]
+  for (const mutate of invalid) {
+    const { bridge, roomId, sent } = migrationBridge()
+    const registered = migrationRegistration(roomId)
+    mutate(registered)
+    bridge.handle(registered)
+    assert.equal(sent.some(f => f.type === "snapshot"), false)
+    assert.ok(bridge.plainHistoryRooms.has(roomId))
+    bridge.clearTimers()
+  }
+  const { bridge, roomId, sent } = migrationBridge()
+  const registered = migrationRegistration(roomId)
+  bridge.handle(registered)
+  const snap = sent.find(f => f.migration)
+  assert.ok(snap)
+  bridge.handle({ type: "migration_result", room: roomId, ok: true, msgCount: MIG_MSGS.length, lastHash: "mismatch" })
+  assert.ok(bridge.plainHistoryRooms.has(roomId))
+  bridge.handle(registered)
+  assert.equal(sent.filter(f => f.migration).length, 1, "never reuse the consumed source nonce")
+  bridge.handle(migrationRegistration(roomId))
+  assert.equal(sent.filter(f => f.migration).length, 2)
+  assert.ok(sent.filter(f => f.migration)[1].migration.sourceDigest !== snap.migration.sourceDigest)
+  bridge.clearTimers()
+})
+
+test("migration: source hints only rebuild old projections while retaining the full Pi message and location", () => {
+  const { bridge, roomId, sent } = migrationBridge()
+  const makeImage = () => ({ type: "image", mimeType: "image/png", data: "a".repeat(112 * 1024) })
+  const current = [
+    { role: "user", timestamp: 1, content: [makeImage()] },
+    { role: "user", timestamp: 2, content: [makeImage()] },
+    { role: "custom", timestamp: 3, customType: "note", content: "A" },
+    { role: "branchSummary", timestamp: 4, summary: "B", fromId: "item" },
+  ]
+  const before = structuredClone(current)
+  const old = structuredClone(current)
+  old[2].timestamp = 2
+  delete old[3].timestamp
+  relayRooms.shrinkImagesDeep(old)
+  assert.equal(old[1].content[0].omitted, true)
+  const registered = migrationRegistration(roomId, old)
+  registered.migrationSource.hints = [
+    { index: 0, unaddressed: [0] }, { index: 1, omitted: [0], unaddressed: [0] },
+    { index: 2, timestamp: 2 }, { index: 3, timestamp: null },
+  ]
+  migrationRows(bridge, current)
+  bridge.handle(registered)
+  const snap = sent.find(f => f.migration)
+  assert.ok(snap)
+  assert.equal(snap.migration.sourceDigest, migrationDigest(registered, old))
+  const key = bridge.roomKeyCache.get(roomId).rck
+  const opened = snap.messages.map(env => refOpen(key, env))
+  assert.ok(opened[1].content[0].data === current[1].content[0].data)
+  assert.equal(opened[1].content[0].entryId, "e1")
+  assert.equal(opened[1].content[0].blockIndex, 0)
+  assert.equal(opened[2].timestamp, 3)
+  assert.equal(opened[3].timestamp, 4)
+  assert.ok(refCanonical(before) === refCanonical(current), "comparison views never mutate Pi entries")
+  bridge.clearTimers()
+})
+
+test("migration wire: a previously clipped transcript seals full originals and aligns without replacing subsequent messages", async t => {
+  const large = { role: "assistant", timestamp: 20, content: [{ type: "text", text: "long-record-" + "x".repeat(4 * 1024 * 1024) }] }
+  const old = [MIG_MSGS[0], ext.previewHistoryMessage(large)]
+  assert.equal(old[1].truncated, true)
+  const { relay, bridge, sent, roomId, probe, send, next } = await keyRoomWire(t, ({ relay, roomId, bridge }) => {
+    relay.store.seedOrMerge(roomId, old)
+    migrationRows(bridge, [MIG_MSGS[0], large])
+  })
+  bridge.handle(probe)
+  const candidate = sent.find(f => f.migration)
+  assert.ok(candidate && candidate.messages.length === 2 && !candidate.truncated && !candidate.dropped)
+  assert.equal(candidate.migration.sourceDigest, migrationDigest(probe, old))
+  assert.ok(!JSON.stringify(candidate).includes("long-record-"))
+  const key = bridge.roomKeyCache.get(roomId).rck
+  const complete = refOpen(key, candidate.messages[1])
+  assert.ok(complete.content[0].text === large.content[0].text && !complete.truncated)
+  send(candidate)
+  const receipt = await next("migration_result")
+  assert.equal(receipt.ok, true)
+  bridge.handle(receipt)
+  bridge.handle(await next("room_registered"))
+  assert.equal(bridge.keyState.stage, "ready")
+  assert.equal(relay.store.info(roomId).msgCount, 2)
+  assert.equal(sent.filter(f => f.type === "snapshot").length, 1, "the full record also matches the local anchor")
+})
+
+test("migration wire: a stale middle message with matching end anchors cannot replace any prior record", async t => {
+  const old = Array.from({ length: 15 }, (_, n) => ({ role: "assistant", timestamp: 100 + n, content: "reply " + n }))
+  const active = structuredClone(old)
+  active[3].content += " (edited)"
+  const { relay, bridge, sent, roomId, probe, send, next } = await keyRoomWire(t, ({ relay, roomId, bridge }) => {
+    relay.store.seedOrMerge(roomId, old)
+    migrationRows(bridge, active)
+  })
+  bridge.handle(probe)
+  const candidate = sent.find(f => f.migration)
+  assert.ok(candidate)
+  assert.ok(candidate.migration.sourceDigest !== migrationDigest(probe, old))
+  send(candidate)
+  const refused = await next("migration_result")
+  assert.equal(refused.ok, false)
+  assert.equal(refused.reason, "source_mismatch")
+  bridge.handle(refused)
+  const saved = relay.store.snapshot(roomId)
+  assert.equal(saved.rev, probe.rev)
+  assert.equal(!!saved.enc, false)
+  assert.deepEqual(saved.items.map(line => JSON.parse(line)), old)
+  assert.equal(!!relay.rooms.peek(roomId).online, false)
+  assert.equal(sent.filter(f => f.migration).length, 1, "never retry a rejected comparison automatically")
+})
+
+test("migration wire: one sealed page at a time, retain the original until commit and append live writes once", async t => {
+  const items = Array.from({ length: 26 }, (_, i) => ({
+    role: "assistant", timestamp: 1000 + i, content: [{ type: "text", text: "private-marker-" + i + "r".repeat(376 * 1024) }],
+  }))
+  let append
+  const { relay, bridge, sent, roomId, probe, send, next } = await keyRoomWire(t, ({ relay, roomId, bridge }) => {
+    relay.store.seedOrMerge(roomId, items)
+    append = migrationRows(bridge, items).append
+  })
+  bridge.handle(probe)
+  const pages = () => sent.filter(f => f.migration)
+  await untilMigration(() => pages().length)
+  const job = pages()[0].migration.id
+  const sourceDigest = migrationDigest(probe, items)
+  const newMessage = { role: "user", timestamp: 2500, content: "arrived during verification" }
+  assert.match(job, /^[0-9a-f]{32}$/)
+  let copied = 0, n = 0
+  for (;;) {
+    assert.equal(pages().length, n + 1)
+    const page = pages()[n], m = page.migration
+    assert.ok(page.messages.length && page.enc === 1 && !page.busy)
+    assert.ok(!["mode", "base", "truncated", "dropped"].some(k => k in page))
+    assert.ok(!JSON.stringify(page).includes("private-marker-"))
+    assert.equal(m.id, job)
+    assert.equal(m.sourceDigest, sourceDigest)
+    assert.equal(m.baseRev, probe.rev)
+    assert.equal(m.index, n)
+    assert.equal(m.from, copied)
+    assert.equal(m.total, items.length)
+    copied += page.messages.length
+    assert.equal(m.final, copied === items.length)
+    assert.equal(m.lastHash, page.messages.at(-1).h)
+    assert.equal(relay.store.info(roomId).rev, probe.rev)
+    assert.equal(!!relay.rooms.peek(roomId).online, false)
+    send(page)
+    if (m.final) break
+    const ack = await next("migration_progress")
+    assert.equal(ack.landed, copied)
+    if (n === 0) {
+      bridge.handle({ ...ack, id: "f".repeat(32) })
+      bridge.setBusy(true)
+      append(newMessage)
+      bridge.sendEvent({ type: "message_end", message: newMessage }, true)
+      bridge.handle(ack)
+      assert.equal(pages().length, 1, "no next page during live write")
+      assert.equal(sent.some(f => f.event?.type === "message_end"), false)
+      bridge.setBusy(false)
+    }
+    bridge.handle(ack)
+    n++
+    assert.ok(n < 32)
+  }
+  assert.ok(n > 0)
+  const final = await next("migration_result")
+  assert.equal(final.ok, true)
+  assert.equal(final.id, job)
+  bridge.handle(final)
+  assert.equal(bridge.keyState.stage, "migrate")
+  assert.equal(bridge.migrationPending, null)
+  bridge.handle(await next("room_registered"))
+  const added = sent.filter(f => f.type === "snapshot" && !f.migration)
+  assert.equal(added.length, 1)
+  assert.equal(added[0].mode, "append")
+  assert.equal(added[0].messages.length, 1)
+  assert.equal(bridge.keyState.stage, "ready")
+  send(added[0])
+  send({ type: "sync", room: roomId })
+  const actual = await next("room_registered")
+  assert.equal(actual.msgCount, items.length + 1)
+  const snapshot = relay.store.snapshot(roomId, { maxBytes: 24 * 1024 * 1024, limit: 50 })
+  assert.equal(snapshot.items.length, actual.msgCount)
+  const expected = [...items, newMessage]
+  const key = bridge.roomKeyCache.get(roomId).rck
+  snapshot.items.forEach((line, i) => assert.ok(refCanonical(refOpen(key, JSON.parse(line))) === refCanonical(expected[i])))
+})
+
+function forceStagedBridge(n = 2049) {
+  const { bridge, ack, sent, roomId } = migrationBridge()
+  const messages = Array.from({ length: n }, (_, i) => ({ role: "user", timestamp: i + 1, content: "prompt " + i }))
+  const manager = migrationRows(bridge, messages)
+  bridge.keyState = { stage: "probe", roomId, accountId: "admin", gen: bridge.gen }
+  bridge.ackReportedFp = ext.contentKeyFingerprint(ack)
+  // Force the serializer's usual whole-frame refusal without having to
+  // allocate a second copy of the large-wire corpus for each fault.
+  const serialize = bridge.serializeSnapshot.bind(bridge)
+  bridge.serializeSnapshot = (...args) => args[1]?.migration ? null : serialize(...args)
+  bridge.handle({ ...migrationRegistration(roomId, messages), keyPending: true })
+  return { bridge, sent, roomId, ...manager }
+}
+
+test("migration: loss of authorization, a different branch or an invalid page receipt cannot continue the candidate", async () => {
+  for (const mode of ["position", "count", "hash", "final", "branch", "access", "manager", "key", "socket"]) {
+    const { bridge, sent, roomId, rows } = forceStagedBridge()
+    try {
+      await untilMigration(() => sent.some(f => f.migration))
+      const page = sent.find(f => f.migration)
+      assert.equal(page.migration.final, false)
+      const receipt = { type: "migration_progress", room: roomId, id: page.migration.id, index: 0,
+        landed: page.messages.length, lastHash: page.migration.lastHash }
+      if (mode === "position") receipt.index++
+      if (mode === "count") receipt.landed--
+      if (mode === "hash") receipt.lastHash = "invalid"
+      if (mode === "branch") rows[rows.length - 1] = { ...rows.at(-1) }
+      if (mode === "access") bridge.shareGeneration = (bridge.shareGeneration || 0) + 1
+      if (mode === "manager") bridge.ctx.sessionManager = { ...bridge.ctx.sessionManager }
+      if (mode === "key") bridge.roomKeyCache.clear()
+      if (mode === "socket") bridge.socketGone()
+      if (mode === "final") bridge.handle({ type: "migration_result", room: roomId, id: receipt.id,
+        ok: true, msgCount: page.migration.total, lastHash: receipt.lastHash })
+      bridge.handle(receipt)
+      bridge.handle(receipt)
+      assert.equal(sent.filter(f => f.type === "snapshot").length, 1, mode)
+      assert.equal(bridge.migrationPending, null, mode)
+      assert.notEqual(bridge.keyState?.stage, "ready", mode)
+      if (mode !== "socket") assert.equal(sent.filter(f => f.type === "migration_cancel").length, 1, mode)
+    } finally { bridge.clearTimers() }
+  }
+})
+
+test("migration: timing out releases the job and ignores a late success without re-sending a page", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { bridge, sent, roomId } = forceStagedBridge(2)
+  const page = sent.find(f => f.migration)
+  assert.ok(page?.migration.final)
+  t.mock.timers.tick(ext.PROTOCOL.limits.migrationIdleMs)
+  assert.equal(bridge.migrationPending, null)
+  bridge.handle({ type: "migration_result", room: roomId, id: page.migration.id,
+    ok: true, msgCount: 2, lastHash: page.migration.lastHash })
+  assert.equal(sent.filter(f => f.migration).length, 1)
+  assert.equal(sent.filter(f => f.type === "migration_cancel").length, 1)
+  assert.ok(bridge.plainHistoryRooms.has(roomId))
+  assert.equal(bridge.keyState.stage, "migrate")
+  bridge.clearTimers()
+})
+
+test("migration: a busy first login probes exactly once on idle and a missing single-frame receipt expires", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { bridge, sent, ack, roomId } = migrationBridge()
+  bridge.keyState = { stage: "probe", roomId, accountId: "admin", gen: bridge.gen }
+  bridge.ackReportedFp = ext.contentKeyFingerprint(ack)
+  bridge.setBusy(true)
+  bridge.handle({ ...migrationRegistration(roomId), keyPending: true })
+  assert.equal(sent.some(f => f.migration || f.type === "sync"), false)
+  bridge.setBusy(false)
+  bridge.setBusy(false)
+  assert.equal(sent.filter(f => f.type === "sync").length, 1)
+  bridge.handle({ ...migrationRegistration(roomId), keyPending: true })
+  assert.ok(bridge.migrationTrailerSent)
+  t.mock.timers.tick(ext.PROTOCOL.limits.migrationIdleMs)
+  assert.equal(bridge.migrationPending, null)
+  assert.equal(bridge.migrationTrailerSent, false)
+  assert.ok(bridge.plainHistoryRooms.has(roomId))
+  assert.equal(sent.filter(f => f.migration).length, 1)
+  assert.equal(sent.filter(f => f.type === "sync").length, 1)
+  bridge.clearTimers()
+})
+
+test("migration: a slow source scan does not reconnect or poll, and a normal sync keeps its short deadline", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  for (const stage of ["probe", "migrate", "ready"]) {
+    const { bridge, ack, roomId, sent } = migrationBridge()
+    bridge.keyState = { stage, roomId, accountId: "admin", gen: bridge.gen }
+    bridge.ackReportedFp = ext.contentKeyFingerprint(ack)
+    let timeouts = 0
+    bridge.reviveConnection = () => { timeouts++ }
+    bridge.requestSync("test", stage === "probe")
+    assert.equal(sent.filter(f => f.type === "sync" || f.type === "room_register").length, 1)
+    t.mock.timers.tick(75001)
+    assert.equal(timeouts, stage === "ready" ? 1 : 0)
+    if (stage === "probe") bridge.socketGone()
+    t.mock.timers.tick(ext.PROTOCOL.limits.migrationIdleMs)
+    assert.equal(timeouts, stage === "probe" ? 0 : 1)
+    assert.equal(sent.length, 1, "no additional frames or retry interval")
+    bridge.clearTimers()
+  }
+})
+
+test("migration: closing the session cancels a yielded source check before any page is sent", async () => {
+  const { bridge, sent } = forceStagedBridge()
+  assert.equal(bridge.migrationTrailerSent, true)
+  bridge.socketGone()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(bridge.migrationPending, null)
+  assert.equal(sent.some(f => f.migration), false)
+  bridge.clearTimers()
+})
+
+test("a live sealed delivery opens in the viewer only for the original room, message ciphertext and cid", async () => {
+  const { decryptRoomEvent } = await jiti.import(new URL("../ui/src/relay/contentDecrypt.ts", import.meta.url).pathname)
+  const { bridge, sent, roomId } = readyBridge()
+  try {
+    bridge.ctx = { isIdle: () => true, model: { id: "fixture" } }
+    bridge.pi = { sendUserMessage(text) {
+      bridge.noteQueuedInput({ type: "input", text, source: "extension" })
+      bridge.trackDelivery({ type: "before_agent_start", prompt: text })
+    } }
+    await bridge.executeCommand("prompt", { message: "private request", cid: "right" })
+    bridge.forward({ type: "message_start", message: userEnd("private request", 72).message })
+    bridge.forward(userEnd("private request", 72))
+    const end = eventsOf(sent, "message_end")[0].event
+    const key = bridge.roomKeyCache.get(roomId)
+    assert.equal(bridge.pendingRemoteEchoes.length, 0)
+    assert.ok(!JSON.stringify(sent).includes("private request"))
+    const webKey = await crypto.webcrypto.subtle.importKey("raw", key.rck, "AES-GCM", false, ["decrypt"])
+    const open = (e, room = roomId) => decryptRoomEvent(webKey, e, undefined, { room, encrypted: true })
+    const good = await open(end)
+    assert.equal(good.event.cid, "right")
+    assert.equal(good.failures, 0)
+    assert.equal(good.event.delivery, undefined)
+    assert.ok(good.event.message.content[0].text === "private request")
+    const swapped = ext.sealBody(key.rck, userEnd("another entry", 72).message)
+    for (const altered of [
+      await open(end, "incorrect-session"), await open({ ...end, cid: "other" }),
+      await open({ ...end, delivery: undefined }), await open({ ...end, message: { ...end.message, ct: swapped.ct } }),
+    ]) {
+      assert.equal(altered.event.cid, undefined)
+      assert.equal(altered.failures, 1)
+    }
+  } finally { bridge.clearTimers() }
 })

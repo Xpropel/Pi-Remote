@@ -886,3 +886,285 @@ test("team keys and truncated key prefixes cannot enter new shared labels, promp
   await f.owner.submit(thread.id, { message: "Describe the ptm1 credential format without examples" });
   assert.equal((await f.owner.summary(p.id)).total, 1);
 });
+
+test("directory, grant, thread and activity search use the normalized names members actually see", async t => {
+  const f = await service(t);
+  const p = await f.project("BÜRO Fab");
+  const other = await f.project("Public");
+  const invited = await f.member("Éléonore");
+  await f.owner.edit(invited.member.id, { [p.id]: 7 });
+  const member = await f.login(invited.key);
+  const thread = await start(member, p, "Проект Café №2");
+  await start(f.owner, other, "Проект Café №2");
+  const find = async (client, path, q) => (await client.call(path + "?q=" + encodeURIComponent(q))).items;
+  for (const path of ["admin/members", "admin/projects/" + p.id + "/members"]) {
+    for (const q of ["e\u0301le\u0301", "ÉLÉ", "éLÉONORE"]) {
+      assert.deepEqual(ids(await find(f.owner, path, q)), [member.member.id]);
+    }
+    assert.deepEqual(await find(f.owner, path, "eleonore"), []);
+  }
+  for (const path of ["admin/projects", "admin/members/" + member.member.id + "/grants", "projects"]) {
+    assert.deepEqual(ids(await find(f.owner, path, "bu\u0308ro")), [p.id]);
+  }
+  assert.deepEqual(ids(await find(member, "projects", "büro")), [p.id]);
+  assert.deepEqual(await find(member, "projects", "pub"), []);
+  for (const q of ["проЕКт", "cafe\u0301", "CAFÉ", "№2"]) {
+    assert.deepEqual(ids(await find(member, projectPath(p) + "/threads", q)), [thread.id]);
+  }
+  assert.deepEqual(await find(member, projectPath(p) + "/threads", "%"), []);
+  const activity = await find(f.owner, "admin/audit", "E\u0301LE\u0301");
+  assert(activity.some(row => row.action === "create_session" && row.actor === member.member.name));
+  assert(activity.some(row => row.action === "invite" && row.targetName === member.member.name));
+  await member.call("admin/audit?q=" + encodeURIComponent("Élé"), null, 403);
+});
+
+test("activity combines literal names and localized labels once, with strict scope and exclusive ID lookup", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk");
+  const name = "Session created";
+  const invited = await f.member(name);
+  await f.owner.edit(invited.member.id, { [p.id]: 7 });
+  const member = await f.login(invited.key);
+  const path = "admin/audit";
+  for (let i = 1; i <= 44; i++) await start(member, p, "Topic " + i);
+  await start(f.owner, p, "Another topic");
+  await member.call(path + "?labels=login,create_session", null, 403);
+  const walk = async params => {
+    const first = await f.owner.call(path + params);
+    const rows = [...first.items];
+    let next = first.page.next;
+    while (next) {
+      const page = await f.owner.call(path + params + (params ? "&" : "?") + "before=" + next);
+      assert(page.items.length && page.items[0].seq < rows.at(-1).seq);
+      if (next === first.page.next) {
+        assert.deepEqual(await f.owner.call(path + params + (params ? "&" : "?") + "after=" + page.page.previous), first);
+      }
+      rows.push(...page.items);
+      next = page.page.next;
+    }
+    assert.equal(new Set(rows.map(row => row.seq)).size, rows.length);
+    return { rows, next: first.page.next };
+  };
+  const all = (await walk("")).rows;
+  const params = "?q=Session+created&labels=create_session,login";
+  const union = await walk(params);
+  assert(union.next);
+  const matches = row => row.actor === name || row.targetName === name || row.relatedMember === name;
+  assert.deepEqual(union.rows, all.filter(row => matches(row) || ["create_session", "login"].includes(row.action)));
+  assert.deepEqual((await walk("?q=Session+created")).rows, all.filter(matches));
+  assert.deepEqual((await walk("?labels=create_session")).rows, all.filter(row => row.action === "create_session"));
+  assert.deepEqual((await walk("?labels=denied,system")).rows, all.filter(row => !row.actor || row.action.startsWith("deny_")));
+  assert(all.some(row => row.action.startsWith("deny_")));
+  const needle = all.find(row => row.requestId).requestId;
+  assert.deepEqual((await walk("?q=" + needle.toUpperCase())).rows, all.filter(row => row.requestId === needle));
+  for (const changed of ["", "q=Session+created", "q=Other&labels=create_session,login", "labels=create_session",
+    "q=Session+created&labels=login,create_session"]) {
+    await f.owner.call(path + "?" + (changed && changed + "&") + "before=" + union.next, null, 400);
+  }
+  for (const invalid of ["", "login,", "login,,logout", "login,login", "login&labels=logout", "LOGIN", "unknown", "login+",
+    "login&q=" + needle, "system&q=" + p.id, "login,".repeat(120) + "logout"]) {
+    await f.owner.call(path + "?labels=" + invalid, null, 400);
+  }
+  await f.owner.call("admin/members?labels=login", null, 400);
+  assert.deepEqual((await walk("")).rows, all);
+});
+
+test("search reads committed messages under a live grant, including for administrators, with literal source offsets", async t => {
+  const f = await service(t);
+  const project = await f.project("Reviews");
+  const thread = await start(f.owner, project, "Notes");
+  const other = await start(f.owner, project, "Other");
+  const host = await f.connect(project.key, true);
+  const invited = await f.member("Read only");
+  const manager = await f.member("No grant");
+  await f.owner.edit(invited.member.id, { [project.id]: 1 });
+  await f.owner.edit(manager.member.id, {}, { role: "admin" });
+  const viewer = await f.login(invited.key);
+  const admin = await f.login(manager.key);
+  const path = "threads/" + thread.id + "/messages/search";
+  const term = "café [x].*";
+  const body = { projectRevision: 1, term };
+  const work = await submit(f.owner, thread, "Check the contract");
+  await host.wait("offer");
+  host.send({ type: "claim", taskId: work.id });
+  await host.wait("run");
+  host.send({ type: "progress", taskId: work.id, offset: 0, text: "Uncommitted " + term });
+  const partial = await viewer.call(path, body);
+  assert.equal(partial.scan.count, 1);
+  assert.deepEqual(partial.items, []);
+  const question = await viewer.call(path, { ...body, term: "the CONTRACT" });
+  assert.equal(question.items[0].role, "user");
+  const target = "CAFÉ [x].*";
+  const source = "🟨" + "x".repeat(95) + target + "y".repeat(95) + "🟦 plus " + target;
+  host.send({ type: "result", taskId: work.id, state: "done", text: source });
+  await host.wait("settled");
+  const second = await submit(f.owner, other, "Unrelated " + term);
+  await host.wait("offer");
+  host.send({ type: "claim", taskId: second.id });
+  await host.wait("run");
+  host.send({ type: "result", taskId: second.id, state: "done", text: "Other " + term });
+  await host.wait("settled");
+  const before = await f.owner.call("admin/audit");
+  const result = await viewer.exchange(path, body);
+  assert.equal(result.receipt, undefined);
+  const { data } = result;
+  assert.equal(data.items.length, 1);
+  assert.equal(data.projectId, project.id);
+  assert.equal(data.threadId, thread.id);
+  const [hit] = data.items;
+  assert.equal(hit.role, "assistant");
+  assert.equal(hit.taskId, work.id);
+  assert.equal(hit.prefix, "x".repeat(95));
+  assert.equal(hit.suffix, "y".repeat(95));
+  assert.equal(hit.match, target);
+  assert.equal(hit.offset, source.indexOf(target));
+  assert.equal(hit.units, source.length);
+  assert.equal(JSON.stringify(data).includes("Other"), false);
+  const page = await viewer.call("threads/" + thread.id + "/messages?before=" + (hit.seq + 1));
+  assert.equal(page.items.at(-1).body.slice(hit.offset, hit.offset + hit.match.length), target);
+  assert.deepEqual(await f.owner.call("admin/audit"), before);
+  assert.deepEqual((await f.owner.call(path, body)).items, data.items);
+  await admin.call(path, body, 404);
+  await f.anonymous(path, body, 401);
+  await viewer.call(path, null, 405);
+  await viewer.call(path + "?term=not-allowed", body, 400);
+  for (const bad of ["", "  ", "x".repeat(121), "x\0y", "\ud800", "pts1." + "1".repeat(32) + "."]) {
+    await viewer.call(path, { ...body, term: bad }, 400);
+  }
+  await viewer.call(path, { ...body, cursor: "unrelated" }, 400);
+  await viewer.call(path, { ...body, projectRevision: 2 }, 409);
+  await f.owner.edit(invited.member.id, { [project.id]: 0 });
+  await viewer.call(path, body, 401);
+  await (await f.login(invited.key)).call(path, body, 404);
+  await f.owner.edit(manager.member.id, { [project.id]: 1 }, { role: "admin" });
+  assert.deepEqual((await (await f.login(manager.key)).call(path, body)).items, [hit]);
+  await f.owner.remove(thread.id);
+  await f.owner.call(path, body, 404);
+});
+
+test("search walks bounded intervals, preserves the original upper bound and binds continuation to the same authorized search", async t => {
+  const f = await service(t);
+  const project = await f.project("Search desk");
+  const session = await start(f.owner, project, "Launch");
+  const other = await start(f.owner, project, "Separate");
+  const invited = await f.member("Reader");
+  await f.owner.edit(invited.member.id, { [project.id]: 1 });
+  const viewer = await f.login(invited.key);
+  const host = await f.connect(project.key, true);
+  const term = "needle in the first review";
+  const path = "threads/" + session.id + "/messages/search";
+  const body = { projectRevision: 1, term };
+  const fill = "中".repeat(60000);
+  async function add(i, text) {
+    const job = await submit(f.owner, session, "Question " + i);
+    await host.wait("offer");
+    host.send({ type: "claim", taskId: job.id });
+    await host.wait("run");
+    host.send({ type: "result", taskId: job.id, state: "done", text: "Report " + i + "\n" + text });
+    await host.wait("settled");
+  }
+  for (let i = 1; i <= 15; i++) await add(i, i === 1 ? term : fill);
+  const first = await viewer.call(path, body);
+  assert(first.page.next && first.scan.count > 0);
+  assert.deepEqual(first.items, []);
+  assert.equal(first.upper, first.scan.first);
+  assert.equal(Buffer.from(first.page.next, "base64url").toString().includes(term), false);
+  const continuation = { ...body, cursor: first.page.next };
+  await viewer.call(path, { ...continuation, term: "different" }, 400);
+  await viewer.call("threads/" + other.id + "/messages/search", continuation, 400);
+  await f.owner.call(path, continuation, 400);
+  await (await f.login(invited.key)).call(path, continuation, 400);
+  await add(16, term);
+  let page = first, count = 0, matches = [];
+  while (true) {
+    assert(page.scan.count > 0 && page.scan.count <= 256);
+    assert(page.scan.bytes > 0 && page.scan.bytes <= 1024 * 1024);
+    assert(page.items.length <= 12 && page.scan.first >= page.scan.last);
+    assert.equal(page.upper, first.upper);
+    count += page.scan.count;
+    matches = matches.concat(page.items);
+    if (!page.page.next) break;
+    const prior = page;
+    page = await viewer.call(path, { ...body, cursor: page.page.next });
+    assert(page.scan.first < prior.scan.last);
+    assert.notEqual(page.page.next, prior.page.next);
+  }
+  assert.equal(count, 30);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].match, term);
+  const fresh = await viewer.call(path, body);
+  assert(fresh.upper > first.upper && fresh.items[0].seq === fresh.upper);
+  await f.owner.edit(invited.member.id, { [project.id]: 0 });
+  await viewer.call(path, continuation, 401);
+  await f.owner.edit(invited.member.id, { [project.id]: 1 });
+  await (await f.login(invited.key)).call(path, continuation, 400);
+  const own = await f.owner.call(path, body);
+  const replacement = await f.owner.call("admin/projects/" + project.id + "/replacements", {
+    ...await f.owner.guard(), projectRevision: 1,
+  });
+  await f.enroll({ code: replacement.code, projectId: project.id, approval: false, grantOwner: true });
+  await f.owner.call(path, body, 409);
+  await f.owner.call(path, { ...body, projectRevision: 2, cursor: own.page.next }, 400);
+  const restored = await f.owner.call(path, { ...body, projectRevision: 2 });
+  assert.equal(restored.items[0].match, term);
+});
+
+test("search makes bounded forward progress across empty pages and never promotes credential-like historic text into snippets", async t => {
+  const setup = seed(t, 1);
+  const threadId = setup.thread(1);
+  const db = openTeam(setup.dir);
+  const n = 301;
+  try {
+    const { id } = db.one("SELECT id FROM members WHERE role='admin'");
+    db.write(() => {
+      const job = db.db.prepare("INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state) " +
+        "VALUES(?,?,?,?,1,?,1,?,'',?,'interrupted')");
+      const row = db.db.prepare("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'user','Owner',?,?)");
+      for (let i = 1; i <= n; i++) {
+        const taskId = setup.thread(500 + i), when = 1700000000000 + i;
+        job.run(taskId, "request-" + taskId, taskId, id, setup.projectId, threadId, when);
+        row.run(threadId, taskId, "Field note " + i + (i === 17 ? " pts1." + "7".repeat(32) + "." : ""), when);
+      }
+    });
+  } finally { db.close(); }
+  const f = await service(t, setup);
+  const walk = async term => {
+    let cursor, checked = 0, requests = 0;
+    const matches = [];
+    do {
+      const result = await f.owner.call("threads/" + threadId + "/messages/search", { term, cursor, projectRevision: 1 });
+      assert(++requests <= n);
+      assert(result.scan.count > 0 && result.scan.count <= 256);
+      assert(result.items.length <= 12);
+      assert.equal(result.upper, n);
+      assert.equal(result.scan.first, n - checked);
+      checked += result.scan.count;
+      assert.equal(result.scan.last, n - checked + 1);
+      assert(!JSON.stringify(result).includes("pts1."));
+      matches.push(...result.items.map(hit => hit.seq));
+      cursor = result.page.next;
+    } while (cursor);
+    assert.equal(checked, n);
+    assert(requests >= 2);
+    return matches;
+  };
+  assert.deepEqual(await walk("No matching record"), []);
+  assert.deepEqual(await walk("field NOTE"), Array.from({ length: n }, (_, i) => n - i).filter(seq => seq !== 17));
+  const path = "threads/" + threadId + "/messages/search";
+  const request = { term: "field note", projectRevision: 1 };
+  const saved = (await f.owner.call(path, request)).page.next;
+  assert(saved);
+  await f.app.close();
+  const rebooted = await service(t, setup);
+  const originalLogin = body => fetch(rebooted.api + path, {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + f.owner.session },
+    body: JSON.stringify(body),
+  });
+  const stale = await originalLogin({ ...request, cursor: saved });
+  assert.equal(stale.status, 401);
+  assert.equal((await stale.json()).error.code, "unauthorized");
+  await rebooted.owner.call(path, { ...request, cursor: saved }, 400);
+  const fresh = await rebooted.owner.call(path, request);
+  assert.notEqual(fresh.page.next, saved);
+  assert.equal(fresh.upper, n);
+});

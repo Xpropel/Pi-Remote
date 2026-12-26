@@ -1,8 +1,12 @@
-import { appendHistory, finishHistory, historyHash, historyNotice, historyPending, historyResponse } from "./room-history";
+import { discardMigration, migrationResponse, resumeMigration, startMigrationPages, watchSingleMigration } from "./room-migration";
+import type { MigrationSource } from "./room-migration";
+import type { HistoryAnchor } from "./room-history";
+import { clearBranchProof } from "./branch-history";
+import { appendHistory, finishHistory, historyAnchor, historyMatches, historyNotice, historyPending, historyResponse } from "./room-history";
 import { resetLiveUsage } from "./live-usage";
 import { answerLivePreview, trackLiveProgress } from "./live-preview";
 import { bridgeConfirmKeyRoom } from "./bridge-crypto";
-import { discardRoomReplies, releaseRoomReplies, roomRequiresSealing } from "./room-commands";
+import { discardRoomReplies, releaseRoomReplies } from "./room-commands";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -59,6 +63,8 @@ export function bridgeRoomPayload(bridge: any) {
  *  Must bump before syncing; pushing a snapshot first would merge old and new branches. */
 export function bridgeBumpEpoch(bridge: any, reason: string) {
   bridge.liveProgress = null;
+  discardMigration(bridge, true);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   bridge.gen += 1;
@@ -194,6 +200,8 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.clearSessionContextDirty();
     }
     if (changed) {
+      discardMigration(bridge, true);
+      clearBranchProof(bridge);
       discardRoomReplies(bridge);
       finishHistory(bridge);
       bridge.liveProgress = null;
@@ -216,7 +224,6 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
       // only ever refers to the room it was started for.
-      bridge.startedUserMessages.length = 0;
       bridge.pendingMessageReceipts.clear();
       bridge.pendingRemoteEchoes = [];
       if (bridge.migrationPending && bridge.migrationPending.roomId !== String(id)) bridge.migrationPending = null;
@@ -248,12 +255,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
 }
 
 /** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
-export function bridgeMirror(bridge: any, source?: { branch?: any[] }): any[] | null {
+export function bridgeMirror(bridge: any, source?: { branch?: any[]; ids?: string[] }): any[] | null {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   const entries = sm.getBranch() || [];
   if (source) source.branch = entries;
-  return mirrorMessages(entries);
+  return mirrorMessages(entries, source?.ids);
 }
 
 /** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
@@ -265,6 +272,10 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
   if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  if (!register && bridge.migrationTrailerSent && bridge.migrationPending) {
+    bridge.migrationPending.needsSync = true;
+    return;
+  }
   if (register) finishHistory(bridge, true);
   else if (historyPending(bridge, true)) return;
   const state = bridge.keyState;
@@ -298,11 +309,14 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   if (sent === false) return;
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   const { ws, gen, roomId } = bridge;
+  // A key probe may need the complete previous plaintext generation.
+  // Its source check can wait in the relay's bounded disk worker queue.
+  const syncDeadline = state?.stage === "probe" || state?.stage === "migrate" ? PROTOCOL.limits.migrationIdleMs : 5000;
   bridge.syncTimer = setTimeout(() => {
     bridge.syncTimer = null;
     if (bridge.ws !== ws || bridge.gen !== gen || bridge.roomId !== roomId || !bridge.authed) return;
     bridge.reviveConnection("No session synchronization response for " + reason);
-  }, 5000);
+  }, syncDeadline);
   bridge.syncTimer.unref?.();
 }
 
@@ -319,16 +333,16 @@ export function bridgeScheduleProbe(bridge: any, ms: number) {
 /** Check whether relay's stored slice matches a contiguous range [j-n+1, j] of local mirror L.
  *  Both head and tail hashes must match, plus every hash in tailHashes when provided (prevents duplicate appends on repeated content).
  *  Usually j = n-1; truncated snapshots start further into L. */
-export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => string = hashOf): number {
+export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => HistoryAnchor = hashOf): number {
   const n = Number(info.msgCount) || 0;
   if (n <= 0 || L.length < n || !info.lastHash || !info.firstHash) return -1;
   const tail = Array.isArray(info.tailHashes) ? info.tailHashes.filter((h: any) => typeof h === "string" && h) : [];
-  const hashes: string[] = new Array(L.length);
-  const hAt = (i: number) => (hashes[i] !== undefined ? hashes[i] : (hashes[i] = hashFn(L[i])));
+  const hashes: HistoryAnchor[] = new Array(L.length);
+  const match = (i: number, hash: string) => historyMatches(hashes[i] ??= hashFn(L[i]), hash);
   const fits = (j: number) => {
-    if (j - n + 1 < 0 || hAt(j) !== info.lastHash || hAt(j - n + 1) !== info.firstHash) return false;
+    if (j - n + 1 < 0 || !match(j, info.lastHash) || !match(j - n + 1, info.firstHash)) return false;
     if (tail.length && j - tail.length + 1 < 0) return false;
-    for (let t = 0; t < tail.length; t++) if (hAt(j - tail.length + 1 + t) !== tail[t]) return false;
+    for (let t = 0; t < tail.length; t++) if (!match(j - tail.length + 1 + t, tail[t])) return false;
     return true;
   };
   if (fits(n - 1)) return n - 1;
@@ -361,10 +375,10 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
     // Even matching end anchors cannot verify a damaged middle record.
     // A full replay restores the live view without replacing suspect files.
     if (n === 0 || info.historyIncomplete === true) {
-      if (L.length) bridge.pushSnapshot("seed", L);
+      if (L.length) bridge.pushSnapshot(n ? "realign" : "seed", L);
       return;
     }
-    const j = bridge.alignTail(L, norm, (m: any) => historyHash(m, enc?.rck));
+    const j = bridge.alignTail(L, norm, (m: any) => historyAnchor(m, enc?.rck));
     if (j >= 0) return appendHistory(bridge, L, j, norm, enc);
     // A changed branch can replace the mirror only when the replacement
     // is complete. A short unmatched tail cannot establish continuity.
@@ -381,7 +395,7 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
 
 /** Seed from the newest complete messages. Migrations and replacements
  * require the whole local branch, including its earliest entry. */
-export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string) {
+export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string, source?: MigrationSource) {
   try {
     const room = roomId || bridge.roomId;
     if (!room) return;
@@ -406,7 +420,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
     if (bridge.relayAuth === "key" && !enc) return;
     const migrating = bridge.migrationPending?.roomId === room;
-    if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
+    if (migrating && (reason !== "migration" || !enc || bridge.migrationTrailerSent || !L.length)) return;
     if (enc && bridge.encWriteRejected) {
       log("Error: relay rejected encrypted write with crypto_required. Snapshot withheld.");
       return;
@@ -418,11 +432,15 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
       extra.migration = true;
     }
     const out = bridge.serializeSnapshot(L, extra, !migrating && reason !== "realign", room, enc?.rck);
+    if (!out && migrating && startMigrationPages(bridge, enc, L.length, source)) return;
     if (!out) return historyNotice(bridge, migrating ? "incomplete" : "conflict");
     if (migrating) bridge.migrationPending = { ...bridge.migrationPending, msgCount: L.length, lastHash: out.lastHash };
     if (out.dropped) log("History frame limited to the newest", L.length - out.dropped, "messages.");
     const sent = bridge.sendRaw(out.json, { essential: true }, "snapshot");
-    if (migrating) bridge.migrationTrailerSent = sent;
+    if (migrating) {
+      bridge.migrationTrailerSent = sent;
+      if (sent) watchSingleMigration(bridge);
+    }
   } catch {
     historyNotice(bridge, "conflict");
   }
@@ -709,7 +727,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
   trackLiveProgress(bridge, event);
-  bridge.trackDelivery(event);
+  const delivered = bridge.trackDelivery(event);
   let ev: any;
   try {
     // Notify hooks use allowlist projection to prevent leaking sensitive or non-serializable fields
@@ -717,6 +735,16 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   } catch (e: any) {
     log("Event projection failed (skipped):", t, e?.message);
     return;
+  }
+  // A Pi event cannot assert its own network delivery. Only use the
+  // request observed by the input and user-message lifecycle hooks.
+  if (ev && (t === "message_start" || t === "message_end")) {
+    if (ev.cid !== undefined || ev.delivery !== undefined) {
+      ev = { ...ev };
+      delete ev.cid;
+      delete ev.delivery;
+    }
+    if (delivered && t === "message_end" && ev.message?.role === "user") ev = { ...ev, cid: delivered };
   }
   if (ev && bridge.turnStopped && stoppedMarkable(ev)) ev = { ...ev, stopped: true };
   // Live images lack entryId until appendMessage finishes. Queue followers in order.
@@ -808,6 +836,7 @@ export function bridgeSetBusy(bridge: any, b: boolean) {
     // The busy flag itself is kept current; only the wire send waits
     // for auth (onAuthSuccess re-sends the current value).
     if (bridge.authed) bridge.send({ type: "state", room: bridge.roomId, busy: b }, { essential: true });
+    if (!b) resumeMigration(bridge);
   }
 }
 
@@ -935,8 +964,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (bridge.keyState && bridge.keyState.stage !== "ready" &&
-      !["migration_result", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
-  if (historyResponse(bridge, msg)) return;
+      !["migration_result", "migration_progress", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
+  if (migrationResponse(bridge, msg) || historyResponse(bridge, msg)) return;
   if (msg.type === "live_preview_request") return answerLivePreview(bridge, msg);
   if (msg.type === "migration_result") {
     // Phase 3 (design section 5): the relay verified the migrated
@@ -944,21 +973,28 @@ export function bridgeHandle(bridge: any, msg: any) {
     // the plaintext generation. On failure both generations stay put and
     // the migration may be re-entered; nothing is silently dropped here.
     const room = typeof msg.room === "string" ? msg.room : "";
-    if (bridge.migrationPending && room === bridge.migrationPending.roomId) {
+    if (bridge.migrationPending && room === bridge.migrationPending.roomId && bridge.migrationTrailerSent) {
       bridge.migrationTrailerSent = false;
-      if (msg.ok) {
+      if (msg.ok === true && (msg.msgCount !== bridge.migrationPending.msgCount || msg.lastHash !== bridge.migrationPending.lastHash)) {
+        historyNotice(bridge, "conflict");
+        return;
+      }
+      if (msg.ok === true) {
         log("Room", room, "migration completed: relay verified msgCount/lastHash and deleted plaintext generation");
         bridge.plainHistoryRooms.delete(room);
         bridge.relayEncRooms.add(room);
         const needsSync = bridge.migrationPending.needsSync;
         bridge.migrationPending = null;
-        if (needsSync) bridge.scheduleProbe(0);
+        // During key registration the activation frame includes fresh anchors.
+        if (needsSync && (!bridge.keyState || bridge.keyState.stage === "ready")) bridge.scheduleProbe(0);
         if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
           bridge.closeActiveShell("room_encrypted");
         }
       } else {
-        if (msg.reason === "history_incomplete") historyNotice(bridge, "incomplete");
-        else log("Error: migration verification failed. Previous history preserved.");
+        historyNotice(bridge, msg.reason === "snapshot_cap" ? "snapshot_cap" :
+          msg.reason === "pending_delivery" ? "pending_delivery" :
+          ["source_changed", "source_mismatch"].includes(msg.reason) ? "source" :
+          ["file_cap", "page_cap", "history_incomplete"].includes(msg.reason) ? "incomplete" : "conflict");
       }
     } else {
       log("Received migration_result (room", room + ", ok=" + !!msg.ok + "), no migration pending");
@@ -1117,21 +1153,6 @@ export function bridgeHandle(bridge: any, msg: any) {
       return;
     }
     bridge.noteDialogAnswer(msg);
-    return;
-  }
-  if (msg.type === "message" && bridge.authed) {
-    const cid = validCid(msg.cid);
-    // A raw text frame has no authenticated command, owner, generation
-    // or retry identity. Encrypted rooms accept only command:prompt.
-    if (roomRequiresSealing(bridge, bridge.roomId) || msg.enc !== undefined || msg.ct !== undefined) {
-      bridge.failRemote("", "Use a protected prompt", null, cid, "crypto_required");
-      return;
-    }
-    if (!msg.room || msg.room !== bridge.roomId) {
-      bridge.failRemote(String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room || ""), cid, "session_switched");
-      return;
-    }
-    void bridge.inject(String(msg.text ?? ""), cid);
     return;
   }
   if (msg.type === "command" && bridge.authed) {

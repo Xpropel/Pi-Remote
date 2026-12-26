@@ -223,6 +223,7 @@ export type PiUserItem = {
   failed?: string
   from?: "local" | "remote"
   cid?: string
+  intent?: import("../../../relay/initialPrompt.ts").PromptIntent
   expectedSelection?: import("../../../relay/initialPrompt.ts").PromptSelection
   status?: PiSendStatus
   /** Display only: queued in local outbox while offline (§1.12); gray text below card reads "Waiting to reconnect" */

@@ -6,7 +6,7 @@ export const historyGrant = { sessionAccess: "all", accessRevision: "a".repeat(3
 
 export const viewerHello = {
   type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, accountId: "admin", boot: "browser-test",
-  caps: ["err.v5", "sync.v3", "device.token", "msg.cid"], rosterRev: 1, inbox: [], cleanupPending: false,
+  caps: ["err.v5", "sync.v3", "device.token"], rosterRev: 1, inbox: [], cleanupPending: false,
 }
 
 export function emptyData(frame: QueryFrame): ResultFrame {

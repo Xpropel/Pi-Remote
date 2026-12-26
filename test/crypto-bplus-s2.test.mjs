@@ -297,7 +297,7 @@ test("answer: an explicitly shared plaintext room accepts text answers and notes
 
 const LOCAL_TOKEN = "s2-local-" + "l".repeat(40)
 const VIEWER_TOKEN = "s2-viewer-" + "v".repeat(40)
-const FULL_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"]
+const FULL_CAPS = ["err.v5", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"]
 const TEXT_ENC = { enc: 1, ct: "S2-TEXT-CT" }
 const TITLE_ENC = { enc: 1, ct: "S2-TITLE-CT" }
 

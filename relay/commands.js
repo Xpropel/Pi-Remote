@@ -45,7 +45,7 @@ function commandTimeoutMs(command, args, harnessStartTimeoutMs) {
 /** Message-sending commands: args.cid (msg.cid) is validated here; other args are forwarded verbatim */
 const MESSAGE_COMMANDS = new Set(["prompt", "steer", "follow_up"]);
 /** Remote message events carrying cid: echo, delivered, failed */
-const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
+const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_delivered", "remote_message_failed", "remote_message_canceled", "remote_message_unknown"]);
 
 // Room and computer endpoints have different authority. A room write
 // never targets a computer's arbitrary "most recent" running session.

@@ -24,9 +24,8 @@ import { PiSheet } from "@/components/pi/shared"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { C_EXPLAINER_ORANGE } from "@/components/pi/composer/styles"
 import { collectTranscriptFiles, mentionLabel, mergeMentionCandidates, viewedMentionFiles } from "@/chat/composer/mention"
-import { expandMentionText } from "@/chat/composer/mention"
 import { decodeTextFile, insertFileBlock, TEXT_FILE_MAX_BYTES } from "@/chat/composerTools"
-import { matchExactModel, matchResourceCommand, matchThinkingLevel, parseResourceCommands, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash, type ResourceCommand } from "@/chat/slashParse"
+import { matchExactModel, matchResourceCommand, matchThinkingLevel, parseResourceCommands, parseSlashDetailed, resourceCommandText, withoutSlash, type ResourceCommand } from "@/chat/slashParse"
 import { frequentSlashNames, loadSlashUsage, noteSlashCommandUsed, SLASH_USAGE_EVENT, SLASH_USAGE_MAX_ENTRIES, SLASH_USAGE_STORAGE_KEY } from "@/chat/slashUsage"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
@@ -457,25 +456,6 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
     if (variant === "phone") act.openSheet({ id: C_IDS.model })
     else act.openMenu({ id: C_IDS.model })
   }
-  // A slash submission goes through runCommand, outside the normal send lock.
-  // Block a second Enter on that revision, but allow a newly composed message.
-  const submitting = useRef<ReturnType<typeof relay.captureDraft> | null>(null)
-  const submitMessage = async (name: string, send: () => Promise<unknown>, onAccepted: () => void) => {
-    if (submitting.current?.unchanged()) return
-    const draft = relay.captureDraft()
-    submitting.current = draft
-    try {
-      await send()
-      noteSlashCommandUsed(name)
-      if (!draft.active()) return
-      if (draft.unchanged()) relay.setDraft("")
-      onAccepted()
-    } catch (error) {
-      if (draft.active()) relay.notify(commandErrorText(error, t("Command execution failed")), "bad")
-    } finally {
-      if (submitting.current === draft) submitting.current = null
-    }
-  }
   const execResource = async (command: ResourceCommand, arg: string | null) => {
     if (!command.executable) {
       relay.notify(tpl`/${command.name} cannot be run from the web: ${command.description ? " · " + command.description : ""}`, "bad")
@@ -483,10 +463,14 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
     }
     const text = resourceCommandText(command.name, arg)
     if (!text) return
-    await submitMessage(command.name,
-      () => relay.runCommand("prompt", resourceExecArgs(text, { busy: relay.busy, followUp: relay.sendMode === "follow_up" })),
-      () => relay.notify(tpl`Executed /${command.name}`),
-    )
+    const draft = relay.captureDraft()
+    await relay.sendText(text, undefined, {
+      intent: "resource",
+      onAccepted(dispatched) {
+        noteSlashCommandUsed(command.name)
+        if (dispatched && draft.active()) relay.notify(tpl`Submitted /${command.name}`)
+      },
+    })
   }
   const runRow = (row: SlashRow) => {
     const resource = slashResourceOf(resources, row.key)
@@ -616,12 +600,9 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
         relay.notify(t("Usage: /follow <additional message>"), "warn")
         return true
       }
-      const attachedFiles = [...relay.pendingFiles]
-      const message = expandMentionText(arg, attachedFiles)
-      void submitMessage("/follow", () => relay.runCommand("follow_up", { message }), () => {
-        if (attachedFiles.length) relay.dropSentPendingFiles(attachedFiles)
-        relay.notify(t("Queued to run after this turn ends"))
-      })
+      // Attachments, local echo and terminal receipts follow the same path
+      // as Send. Preserve the explicit follow-up choice for this message.
+      void relay.sendText(arg, undefined, { intent: "follow", onAccepted: () => noteSlashCommandUsed("/follow") })
       return true
     }
     if (parsed.name === "compact") {

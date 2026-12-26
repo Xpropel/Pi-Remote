@@ -1,8 +1,9 @@
 "use strict";
 const { randomBytes } = require("node:crypto");
 const { send, hasCap } = require("./wire");
-const { respond } = require("./api/replies");
+const { respond, ReadFailure } = require("./api/replies");
 const { limits } = require("./protocol.json");
+const { previewRead } = require("./api/contract.mjs");
 
 // Each viewer owns one watch. Several viewers of the same revision share
 // one computer read. A watch survives loading and unavailable states so
@@ -42,7 +43,8 @@ function retire(socket, id, cancel) {
   if (!read) return;
   clearTimeout(read.timer);
   pending.delete(id);
-  if (cancel) send(socket, {
+  read.cancel?.();
+  if (cancel && read.sent) send(socket, {
     type: "session_preview_cancel", deviceId: read.deviceId, sessionId: id, previewId: read.previewId,
   }, read.config);
 }
@@ -75,30 +77,55 @@ function dropPreviewHost(socket, rooms, config, device) {
   }
 }
 
-function fetchPreview(device, id, rooms, config, fileRevision, policy = false) {
+// One pending entry owns both the local privacy check and the subsequent
+// computer read. Until the first phase succeeds no previewId goes on the
+// wire and no computer response can claim the selection.
+function fetchPreview(device, id, rooms, config, fileRevision, policy = false, access = {}) {
   const socket = device.conn;
   if (!device.online || !socket || socket.readyState !== 1) return "device_offline";
   const pending = socket._previewRequests ??= new Map();
   const current = pending.get(id);
-  if (current && current.fileRevision === fileRevision && current.policy === policy) return;
+  if (current && current.fileRevision === fileRevision && current.policy === policy &&
+      current.selection === access.selection) return;
   if (current) discardPreview(socket, id);
   if (pending.size >= 64) return "busy";
   const previewId = randomBytes(16).toString("hex");
-  const frame = { type: "session_preview", deviceId: device.id, sessionId: id, previewId, fileRevision };
-  if (!send(socket, frame, config)) return "busy";
-  const read = { accountId: device.accountId, deviceId: device.id, previewId, fileRevision, policy, config };
-  read.timer = setTimeout(() => {
+  const read = { accountId: device.accountId, deviceId: device.id, previewId, fileRevision, policy, config,
+    selection: access.selection, sent: false, checks: null };
+  const frame = { type: "session_preview", deviceId: device.id, sessionId: id, previewId, fileRevision, requireSealed: !!policy };
+  if (!previewRead.is(frame)) return "session_switched";
+  const fail = code => {
     if (pending.get(id) !== read) return;
     discardPreview(socket, id);
-    if (device.conn === socket) updateWatchers(rooms, read.accountId, read.deviceId, id, "timeout", config);
-  }, limits.sessionPreviewWaitMs);
+    if (device.conn === socket) updateWatchers(rooms, read.accountId, read.deviceId, id, code, config);
+  };
+  read.timer = setTimeout(() => fail("timeout"), limits.sessionPreviewWaitMs);
   read.timer.unref?.();
   pending.set(id, read);
+  if (!access.inspect) {
+    if (send(socket, frame, config)) read.sent = true;
+    else { retire(socket, id, false); return "busy"; }
+    return;
+  }
+  read.fail = fail;
+  try {
+    access.inspect(read, checks => {
+      if (pending.get(id) !== read) return;
+      read.cancel = null;
+      if (device.conn !== socket || !device.online) return fail("device_offline");
+      read.checks = checks;
+      if (send(socket, frame, config)) read.sent = true;
+      else fail("busy");
+    });
+  } catch (error) {
+    retire(socket, id, false);
+    return error instanceof ReadFailure ? error.code : "server_error";
+  }
 }
 
 function acceptPreview(socket, id, frame) {
   const read = socket._previewRequests?.get(id);
-  if (!read || read.previewId !== frame.previewId || read.fileRevision !== frame.fileRevision ||
+  if (!read?.sent || read.previewId !== frame.previewId || read.fileRevision !== frame.fileRevision ||
       frame.deviceId !== read.deviceId || socket._deviceId !== read.deviceId) return false;
   retire(socket, id, false);
   return true;

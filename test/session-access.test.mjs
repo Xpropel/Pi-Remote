@@ -153,7 +153,7 @@ test("the wire denies undeclared access and rejects even one outside project in 
 
 
 async function room(app, row) {
-  const socket = await app.connect(["msg.cid"], "local")
+  const socket = await app.connect([], "local")
   socket.send({ type: "room_register", room: {
     id: row.id, deviceId, label: row.name, cwd: row.cwd, platform: "linux", epoch: 1, instance: "local-" + row.id,
   } })

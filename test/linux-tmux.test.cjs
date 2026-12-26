@@ -165,7 +165,7 @@ async function relayWithViewer(t, root) {
     await relay.close();
   });
   const take = (pred, what, ms) => until(() => frames.find(pred), ms, what);
-  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid", "device.token"] }));
+  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "device.token"] }));
   await take((f) => f.type === "auth_result" && f.ok, "viewer auth");
   return { relay, frames, take, send: (o) => ws.send(JSON.stringify(o)) };
 }

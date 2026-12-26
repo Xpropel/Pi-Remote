@@ -28,7 +28,7 @@
   <a href="ui/package.json"><img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript"></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/React%2019-Vite%208-0EA5E9?style=flat-square&logo=react&logoColor=white" alt="React 19 + Vite 8"></a>
   <a href="ui/capacitor.config.ts"><img src="https://img.shields.io/badge/Capacitor-7-119EFF?style=flat-square&logo=capacitor&logoColor=white" alt="Capacitor 7"></a>
-  <a href="#how-it-works"><img src="https://img.shields.io/badge/Transport-WebSocket%20v4-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v4"></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/Transport-WebSocket%20v5-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v5"></a>
 </p>
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -146,9 +146,11 @@ pi --version
 
 **Using Pi Remote with a private group?** Choose **Team** on the sign-in screen and enter the team server address and your own member key. First-time members can redeem an invitation there. See [Set up a private team](DOC/90-private-team-mode.md) for the separate service, first administrator, project grants and recovery. Personal setup remains independent.
 
+This branch uses [WebSocket protocol 5](protocol/v5.json) for personal service and the separate [team HTTP and WebSocket API v2](DOC/team-api.md). Back up your data before upgrading. Update the service, host extension and browser or mobile client together. Older network versions are rejected. Teams use individual member keys and project grants. The [Docker guide](deploy/docker/README.md) includes standalone configurations for both modes.
+
 ### Personal setup on this computer
 
-1. In the Pi-Remote directory run `npm run personal`. It checks Pi, installs locked dependencies, builds the web app, creates local credentials and installs the extension. A new installation listens on this computer only.
+1. In the Pi-Remote directory run `npm run personal`. It checks Pi, installs the locked relay dependency, prepares the web app, creates local credentials and installs the extension. Device archives include a web build. Setup verifies it against the sources, lockfiles and asset inventory before use. A source checkout or changed bundle triggers a local build. A new installation listens on this computer only.
 2. Run `pi` in your project. If this is your first time using Pi, configure your provider in Pi and check that you can send a message there. Pi-Remote uses that session's model. Provider keys stay in Pi.
 3. Open the printed address on this computer. Sign in with `viewerToken` from `relay/config.json`. Keep all tokens private. A device token or model API key will not sign you into the web app.
 4. Open the running session, send a short message and reload the page. You should see the same reply once.

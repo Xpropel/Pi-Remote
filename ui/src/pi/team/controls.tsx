@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Check, Copy, Eye, EyeOff, Search, X } from "lucide-react"
 import { nativeCopyText } from "@/platform/android"
 import { t } from "@/i18n/index"
-import { hasTeamCredential } from "./generated/models"
+import { sharedInput } from "./sharedInput"
 import type { TeamProblem } from "./api"
 
 export function Problem({ problem }: { problem: TeamProblem }) {
@@ -87,6 +87,7 @@ export const SearchField = memo(function SearchField({ label, filter, commit }: 
   label: string; filter: string; commit: (value: string) => void
 }) {
   const [input, setInput] = useState(filter)
+  const [problem, setProblem] = useState<TeamProblem>()
   const [composing, compose] = useState(false)
   const field = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -96,24 +97,25 @@ export const SearchField = memo(function SearchField({ label, filter, commit }: 
     return () => window.clearTimeout(timer)
   }, [input, filter, composing, commit])
   return (
-    <div className="pt-search">
-      <Search aria-hidden size={16} />
-      <input ref={field} type="search" value={input} aria-label={label} placeholder={label} maxLength={120}
-        autoComplete="off" onChange={event => {
-          // A pasted credential must never become a GET query or URL log.
-          setInput(hasTeamCredential(event.target.value) ? "" : event.target.value)
-        }}
-        onCompositionStart={() => compose(true)} onCompositionEnd={() => compose(false)}
-        onKeyDown={event => {
-          if (event.key !== "Enter" || composing || event.nativeEvent.isComposing) return
-          event.preventDefault()
-          if (input.trim() !== filter) commit(input.trim())
-        }} />
-      {input && <button type="button" className="pt-icon" aria-label={t("Clear search")} onClick={() => {
-        setInput("")
-        commit("")
-        field.current?.focus()
-      }}><X size={16} /></button>}
-    </div>
+    <>
+      <div className="pt-search">
+        <Search aria-hidden size={16} />
+        <input ref={field} type="search" value={input} aria-label={label} placeholder={label} maxLength={120}
+          autoComplete="off" {...sharedInput(setInput, setProblem)}
+          onCompositionStart={() => compose(true)} onCompositionEnd={() => compose(false)}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || composing || event.nativeEvent.isComposing) return
+            event.preventDefault()
+            if (input.trim() !== filter) commit(input.trim())
+          }} />
+        {input && <button type="button" className="pt-icon" aria-label={t("Clear search")} onClick={() => {
+          setProblem(undefined)
+          setInput("")
+          commit("")
+          field.current?.focus()
+        }}><X size={16} /></button>}
+      </div>
+      {problem && <Problem problem={problem} />}
+    </>
   )
 })

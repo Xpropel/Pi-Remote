@@ -1,5 +1,7 @@
 # Protocol Delta: Devices / Connection Window / Session Manifest
 
+> **Archived.** These changes predate the current relay. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > **Contract delta** shared by all endpoints. Defines added and updated frames, commands, error codes, state machines, and parameters.
 > Existing session frames (`snapshot` / `room_event` / `command` / `ack` / `room_list` / `usage_state` …) are **unchanged** unless noted.
 > This content has been merged into `readyUI/data-interface.md` (v3.1); day-to-day development should reference that file. This doc retains the design background for the delta.

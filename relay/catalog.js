@@ -21,7 +21,7 @@ function hint(device, accountId, sessionId, config) {
 function notifyRestore(rooms, accountId, deviceId, ids, config, index) {
   for (const id of ids) {
     const room = rooms.peek(id);
-    if (room?.accountId === accountId && room.deviceId === deviceId && rooms.receipts.attach(room)) rooms.invalidate(id);
+    if (room?.accountId === accountId && room.deviceId === deviceId) rooms.attachReceipts(room);
   }
   const store = index.sessionCatalog(accountId, deviceId);
   announce(rooms, config, accountId, deviceId, "restored", ids.map(id => [id, store.read(id).clearedAt]));

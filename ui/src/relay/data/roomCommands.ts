@@ -1,7 +1,7 @@
 import { t } from "../../i18n/index.ts"
 import { openSealed, sealCtText } from "../contentDecrypt.ts"
 import { RelayError } from "../devices.ts"
-import { isCid } from "../protocol.ts"
+import { validPromptArgs } from "../promptArgs.generated.ts"
 import { expectedSession, type ExpectedSession } from "../sessionTarget.ts"
 import { randomBinding } from "./binding.ts"
 import { DATA_LIMITS, SEALED_ROOM_COMMANDS } from "./contract.generated.ts"
@@ -45,8 +45,7 @@ function contentOf(input: Request, binding: string) {
 }
 
 function envelope(command: string, args: Record<string, unknown>, binding: string, ct: string) {
-  const cid = isMessage(command) && isCid(args.cid) ? args.cid : undefined
-  return { enc: 1, binding, ct, ...(cid && { cid }) }
+  return { enc: 1, binding, ct, ...(isMessage(command) && { cid: args.cid }) }
 }
 
 /** Exact UTF-8 size without allocating a second copy of a large image.
@@ -62,7 +61,9 @@ export function sealedFrameBytes(input: Request, frame: (args: Record<string, un
 export async function protectRoomCommand(input: Request, keyOf: RoomCommandKeyOf) {
   const binding = randomBinding()
   const { command, room, args } = input
-  if (isMessage(command) && args.cid !== undefined && !isCid(args.cid)) throw new RelayError("bad_args", t("Request failed"))
+  if (isMessage(command) && !validPromptArgs(command, args)) {
+    throw new RelayError("bad_args", t("Message not sent. Review the draft and settings before sending."))
+  }
   // Serialize before the first await so an editor changing in flight cannot
   // modify either the sealed contents or the correlation identifier.
   let body: string

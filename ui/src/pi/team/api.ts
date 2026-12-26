@@ -2,10 +2,10 @@ import { messageBytes, validReply } from "./contract.ts"
 import { TeamDrafts } from "./drafts.ts"
 import { getLanguage, t } from "../../i18n/index.ts"
 import {
-  operations, routePath, type Body, type MemberOperation, type Mutation, type Operation, type Params, type Query,
-  type ReadOperation, type Result,
+  operations, routePath, type Body, type BodyRead, type MemberOperation, type Mutation, type Operation, type Params, type Query,
+  type QueryValues, type ReadOperation, type Result,
 } from "./generated/contract.ts"
-import { failure, hasTeamCredential, id, limits, sharedTextFields, type Member, type Messages } from "./generated/models.ts"
+import { failure, hasTeamCredential, id, limits, sharedTextFields, type Member, type MessageMatch, type Messages } from "./generated/models.ts"
 import { viewerHello } from "./generated/events.ts"
 
 export { adjust, has, rights, type Right, type Member, type Entry, type Granted, type CurrentProject, type Device,
@@ -129,7 +129,7 @@ export function problemOf(err: unknown): TeamProblem {
 
 type Identity = { team?: string; account?: Member }
 async function request<K extends Operation>(
-  origin: string, operation: K, params: Params<K>, query: Record<string, string>, body: Body<K> | undefined,
+  origin: string, operation: K, params: Params<K>, query: QueryValues, body: Body<K> | undefined,
   signal: AbortSignal, identity: Identity = {}, token?: string, keepalive = false,
 ): Promise<Result<K>> {
   const spec = operations[operation]
@@ -139,7 +139,14 @@ async function request<K extends Operation>(
     return typeof text === "string" && hasTeamCredential(text)
   })) throw new TeamError("private_content", 400)
   if (!spec.body.is(body ?? null)) throw new TeamError("invalid")
-  const res = await fetch(origin + routePath(operation, params, query), {
+  // A malformed local path or filter must never enter transport backoff.
+  let path: string
+  try { path = routePath(operation, params, query) }
+  catch (error) {
+    if (error instanceof TypeError) throw new TeamError("invalid", 400)
+    throw error
+  }
+  const res = await fetch(origin + path, {
     method: spec.method, signal, keepalive, redirect: "error", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),
@@ -224,8 +231,8 @@ export class TeamClient {
   write<K extends ViewerMutation>(operation: K, params: Params<K>, body: Body<K>, signal?: AbortSignal) {
     return this.exchange(operation, params, {}, body, signal)
   }
-  private async exchange<K extends ViewerRead | ViewerMutation>(
-    operation: K, params: Params<K>, query: Record<string, string>, body: Body<K> | undefined, signal?: AbortSignal,
+  private async exchange<K extends ViewerRead | ViewerMutation | BodyRead>(
+    operation: K, params: Params<K>, query: QueryValues, body: Body<K> | undefined, signal?: AbortSignal,
   ): Promise<Result<K>> {
     const timer = new AbortController()
     const cancel = () => timer.abort()
@@ -269,6 +276,20 @@ export class TeamClient {
       key: routePath("messages", { threadId }),
       read: (signal, previous) => this.history(threadId, previous, signal, projectId),
     }
+  }
+  async searchMessages(threadId: string, projectId: string, body: Body<"searchMessages">, signal: AbortSignal) {
+    const result = await this.exchange("searchMessages", { threadId }, {}, body, signal)
+    if (result.projectId !== projectId) throw new TeamError("invalid_response")
+    return result
+  }
+  async matchedPage(threadId: string, projectId: string, hit: MessageMatch, signal: AbortSignal) {
+    const page = await this.earlier(threadId, hit.seq + 1, signal, projectId)
+    const target = page.messages.at(-1)
+    if (!target || target.seq !== hit.seq || target.taskId !== hit.taskId || target.role !== hit.role ||
+      target.author !== hit.author || target.created !== hit.created || target.body.length !== hit.units ||
+      target.body.slice(hit.offset - hit.prefix.length, hit.offset + hit.match.length + hit.suffix.length) !==
+        hit.prefix + hit.match + hit.suffix) throw new TeamError("invalid_response")
+    return page
   }
   async history(threadId: string, previous: History | undefined, signal: AbortSignal, projectId: string): Promise<History> {
     const since = previous?.messages.at(-1)?.seq ?? 0

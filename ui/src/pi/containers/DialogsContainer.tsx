@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   PiCloneDialog,
   PiCompactDialog,
@@ -15,11 +15,12 @@ import {
 } from "@/components/pi/composer"
 import { regenerateTargetOf } from "@/components/pi/composer/regenerateTarget"
 import { FORK_APPEND_HINT, FORK_BACKFILL_COPY, mergeForkDraft } from "@/chat/slashParse"
+import { treeError } from "@/relay/branchTree"
+import { useTreePage } from "./useTreePage"
 import { noteSlashCommandUsed } from "@/chat/slashUsage"
-import { DEFAULT_TREE_JUMP_MODE, filterTree, flattenTree, treeJumpArgs, type TreeFilterMode, type TreeJumpMode } from "@/chat/treeFlatten"
+import { DEFAULT_TREE_JUMP_MODE, treeJumpArgs, type TreeFilterMode, type TreeJumpMode } from "@/chat/treeFlatten"
 import {
   exportViewOf,
-  forkMessagesOf,
   INSPECT_PAGES,
   mcpRuntimeOf,
   jsonTextOf,
@@ -31,7 +32,6 @@ import {
   toolNamesOf,
   toolRowsOf,
   TREE_FILTER_OPTIONS,
-  treeDataOf,
   treeJumpNotice,
   usageStatsOf,
 } from "@/pi/model/dialogsData"
@@ -91,6 +91,11 @@ function sessionBlockedReason(relay: Relay): string | null {
 /** Active-room dialogs never fall back to a file with a matching ID. */
 function useDialogShell(props: PiContainerProps) {
   const open = piDialogOf(props)
+  const active = useRef(false)
+  useLayoutEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
   const { relay } = props
   const current = open?.session
     ? open.session.live && currentSessionIntent(relay, open.session)
@@ -99,7 +104,7 @@ function useDialogShell(props: PiContainerProps) {
   return {
     viewport: piLayoutOf(props.variant),
     target: { current, title },
-    close: () => closePiDialog(props),
+    close: () => { if (active.current) closePiDialog(props) },
     onOpenChange: (next: boolean) => {
       if (!next) closePiDialog(props)
     },
@@ -107,7 +112,8 @@ function useDialogShell(props: PiContainerProps) {
 }
 
 function selectionChanged(data: unknown) {
-  return !!(data && typeof data === "object" && "selectionChanged" in data && data.selectionChanged === true)
+  return !!(data && typeof data === "object" && (("selectionChanged" in data && data.selectionChanged === true) ||
+    ("cancelled" in data && data.cancelled === true)))
 }
 
 /** Confirmation dialogs (Regenerate G03 / Clone G09): confirm -> command -> toast & close; keep open with red error on failure */
@@ -117,11 +123,13 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const offline = shell.target.current ? sessionBlockedReason(relay) : t("You can only operate on the currently open session: open it first")
+  const tree = useTreePage(relay, kind === "clone" && !offline && !relay.busy, "clone")
   const confirm = () => {
-    if (working) return
+    if (working || offline || relay.busy || (kind === "clone" && !tree.page)) return
     setWorking(true)
     setError(null)
-    relay.runCommand(kind).then(
+    const revision = tree.page && { sessionId: tree.page.sessionId, ifRevision: tree.page.revision }
+    relay.runCommand(kind, revision).then(
       (data) => {
         if (selectionChanged(data)) { setWorking(false); return }
         noteSlashCommandUsed(`/${kind}`)
@@ -130,6 +138,7 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
       },
       (err: unknown) => {
         setWorking(false)
+        if (kind === "clone") { tree.invalidate(treeError(err) || commandErrorText(err)); return }
         setError(tpl`${kind === "regenerate" ? t("Regenerate answer") : t("Clone")} failed: ${commandErrorText(err)}`)
       },
     )
@@ -146,7 +155,13 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
   }
   // Only quote original message when runnable; an unloaded session must send a message first, so it wouldn't resend this one
   if (kind === "regenerate") return <PiRegenerateDialog {...common} resend={offline ? null : regenerateTargetOf(relay.transcript.items)} />
-  return <PiCloneDialog {...common} />
+  return (
+    <PiCloneDialog
+      {...common}
+      offline={offline || (!tree.page && !working && !relay.busy ? tree.error || t("Reading…") : null)}
+      onRefresh={tree.error ? tree.reload : undefined}
+    />
+  )
 }
 
 /** Compaction (G04): optional summary instructions -> compact (waits for completion) -> show before/after tokens */
@@ -196,16 +211,17 @@ function CompactContainer(props: PiContainerProps) {
 function ForkContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
-  const list = useRelayCommand(relay.runCommand, shell.target.current && sessionReady(relay) ? "get_fork_messages" : null, undefined, relay.roomId)
+  const list = useTreePage(relay, shell.target.current && sessionReady(relay), "fork")
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const pick = (entryId: string) => {
-    if (pending) return
+    if (pending || !list.page?.rows.some(row => row.id === entryId)) return
+    if (relay.busy) { setError(t("Wait for the current response to finish before branching")); return }
     const originRoom = relay.roomId
     const beforeDraft = relay.draft
     setPending(entryId)
     setError(null)
-    relay.runCommand("fork", { entryId, position: "before" }).then(
+    relay.runCommand("fork", { sessionId: originRoom, ifRevision: list.page.revision, entryId, position: "before" }).then(
       (data) => {
         if (selectionChanged(data)) { setPending(null); return }
         noteSlashCommandUsed("/fork")
@@ -214,21 +230,21 @@ function ForkContainer(props: PiContainerProps) {
           data && typeof data === "object" && typeof (data as { sessionId?: unknown }).sessionId === "string"
             ? String((data as { sessionId: string }).sessionId).trim()
             : ""
-        if (text.trim()) {
+        if (targetRoomId && targetRoomId !== originRoom && text.trim()) {
           const merged = mergeForkDraft(beforeDraft, text)
-          // Command reply and new room subscription can arrive in either order: hand off to relay to backfill once actually inside the new room (same entry as legacy UI)
+          // Either the receipt or the new subscription may arrive first.
           relay.restoreDraftAfterSwitch(
             originRoom,
             merged.text,
             merged.appended ? tpl`${FORK_BACKFILL_COPY} (${FORK_APPEND_HINT})` : FORK_BACKFILL_COPY,
-            targetRoomId || undefined,
+            targetRoomId,
           )
-        } else relay.notify(t("Branched from this message. A new session will appear in the list"))
+        } else relay.notify(t("Check the session list before trying again. The computer may have already applied this change."))
         shell.close()
       },
       (err: unknown) => {
         setPending(null)
-        setError(tpl`Branching failed: ${commandErrorText(err)}`)
+        list.invalidate(treeError(err) || commandErrorText(err))
       },
     )
   }
@@ -238,8 +254,11 @@ function ForkContainer(props: PiContainerProps) {
       viewport={shell.viewport}
       subtitle={shell.target.title}
       mode="pick"
-      messages={forkMessagesOf(list.data)}
-      phase={blocked ? "error" : list.phase === "idle" ? "loading" : list.phase}
+      messages={list.page?.rows.map(row => ({ id: row.id, text: row.preview || t("User messages"), subtitle: row.id }))}
+      pager={list.pager}
+      query={list.query}
+      onQueryChange={blocked ? undefined : list.setQuery}
+      phase={blocked ? "error" : list.phase}
       loadError={blocked ?? list.error}
       onRetry={blocked ? undefined : list.reload}
       pendingId={pending}
@@ -250,27 +269,28 @@ function ForkContainer(props: PiContainerProps) {
   )
 }
 
-/** Session tree (G10): get_tree -> flattenTree -> filter / search -> navigate_tree */
+/** The computer pages and filters the session tree under a single revision. */
 function TreeContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
   const ready = shell.target.current && sessionReady(relay)
-  const tree = useRelayCommand(relay.runCommand, ready ? "get_tree" : null, undefined, relay.roomId)
-  const [filter, setFilter] = useState<TreeFilterMode>("default")
-  const [query, setQuery] = useState("")
+  const tree = useTreePage(relay, ready, "tree")
   const [jumpMode, setJumpMode] = useState<TreeJumpMode>(DEFAULT_TREE_JUMP_MODE)
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const nodes = useMemo(() => {
-    const { tree: raw, leafId } = treeDataOf(tree.data)
-    return tree.phase === "ready" ? flattenTree(raw, leafId) : []
-  }, [tree.phase, tree.data])
-  const shown = filterTree(nodes, filter, query)
+  const page = tree.page
+  const nodes = useMemo(() => page?.rows.map(row => {
+    const label = row.label || row.preview || row.role || row.entryType
+    const details = [row.onPath && t("Active branch"), row.role || row.entryType, row.id].filter(Boolean).join(" · ")
+    return { id: row.id, label, subtitle: details, depth: row.depth, current: row.id === page.leafId }
+  }) ?? [], [page])
   const jump = (targetId: string) => {
-    if (pending) return
+    if (pending || !page?.rows.some(row => row.id === targetId)) return
+    if (relay.busy) { setError(t("Wait for the current response to finish before branching")); return }
     setPending(targetId)
     setError(null)
-    relay.runCommand("navigate_tree", treeJumpArgs(jumpMode, targetId)).then(
+    const params = { ...treeJumpArgs(jumpMode, targetId), sessionId: page.sessionId, ifRevision: page.revision }
+    relay.runCommand("navigate_tree", params).then(
       (data) => {
         noteSlashCommandUsed("/tree")
         relay.notify(treeJumpNotice(data, jumpMode === "summarize"))
@@ -278,7 +298,7 @@ function TreeContainer(props: PiContainerProps) {
       },
       (err: unknown) => {
         setPending(null)
-        setError(tpl`Jump failed: ${commandErrorText(err)}`)
+        tree.invalidate(treeError(err) || commandErrorText(err))
       },
     )
   }
@@ -287,18 +307,19 @@ function TreeContainer(props: PiContainerProps) {
     <PiTreeDialog
       viewport={shell.viewport}
       subtitle={shell.target.title}
-      nodes={shown}
-      treeEmpty={tree.phase === "ready" && nodes.length === 0}
-      phase={blocked ? "error" : tree.phase === "idle" ? "loading" : tree.phase}
+      nodes={nodes}
+      pager={tree.pager}
+      treeEmpty={page?.treeSize === 0}
+      phase={blocked ? "error" : tree.phase}
       loadError={blocked ?? tree.error}
       onRetry={blocked ? undefined : tree.reload}
       jumpMode={jumpMode}
       onJumpModeChange={setJumpMode}
-      filter={filter}
+      filter={tree.mode}
       filterOptions={TREE_FILTER_OPTIONS}
-      onFilterChange={(value) => setFilter(value as TreeFilterMode)}
-      query={query}
-      onQueryChange={setQuery}
+      onFilterChange={(value) => tree.setFilter(value as TreeFilterMode)}
+      query={tree.query}
+      onQueryChange={blocked ? undefined : tree.setQuery}
       pendingId={pending}
       error={error}
       onJump={jump}

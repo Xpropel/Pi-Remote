@@ -6,6 +6,7 @@ export const limits = Object.freeze({
   page: 40, active: 100, logins: 32, promptBytes: 32 * 1024, responseBytes: 192 * 1024,
   historyBytes: 512 * 1024, contextBytes: 96 * 1024, fileBytes: 96 * 1024,
   files: 16, snapshotBytes: 384 * 1024, grantChanges: 512, taskPreviewBytes: 512, rejectionUnits: 280,
+  searchUnits: 120, searchRows: 256, searchBytes: 1024 * 1024, searchMatches: 12, searchContext: 96, searchMs: 8,
   tokensPerComponent: 10_000_000, usdMicrosPerReply: 1_000_000_000,
 })
 
@@ -42,7 +43,7 @@ export const credentialKinds = Object.freeze({
 // team ID even when some or all of the secret did not fit.
 export const credentialMarker = /pt[miehs]1\.[a-f0-9]{32}\./i
 export const hasTeamCredential = (text: string) => credentialMarker.test(text)
-export const sharedTextFields = ["name", "device", "title", "message", "rejectionReason"] as const
+export const sharedTextFields = ["name", "device", "title", "message", "rejectionReason", "term"] as const
 export const loginDevice = model("LoginDevice", object({
   id, created: timestamp, current: bool, online: bool,
   platform: choice("android", "ios", "windows", "macos", "linux", "other"),
@@ -86,6 +87,17 @@ export const initialGrants = model("InitialGrants", dictionary(id, object({
 }), limits.grantChanges))
 export const invitation = model("Invitation", object({ id, name, code: credential, expires: timestamp, grantCount: integer() }))
 export const enrollment = model("Enrollment", object({ id, name, device: name, code: credential, expires: timestamp }))
+// Known labels are selectable by independent clients. Keep the stored
+// action open to historic entries and precise deny_<reason> codes.
+export const auditLabels = [
+  "initialize", "login", "logout", "revoke_login", "prepare_join", "join", "invite", "invite_grant",
+  "permissions", "disable", "reset_key", "recovery", "restore", "register_project", "renew_registration",
+  "enroll", "revoke_project", "reset_host", "host_grant", "assign_owner", "clear_owner", "publish_files",
+  "create_session", "delete_session", "schedule", "queue", "resubmit", "dispatch", "approve", "reject",
+  "cancel", "dismiss", "missed", "interrupted", "failed", "blocked", "private_content", "done", "denied", "system",
+] as const
+export type AuditLabel = typeof auditLabels[number]
+export const searchKey = (text: string) => text.trim().normalize("NFC").toLowerCase()
 export const auditEntry = model("AuditEntry", object({
   seq: revision, created: timestamp, actor: nullable(name), action: string({ min: 1, max: 96 }),
   target: nullable(id), targetName: nullable(name), relatedMember: nullable(name), requestId: nullable(id), version: revision,
@@ -132,6 +144,27 @@ export function collection<T>(shape: Schema<T>) {
 export const messages = model("Messages", object({
   ...collection(message), thread: object({ id, projectId: id, title }), running: nullable(id),
 }))
+export const searchTerm = model("MessageSearchTerm", string({ min: 1, max: limits.searchUnits, pattern: /\S/ }))
+export const messageSearch = model("MessageSearch", object({ projectRevision: revision, term: searchTerm, cursor: optional(cursor) }))
+// Escape every regexp operator. The UI and server use the same Unicode
+// literal comparison and offsets point into the unmodified source text.
+export const messageLiteral = (term: string) => new RegExp(term.replace(/[.*+?^{}()|[\]\\$]/g, "\\$&"), "iu")
+export const messageMatch = model("MessageMatch", object({
+  seq: revision, newer: nullable(revision), taskId: id, author: name, role: choice("user", "assistant"), created: timestamp,
+  offset: integer(0, limits.responseBytes - 1), units: integer(1, limits.responseBytes),
+  prefix: string({ max: limits.searchContext }), match: string({ min: 1, max: 2 * limits.searchUnits }),
+  suffix: string({ max: limits.searchContext }),
+}))
+export const messageMatches = model("MessageMatches", object({
+  threadId: id, projectId: id, projectRevision: revision, upper: nullable(revision),
+  scan: object({
+    first: nullable(revision), last: nullable(revision),
+    count: integer(0, limits.searchRows), bytes: integer(0, limits.searchBytes),
+  }),
+  items: array(messageMatch, limits.searchMatches), page: object({ previous: literal(null), next: nullable(cursor) }),
+}))
+export type MessageMatch = Infer<typeof messageMatch>
+export type MessageMatches = Infer<typeof messageMatches>
 export const receipt = model("Receipt", object({ operationId, resourceId: id, replayed: bool }))
 
 // Pi uses four disjoint counters. Zero in all four means it received no

@@ -85,8 +85,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build relay Docker image
-        run: docker build -f deploy/docker/Dockerfile -t pi-remote-ci:test .
+      - name: Verify allowed Docker build inputs
+        run: bash test/labs/container-context.sh
+
+      - name: Build personal and private team Docker images
+        run: |
+          docker build -f deploy/docker/Dockerfile -t pi-remote-ci:test .
+          docker build -f deploy/docker/Dockerfile --target team -t pi-remote-ci:team .
 
       - name: Verify built web bundle & absence of secrets in image
         run: |
@@ -97,3 +102,9 @@ jobs:
             test ! -e /app/relay/config.json &&
             echo "Docker image hygiene OK"
           '
+
+      - name: Restart the personal service and verify message persistence
+        run: bash test/labs/container-personal.sh pi-remote-ci:test
+
+      - name: Verify team TLS, membership, container replacement and recovery
+        run: bash test/labs/container-team.sh pi-remote-ci:team

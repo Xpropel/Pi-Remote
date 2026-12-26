@@ -1,5 +1,7 @@
 # Session Registry: Server-Side Index Layer Design
 
+> This note records the original index design. Current relay storage can retain transcripts according to the operator’s storage settings. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > Index file layout is documented in `DOC/10-relay-backend.md` and `DOC/71-protocol-v4.md` (`accounts/admin` layout: `data/accounts/index.jsonl`, `data/accounts/admin/devices.jsonl`, `data/accounts/admin/sessions/<device>.jsonl`).
 
 > This document designs the **session management component**: the server stores only a three-tier `"account -> device -> session manifest"` index (KB-scale)

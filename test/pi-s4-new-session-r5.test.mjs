@@ -150,7 +150,9 @@ describe("polish", () => {
     assert.match(dialog, /resend\.images > 0 && <PiDialogNote variant=\{v\}>\{t\("Images in this message won't be resent; only the text will be sent\."\)\}<\/PiDialogNote>/)
     const dialogs = code(read("pi/containers/DialogsContainer.tsx"))
     assert.match(dialogs, /<PiRegenerateDialog \{\.\.\.common\} resend=\{offline \? null : regenerateTargetOf\(relay\.transcript\.items\)\} \/>/)
-    assert.match(dialogs, /return <PiCloneDialog \{\.\.\.common\} \/>/)
+    const clone = dialogs.match(/<PiCloneDialog\b[\s\S]*?\/>/)?.[0]
+    assert.ok(clone)
+    assert.doesNotMatch(clone, /resend=|regenerateTargetOf\(/, "only Regenerate quotes the last question")
   })
   test("phone status row omits duplicate device name and top bar keeps only session title; static gallery unchanged", () => {
     const src = code(read("pi/containers/ComposerContainer.tsx"))

@@ -49,6 +49,8 @@ const layoutMethods = require("./store/layout");
 const indexingMethods = require("./store/indexing");
 const { StoreRooms, TranscriptBudget } = require("./store/pressure");
 const writeMethods = require("./store/writes");
+const { MigrationPages } = require("./store/migration");
+const { SourceChecks } = require("./store/sourceChecks");
 
 /** Install method maps onto a class prototype with ES-class-equivalent descriptors. */
 function installMethods(proto, ...methodMaps) {
@@ -132,6 +134,8 @@ class RoomStore {
     // Constructor prewarm and first open share one index job per room.
     this._retiringIndexes = new Set();
     this._indexJobs = new Map();
+    this.migrations = new MigrationPages(this);
+    this.sources = new SourceChecks(this);
     // Disk-probe cache for encInfo() on rooms that are not loaded yet:
     // roomId -> {sig, meta}; sig pins the first segment's (mtime, size) + total size.
     this._encProbeCache = new Map();
@@ -211,6 +215,7 @@ class RoomStore {
   close() {
     if (!this._closePromise) {
       this._closing = true;
+      this.migrations.close();
       this._closePromise = this._drain();
     }
     return this._closePromise;
@@ -222,7 +227,7 @@ class RoomStore {
       if (this.rooms.get(id)?._indexJob !== job) job.cancelled = true;
       jobs.push(job.promise);
     }
-    await Promise.all([...jobs, this.prewarmReady(), this.settleCache()]);
+    await Promise.all([...jobs, this.prewarmReady(), this.settleCache(), this.sources.close()]);
     for (const id of this._prewarmed.keys()) this._dropPrewarmed(id);
     let failed = 0;
     for (const room of this.rooms.values()) {

@@ -3,10 +3,11 @@
 // as well as the request and result types consumed by the web application.
 import { array, bool, choice, dictionary, integer, literal, model, nullable, object, optional, string, union,                         } from "./schema.mjs"
 import {
-  BASE, VERSION, auditEntry, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
+  BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
-  hasTeamCredential, initialGrants, retrySource, sharedFiles, snapshotInventory, snapshotPublication, usageReport, usageScope,
+  hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
+  snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mjs"
 
 const noQuery = object({})
@@ -17,6 +18,15 @@ const directoryQuery = object(directoryFields)
 const projectQuery = object({ ...directoryFields, reviews: optional(literal("pending")) })
 const deviceQuery = object({ ...directoryFields, enrolled: optional(literal("true")) })
 const grantQuery = object({ ...directoryFields, access: optional(literal("granted")) })
+const labels = array(choice(...auditLabels), auditLabels.length, 1)
+const labelCharacters = auditLabels.join(",").length
+const auditQuery = object({ ...directoryFields, labels: optional({
+  json: {
+    ...labels.json, uniqueItems: true,
+    description: "Include rows matching any label or the text in q. system matches an absent actor and denied matches deny_* actions. Omit labels for exact request and target ID searches.",
+  },
+  is: (value         )                                => labels.is(value) && new Set(value).size === value.length,
+}) })
 const sequence = string({ pattern: /^[1-9][0-9]{0,15}$/ })
 const messageQuery = object({
   before: optional(sequence), after: optional(sequence), since: optional(string({ pattern: /^(0|[1-9][0-9]{0,15})$/ })),
@@ -69,6 +79,10 @@ export const operations = {
   deleteThread: action("DELETE", "threads/{threadId}", "member", object({ ...write, proof: optional(credential) }),
     object({ id }), true),
   messages: read("threads/{threadId}/messages", "member", messages, messageQuery),
+  searchMessages: {
+    ...action("POST", "threads/{threadId}/messages/search", "member", messageSearch, messageMatches),
+    readOnly: true         ,
+  },
 
   summary: read("projects/{projectId}/tasks/summary", "member", taskSummary),
   usage: read("projects/{projectId}/usage", "member", usageReport, object({
@@ -107,7 +121,7 @@ export const operations = {
   assignOwner: action("PATCH", "admin/projects/{projectId}", "admin", object({
     ...projectGuard, ownerId: nullable(id),
   }), object({ projectId: id, owner })),
-  audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), directoryQuery),
+  audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), auditQuery),
   invite: action("POST", "admin/invitations", "admin", object({
     ...guard, name, initialGrants: optional(initialGrants),
   }), invitation),
@@ -137,17 +151,30 @@ export const operations = {
 }
 
 export const directions = ["after", "before", "since"]
-export function validQuery(route           , query                        ) {
-  const { q } = query
+
+export function validQuery(route           , query             ) {
+  const { q, labels } = query
   if (!operations[route].query.is(query)) return false
   if (directions.filter(key => Object.hasOwn(query, key)).length > 1) return false
   if ((route === "messages" || route === "taskPrompt") &&
     Object.values(query).some(value => !Number.isSafeInteger(Number(value)))) return false
-  return q === undefined || (q.trim().length > 0 && !hasTeamCredential(q))
+  if (q === undefined) return true
+  if (typeof q !== "string" || !q.trim() || hasTeamCredential(q)) return false
+  return !(route === "audit" && labels && id.is(q.trim().toLowerCase()))
+}
+
+export function parseQuery(route           , params                 ) {
+  const query              = Object.fromEntries(params)
+  if (Object.keys(query).length !== params.size) return
+  if (route === "audit" && typeof query.labels === "string") {
+    if (query.labels.length > labelCharacters) return
+    query.labels = query.labels.split(",")
+  }
+  return validQuery(route, query) ? query : undefined
 }
 
 export function routePath                     (
-  operation   , params           , query                         = {},
+  operation   , params           , query              = {},
 ) {
   const pattern = operations[operation].path
   let count = 0
@@ -158,6 +185,10 @@ export function routePath                     (
     return value
   })
   if (count !== Object.keys(params).length || !validQuery(operation, query)) throw new TypeError("Invalid request path")
-  const suffix = new URLSearchParams(query).toString()
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) search.set(key, Array.isArray(value) ? value.join(",") : value)
+  }
+  const suffix = search.toString()
   return BASE + path + (suffix ? "?" + suffix : "")
 }

@@ -29,6 +29,10 @@ function makeBridge({ idle = false, abort } = {}) {
   bridge.pi = {
     sendUserMessage: (content, opts) => {
       delivered.push({ content, opts });
+      if (typeof content === "string") {
+        bridge.noteQueuedInput({ type: "input", text: content, source: "extension" });
+        bridge.trackDelivery({ type: "before_agent_start", prompt: content });
+      }
       return Promise.resolve();
     },
   };
@@ -102,7 +106,7 @@ test("M-2: keeps waiting past 10m while pi is busy and confirms delivery once co
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { bridge, sent } = makeBridge({ idle: false });
   try {
-    bridge.watchDelivery("message in long turn", "c-long");
+    bridge.deliverText("message in long turn", "followUp", [], "c-long");
     // 10m + 15s: old code timed out at 10m even while still busy
     t.mock.timers.tick(10 * 60 * 1000 + 15000);
     assert.equal(bridge.pendingDeliveries.length, 1, "still busy: must keep waiting");
@@ -128,10 +132,11 @@ test("M-2: times out only when pi is idle and total wait exceeded without consum
 
     setIdle(true);
     t.mock.timers.tick(15000);
-    assert.equal(bridge.pendingDeliveries.length, 0, "idle and past total wait: fail with timeout");
-    const timeouts = failed(sent).filter((e) => e.cid === "c-idle");
-    assert.equal(timeouts.length, 1);
-    assert.equal(timeouts[0].code, "timeout");
+    assert.equal(bridge.pendingDeliveries.length, 0, "the idle confirmation window has ended");
+    const unknown = events(sent, "remote_message_unknown").filter(e => e.cid === "c-idle");
+    assert.equal(unknown.length, 1);
+    assert.deepEqual(Object.keys(unknown[0]).sort(), ["at", "cid", "type"]);
+    assert.equal(failed(sent).length, 0, "no confirmation is not a request rejection");
   } finally {
     for (const p of bridge.pendingDeliveries.splice(0)) clearTimeout(p.timer);
   }

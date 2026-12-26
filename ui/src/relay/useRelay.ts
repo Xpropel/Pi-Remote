@@ -118,7 +118,7 @@ import {
   type LazySelection,
   type LazySend,
 } from "./lazySession"
-import { prepareInitialPrompt, expectedChoice, type InitialPrompt } from "./initialPrompt"
+import { prepareInitialPrompt, expectedChoice, type SendContext, type PromptSelection } from "./initialPrompt"
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
 import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, viewerHandshake, viewerAuthFrame, type ServerInfo } from "./protocol"
@@ -139,7 +139,7 @@ import type { PiMobileNavMode } from "@/pi/mobile/types"
 import { emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
 import { compactionNumbersOf } from "./compactionResult"
 import { bindNewSessionDraft, clearDraftImages, clearTabDrafts, dropSentDraftImages, readEditorDraft, purgeSessionDrafts, sessionDraftKey, sessionDraftOwner } from "./drafts"
-import { mergeForkDraft } from "../chat/slashParse"
+import { mergeForkDraft, resourceExecArgs } from "../chat/slashParse"
 import { expectedSession, relayStorageId, roomTarget, sameTarget } from "./sessionTarget"
 import { useRelayDrafts } from "./useRelayDrafts"
 import {
@@ -152,11 +152,9 @@ import {
   type OutboxEntry,
 } from "@/pi/model/outbox"
 import { emptySync, eventStep, snapshotStep, type SyncState } from "./sync"
-import { readBranchPage, type HistoryCursor } from "./branchPages.ts"
+import { branchChanged, readBranchPage, type ReadHistory } from "./branchPages.ts"
 import {
   acceptSocketFrame,
-  backfillInfoOf,
-  historyDroppedOf,
   type AgentMessage,
   type AssistantEvent,
   type SendImage,
@@ -175,7 +173,6 @@ import {
   SWITCH_COMMANDS,
   type HistoryState,
   type LastCompaction,
-  type LazySendWithImages,
   type PendingBackfill,
   type NoticeCode,
   type Queue,
@@ -378,33 +375,15 @@ export function useRelay(landing?: RelayLanding) {
   const sessionsTruncated = !!selectedPage?.hasMore
   const rosterRef = useRef<RosterSync | null>(null)
   const refreshRoster = useCallback(() => rosterRef.current?.refresh(), [])
-  // Room-scoped history cursor and scroll anchor counters.
+  // A full snapshot establishes a new reading generation even when Pi
+  // switched branches without changing the session ID.
   const [history, setHistory] = useState<HistoryState>({
-    room: "",
-    status: "done",
-    error: "",
-    truncated: false,
-    loads: 0,
-    lastAdded: 0,
+    room: "", generation: 0, status: "done", error: "", truncated: false,
   })
-  const historyRef = useRef(history)
-  const historyCursorRef = useRef<HistoryCursor | null>(null)
-  /** Backfill in-flight guard: rapid clicks send only one batch (double guard with status=loading). */
-  const historyFlightRef = useRef(false)
-  /** Full snapshot generation: new snapshot invalidates any in-flight backfill (transcript was replaced). */
   const historyGenRef = useRef(0)
-  const historySeen = useRef({ dropped: 0, loads: 0 })
   const resetHistoryRead = useCallback(() => {
-    historyGenRef.current++
-    historyFlightRef.current = false
-    historyCursorRef.current = null
-    historySeen.current = { dropped: 0, loads: 0 }
+    setHistory({ room: "", generation: ++historyGenRef.current, status: "done", error: "", truncated: false })
   }, [])
-  const applyHistory = (patch: Partial<typeof history>) => {
-    const next = { ...historyRef.current, ...patch }
-    historyRef.current = next
-    setHistory(next)
-  }
   const [pendingStarts, setPendingStarts] = useState<Record<string, PendingStart>>({})
   const [commandInFlight, setCommandInFlight] = useState<Record<string, number>>({})
   const [snapshotPending, setSnapshotPending] = useState(false)
@@ -684,6 +663,7 @@ export function useRelay(landing?: RelayLanding) {
   }, [channel, loginId, loginSession, keyAuthBlockedFpRef])
   /** Sync cursor for active room mirror: drives incremental reconnect, duplicate drop, and gap backfill */
   const syncRef = useRef<SyncState>(emptySync())
+  const snapshotOwner = useRef("")
   const resyncAtRef = useRef(0)
   const resyncTimerRef = useRef<number | null>(null)
 
@@ -795,7 +775,6 @@ export function useRelay(landing?: RelayLanding) {
       shellListenersRef.current.delete(fn)
     }
   }, [])
-  const pinnedCommandRoomRef = useRef<string | null>(null)
   const commandSendRef = useRef<(command: string, args?: Record<string, unknown>, targetRoomId?: string) => Promise<unknown>>(async () => {
     throw new Error(t("Not connected yet"))
   })
@@ -955,7 +934,8 @@ export function useRelay(landing?: RelayLanding) {
   }, [])
   const failLazySendRef = useRef<(error: string, restore?: boolean) => void>(() => {})
   const cancelLazySendRef = useRef<(restore?: boolean) => void>(() => {})
-  const queueLazySendRef = useRef<(selection: LazySelection, text: string, options?: { fromDraft?: boolean; retryKey?: string; retryImages?: SendImage[] }) => boolean>(() => false)
+  type LazyOptions = { fromDraft: boolean; mode: SendMode; retryKey?: string; retryImages?: SendImage[]; expected?: PromptSelection }
+  const queueLazySendRef = useRef<(selection: LazySelection, text: string, options: LazyOptions) => boolean>(() => false)
   const lazyRoomReadyRef = useRef<(roomId: string, deviceId: string) => void>(() => {})
   const openLazyRoomRef = useRef<(roomId: string) => boolean>(() => false)
   // Sync refs inside effect: mutating refs during render is impure under React concurrent rendering
@@ -1007,29 +987,15 @@ export function useRelay(landing?: RelayLanding) {
   )
   const checks = useRelaySessionCheck(dataClient.query, authed, server, relayId, outboxState, draftOwnerRef, archivesRef)
   const noteCleanup = useRelayCleanupNotice(noticeStack, selectedDeviceRef, library.refresh)
+  const hasFinal = useCallback((roomId: string, cid: string) => {
+    const target = targetOf(roomId)
+    return !!target && hasReceipt({ ...target, roomId, cid })
+  }, [hasReceipt, targetOf])
   const noteDirectAwaiting = useCallback((roomId: string, cid: string) => {
-    if (!cid || directAwaitingRef.current.has(cid)) return
+    if (!cid || directAwaitingRef.current.has(cid) || hasFinal(roomId, cid)) return
     if (roomId && outboxOf(outboxRef.current, roomId).some((entry) => entry.cid === cid)) return
     directAwaitingRef.current.set(cid, Date.now())
-  }, [outboxRef])
-  // The local memory limit also applies to a complete snapshot. Expose a
-  // way to recover earlier messages even if the server did not omit any.
-  useEffect(() => {
-    const dropped = historyDroppedOf(transcript)
-    const previous = historySeen.current
-    const { loads, room } = historyRef.current
-    if (dropped === previous.dropped && loads === previous.loads) return
-    historySeen.current = { dropped, loads }
-    if (dropped <= previous.dropped || !room || room !== roomRef.current) return
-    // Repeating a prepend which just evicted its own rows cannot make
-    // progress. Keep the newest view and explain where the rest lives.
-    const full = loads > previous.loads && backfillInfoOf(transcript).trimmed > 0
-    historyCursorRef.current = null
-    historyGenRef.current += 1
-    historyFlightRef.current = false
-    applyHistory({ status: full ? "done" : "more", truncated: true, error: "", limit: full ? "window" : undefined })
-  }, [transcript])
-
+  }, [outboxRef, hasFinal])
   /**
    * History reconstruction: works regardless of whether transcript snapshot or metadata arrives first.
    * Creates historical terminal entries only when `tool_end_meta` exists; never fabricates state before arrival.
@@ -1145,7 +1111,8 @@ export function useRelay(landing?: RelayLanding) {
         }
         case "message_end": {
           const ended = (event.message || {}) as AgentMessage
-          dispatch({ type: "message-end", message: ended })
+          const cid = ended.role === "user" && event.delivery === undefined && isCid(event.cid) ? event.cid : undefined
+          dispatch({ type: "message-end", message: ended, cid })
           rememberModel(ended)
           if (ended.role === "assistant") turnReplyRef.current = true
           const terminal = ended.role === "assistant" && !!ended.stopReason && ended.stopReason !== "toolUse" && ended.stopReason !== "pending" && ended.stopReason !== "deferred"
@@ -1229,9 +1196,9 @@ export function useRelay(landing?: RelayLanding) {
           settleTerminalsNow()
           break
         case "remote_message":
-          // The echo settles the bubble: it is no longer awaiting a
-          // delivery outcome, so the E2 sweep stops tracking its cid.
-          if (isCid(event.cid)) directAwaitingRef.current.delete(event.cid)
+          // An echo proves only that the workstation received this text.
+          // The terminal delivery, failure or cancellation settles the cid.
+          if (isCid(event.cid) && hasFinal(roomRef.current, event.cid)) break
           dispatch({ type: "remote", text: String(event.text || ""), cid: isCid(event.cid) ? event.cid : undefined })
           break
         case "remote_message_delivered":
@@ -1250,6 +1217,15 @@ export function useRelay(landing?: RelayLanding) {
             if (roomRef.current) void commitFlight({ type: "canceled", roomId: roomRef.current, cid: event.cid })
           }
           break
+        case "remote_message_unknown": {
+          const { cid } = event
+          const roomId = roomRef.current
+          if (!roomId || !isCid(cid) || !isKeylessDeliveryReceipt(event) || hasFinal(roomId, cid)) break
+          directAwaitingRef.current.delete(cid)
+          dispatch({ type: "send-failed", cid, error: t("Delivery unconfirmed. Check the session before sending again."), drop: false, unknown: true })
+          void commitFlight({ type: "delivery-unknown", roomId, cid })
+          break
+        }
         case "remote_message_failed": {
           if (isCid(event.cid)) directAwaitingRef.current.delete(event.cid)
           const failMsg = typeof event.error === "string" && event.error ? localizeServerMessage(event.error) : t("Send failed")
@@ -1272,11 +1248,8 @@ export function useRelay(landing?: RelayLanding) {
           // Full-frame replace: keep previous on invalid frame; items: [] validly clears pending queue.
           const next = parseRemoteQueueState(event)
           if (next) {
-            // Pending disappeared (cancelled elsewhere / switched session): drop matching uninjected optimistic bubbles locally too.
-            const nextIds = new Set(next.items.map((item) => item.id))
-            for (const old of remoteQueueRef.current.items) {
-              if (old.status === "pending" && old.cid && !nextIds.has(old.id)) dispatch({ type: "queue-drop", cid: old.cid })
-            }
+            // Removal from the pending list can also mean the workstation
+            // started injection. Only a terminal event resolves the bubble.
             remoteQueueRef.current = next
             setRemoteQueueState(next)
             // E2: a pending queue entry can also be what parks a
@@ -1453,6 +1426,7 @@ export function useRelay(landing?: RelayLanding) {
       setActiveToolCalls,
       pushNotice,
       hasLocalQueueCid,
+      hasFinal,
       messageStartSeen,
       noteDirectAwaiting,
       commitFlight,
@@ -1504,7 +1478,12 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     // Previous backfill still in flight: its reply covers this gap; recheck when window ends to avoid missing a final idle event
-    if (resyncTimerRef.current) return
+    // A pending incremental request cannot repair a stale or missing
+    // baseline. Upgrade it to a full read without extending the deadline.
+    if (resyncTimerRef.current) {
+      if (since) return
+      window.clearTimeout(resyncTimerRef.current)
+    }
     resyncTimerRef.current = window.setTimeout(() => {
       resyncTimerRef.current = null
       // Room switched during wait window: drop stale backfill (sendResync guards this too)
@@ -1525,6 +1504,8 @@ export function useRelay(landing?: RelayLanding) {
     traffic.reset()
     roomRef.current = ""
     syncRef.current = emptySync()
+    snapshotOwner.current = ""
+    directAwaitingRef.current.clear()
     // Discard old room's gap backfill / throttle timers so they cannot subscribe the next room
     if (resyncTimerRef.current !== null) {
       window.clearTimeout(resyncTimerRef.current)
@@ -1766,8 +1747,7 @@ export function useRelay(landing?: RelayLanding) {
      * waiting for the confirm sweep. A snapshot without the field (old
      * relay) settles nothing, exactly as before.
      */
-    const applyFinalFrames = (msg: Record<string, unknown>) => {
-      const finals = finalFramesOf(msg.finalFrames)
+    const applyFinalFrames = (msg: Record<string, unknown>, finals = finalFramesOf(msg.finalFrames)) => {
       if (!finals.length) return
       const room = typeof msg.room === "string" && msg.room ? msg.room : roomRef.current
       if (room) void commitFlight({ type: "receipts", roomId: room, frames: finals })
@@ -1777,6 +1757,8 @@ export function useRelay(landing?: RelayLanding) {
           dispatch({ type: "queue-drop", cid: fin.cid })
         } else if (fin.disposition === "delivered") {
           dispatch({ type: "delivered", cid: fin.cid })
+        } else if (fin.disposition === "unknown") {
+          dispatch({ type: "send-failed", cid: fin.cid, error: t("Delivery unconfirmed. Check the session before sending again."), drop: false, unknown: true })
         } else {
           dispatch({ type: "send-failed", cid: fin.cid, error: FINAL_FRAME_FAILED_COPY, drop: false })
         }
@@ -1795,18 +1777,33 @@ export function useRelay(landing?: RelayLanding) {
       if (step.action === "ignore") return
       if (msg.snapshotPending === true) setSnapshotPending(true)
       if (msg.snapshotPending !== true) setSnapshotPending(false)
+      const previous = syncRef.current
+      const finals = finalFramesOf(msg.finalFrames)
+      const settled = finals.length ? new Set(finals.filter(f => f.disposition === "delivered" ||
+        f.disposition === "canceled").map(f => f.cid)) : undefined
       syncRef.current = step.next
       if (step.action === "full") {
         // Full snapshots also broadcast on session replacement: clear only old truncation/connectivity notices, keeping e.g. "Switched branch"
         setNotice((prev) => clearConnectivity(clearNoticeCode(prev, "truncated")))
         // The full rebuild drops the old live bubble. Allow its immediately following catch-up.
         lastMessageStartsRef.current = []
-        dispatch({ type: "snapshot", messages })
+        // A full resync can race a terminal receipt. Retain unconfirmed
+        // local text only for the exact original selection and host mirror.
+        const room = roomsRef.current.find(r => r.id === roomRef.current)
+        const owner = room && room.id === step.next.room && step.next.rev
+          ? JSON.stringify([login, relayId, room.id, roomDeviceId(room), room.accountId, room.clearedAt || 0,
+            room.accessRevision, !!room.enc, room.hostRevision, step.next.rev]) : ""
+        const carryLocal = owner && owner === snapshotOwner.current && previous.room === step.next.room &&
+          previous.rev === step.next.rev && !pendingSwitchRef.current
+        snapshotOwner.current = owner
+        dispatch({ type: "snapshot", messages, ...(carryLocal && { carryLocal: true as const, settled }) })
         // Snapshot may already contain tool blocks: merge with arrived end metadata once transcript lands.
         terminalHistoryPendingRef.current = true
-        const limit = msg.transportLimited === true ? (messages.length ? "recent" : "empty") : undefined
+        const incomplete = msg.truncated === true || msg.transportLimited === true
+        const limit = incomplete && !messages.length && msg.snapshotPending !== true ? "empty"
+          : msg.transportLimited === true && messages.length ? "recent" : undefined
         const scope = "history-limit:" + roomRef.current
-        if (limit) setNotice({ text: incompleteHistoryText(msg, messages.length), tone: "warn", scope, context: "room:" + roomRef.current })
+        if (limit && msg.transportLimited === true) setNotice({ text: incompleteHistoryText(msg, messages.length), tone: "warn", scope, context: "room:" + roomRef.current })
         else retractNoticeStack(scope)
         // Storage cap: the snapshot header states it directly, distinct
         // from the generic truncated notice above (the cap stops future
@@ -1815,15 +1812,16 @@ export function useRelay(landing?: RelayLanding) {
         // History backfill (R2-5): full snapshot replaces generation; reset cursor and entry state (bump gen to void in-flight backfill);
         // show "Load earlier" only when truncated, hide when history is complete.
         resetHistoryRead()
-        applyHistory({ room: roomRef.current || "", status: msg.truncated === true ? "more" : "done", error: "", truncated: msg.truncated === true, historyIncomplete: msg.historyIncomplete === true, limit, loads: 0, lastAdded: 0 })
+        const truncated = incomplete && (messages.length > 0 || msg.snapshotPending !== true)
+        setHistory({ room: roomRef.current || "", generation: historyGenRef.current, status: truncated ? "more" : "done", error: "", truncated, historyIncomplete: msg.historyIncomplete === true, limit })
       } else {
-        dispatch({ type: "append", messages })
+        dispatch({ type: "append", messages, settled })
         // Incremental snapshots may bring tool blocks from disconnect window: merge with arrived end metadata once transcript lands.
         terminalHistoryPendingRef.current = true
       }
       // E1/E2: terminal delivery outcomes ride the snapshot itself;
       // settle pending sends from them now that the transcript landed.
-      applyFinalFrames(msg)
+      applyFinalFrames(msg, finals)
       setBusy(!!msg.busy)
       // Relay indicates user stop; if omitted by legacy relay, check whether final assistant message is aborted
       // (only while a completion signal is owed, so stale flag cannot suppress a future turn lacking agent_start)
@@ -3015,7 +3013,7 @@ export function useRelay(landing?: RelayLanding) {
     })
   }, [
     dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
-    commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectActions,
+    commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
     noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,
@@ -3128,6 +3126,8 @@ export function useRelay(landing?: RelayLanding) {
       }
       dispatch({ type: "reset" })
       syncRef.current = emptySync(id)
+      snapshotOwner.current = ""
+      directAwaitingRef.current.clear()
       resetHistoryRead()
     }
     resyncAtRef.current = Date.now()
@@ -3135,7 +3135,7 @@ export function useRelay(landing?: RelayLanding) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       subscribeSocket(ws, id, resume)
     }
-  }, [resetHistoryRead, subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
+  }, [resetHistoryRead, subscribeSocket, traffic, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
 
   useEffect(() => {
     subscribeRef.current = subscribe
@@ -3379,23 +3379,25 @@ export function useRelay(landing?: RelayLanding) {
     beginLogin("", "")
   }, [logout, beginLogin])
 
-  /** Acceptance can precede actual injection. Keep queued and unobservable
-   * sends awaiting a verdict instead of marking them as delivered. */
-  const noteSendAccepted = useCallback((roomId: string, cid: string, data: unknown) => {
-    const disposition = isRecord(data) && typeof data.disposition === "string" ? data.disposition : ""
-    if (disposition === "queued" || (roomId !== "" && roomCryptoEntryOf(roomId).status === "crypto-required")) {
-      dispatch({ type: "send-queued", cid })
-      // E2: the bubble just parked in "awaiting". Outbox-backed sends
-      // are swept through their entry; a direct send has no entry, so
-      // track the cid for the same confirm sweep (no-op when backed).
-      noteDirectAwaiting(roomId, cid)
-    }
-  }, [dispatch, noteDirectAwaiting, roomCryptoEntryOf])
+  /** A command result confirms acceptance, even when its disposition is
+   * "started". Only a separate terminal receipt confirms delivery to Pi. */
+  const noteSendAccepted = useCallback((roomId: string, cid: string) => {
+    if (roomRef.current !== roomId) return
+    dispatch({ type: "send-queued", cid })
+    noteDirectAwaiting(roomId, cid)
+  }, [dispatch, noteDirectAwaiting])
 
-  /** retryKey: passed when retrying a failed bubble; under v4 drops old bubble before sending a new one */
-  const sendText = useCallback(async (textOverride?: string, retryKey?: string, initial?: InitialPrompt) => {
+  /** A retry replaces its failed bubble only after all preflight checks. */
+  const sendText = useCallback(async (textOverride?: string, retryKey?: string, context?: SendContext) => {
+    const initial = context && "expected" in context ? context : undefined
+    const intent = context?.intent
+    const follow = intent === "follow"
+    const resource = intent === "resource"
+    const mode = follow ? "follow_up" : sendModeRef.current
     if (retryKey && !transcriptRef.current.items.some(item => item.kind === "user" && item.key === retryKey && item.failed)) return
-    if (initial && (!initial.unchanged() || initial.roomId !== roomRef.current ||
+    // An unloaded selection has a real session id but no subscribed room.
+    // Keep that same id for retries carrying images or staged settings.
+    if (initial && (!initial.unchanged() || initial.roomId !== (lazySessionRef.current?.id ?? roomRef.current) ||
         (lazySessionRef.current?.deviceId ?? commandTarget(initial.roomId)?.deviceId) !== initial.deviceId)) return
     clearRetryFallback(false)
     const status = roomCryptoRef.current.get(roomRef.current)?.status
@@ -3405,7 +3407,11 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     const text = (textOverride ?? draftRef.current).trim()
-    const fromDraft = textOverride === undefined
+    const fromDraft = textOverride === undefined || (!!intent && !retryKey)
+    if (resource && fromDraft && (pendingImagesRef.current.length || pendingFilesRef.current.length)) {
+      setNotice({ text: t("Remove attachments before running a template or extension command."), tone: "warn" })
+      return
+    }
     // P3-2: allow image-only send (empty text with pending images; delivered via content array);
     // P3-4: allow mention-only send too. Calls with override text (retry, etc.) keep legacy rule and reject blank text.
     if (!text && !initial?.retryImages?.length && !(fromDraft && (pendingImagesRef.current.length > 0 || pendingFilesRef.current.length > 0))) return
@@ -3416,11 +3422,18 @@ export function useRelay(landing?: RelayLanding) {
     // Previewed unloaded session: route sends (including failed bubble retries) through queueLazySend instead of "select a session first".
     const lazy = lazySessionRef.current
     if (lazy) {
+      if (resource) {
+        setNotice({ text: t("Open a session first"), tone: "warn" })
+        return
+      }
       if (lazySendRef.current) {
         setNotice({ text: t("Loading session and sending. Please wait"), tone: "warn", codes: ["progress"] })
         return
       }
-      const queued = queueLazySendRef.current(lazy, wireText, { fromDraft, retryKey, retryImages: initial?.retryImages })
+      const queued = queueLazySendRef.current(lazy, wireText, {
+        fromDraft, mode, retryKey, retryImages: initial?.retryImages, expected: initial?.expected,
+      })
+      if (queued && follow) context?.onAccepted?.(false)
       if (queued && attachedFiles.length) clearPendingFiles()
       return
     }
@@ -3443,7 +3456,7 @@ export function useRelay(landing?: RelayLanding) {
     const backlog = loadingQueue.current || outboxOf(outboxRef.current, roomRef.current, target).some((entry) => entry.status !== "failed")
     // First prompts are conditional on a particular host configuration.
     // The general outbox has no way to preserve those conditions.
-    if (initial && (offline || backlog)) {
+    if ((initial || resource) && (offline || backlog)) {
       setNotice({ text: t("Message not sent. Review the draft and settings before sending."), tone: "warn" })
       return
     }
@@ -3468,7 +3481,7 @@ export function useRelay(landing?: RelayLanding) {
       const editor = captureDraft()
       const active = () => editor.active() && roomRef.current === roomId && sameTarget(target, targetOf(roomId))
       const finish = fromDraft ? holdQueuedDraft() : undefined
-      const next = await commitShared({ type: "enqueue", roomId, target, mode: sendModeRef.current, cid: queuedCid, dedupeKey, text: wireText, at: Date.now() }, active)
+      const next = await commitShared({ type: "enqueue", roomId, target, mode, cid: queuedCid, dedupeKey, text: wireText, at: Date.now() }, active)
       const queued = next ? outboxOf(next, roomId, target) : []
       const saved = queued.some(entry => entry.cid === queuedCid)
       finish?.(saved)
@@ -3479,6 +3492,7 @@ export function useRelay(landing?: RelayLanding) {
         return
       }
       if (attachedFiles.length) dropSentPendingFiles(attachedFiles)
+      if (follow) context?.onAccepted?.(false)
       if (retryKey) dispatch({ type: "drop", key: retryKey })
       if (offline) {
         const linkDown = !authedRef.current || navigator.onLine === false
@@ -3498,14 +3512,16 @@ export function useRelay(landing?: RelayLanding) {
     const images = attachedPlan.images
     if (attachedPlan.notice) {
       setNotice({ text: attachedPlan.notice, tone: "warn" })
-      if (retryKey || (!wireText && !images?.length)) return
+      return
     }
 
     // Acquire sync lock before clearing draft/emitting bubble: blocks same-tick second Enter immediately.
     const cid = newCid()
-    const plan = deliveryPlan(sendModeRef.current, busyRef.current)
-    const wireCid = hasCap(serverRef.current, "msg.cid") ? cid : ""
-    if (!channel.acceptsMessage(roomRef.current, plan.command, wireText, wireCid, images, undefined, { expectedSelection: initial?.expected })) {
+    const plan = resource ? { command: "prompt" } : follow ? { command: "follow_up" } : deliveryPlan(mode, busyRef.current)
+    const args: Record<string, unknown> = resource
+      ? resourceExecArgs(wireText, cid, { busy: busyRef.current, followUp: mode === "follow_up" })
+      : { message: wireText, cid, ...(images && { images }), ...(initial && { expectedSelection: initial.expected }) }
+    if (!channel.acceptsPrompt(roomRef.current, plan.command, args)) {
       setNotice({ text: payloadLimitMessage(), tone: "bad" })
       return
     }
@@ -3529,27 +3545,28 @@ export function useRelay(landing?: RelayLanding) {
     }, ACK_TIMEOUT_MS)
 
     if (fromDraft) setDraft("")
-    // Bubble always carries local cid (legacy relay lacks msg.cid); wire frame includes cid only when server supports it.
     if (retryKey) dispatch({ type: "drop", key: retryKey })
-    dispatch({ type: "echo", text: wireText, images, cid, expectedSelection: initial?.expected })
+    dispatch({ type: "echo", text: wireText, images, cid, intent, expectedSelection: initial?.expected })
     try {
       // The command channel only looks up the result of an automated write retry.
-      const args: Record<string, unknown> = wireCid ? { message: wireText, cid: wireCid } : { message: wireText }
-      if (images) args.images = images
-      if (initial) args.expectedSelection = initial.expected
       const targetRoom = roomRef.current
-      const accepted = await commandSendRef.current(plan.command, args, targetRoom)
+      const result = await commandSendRef.current(plan.command, args, targetRoom)
+      // An extension command can perform work without creating a user
+      // message. Only an explicit dispatch receipt ends that path.
+      if (resource && (!isRecord(result) || result.expanded !== true ||
+          (result.disposition !== "dispatched" && result.disposition !== "queued" && result.disposition !== "started"))) {
+        throw new RelayError("result_unknown", lostMessageFor("prompt"))
+      }
+      const dispatched = resource && isRecord(result) && result.disposition === "dispatched"
+      if (dispatched) dispatch({ type: "queue-drop", cid })
+      else noteSendAccepted(targetRoom, cid)
       if (initial) {
         if (!retryKey && initial.unchanged()) {
           setDraft("")
           persistDraftNow()
         }
-        initial.onAccepted?.()
       }
-      // The result is the device's accept-time truth (see noteSendAccepted):
-      // a queued disposition moves the bubble to awaiting right away,
-      // instead of leaving it at "sending" until pi consumes the message.
-      if (targetRoom) noteSendAccepted(targetRoom, cid, accepted)
+      context?.onAccepted?.(dispatched)
       if (sendLock.current.release(cid)) {
         clearSendAckTimer()
         setSendingSend(false)
@@ -3638,27 +3655,14 @@ export function useRelay(landing?: RelayLanding) {
         noteLocalEchoCid(entry.cid)
         dispatch({ type: "echo", text: entry.text, cid: entry.cid, outboxOrigin: true })
         const plan = deliveryPlan(entry.mode ?? sendModeRef.current, busyRef.current || startedTurn)
-        const confirmable = hasCap(serverRef.current, "msg.cid")
-        const args: Record<string, unknown> = confirmable ? { message: entry.text, cid: entry.cid } : { message: entry.text }
+        const args = { message: entry.text, cid: entry.cid }
         try {
-          const accepted = await channel.command(roomId, plan.command, args, lostMessageFor(plan.command), entry.dedupeKey)
+          await channel.command(roomId, plan.command, args, lostMessageFor(plan.command), entry.dedupeKey)
           if (plan.command === "prompt") startedTurn = true
-          // Same accept-time truth as a direct send: when the device parks
-          // the replayed message in its queue (busy pi), the transcript
-          // bubble for this cid must say awaiting too -- the outbox tail
-          // card that carries the awaiting copy is suppressed whenever a
-          // same-cid transcript bubble exists, so the bubble itself is the
-          // only surface the user actually sees (round-2 B-3 live shape).
-          noteSendAccepted(roomId, entry.cid, accepted)
-          // B-3: a command result only proves the device accepted the call --
-          // the message may still wait in the device queue behind a long
-          // turn. With the cid on the wire, park the entry in "awaiting"
-          // until the device confirms pi consumed it (delivered), reports
-          // the injection failed, or the confirm sweep gives up on it.
-          // Without cid support there is no confirmation to wait for, so
-          // keep the old handoff-level semantics.
-          if (confirmable) await commitFlight({ type: "handoff", roomId, cid: entry.cid, at: Date.now(), owner })
-          else await commitFlight({ type: "sent", roomId, cid: entry.cid, owner })
+          noteSendAccepted(roomId, entry.cid)
+          // Keep the durable copy until a receipt. The terminal event may
+          // already have arrived, in which case handoff is a no-op.
+          await commitFlight({ type: "handoff", roomId, cid: entry.cid, at: Date.now(), owner })
         } catch (error) {
           const code = errorCode(error)
           if (OUTBOX_REQUEUE_CODES.has(code)) {
@@ -3718,7 +3722,7 @@ export function useRelay(landing?: RelayLanding) {
           if (now - since < OUTBOX_DELIVERY_CONFIRM_MS) continue
           directAwaitingRef.current.delete(cid)
           const item = items.find((entry) => entry.kind === "user" && entry.cid === cid)
-          if (item && item.kind === "user" && item.status === "awaiting") {
+          if (item?.kind === "user" && !item.failed && (item.status === "awaiting" || item.status === "echoed")) {
             dispatch({ type: "send-failed", cid, error: DELIVERY_CONFIRM_TIMEOUT_COPY, drop: false, unknown: true })
           }
         }
@@ -3807,8 +3811,7 @@ export function useRelay(landing?: RelayLanding) {
   }, [models, profiles, recordDeviceModels])
 
   const runCommand = useCallback(async (command: string, args?: Record<string, unknown>, targetRoomId?: string) => {
-    const pinnedRoomId = targetRoomId || pinnedCommandRoomRef.current || undefined
-    pinnedCommandRoomRef.current = null
+    const pinnedRoomId = targetRoomId
     const switchesRoom = SWITCH_COMMANDS.has(command)
     const lazy = pinnedRoomId ? null : lazySessionRef.current
     if (lazy) {
@@ -3985,7 +3988,7 @@ export function useRelay(landing?: RelayLanding) {
     // Room may still finish starting later: prevent it from popping back into main pane
     suppressStartedRoom(`${current.deviceId}:${current.sessionId}`)
     if (current.phase !== "sending" && lazyAcceptedRef.current === current.token) clearPendingRef.current(current.deviceId)
-    if (current.cid) dispatch({ type: "send-failed", cid: current.cid, error: error || t("Send failed"), drop: false })
+    dispatch({ type: "send-failed", cid: current.cid, error: error || t("Send failed"), drop: false })
     // Start/wait failed before message entered session: surface error explicitly (send command failure itself stays on bubble).
     if (error && current.phase !== "sending") setNotice({ text: error, tone: "bad" })
   }, [clearLazyTimers, setLazySend, dispatch, suppressStartedRoom, setNotice])
@@ -4042,6 +4045,8 @@ export function useRelay(landing?: RelayLanding) {
     traffic.reset()
     roomRef.current = ""
     syncRef.current = emptySync()
+    snapshotOwner.current = ""
+    directAwaitingRef.current.clear()
     lastRoomRef.current = ""
     resetRoomSwitch()
     safeStore.session.remove("pi_room")
@@ -4198,48 +4203,23 @@ export function useRelay(landing?: RelayLanding) {
     wsRef, authModeRef, authedRef, serverRef, identityCoreRef, onlineRef, captureDraft, runCommand, runDeviceCommand,
   })
 
-  // Read a bounded page from the current branch of the selected Pi.
-  const loadEarlierHistory = useCallback(async (): Promise<boolean> => {
-    const room = roomRef.current
-    if (!room || historyFlightRef.current) return false
-    const hs = historyRef.current
-    if (hs.room !== room || (hs.status !== "more" && hs.status !== "error")) return false
-    if (hs.limit === "stale") {
-      resync(false)
-      return false
-    }
-    historyFlightRef.current = true
-    const gen = ++historyGenRef.current
+  const readHistory = useCallback<ReadHistory>(async input => {
     const owner = draftOwnerRef.current
-    applyHistory({ status: "loading", error: "" })
-    const alive = () => roomRef.current === room && historyGenRef.current === gen && draftOwnerRef.current === owner
-    try {
-      const page = await readBranchPage(room, transcriptRef.current.items, historyCursorRef.current, runCommand)
-      if (!alive()) return false
-      if (!page.messages.length) {
-        applyHistory({ status: "done", error: "", truncated: true, limit: undefined })
-        return false
-      }
-      historyCursorRef.current = page.cursor
-      dispatch({ type: "prepend", messages: page.messages })
-      applyHistory({ status: page.cursor ? "more" : "done", error: "", truncated: true, limit: undefined,
-        loads: historyRef.current.loads + 1, lastAdded: page.messages.length })
-      return true
-    } catch (error) {
-      if (alive()) {
-        const code = errorCode(error)
-        const limit = code === "stale_cursor" ? "stale" : code === "payload_too_large" ? "window" : undefined
-        applyHistory({ status: "error", error: error instanceof Error ? error.message : t("Failed to load earlier history"), truncated: true, limit })
-      }
-      return false
-    } finally {
-      if (historyGenRef.current === gen) historyFlightRef.current = false
-    }
-  }, [dispatch, draftOwnerRef, resync, runCommand])
+    const valid = () => !!history.room && history.room === roomRef.current && owner === draftOwnerRef.current &&
+      history.generation === historyGenRef.current && !lazySessionRef.current
+    if (!valid()) throw branchChanged()
+    const page = await readBranchPage(history.room, input, runCommand)
+    if (!valid()) throw branchChanged()
+    return page
+  }, [history.room, history.generation, draftOwnerRef, runCommand])
+
+  const refreshHistory = useCallback(() => {
+    if (history.room === roomRef.current && history.generation === historyGenRef.current) resync(false)
+  }, [history.room, history.generation, resync])
 
   /**
    * get_host_diag (P1 §11): host version / attach / recent error / log tail; passthrough only, no client defaults.
-   * Sends as device-level command in roster mode (no active session required); legacy relay uses room command.
+   * Read directly from attach where available. A room-only Pi reports its own state.
    */
   const getHostDiag = useCallback(async () => {
     const deviceId = selectedDeviceRef.current
@@ -4249,7 +4229,7 @@ export function useRelay(landing?: RelayLanding) {
       return runDeviceCommand(deviceId, "get_host_diag")
     }
     return runCommand("get_host_diag")
-  }, [library, runCommand, runDeviceCommand])
+  }, [runCommand, runDeviceCommand])
 
   const selectDevice = useCallback((id: string) => {
     if (selectedDeviceRef.current === id) return
@@ -4423,34 +4403,25 @@ export function useRelay(landing?: RelayLanding) {
     }
     onlineRef.current = true
     setNotice({ text: lazySendPhaseText("sending"), tone: "warn", codes: ["progress", "lazy-send"] })
-    const images = (send as LazySendWithImages).images ?? (send.image ? [send.image] : undefined)
-    const wireCid = hasCap(serverRef.current, "msg.cid") ? send.cid : ""
-    const args: Record<string, unknown> = wireCid ? { message: send.text, cid: wireCid } : { message: send.text }
+    const { cid, images, expectedSelection } = send
+    const args: Record<string, unknown> = { message: send.text, cid }
     if (images) args.images = images
-    const pendingModel = lazyPendingModelRef.current?.sessionId === send.sessionId ? lazyPendingModelRef.current : null
-    if (send.cid) {
-      noteLocalEchoCid(send.cid)
-      dispatch({ type: "echo", text: send.text, images, cid: send.cid, expectedSelection: expectedChoice(pendingModel) })
-    }
-    if (pendingModel) lazyPendingModelRef.current = null
+    noteLocalEchoCid(cid)
+    dispatch({ type: "echo", text: send.text, images, cid, expectedSelection })
+    let submitted = false
     try {
-      if (pendingModel) {
+      if (expectedSelection) {
         const expected = await prepareInitialPrompt({
-          run: commandSendRef.current, roomId: send.sessionId, active: isStillActive,
-          model: pendingModel.model, thinkingLevel: pendingModel.thinkingLevel,
+          run: commandSendRef.current, roomId: send.sessionId, active: isStillActive, ...expectedSelection,
         })
         if (!expected || !isStillActive()) return
         args.expectedSelection = expected
       }
       if (!isStillActive()) return
-      // Newly loaded session also honors composer delivery mode: steer / follow_up when busy, prompt when idle.
-      const plan = deliveryPlan(sendModeRef.current, busyRef.current)
-      pinnedCommandRoomRef.current = send.sessionId
-      const accepted = await commandSendRef.current(plan.command, args)
-      // Same accept-time truth as sendText: a queued disposition (the room
-      // was already busy when the lazy send landed) moves the bubble to
-      // awaiting instead of leaving it at "sending" until consumption.
-      if (send.cid && roomRef.current === send.sessionId) noteSendAccepted(send.sessionId, send.cid, accepted)
+      const plan = deliveryPlan(send.mode, busyRef.current)
+      submitted = true
+      await commandSendRef.current(plan.command, args, send.sessionId)
+      noteSendAccepted(send.sessionId, cid)
       if (lazySendRef.current?.token === token) {
         clearLazyTimers()
         setLazySend(stepLazySend(lazySendRef.current, { type: "submitted" }).send)
@@ -4460,14 +4431,15 @@ export function useRelay(landing?: RelayLanding) {
       if (!isStillActive()) return
       const message = error instanceof Error ? error.message : t("Send failed")
       setNotice((prev) => clearNoticeCode(prev, "lazy-send"))
-      if (pendingModel) {
-        setNotice({ text: message, tone: "bad", scope: `first-send:${send.cid}` })
+      // A timeout while configuring a model is never an ambiguous send.
+      // Pi has not seen the prompt, so a retry must reapply its choices.
+      if (!submitted) {
+        setNotice({ text: t("Message not sent. Review the draft and settings before sending.") + " " + message,
+          tone: "bad", scope: 'first-send:' + cid })
         void commandSendRef.current("get_state", {}, send.sessionId).catch(() => {})
       }
-      // Failure stays on bubble only: keep sending bubble, do not restore draft.
-      if (send.cid && roomRef.current === send.sessionId) {
-        dispatch({ type: "send-failed", cid: send.cid, error: message, drop: false, unknown: deliveryUnknown(errorCode(error)) })
-      }
+      dispatch({ type: "send-failed", cid, error: message, drop: false,
+        unknown: submitted && deliveryUnknown(errorCode(error)) })
       if (lazySendRef.current?.token === token) {
         clearLazyTimers()
         setLazySend(stepLazySend(lazySendRef.current, { type: "failed" }).send)
@@ -4520,8 +4492,8 @@ export function useRelay(landing?: RelayLanding) {
   }, [markLazyRoomReady])
 
   /** User clicked send on an unloaded session (including failed bubble retry): queue and submit once after start succeeds and room comes online; returns whether accepted. */
-  const queueLazySend = useCallback((selection: LazySelection, text: string, opts?: { fromDraft?: boolean; retryKey?: string; retryImages?: SendImage[] }): boolean => {
-    const fromDraft = opts?.fromDraft !== false
+  const queueLazySend = useCallback((selection: LazySelection, text: string, opts: LazyOptions): boolean => {
+    const { fromDraft } = opts
     if (!authedRef.current) { setNotice({ text: COPY.composerLinkDown, tone: "warn" }); return false }
     const device = devicesRef.current.find((item) => item.id === selection.deviceId)
     if (!device?.online) { setNotice({ text: COPY.deviceOffline, tone: "bad" }); return false }
@@ -4530,10 +4502,10 @@ export function useRelay(landing?: RelayLanding) {
       setNotice({ text: t("This session is running on another computer. Stop it there before sending here."), tone: "warn" })
       return false
     }
-    const attachedPlan = planSendImages(fromDraft ? [...pendingImagesRef.current] : opts?.retryImages ?? [])
+    const attachedPlan = planSendImages(fromDraft ? [...pendingImagesRef.current] : opts.retryImages ?? [])
     if (attachedPlan.notice) {
       setNotice({ text: attachedPlan.notice, tone: "warn" })
-      if (opts?.retryKey || (!text && !attachedPlan.images?.length)) return false
+      return false
     }
     const images = attachedPlan.images
     const token = ++lazyTokenSeq.current
@@ -4544,7 +4516,7 @@ export function useRelay(landing?: RelayLanding) {
       return false
     }
     const staged = lazyPendingModelRef.current
-    const expectedSelection = staged?.sessionId === selection.id ? expectedChoice(staged) : undefined
+    const expectedSelection = expectedChoice(opts.expected ?? (staged?.sessionId === selection.id ? staged : null))
     if (!channel.acceptsMessage(selection.id, "follow_up", text, localCid, images, undefined, {
       target: { deviceId: device.id, accountId: device.accountId, accessRevision: selection.accessRevision,
         clearedAt: selection.clearedAt, enc: !!selection.enc || device.auth === "key" }, expectedSelection,
@@ -4552,14 +4524,16 @@ export function useRelay(landing?: RelayLanding) {
       setNotice({ text: payloadLimitMessage(), tone: "bad" })
       return false
     }
-    const send: LazySendWithImages = { token, sessionId: selection.id, deviceId: selection.deviceId, phase: "starting", text, image: images?.[0] ?? null, images, cid: localCid }
+    const send: LazySend = { token, sessionId: selection.id, deviceId: selection.deviceId,
+      phase: "starting", text, images, cid: localCid, expectedSelection, mode: opts.mode }
+    if (staged?.sessionId === selection.id) lazyPendingModelRef.current = null
     lazyAcceptedRef.current = 0
     lazySubmitRef.current = 0
     suppressStartedRoomsRef.current.delete(`${selection.deviceId}:${selection.id}`)
     clearLazyTimers()
     setLazySend(send)
     if (fromDraft) { draftRef.current = ""; setDraft(""); clearPendingImages() }
-    if (opts?.retryKey) dispatch({ type: "drop", key: opts.retryKey })
+    if (opts.retryKey) dispatch({ type: "drop", key: opts.retryKey })
     noteLocalEchoCid(localCid)
     dispatch({ type: "echo", text, images, cid: localCid, expectedSelection })
     setNotice({ text: lazySendPhaseText("starting"), tone: "warn", codes: ["progress"] })
@@ -4851,7 +4825,8 @@ export function useRelay(landing?: RelayLanding) {
     transcript: transcript as Transcript,
     /** Long-session history backfill (R2-5): entry state (per room) + backfill action (get_entries command area). */
     history,
-    loadEarlierHistory,
+    readHistory,
+    refreshHistory,
     login,
     sendText,
     abort,

@@ -17,6 +17,7 @@
  * a non-extractable CryptoKey (viewerIdentity.ackCryptoKey) and RCKs are
  * imported non-extractable and held in memory only.
  */
+import { isCid } from "./protocol.ts"
 import { DATA_LIMITS } from "./data/contract.generated.ts"
 import { base64ToBytes, bytesToBase64 } from "./viewerIdentity.ts"
 import type { AgentMessage, AssistantEvent } from "./transcript.ts"
@@ -52,7 +53,9 @@ function defaultSubtle(subtle?: SubtleCrypto): SubtleCrypto {
 
 function splitSealed(ctB64: string): { iv: Uint8Array; data: Uint8Array } | null {
   const bytes = base64ToBytes(ctB64)
-  if (!bytes || bytes.length <= GCM_NONCE_BYTES + GCM_TAG_BYTES) return null
+  // Image-only prompts echo an authenticated empty string: nonce plus
+  // tag, with no payload bytes. Still authenticate the tag in openSealed.
+  if (!bytes || bytes.length < GCM_NONCE_BYTES + GCM_TAG_BYTES) return null
   return { iv: bytes.subarray(0, GCM_NONCE_BYTES), data: bytes.subarray(GCM_NONCE_BYTES) }
 }
 
@@ -409,6 +412,25 @@ export interface RoomEventDecryptResult {
   drop: boolean
 }
 
+/** Bind the short-lived receipt to this exact room, client id and
+ * ciphertext. A corrupted tag must never settle a same-text prompt. */
+async function verifiedDelivery(key: CryptoKey, room: string, envelope: ContentEnvelope, cid: unknown,
+  delivery: unknown, subtle?: SubtleCrypto) {
+  if (!room || !isCid(cid) || envelope.role !== "user" || !isContentEnvelope(delivery) ||
+      Object.keys(delivery).length !== 2 || !delivery.ct.length || delivery.ct.length > DATA_LIMITS.messageDeliveryCtMax ||
+      /[^A-Za-z0-9+/=]/.test(delivery.ct)) return false
+  const bytes = await openSealed(key, delivery.ct, subtle)
+  if (!bytes || bytes.length > DATA_LIMITS.messageDeliveryBytes) return false
+  try {
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    if (!body || Object.keys(body).length !== 4 || body.type !== "message.delivery" ||
+        body.room !== room || body.cid !== cid || typeof body.bodyHash !== "string" ||
+        !/^[a-f0-9]{64}$/.test(body.bodyHash)) return false
+    const digest = await defaultSubtle(subtle).digest("SHA-256", new TextEncoder().encode(envelope.ct))
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") === body.bodyHash
+  } catch { return false }
+}
+
 /**
  * Decrypt one room_event payload for an enc room before it reaches the
  * transcript reducer: message_start / message_end envelopes become real
@@ -486,12 +508,23 @@ export async function decryptRoomEvent(
   let failures = 0
 
   const message = event.message
+  if (event.type === "message_end" && owner?.encrypted && !isContentEnvelope(message)) return invalid()
   if (isContentEnvelope(message)) {
     const plain = key ? await decryptEnvelopeJson(key, message.ct, subtle) : null
     if (plain) editable().message = plain
     else {
       failures += 1
       editable().message = key ? undecryptableMessage(message.role) : keyMissingMessage(message.role)
+    }
+    if (event.type === "message_end" && (event.cid !== undefined || event.delivery !== undefined)) {
+      delete editable().delivery
+      if (!key || !owner?.encrypted || plain?.role !== "user" ||
+          !await verifiedDelivery(key, owner.room, message, event.cid, event.delivery, subtle)) {
+        // The body can still be genuine. Render it independently, without
+        // clearing a pending message or retry by text or by unbound id.
+        delete editable().cid
+        if (plain) failures++
+      }
     }
   }
 
@@ -551,8 +584,11 @@ export async function decryptRoomEvent(
  * pass would otherwise open -- anything else still waits for the key.
  */
 export function isKeylessDeliveryReceipt(event: Record<string, unknown>): boolean {
+  if (event.type === "remote_message_unknown") {
+    return Object.keys(event).length === 3 && isCid(event.cid) && Number.isSafeInteger(event.at) && Number(event.at) >= 0
+  }
   if (event.type !== "remote_message_delivered" && event.type !== "remote_message_failed" && event.type !== "remote_message_canceled") return false
-  if (isContentEnvelope(event)) return false
+  if (isContentEnvelope(event) || event.delivery !== undefined) return false
   if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return false
   if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return false
   const inner = event.assistantMessageEvent

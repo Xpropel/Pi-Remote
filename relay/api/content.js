@@ -3,13 +3,10 @@ const { contentPage } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
 const { limits } = require("../protocol.json");
 const { visibleSessions, pageStart } = require("../sessionPages");
-const { inspectPage, mayRead } = require("../store/searchPrivacy");
+const { mayRead } = require("../store/searchPrivacy");
+const { inspect } = require("./filePrivacy");
 const { validCiphertext } = require("../protectedPayload");
 const { contentGrant } = require("./settings");
-
-// Readers searching different terms in the same page can share the
-// policy check. The term, response and cancellation remain independent.
-const inspecting = new WeakMap();
 
 function snapshot({ index, rooms, accountId }, device) {
   if (rooms.cleanup?.unavailable) throw new ReadFailure("server_error");
@@ -28,44 +25,6 @@ function candidates(view, start, sealed) {
     }
   }
   return { rows, end };
-}
-
-function inspect(scope, device, reader, page, submit) {
-  let pending = inspecting.get(scope.store);
-  if (!pending) inspecting.set(scope.store, pending = new Map());
-  const id = JSON.stringify([scope.accountId, device.id, page.revision, page.start]);
-  let batch = pending.get(id);
-  if (!batch) {
-    if (pending.size >= 4) throw new ReadFailure("busy", 250);
-    const controller = new AbortController();
-    const readers = new Set();
-    batch = { controller, readers };
-    pending.set(id, batch);
-    inspectPage(scope, device, page.rows, controller.signal).then(
-      checks => complete(null, checks),
-      () => complete("server_error"),
-    );
-    function complete(code, checks) {
-      if (pending.get(id) !== batch) return;
-      pending.delete(id);
-      for (const task of readers) {
-        try {
-          if (code) task.reader.fail(code);
-          else task.submit(checks);
-        } catch (error) {
-          task.reader.fail(error instanceof ReadFailure ? error.code : "server_error");
-        }
-      }
-    }
-  }
-  const task = { reader, submit };
-  batch.readers.add(task);
-  reader.cancel = () => {
-    batch.readers.delete(task);
-    if (batch.readers.size || pending.get(id) !== batch) return;
-    pending.delete(id);
-    batch.controller.abort();
-  };
 }
 
 // An untrusted computer must never advance a cursor beyond the offered
@@ -146,8 +105,8 @@ function searchContent(scope, socket, params, reader) {
       params: { files: files.map(({ id, fileRevision, clearedAt }) => ({ id, fileRevision, clearedAt })), limit, query: params.query },
     }, reader, accept);
   }
-  if (sealed || !scope.store.persist || !page.rows.length) return submit(new Map());
-  inspect(scope, device, reader, page, submit);
+  if (sealed) return submit(new Map());
+  inspect(scope, device, reader, ["page", page.revision, page.start], page.rows, submit);
 }
 
 module.exports = { searchContent };

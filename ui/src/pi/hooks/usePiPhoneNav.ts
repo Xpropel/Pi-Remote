@@ -168,7 +168,6 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     },
     [later, pushConversation, rerun],
   )
-  const layerCountRef = useRef(0)
 
   const show = useCallback(
     (to: Target) => {
@@ -273,8 +272,6 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       window.history.replaceState(null, "", mobileRouteUrl(location.pathname, location.search, location.hash, routeRef.current))
       return
     }
-    const layerClosed = layerCountRef.current > layers.length
-    layerCountRef.current = layers.length
     if (arrived) {
       setOpening(null)
       setUnavailable(false)
@@ -297,7 +294,17 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       seenRef.current = { page, roomId, deviceId }
       return
     }
-    if (waitOpenRef.current || waitBackRef.current) return
+    const waiting = waitOpenRef.current
+    if (waiting) {
+      const selected = opening ?? { sessionId: roomId, deviceId }
+      if (page === "chat" && waiting.sessionId === selected.sessionId &&
+          (!waiting.deviceId || waiting.deviceId === selected.deviceId)) return
+      // A newer navigation owns the pending pop, even on another device
+      // using a copy of the same Pi session.
+      waitOpenRef.current = null
+      seenRef.current = null
+    }
+    if (waitBackRef.current) return
     const route = routeRef.current
     const base: PiPhoneBase = page === "chat" ? "chat" : "list"
     if (userPopRef.current) {
@@ -327,8 +334,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         return
       }
       if (step.kind === "push") {
-        // Opening session from search/command palette: overlay just closed and sentinel still exists; wait for pop to avoid pushing chat onto sentinel with an empty list entry
-        if (layerClosed && layers.length === 0 && historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))
+        // A command can close a sheet one commit before its destination
+        // arrives. Until popstate runs, the browser's current history entry
+        // still belongs to that sheet.
+        if (layers.length > 0) return
+        if (historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))
         else pushConversation(targetOf(step))
       } else {
         waitBackRef.current = true

@@ -132,7 +132,8 @@ test("host failures, hidden fields and oversized bodies produce a correlated ter
   for (const code of ["not_found", "payload_too_large", "crypto_required", "session_switched", "private_error"]) {
     await watch(viewer, "attempt")
     const read = await host.next(preview)
-    host.send({ ...read, type: "session_preview_result", ok: false, code })
+    const { previewId, fileRevision, sessionId, deviceId } = read
+    host.send({ type: "session_preview_result", previewId, fileRevision, sessionId, deviceId, ok: false, code })
     const status = await update(viewer, "attempt")
     stop(viewer, "attempt")
     assert.equal(status.state, "unavailable")
@@ -262,6 +263,7 @@ test("locking a preview at the same file revision retires every cached plaintext
   assert.equal((await update(first, "initial")).state, "loading")
   const locked = await host.next(preview)
   assert.notEqual(before.previewId, locked.previewId)
+  assert.equal(locked.requireSealed, true)
   const second = await connect(["crypto.content"])
   const pending = await watch(second, "reopened")
   assert.equal(pending.state, "loading")

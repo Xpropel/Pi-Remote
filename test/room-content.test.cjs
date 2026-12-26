@@ -559,3 +559,288 @@ test("an encrypted history cannot be replaced by an unaligned tail, partial migr
   const snap = relay.store.snapshot(room, { limit: 10, maxBytes: 64 * 1024 });
   assert.deepEqual(snap.items.map(item => JSON.parse(item).h), [...second, next].map(m => m.h));
 });
+
+async function beginMigration(t, options) {
+  const fixture = await setup(t, false, options);
+  const { relay, host, viewer, pointer, seal, claim } = fixture;
+  const originals = Array.from({ length: 5 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", timestamp: 1000 + i, content: "private record " + i,
+  }));
+  relay.store.seedOrMerge(room, originals);
+  relay.store.flushAll();
+  await reportKey(host, pointer.ackFp);
+  await reportKey(viewer, pointer.ackFp);
+  const reg = await claim();
+  assert.equal(reg.keyPending, true);
+  assert.equal(reg.msgCount, originals.length);
+  const id = random();
+  const messages = originals.map(m => ({ enc: 1, role: m.role, h: random(32), ct: seal(m) }));
+  const digest = (rows = originals) => {
+    const { canonicalJson } = require("../relay/canonicalJson");
+    const h = crypto.createHash("sha256");
+    const source = reg.migrationSource;
+    assert.ok(source);
+    assert.match(source.nonce, /^[0-9a-f]{32}$/);
+    h.update("pi-remote-migration-source-v1\n" + room + "\n" + source.rev + "\n" + source.nonce + "\n");
+    for (const row of rows) h.update(canonicalJson(row)).update("\n");
+    return h.digest("hex");
+  };
+  const page = (index, from, to) => ({
+    type: "snapshot", room, busy: false, ...pointer, enc: 1, messages: messages.slice(from, to),
+    migration: { id, index, from, baseRev: reg.rev, total: messages.length, lastHash: messages[to - 1].h, final: to === messages.length,
+      sourceDigest: digest() },
+  });
+  const intact = () => {
+    const live = relay.store.info(room);
+    assert.equal(live.rev, reg.rev);
+    assert.equal(live.enc, 0);
+    assert.equal(live.msgCount, originals.length);
+    assert.deepEqual(relay.store.snapshot(room).items.map(item => JSON.parse(item)), originals);
+  };
+  const start = async () => {
+    host.send(page(0, 0, 2));
+    const response = await host.type("migration_progress");
+    assert.deepEqual(response, { type: "migration_progress", room, id, index: 0, landed: 2, lastHash: messages[1].h });
+    intact();
+    assert.equal(relay.store.migrations.jobs.size, 1);
+    assert.equal(relay.rooms.peek(room).online, false);
+  };
+  return { ...fixture, originals, messages, reg, page, start, intact, id, digest };
+}
+
+test("only the final verified page enables the encrypted writer and activates the new generation", async t => {
+  const { relay, host, viewer, pointer, originals, open, page, start, id, reg, messages, intact } = await beginMigration(t);
+  await start();
+  const target = relay.store.migrations.jobs.get(room).file;
+  assert.ok(fs.existsSync(target));
+  assert.ok(!fs.readFileSync(target, "utf8").includes("private record"));
+  viewer.send({ type: "subscribe", id: "during", room });
+  assert.equal((await viewer.type("error", f => f.id === "during")).code, "crypto_required");
+  assert.equal(viewer.frames.some(f => f.type === "snapshot"), false);
+  host.send(page(1, 2, 4));
+  const middle = await host.type("migration_progress");
+  assert.equal(middle.landed, 4);
+  assert.equal(middle.lastHash, messages[3].h);
+  intact();
+  host.send(page(2, 4, 5));
+  assert.deepEqual(await host.type("migration_result"),
+    { type: "migration_result", room, ok: true, id, msgCount: 5, lastHash: messages[4].h });
+  const done = await host.type("room_registered");
+  assert.deepEqual(done.keyInfo, pointer);
+  assert.equal(done.keyPending, undefined);
+  assert.equal(done.msgCount, 5);
+  assert.notEqual(done.rev, reg.rev);
+  assert.equal(relay.rooms.peek(room).online, true);
+  assert.equal(fs.existsSync(target), false);
+  viewer.send({ type: "subscribe", room });
+  const snap = await viewer.type("snapshot");
+  assert.equal(snap.enc, 1);
+  assert.deepEqual(snap.messages.map(item => open(item.ct)), originals);
+  host.send(page(2, 4, 5));
+  assert.equal((await host.type("migration_result")).reason, "already_encrypted");
+  assert.equal(relay.store.info(room).rev, done.rev);
+});
+
+for (const cause of ["cancel", "new registration", "different pointer", "source progress", "disconnect", "revocation"]) {
+  test("staged encryption preserves the published history across " + cause, async t => {
+    const { relay, host, admin, id, claim, page, start, intact, reg } = await beginMigration(t);
+    await start();
+    const target = relay.store.migrations.jobs.get(room).file;
+    const last = page(1, 2, 5);
+    if (cause === "disconnect" || cause === "revocation") {
+      const transport = relay.rooms.peek(room).local;
+      const closed = require("node:events").once(transport, "close");
+      if (cause === "revocation") {
+        admin.send({ type: "device_revoke", id: "remove-device", deviceId,
+          adminToken: require("./helpers/key-room.cjs").ADMIN_TOKEN });
+        assert.equal((await admin.type("ack", f => f.id === "remove-device")).ok, true);
+      } else host.close();
+      await closed;
+    } else {
+      if (cause === "cancel") {
+        host.send({ type: "migration_cancel", room, id: random() });
+        await keyBarrier(host);
+        assert.equal(relay.store.migrations.jobs.size, 1);
+        host.send({ type: "migration_cancel", room, id });
+      }
+      if (cause === "new registration") assert.equal((await claim({ ...roomInfo, epoch: 2 })).keyPending, true);
+      if (cause === "different pointer") last.rckWrap = crypto.randomBytes(60).toString("base64");
+      if (cause === "source progress") {
+        relay.store.record(room, { type: "message_end", message: { role: "user", content: "later", timestamp: 12345 } });
+      }
+      host.send(last);
+      const result = await host.type("migration_result");
+      assert.equal(result.id, id);
+      assert.equal(result.ok, false);
+    }
+    assert.equal(relay.store.migrations.jobs.size, 0);
+    assert.equal(fs.existsSync(target), false);
+    if (cause === "source progress") {
+      assert.equal(relay.store.info(room).rev, reg.rev);
+      assert.equal(relay.store.info(room).msgCount, 6);
+    } else intact();
+  });
+}
+
+test("a small configured browser snapshot limit never converts a readable message into a hidden record", async t => {
+  const { host, id, page, intact, messages, seal } = await beginMigration(t, { maxSnapshotBytes: 1024 });
+  messages.at(-1).ct = seal({ content: "a".repeat(2048) });
+  const frame = page(0, 0, 5);
+  for (const migration of [frame.migration, { msgCount: 5, lastHash: messages.at(-1).h, sourceDigest: frame.migration.sourceDigest }]) {
+    host.send({ ...frame, migration });
+    const result = await host.type("migration_result");
+    assert.equal(result.id, migration.id && id);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "snapshot_cap");
+    intact();
+  }
+});
+
+test("an account key change interrupts conversion, even if the original fingerprint returns", async t => {
+  const { relay, host, viewer, start, intact, pointer, id, page, reg, claim } = await beginMigration(t);
+  await start();
+  await reportKey(host, random(8));
+  await reportKey(host, pointer.ackFp);
+  host.send(page(1, 2, 5));
+  let res = await host.type("migration_result", f => f.id === id);
+  assert.equal(res.ok, false);
+  assert.equal(relay.store.migrations.jobs.size, 0);
+  intact();
+  Object.assign(reg, await claim());
+  await start();
+  await reportKey(viewer, random(8));
+  host.send(page(1, 2, 5));
+  res = await host.type("migration_result", f => f.id === id);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "key_mismatch");
+  assert.equal(relay.store.migrations.jobs.size, 0);
+  intact();
+});
+
+test("the initial snapshot of an existing encrypted room cannot be reintroduced as a one-page migration", async t => {
+  const { relay, host, page, reg, id, pointer } = await beginMigration(t);
+  const data = page(0, 0, 5);
+  host.send(data);
+  assert.equal((await host.type("migration_result", f => f.id === id)).ok, true);
+  const active = await host.type("room_registered");
+  assert.notEqual(active.rev, reg.rev);
+  const prepared = { msgCount: data.messages.length, lastHash: data.messages.at(-1).h };
+  host.send({ ...data, rckWrap: crypto.randomBytes(60).toString("base64"), migration: prepared });
+  assert.equal((await host.type("migration_result")).reason, "already_encrypted");
+  assert.equal(relay.store.info(room).rev, active.rev);
+  assert.equal(relay.store.encInfo(room).rckWrap, pointer.rckWrap);
+});
+
+test("opaque payload validation accepts standard Base64 without padding ambiguity or non-ASCII substitutions", () => {
+  const { validCiphertext } = require("../relay/protectedPayload");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (const size of [28, 29, 30, 31, 32, 512, 65536, 1024 * 1024]) {
+    const value = crypto.randomBytes(size).toString("base64");
+    assert.equal(validCiphertext(value, value.length), true);
+    assert.equal(validCiphertext(value, value.length - 1), false);
+    assert.equal(validCiphertext(value + "A", value.length + 1), false);
+  }
+  for (let i = 0; i < 512; i++) {
+    const char = String.fromCharCode(i);
+    assert.equal(validCiphertext("A".repeat(31) + char + "B".repeat(8), 40), alphabet.includes(char));
+  }
+  for (const tail of ["=a==", "====", "A===", "a==b", "xx😃", "\r\n==", "XY\u0000Z", "Ｚ1=="]) {
+    assert.equal(validCiphertext("z".repeat(36) + tail, 40), false);
+  }
+  for (const invalid of [null, {}, 123, "A".repeat(36)]) assert.equal(validCiphertext(invalid, 40), false);
+});
+
+test("a malformed single-frame migration never publishes a pointer or crashes the writer", async t => {
+  const { host, page, intact, reg, claim } = await beginMigration(t);
+  const frame = page(0, 0, 5);
+  const trailer = { msgCount: 5, lastHash: frame.messages.at(-1).h, sourceDigest: frame.migration.sourceDigest };
+  for (const invalid of [
+    { ...frame, migration: { ...trailer, note: "unknown" } },
+    { ...frame, migration: trailer, busy: true },
+    { ...frame, migration: trailer, messages: frame.messages.map(m => ({ ...m, ct: "broken" })) },
+  ]) {
+    host.send(invalid);
+    const fail = await host.type("migration_result");
+    assert.equal(fail.ok, false);
+    intact();
+  }
+  assert.equal((await claim()).rev, reg.rev);
+});
+
+test("even a self-consistent ciphertext trailer must prove every original message against this registration", async t => {
+  const { host, relay, originals, digest, page, intact, claim, reg } = await beginMigration(t);
+  const old = digest();
+  const header = reg.migrationSource;
+  assert.equal(header.count, originals.length);
+  assert.equal(header.rev, reg.rev);
+  assert.equal(header.seq, reg.seq);
+  assert.deepEqual(header.hints, []);
+  assert.ok(!JSON.stringify(header).includes("private record"));
+  assert.ok(!JSON.stringify(header).includes(old));
+  const frame = page(0, 0, originals.length);
+  const full = { msgCount: originals.length, lastHash: frame.migration.lastHash };
+  const changed = structuredClone(originals);
+  changed[2].content += "-different";
+  for (const sourceDigest of [undefined, digest(changed), "x".repeat(64)]) {
+    for (const base of [frame.migration, full]) {
+      host.send({ ...frame, migration: { ...base, sourceDigest } });
+      const result = await host.type("migration_result");
+      assert.equal(result.ok, false);
+      assert.equal(result.reason, "source_mismatch");
+      assert.equal(relay.store.migrations.jobs.size, 0);
+      intact();
+    }
+  }
+  const next = await claim();
+  assert.notEqual(next.migrationSource.nonce, header.nonce);
+  host.send(frame);
+  assert.equal((await host.type("migration_result")).reason, "source_mismatch");
+  intact();
+  Object.assign(reg, next);
+  host.send({ ...frame, migration: { ...full, sourceDigest: digest() } });
+  assert.equal((await host.type("migration_result")).ok, true);
+  const after = await host.type("room_registered");
+  assert.equal(after.migrationSource, undefined);
+  assert.equal(after.enc, 1);
+  assert.equal(relay.store.sources.pending.size, 0);
+});
+
+test("encrypted delivery metadata belongs only to one user end and never enters replay", async t => {
+  const { host, viewer, relay, seal, open } = await setup(t);
+  viewer.send({ type: "subscribe", room });
+  await viewer.type("snapshot");
+  const send = event => host.send({ type: "event", room, event });
+  const next = type => viewer.type("room_event", f => f.room === room && f.event.type === type).then(f => f.event);
+  const cid = "remote-2";
+  const h = random(32);
+  const message = { enc: 1, h, role: "user", ct: seal({ role: "user", content: "a" }) };
+  const binding = { type: "message.delivery", room, cid, bodyHash: crypto.hash("sha256", message.ct) };
+  const delivery = { enc: 1, ct: seal(binding) };
+  const complete = { type: "message_end", cid, message, delivery };
+  for (const id of ["remote-1", cid]) {
+    send({ type: "remote_message", cid: id, h, enc: 1, ct: seal("a"), at: Date.now() });
+    assert.equal((await next("remote_message")).cid, id);
+  }
+  for (const patch of [
+    { cid: undefined }, { cid: "bad cid" }, { cid: "a".repeat(limits.cidMax + 1) },
+    { type: "message_start" }, { message: { ...message, role: "assistant" } },
+    { delivery: undefined }, { delivery: null }, { delivery: { ...delivery, text: "private" } },
+    { delivery: { enc: 1, ct: "text" } }, { delivery: { enc: 1, ct: "a".repeat(limits.messageDeliveryCtMax + 4) } },
+    { body: "private" },
+  ]) {
+    send({ ...complete, ...patch });
+    assert.equal((await host.type("error", f => f.room === room)).code, "crypto_required");
+  }
+  assert.equal(relay.store.info(room).msgCount, 0);
+  send({ type: "message_end", message });
+  await next("message_end");
+  send(complete);
+  const correlated = await next("message_end");
+  assert.deepEqual(correlated, complete);
+  assert.deepEqual(open(correlated.delivery.ct), binding);
+  assert.equal(relay.store.info(room).msgCount, 2);
+  const stored = relay.store.snapshot(room, { limit: 10, maxBytes: 16384 }).items.map(row => JSON.parse(row));
+  assert.deepEqual(stored.filter(row => row.remote).map(row => row.cid), ["remote-1"]);
+  assert.deepEqual(stored.filter(row => !row.remote), [message, message]);
+  assert.equal(JSON.stringify(stored).includes(delivery.ct), false);
+});

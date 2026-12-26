@@ -67,11 +67,12 @@ export function legacyRemainder(raw: string, left: OutboxState): string | null {
   const source = JSON.parse(raw)
   let changed = false
   for (const room of Object.keys(source.rooms)) {
-    const keep = new Set(outboxOf(left, room).map(row => row.cid))
-    const rows = source.rooms[room] as { cid: string }[]
+    // A recovered row may lack a wire id. Its original dedupe key is still unique.
+    const keep = new Set(outboxOf(left, room).map(row => row.dedupeKey))
+    const rows = source.rooms[room] as { dedupeKey: string }[]
     if (keep.size === rows.length) continue
     changed = true
-    if (keep.size) source.rooms[room] = rows.filter(item => keep.has(item.cid))
+    if (keep.size) source.rooms[room] = rows.filter(item => keep.has(item.dedupeKey))
     else delete source.rooms[room]
   }
   if (!changed) return raw
@@ -196,11 +197,11 @@ export function transactOutbox(
  * here. The owner check in the reducer protects a later browser claim. */
 export function pendingSettlements() {
   type Settlement = Extract<OutboxAction,
-    { type: "sent" | "handoff" | "fail" | "requeue" }>
+    { type: "handoff" | "fail" | "requeue" }>
   const pending = new Map<string, Settlement>()
   return {
     note(action: OutboxAction | null) {
-      if (action && (action.type === "sent" || action.type === "handoff" || action.type === "fail" || action.type === "requeue") &&
+      if (action && (action.type === "handoff" || action.type === "fail" || action.type === "requeue") &&
           action.owner) pending.set(action.cid, action)
     },
     snapshot: () => [...pending.values()],

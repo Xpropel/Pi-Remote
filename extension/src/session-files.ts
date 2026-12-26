@@ -227,7 +227,6 @@ export function canShareSession(bridge: any, verdict?: any): boolean {
     bridge.closeActiveShell("session_switched");
     bridge.abandonDeliveries("The session is no longer shared.");
     bridge.resetRemoteQueueForSession("The session is no longer shared.", "session_switched", bridge.roomId);
-    bridge.startedUserMessages.length = 0;
     bridge.pendingMessageReceipts.clear();
     bridge.pendingRemoteEchoes = [];
   }

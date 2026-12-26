@@ -124,15 +124,6 @@ export function sameToolSet(a: readonly string[], b: readonly string[]): boolean
   return b.every((name) => set.has(name))
 }
 
-/* ---------------- Fork (get_fork_messages, G08) ---------------- */
-
-export function forkMessagesOf(data: unknown): { id: string; text: string }[] {
-  const messages = isRecord(data) && Array.isArray(data.messages) ? data.messages : []
-  return messages.flatMap((item) =>
-    isRecord(item) && typeof item.entryId === "string" ? [{ id: item.entryId, text: String(item.text || t("User messages")).replace(/\s+/g, " ").slice(0, 80) }] : [],
-  )
-}
-
 /* ---------------- Live session export ---------------- */
 
 /** Single export size limit (extension enforces 512KB; errors instead of exporting half a file). */
@@ -213,12 +204,6 @@ export const TREE_FILTER_OPTIONS: readonly { value: "default" | "no-tools" | "us
   { value: "labeled-only", label: t("Bookmarks only") },
   { value: "all", label: t("All") },
 ]
-
-/** `tree` / `leafId` from `get_tree` response. */
-export function treeDataOf(data: unknown): { tree: unknown; leafId: string } {
-  const rec = isRecord(data) ? data : {}
-  return { tree: rec.tree ?? [], leafId: rec.leafId != null ? String(rec.leafId) : "" }
-}
 
 /** `navigate_tree` response -> one-line receipt message. */
 export function treeJumpNotice(data: unknown, summarize: boolean): string {

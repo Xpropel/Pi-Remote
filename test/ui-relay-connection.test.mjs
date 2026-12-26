@@ -178,9 +178,9 @@ test("wiring: session_archive uses LRU/touch/clear; branch reads invalidated on 
   assert.match(relay, /rememberSessionArchive\(archivesRef\.current/, "writes go through LRU")
   assert.match(relay, /touchSessionArchive\(archivesRef\.current/, "reads refresh LRU position")
   assert.match(relay, /archivesRef\.current\.clear\(\)/, "logout clears archive cache")
-  assert.match(relay, /historyCursorRef\.current = null/, "reset drops the previous branch cursor")
+  assert.match(relay, /generation: \+\+historyGenRef\.current/, "each full read creates a new lifetime")
   assert.ok((relay.match(/resetHistoryRead\(\)/g) || []).length >= 3, "clear, select and full snapshot invalidate the previous read")
-  assert.match(relay, /await readBranchPage\(room, transcriptRef\.current\.items, historyCursorRef\.current, runCommand\)/)
+  assert.match(relay, /await readBranchPage\(history\.room, input, runCommand\)/)
   assert.doesNotMatch(relay, /historyCacheRef|fetchHistoryWindow|discoverHistoryAnchor/, "no expanding reads or duplicate entry caches")
 })
 

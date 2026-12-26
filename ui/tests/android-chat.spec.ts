@@ -32,7 +32,7 @@ async function connectToList(
       const { type, id, room } = frame
       if (type === "auth") {
         send({
-          ...viewerHello, caps: ["err.v5", "sync.v3", "device.token", "msg.cid"],
+          ...viewerHello, caps: ["err.v5", "sync.v3", "device.token"],
           devices: [{ ...historyGrant, id: "home", name: "Laptop", online: true, platform: "linux" }],
           rooms: [{ enc: 0, id: "weekly", busy: false, accountId: "admin", name: "Weekly report", label: "Weekly report", cwd: "/reports", online: true, deviceId: "home" }],
         })
@@ -53,8 +53,10 @@ async function connectToList(
           send({ type: "ack", room, id, ok: true, data: { disposition: "queued" } })
           return
         }
-        const data = frame.command === "get_entries" && history ? history.read(frame.args) : { settings: {}, available: [] }
-        send({ type: "ack", room, id, ok: true, data })
+        if (frame.command === "get_entries" && history) {
+          const data = history.read(frame.args)
+          history.reply(() => send({ type: "ack", room, id, ok: true, data }))
+        } else send({ type: "ack", room, id, ok: true, data: { settings: {}, available: [] } })
       } else if (type === "ping") send({ type: "pong" })
     })
   })
@@ -439,14 +441,17 @@ type HistoryRequest = {
   view: string
   sessionId: string
   limit: number
+  branchRevision?: string
+  afterEntryId?: string
+  tail?: { kind: string; timestamp?: number; text: string }[]
   beforeEntryId?: string
   head?: { kind: string; timestamp?: number; text: string }[]
 }
 
-function historyFixture(count: number, initial: number, options: { largeTools?: boolean; staleOnce?: boolean } = {}) {
+function historyFixture(count: number, initial: number, options: { largeTools?: boolean; staleOnce?: boolean; missingOnce?: boolean; hold?: boolean } = {}) {
   const calls: HistoryRequest[] = []
-  const entries: { type: "message"; id: string; parentId: string | null; message: { timestamp: number } }[] = []
-  const add = (item: object) => {
+  const entries: { type: "message"; id: string; parentId: string | null; message: { timestamp: number; role: string; content: unknown } }[] = []
+  const add = (item: { role: string; content: unknown; toolName?: string; toolCallId?: string }) => {
     const index = entries.length
     entries.push({
       id: "m" + index, parentId: entries.at(-1)?.id ?? null, type: "message",
@@ -464,23 +469,46 @@ function historyFixture(count: number, initial: number, options: { largeTools?: 
     }
   }
   let subscriptions = 0
+  let held: (() => void) | undefined
   return {
     calls,
-    truncated: initial < count,
+    reply(send: () => void) {
+      if (options.hold) held = send
+      else send()
+    },
+    release: () => held?.(),
+    append(item: { role: string; content: unknown }) {
+      add(item)
+      return entries.at(-1)!.message
+    },
+    get truncated() { return initial < count || !!options.missingOnce && subscriptions === 0 },
     subscriptions: () => subscriptions,
     snapshot: () => {
       subscriptions++
+      if (subscriptions === 1 && options.missingOnce) return []
       return entries.slice(-initial * (options.largeTools ? 3 : 1)).map(e => e.message)
     },
     read(args: HistoryRequest) {
       calls.push(args)
+      const branchRevision = "bc".repeat(16)
+      if (args.view === "newer") {
+        const at = entries.findIndex(e => args.afterEntryId ? e.id === args.afterEntryId : e.message.timestamp === args.tail?.at(-1)?.timestamp)
+        if (at < 0) return null
+        const rows = entries.slice(at + 1, at + 1 + Math.min(16, args.limit))
+        const reachedLeaf = at + 1 + rows.length === entries.length
+        return {
+          view: "newer", branchRevision, sessionId: "weekly", afterEntryId: entries[at].id,
+          leafId: entries.at(-1)?.id, newestEntryId: rows.at(-1)?.id ?? null, entries: rows, reachedLeaf, limited: !reachedLeaf,
+        }
+      }
       const stop = entries.findIndex(e => args.beforeEntryId ? e.id === args.beforeEntryId : e.message.timestamp === args.head?.[0].timestamp)
       if (stop < 0) return null
       const anchor = entries[stop]
-      const start = Math.max(0, stop - args.limit)
+      const size = options.largeTools ? 3 * Math.floor(args.limit / 2) : entries.length > count ? 16 : args.limit
+      const start = Math.max(0, stop - size)
       const rows = entries.slice(start, stop)
       return {
-        view: "history", sessionId: "weekly", beforeEntryId: anchor.id, oldestEntryId: rows[0]?.id ?? null,
+        view: "history", branchRevision, sessionId: "weekly", beforeEntryId: anchor.id, oldestEntryId: rows[0]?.id ?? null,
         anchorParentId: options.staleOnce && calls.length === 1 ? "different-parent" : anchor.parentId,
         entries: rows, limited: start > 0, reachedRoot: start === 0,
       }
@@ -488,8 +516,8 @@ function historyFixture(count: number, initial: number, options: { largeTools?: 
   }
 }
 
-async function readHistory(page: Page, history: ReturnType<typeof historyFixture>, latest: number) {
-  const host = await connectToList(page, "light", true, "list", history)
+async function readHistory(page: Page, history: ReturnType<typeof historyFixture>, latest: number, native = true) {
+  const host = await connectToList(page, "light", native, "list", history)
   await page.locator('[data-pi-row-key="weekly"]').first().click()
   const list = page.locator(scroller)
   await expect(list.getByText("Record " + latest, { exact: true })).toBeAttached()
@@ -538,7 +566,7 @@ test("earlier history keeps the reading position, uses local rows first, and onl
   await move()
   await load.click()
   await expect(list.getByText("Record 260", { exact: true })).toBeAttached()
-  expect(history.calls[1]).toEqual({ view: "history", sessionId: "weekly", limit: 60, beforeEntryId: "m320" })
+  expect(history.calls[1]).toEqual({ view: "history", sessionId: "weekly", limit: 60, beforeEntryId: "m320", branchRevision: "bc".repeat(16) })
   await move(true)
   await list.getByText(/^Show \d+ newer messages/).click()
   expect((await measure()).last).toBe(879)
@@ -553,12 +581,20 @@ test("earlier history keeps the reading position, uses local rows first, and onl
 
 test("earlier history is recoverable after a complete snapshot evicts large tool results locally", async ({ page }) => {
   const history = historyFixture(36, 36, { largeTools: true })
-  const { list, measure, load } = await readHistory(page, history, 35)
-  expect((await measure()).first).toBeGreaterThan(0)
-  await load.click()
+  const { list, measure, load, move } = await readHistory(page, history, 35)
+  const collected = new Set<number>()
+  for (let i = 0; i < 12; i++) {
+    const position = await measure()
+    for (let row = position.first; row <= position.last; row++) collected.add(row)
+    if (position.first === 0) break
+    await move()
+    const earlier = list.getByText(/^Show \d+ earlier/)
+    if (await earlier.count()) await earlier.click()
+    else await load.click()
+  }
   await expect(list.getByText("Reached the beginning of the session")).toBeVisible()
-  expect(await measure()).toMatchObject({ first: 0, last: 35, count: 36 })
-  expect(history.calls).toHaveLength(1)
+  expect(collected.size).toBe(36)
+  expect(history.calls.length).toBeGreaterThan(0)
 })
 
 test("a mismatched history page is discarded and a refresh requests a new snapshot without sending the draft", async ({ page }) => {
@@ -618,4 +654,118 @@ test("a send from an older page returns to the live turn while remote arrivals l
   await expect(list.getByLabel("Working")).toHaveCount(0)
   expect((await measure()).gap).toBeLessThan(3)
   expect(history.calls).toHaveLength(0)
+})
+
+test("an empty truncated snapshot offers a fresh read instead of treating the session as empty", async ({ page }) => {
+  const history = historyFixture(2, 2, { missingOnce: true })
+  const host = await connectToList(page, "light", true, "list", history)
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  const list = page.locator(scroller)
+  await expect(list.getByText(/Recent messages are unavailable/)).toBeVisible()
+  await expect(list.getByText("Load", { exact: true })).toHaveCount(0)
+  await list.getByText("Refresh", { exact: true }).click()
+  await expect(list.getByText("Record 1")).toBeVisible()
+  await expect(list.getByText(/Recent messages are unavailable/)).toHaveCount(0)
+  expect(history.subscriptions()).toBe(2)
+  expect(history.calls).toEqual([])
+  expect(host.sends).toEqual([])
+})
+
+test("remote turns cannot dislodge a reading page and the missing interval can be paged in both directions", async ({ page }) => {
+  const history = historyFixture(44, 44)
+  const { list, measure, host, move } = await readHistory(page, history, 43)
+  const transcript = list.locator('[data-pi-part="transcript"]')
+  await list.evaluate(el => { el.scrollTop = 760 })
+  await expect(transcript).toHaveAttribute("data-pi-stick", "free")
+  const anchor = list.getByText("Record 16", { exact: true })
+  const initial = await anchor.boundingBox()
+  const text = "reading ".repeat(8192)
+  for (let i = 44; i < 164; i++) {
+    host.event({ type: "message_end", message: history.append({ role: "user", content: "Record " + i }) })
+    host.event({ type: "message_end", message: history.append({ role: "assistant", content: text + " Response " + i }) })
+  }
+  await expect(transcript).toHaveAttribute("data-pi-new-count", "240", { timeout: 20000 })
+  await expect(anchor).toBeInViewport()
+  expect(Math.abs((await anchor.boundingBox())!.y - initial!.y)).toBeLessThan(3)
+  expect(await measure()).toMatchObject({ first: 0, last: 43 })
+  const newer = list.getByText("Load newer messages", { exact: true })
+  let last = 43
+  for (let step = 0; step < 5; step++) {
+    await move(true)
+    await newer.click()
+    await expect.poll(async () => (await measure()).last).toBeGreaterThan(last)
+    const position = await measure()
+    expect(position.first).toBeLessThanOrEqual(last + 1)
+    expect(position.last - position.first + 1).toBe(position.count)
+    last = position.last
+  }
+  expect(history.calls[0].tail?.at(-1)?.text).toBe("Record 43")
+  expect(history.calls.length).toBeLessThan(5) // reuse large rows from each received page
+  expect(history.calls.length).toBeGreaterThan(1)
+  for (const command of history.calls.slice(1)) {
+    expect(command).toMatchObject({ view: "newer", branchRevision: "bc".repeat(16) })
+    expect(command.afterEntryId).toBeTruthy()
+    expect(command.tail).toBeUndefined()
+  }
+  await move()
+  const prior = (await measure()).first
+  await list.getByText("Load", { exact: true }).click()
+  await expect.poll(async () => (await measure()).first).toBeLessThan(prior)
+  const older = history.calls.at(-1)!
+  expect(older.view).toBe("history")
+  expect(older.beforeEntryId).toBeTruthy()
+  expect(older.branchRevision).toBe("bc".repeat(16))
+  await page.getByRole("button", { name: "Scroll to bottom" }).click()
+  await expect(transcript).toHaveAttribute("data-pi-stick", "bottom")
+  await expect.poll(async () => (await measure()).gap).toBeLessThan(3)
+  expect((await measure()).last).toBe(163)
+})
+
+test("a final reply remains final and can be copied when a reader outlives the live tail", async ({ page }) => {
+  const history = historyFixture(44, 44)
+  await page.addInitScript(() => {
+    const local = { writeText: async (s: string) => {
+      document.documentElement.dataset.copied = s === "Finished work" ? "final" : "other"
+    } }
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: local })
+  })
+  const { host, list, move } = await readHistory(page, history, 43, false)
+  await page.getByRole("button", { name: "Scroll to bottom" }).click()
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "bottom")
+  const stamp = Date.now()
+  const message = { role: "assistant", timestamp: stamp, provider: "test", model: "small" }
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { ...message, content: [] } })
+  host.event({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Not finished" } })
+  await expect(list.getByText("Not finished", { exact: true })).toBeAttached()
+  await move()
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "free")
+  host.event({ type: "message_end", message: { ...message, content: "Finished work", stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  await expect(list.getByText("Finished work", { exact: true })).toBeAttached()
+  const text = "later ".repeat(11300)
+  for (let i = 0; i < 90; i++) {
+    host.event({ type: "message_end", message: { role: "user", content: text + i, timestamp: stamp + i + 1 } })
+  }
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-new-count", "90")
+  await expect(list.getByText("Finished work", { exact: true })).toBeAttached()
+  await expect(list.getByText("Not finished", { exact: true })).toHaveCount(0)
+  await move(true)
+  await list.locator('[data-cw-id="pi-reply-copy"]').last().click()
+  await expect(page.locator("html")).toHaveAttribute("data-copied", "final")
+})
+
+test("returning to the tail retires a page that is still loading", async ({ page }) => {
+  const history = historyFixture(100, 40, { hold: true })
+  const { list, measure, host, load } = await readHistory(page, history, 99)
+  await load.click()
+  await expect(list.getByText("Loading earlier messages…")).toBeVisible()
+  await page.getByRole("button", { name: "Scroll to bottom" }).click()
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "bottom")
+  history.release()
+  host.event({ type: "message_end", message: { role: "user", content: "Record 100", timestamp: Date.now() } })
+  await expect(list.getByText("Record 100", { exact: true })).toBeInViewport()
+  expect(await measure()).toMatchObject({ first: 60, last: 100 })
+  await expect(load).toBeAttached()
+  expect(history.calls).toHaveLength(1)
 })

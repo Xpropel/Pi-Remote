@@ -961,7 +961,7 @@ test("repeated in-flight requests from one socket do not multiply waiters, timer
   t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
   const host = await localRoom(relay);
   const v = await authedViewer(relay);
-  const frame = { type: "command", id: "same", room: ROOM, command: "prompt", args: {message:"once"}, dedupeKey:"one" };
+  const frame = { type: "command", id: "same", room: ROOM, command: "prompt", args: {message:"once", cid:"one-pending"}, dedupeKey:"one" };
   v.send(frame);
   const original = await host.type("command");
   await v.type("command_accepted");
@@ -981,7 +981,7 @@ test("repeated in-flight requests from one socket do not multiply waiters, timer
   const cached = await v.type("ack", f => f.id === "late");
   assert.equal(cached.dedup, true);
   assert.equal(cached.data.n, 1);
-  for (const replace of [{ dedupeKey: null }, { dedupeKey: "missing" }, { args: {message:"other"} }]) {
+  for (const replace of [{ dedupeKey: null }, { dedupeKey: "missing" }, { args: {message:"other", cid:"one-pending"} }]) {
     v.send({ ...frame, ...replace, id: "no-match", lookupOnly: true });
     const r = await v.wait(f => f.id === "no-match");
     assert.equal(r.type, "ack");
@@ -1018,11 +1018,15 @@ test("pending cid blocks a second send from another tab before and after queue a
   assert.equal((await first.type("ack")).ok, true);
   assert.equal((await second.type("ack")).data.disposition, "queued");
   await refused({ ...frame, id: "different-key", command: "steer", dedupeKey: "other-key" });
-  await refused({ type: "message", id: "legacy", room: ROOM, cid: frame.args.cid, text: frame.args.message });
-  second.send({ type: "message", id: "new-legacy", room: ROOM, cid: "next", text: frame.args.message });
-  assert.equal((await second.type("ack")).ok, true);
-  await host.type("message");
-  await refused({ ...frame, id: "after-legacy", args: { ...frame.args, cid: "next" } });
+  for (const cid of [frame.args.cid, "next"]) {
+    second.send({ type: "message", id: "retired", room: ROOM, cid, text: frame.args.message });
+    assert.equal((await second.type("error", f => f.id === "retired")).code, "unknown_type");
+  }
+  second.send({ ...frame, id: "fresh", command: "steer", args: { ...frame.args, cid: "next" } });
+  const fresh = await host.type("command", f => f.args.cid === "next");
+  host.send({ type: "command_result", id: fresh.id, room: ROOM, ok: true });
+  assert.equal((await second.type("ack", f => f.id === "fresh")).ok, true);
+  await refused({ ...frame, id: "cross-mode", args: { ...frame.args, cid: "next" } });
   second.send({ ...frame, id: "new", args: { ...frame.args, cid: "another" } });
   const next = await host.type("command");
   assert.equal(next.args.cid, "another");
@@ -1520,8 +1524,9 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
     });
     v.send({ id: "first", room: ROOM, type: "command", command: "prompt", args: { cid: "first", message: "one" } });
     await until(() => release, "first flush");
-    v.send({ id: "side", type: "message", room: "another", cid: "side", text: "two" });
-    await other.type("message");
+    v.send({ id: "side", type: "command", command: "prompt", room: "another", args: { cid: "side", message: "two" } });
+    const side = await other.type("command", f => f.args.cid === "side");
+    other.send({ type: "command_result", room: "another", id: side.id, ok: true });
     await v.type("ack", f => f.ok && f.id === "side");
     assert.ok(!host.frames.some(f => f.type === "command"));
     assert.ok(!v.frames.some(f => f.id === "first"));
@@ -1533,11 +1538,13 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
       await closing;
     } else if (scenario === "order") {
       v.send({ id: "abort", type: "command", command: "abort", room: ROOM });
-      v.send({ id: "ordered", type: "message", room: ROOM, cid: "next", text: "three" });
+      v.send({ id: "ordered", type: "command", command: "follow_up", room: ROOM, args: { cid: "next", message: "three" } });
       release();
       const f = await host.type("command");
-      await host.type("message");
-      assert.deepEqual(host.frames.filter(f => ["message", "command"].includes(f.type)).map(f => f.command || f.type), ["prompt", "abort", "message"]);
+      const tail = await host.type("command", frame => frame.command === "follow_up");
+      assert.deepEqual(host.frames.filter(f => f.type === "command").map(f => f.command), ["prompt", "abort", "follow_up"]);
+      host.send({ type: "command_result", room: ROOM, id: tail.id, ok: true });
+      await v.type("ack", x => x.id === "ordered" && x.ok);
       const abort = await host.type("command", event => event.command === "abort");
       host.send({ type: "command_result", room: ROOM, id: abort.id, ok: true });
       await v.type("ack", x => x.id === "abort" && x.ok);

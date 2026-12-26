@@ -9,7 +9,7 @@ export const PROTO = DATA_PROTOCOL
 export const CLIENT_VERSION = "5.0.0"
 
 export const VIEWER_CAPS = [
-  "err.v5", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect",
+  "err.v5", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect",
   "room.attention", "room.dialogs", "room.activity", "prefs.sync", "prefs.confirm", "room.inbox",
   "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers",
   "viewer.live-replay", "shell.input",

@@ -4,8 +4,7 @@
  * runtime dependencies so Node unit tests can import directly.
  */
 import type { TOOL_END_META_MAX } from "../chat/capsules/terminalModel.ts"
-import type { LazySend } from "./lazySession.ts"
-import type { AgentMessage, SendImage } from "./transcript.ts"
+import type { AgentMessage } from "./transcript.ts"
 import { t } from "../i18n/index.ts"
 
 /** Stable notice category: clear notices by category rather than relying solely on message regexes (copy changes and errors may coincidentally match). */
@@ -23,9 +22,6 @@ export type Queue = { steering: AgentMessage[]; followUp: AgentMessage[] }
 
 /** Assistant turn completion signal: monotonic seq consumed once by UI; error distinguishes success/error badge. */
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
-
-/** LazySend in lazySession.ts declares only the single-image field; extra images pass through as additional properties. */
-export type LazySendWithImages = LazySend & { images?: SendImage[] }
 
 /**
  * Per-room content-crypto status surfaced to the UI (crypto Phase 3,
@@ -84,14 +80,13 @@ export interface UsageState {
 }
 
 export interface HistoryState {
+  generation: number
   room: string
   status: "more" | "loading" | "error" | "done"
   error: string
   truncated: boolean
   historyIncomplete?: boolean
   limit?: "recent" | "empty" | "window" | "stale"
-  loads: number
-  lastAdded: number
 }
 
 export interface PendingBackfill {

@@ -1,16 +1,10 @@
-# pi Terminal Data Interface Specification (Streaming)
+# Historical Pi streaming interface through protocol 4
 
-> For readyUI component development. This document defines the complete format of **all streaming data seen by mobile/web clients**:
-> **identical** to using pi manually in a local terminal — thinking process, tool calls, task queues, retries, and compaction, nothing omitted.
->
-> Data pipeline: `local pi (official CLI) -> pi-remote-sync extension -> relay(7001) -> relay(7002) -> your UI`
->
-> **Protocol v4**, compatible with v3. The device and session frame examples below include legacy shapes. Follow the [personal data API](../DOC/personal-data-api.md) when implementing negotiated pages, roster deltas, preview watches or cancellation. The [private team API](../DOC/team-api.md) runs on a separate service.
-> Reference implementations: `ui/src/relay/sync.ts` (snapshot/event alignment rules), `ui/src/relay/commands.ts` (command timeouts and retries).
+> **Archived reference.** The personal relay accepts protocol 5 only. The handshake, capabilities, commands and data frames below belong to earlier releases. Use [personal relay synchronization](../protocol/relay-sync.md), [the data API](../DOC/personal-data-api.md) and the [executable codecs](../protocol/personal.mts) when working on viewers. The [team service](../DOC/team-api.md) has a separate API.
 
 ---
 
-## 0. Version Updates (Frontend Must-Read)
+## 0. Version history
 
 ### v4 (Handshake / Error Codes / Message IDs / Device Tokens - 2026-10-09, Round 1)
 
@@ -150,7 +144,7 @@ Use `get_projection` for full context and `get_system_prompt` for the system pro
 - **New `usage_state` downlink frame** (§4.7.1): pi TUI footer data ("context usage + cumulative tokens and cost") now **pushes live** to the UI — after each assistant message ends, compaction ends, turn settles, and session binds (skipped when payload unchanged); sent alongside snapshot on `subscribe`, so status bars **require no polling**
   - Contents: `tokens{input,output,cacheRead,cacheWrite,total}` (incl. cache read/write), `cost`, `usageByKind` (non-message usage grouped by kind, e.g. `cache_warm`), `costByModel` (per `provider/model`, matching terminal `/session`), `contextUsage` (official `ctx.getContextUsage()`)
 - **`get_session_stats` accounting aligned with official pi** (previously undercounted three sources): any message carrying usage such as `toolResult` (nested tool calls), `compaction` / `branch_summary` entry usage (summary generation cost), and `usage` entries (previously counted without kind breakdown)
-- **`get_context_usage` shape confirmed**: `{tokens, contextWindow, percent}` (`percent` is a 0-1 fraction; `tokens`/`percent` may briefly be `null` right after compaction — official semantics)
+- **`get_context_usage` shape confirmed**: `{tokens, contextWindow, percent}` (`percent` uses percentage points (100 means full); `tokens`/`percent` may briefly be `null` right after compaction — official semantics)
 - 49/49 E2E passed (incl. live `usage_state` pushes and `get_session_stats` breakdowns)
 
 ### v2.6 (bash Defect Fix: Output Enters Model Context - 2026-10-08)
@@ -441,7 +435,7 @@ Sent only when busy/idle **flips**. Drives bottom "generating" bar, composer pla
   "cost":0.0021,
   "usageByKind":{"cache_warm":{"count":1,"tokens":{"input":0,"output":0,"cacheRead":50000,"cacheWrite":0,"total":50000},"cost":0.015}},
   "costByModel":{"stepfun/step-5-preview":0.0021},
-  "contextUsage":{"tokens":977,"contextWindow":1024000,"percent":0.000954}
+  "contextUsage":{"tokens":977,"contextWindow":1024000,"percent":0.0954}
 }}
 ```
 
@@ -452,7 +446,7 @@ The pi TUI footer shows "cwd, session, model, context usage, cumulative tokens a
 - `tokens` includes cache read/write (`cacheRead`/`cacheWrite`) directly
 - `usageByKind` splits **non-message usage** by kind (e.g., `cache_warm`; unknown kinds still roll into totals and render verbatim — UI must not reject them)
 - `costByModel` splits cost by `provider/model`: when a virtual model routes to physical models, each physical model's spend is visible (matching terminal `/session`)
-- `contextUsage` = official `ctx.getContextUsage()` (same estimate used by compaction threshold and footer); `percent` is 0-1 fraction; `tokens`/`percent` may briefly be `null` after compaction until the first post-compaction reply reports usage
+- `contextUsage` = official `ctx.getContextUsage()` (same estimate used by compaction threshold and footer); `percent` uses percentage points (100 means full); `tokens`/`percent` may briefly be `null` after compaction until the first post-compaction reply reports usage
 - Pull equivalents: `get_session_stats` (same data + message counts), `get_context_usage` (`contextUsage` only)
 
 ### 4.8 `room_offline`

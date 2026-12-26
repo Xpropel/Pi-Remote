@@ -48,6 +48,7 @@ test("machine-readable HTTP and socket contracts, browser mirror and handlers st
       assert.equal(method, route.method.toLowerCase())
       assert.equal(path, BASE + route.path)
       assert.equal(entry["x-replayable"], route.durable)
+      assert.equal(!!entry["x-read-only"], !!route.readOnly)
       assert.deepEqual(entry.responses[200].content["application/json"].schema, browser[entry.operationId].success.json)
       if (method !== "get") assert.deepEqual(entry.requestBody.content["application/json"].schema, route.body.json)
       const names = [...path.matchAll(/\{(\w+)\}/g)].map(match => match[1])
@@ -86,7 +87,7 @@ test("machine-readable HTTP and socket contracts, browser mirror and handlers st
   const marker = new RegExp(privacy.pattern, privacy.flags)
   for (const prefix of Object.values(openapi["x-credentialKinds"])) assert(marker.test(prefix + "." + "1".repeat(32) + "."))
   assert(!marker.test("The ptm1 format"))
-  assert.deepEqual(privacy.body, ["name", "device", "title", "message", "rejectionReason"])
+  assert.deepEqual(privacy.body, ["name", "device", "title", "message", "rejectionReason", "term"])
   assert.equal(openapi.components.schemas.Name["x-maxUtf16Units"], 64)
   assert.equal(openapi.components.schemas.Prompt.pattern, "\\S")
   const body = { message: "  \n", operationId: randomUUID(), projectRevision: 1 }
@@ -117,7 +118,19 @@ test("an independently routed HTTP client completes every team operation using t
     const route = routes.get(operation)
     assert(route, operation)
     const path = route.path.replace(/\{(\w+)\}/g, (_, key) => params[key])
-    const response = await fetch(f.base + path + (query ? "?" + new URLSearchParams(query) : ""), {
+    const paramsOnWire = new URLSearchParams()
+    for (const [name, value] of Object.entries(query ?? {})) {
+      const field = route.operation.parameters.find(item => item.in === "query" && item.name === name)
+      assert(field)
+      if (field.schema.type === "array") {
+        assert.equal(field.style, "form")
+        assert.equal(field.explode, false)
+        assert.equal(field.schema.uniqueItems, true)
+        assert(Array.isArray(value) && value.every(option => field.schema.items.enum.includes(option)))
+        paramsOnWire.set(name, value.join(","))
+      } else paramsOnWire.set(name, value)
+    }
+    const response = await fetch(f.base + path + (query ? "?" + paramsOnWire : ""), {
       method: route.method.toUpperCase(),
       headers: { ...(token ? { Authorization: "Bearer " + token } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body && JSON.stringify(body),
@@ -228,6 +241,16 @@ test("an independently routed HTTP client completes every team operation using t
   assert.equal((await call("history", writer, p)).total, 0)
   assert.equal((await call("task", writer, taskRef)).state, "dismissed")
   assert.deepEqual((await call("messages", writer, th)).items, [])
+  const lookup = routes.get("searchMessages")
+  assert.equal(lookup.method, "post")
+  assert.equal(lookup.operation["x-read-only"], true)
+  assert.equal(lookup.operation["x-replayable"], false)
+  assert.equal(lookup.operation.parameters.some(param => param.in === "query"), false)
+  const hidden = await call("searchMessages", writer, th, { projectRevision: 1, term: "review" })
+  assert.deepEqual(hidden.items, [])
+  assert.deepEqual(hidden.scan, { first: null, last: null, count: 0, bytes: 0 })
+  assert.equal(hidden.upper, null)
+  assert.deepEqual(hidden.page, { previous: null, next: null })
   await call("deleteThread", admin, th, { ...mutation(), proof })
   await call("logout", writer, {}, {})
   const current = await call("grants", admin, target)
@@ -237,6 +260,10 @@ test("an independently routed HTTP client completes every team operation using t
   await call("removeProject", admin, p, { ...await guard(), projectRevision: revision })
   const log = await call("audit", admin)
   assert(!JSON.stringify(log).includes("Please review"))
+  const sessionLog = await call("audit", admin, {}, undefined, { labels: ["create_session", "delete_session"] })
+  assert.deepEqual(sessionLog.items.map(row => row.action), ["delete_session", "create_session"])
+  const labeled = await call("audit", admin, {}, undefined, { labels: ["reject"], q: "resubmit" })
+  assert.deepEqual(labeled.items.map(row => row.action), ["resubmit", "reject"])
   assert.deepEqual([...called].sort(), [...routes.keys()].sort())
 })
 

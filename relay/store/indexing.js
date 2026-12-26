@@ -31,9 +31,7 @@ const {
   cleanCid,
   cleanToolMeta,
   safeRoomId,
-  contentText,
   hashOf,
-  cleanEchoH,
   envelopeFrameJson,
   remoteEnvelopeJson,
   encMetaOf,
@@ -426,10 +424,7 @@ const indexingMethods = {
         }
         room.msgCount += 1;
         this._cachePush(room, this._entryFromRecord(record, trimmed));
-        if (record.role === "user") {
-          const supersedeHash = cleanEchoH(record.echoH) || (typeof record.h === "string" && HMAC_HEX_RE.test(record.h) ? record.h : null);
-          if (supersedeHash) this._supersedePendingByH(room, supersedeHash);
-        }
+        this._indexEcho(room, record, record);
       } else if (record.k === "msg" && record.m) {
         if (record.m.role === "system") return;
         if (!room.firstMsgHash) {
@@ -441,7 +436,7 @@ const indexingMethods = {
         }
         room.msgCount += 1;
         this._cachePush(room, this._entryFromRecord(record, trimmed));
-        if (record.m.role === "user" && room.pendingRemotes.length) this._supersedePending(room, contentText(record.m));
+        this._indexEcho(room, record, record.m);
       } else if (record.k === "remote") {
         if (record.enc === 1 && typeof record.ct === "string") {
           this._rememberRemote(room, { seq: record.seq, h: record.h, ct: record.ct, cid: cleanCid(record.cid) });
@@ -1159,6 +1154,7 @@ const indexingMethods = {
     try {
       if (operation.op === "record") this.record(room.id, operation.event);
       else if (operation.op === "toolEnd") this.recordToolEnd(room.id, operation.event);
+      else if (operation.op === "settleRestored") this.settleRestored(room.id, operation.ids, operation.current);
       else if (operation.op === "remoteFailed") this.markRemoteFailed(room.id, operation.text, operation.cid, operation.h);
       else if (operation.op === "seed") this.seedOrMerge(room.id, operation.messages, { truncated: operation.truncated, keepLive: operation.keepLive });
       else if (operation.op === "append") this.appendMessages(room.id, operation.base, operation.messages);

@@ -1,6 +1,9 @@
 "use strict";
-const { isArchive } = require("./api/contract.mjs");
+const { isArchive, previewReply } = require("./api/contract.mjs");
 const { hasCap } = require("./wire");
+const { knownProtected, mayRead } = require("./store/searchPrivacy");
+const { inspectFile, checkPlaintext, selectionKey } = require("./api/filePrivacy");
+const { ReadFailure } = require("./api/replies");
 const {
   publish, updateWatchers, stopPreview, fetchPreview, acceptPreview, discardPreview,
 } = require("./previewRequests");
@@ -54,14 +57,19 @@ class ArchiveCache {
     return JSON.parse(entry.body);
   }
 
-  put(device, body, fileRevision, policy = false) {
+  put(device, body, fileRevision, policy = false, access = {}) {
     this.forget(device, body?.id);
     if (!device || !isArchive(body) || (policy && body.enc !== 1)) return false;
     const text = JSON.stringify(body);
     const bytes = Buffer.byteLength(text);
     if (bytes > Math.min(ARCHIVE_MAX_BYTES, this.maxBytes)) return false;
     const archives = device.archives ??= new Map();
-    const entry = { device, id: body.id, fileRevision, policy, host: device.conn, bytes, body: text };
+    // Do not retain a socket, timer or reader via the completed request.
+    // Highly segmented sessions remain readable without filling the cache
+    // with a second large index of disk versions.
+    const { checks, selection } = access;
+    if (checks?.get(body.id)?.files.length > 64) return true;
+    const entry = { device, id: body.id, fileRevision, policy, host: device.conn, bytes, body: text, selection, checks };
     this.bytes += bytes;
     archives.set(entry.id, entry);
     this.lru.set(entry, true);
@@ -82,9 +90,33 @@ function status(rooms, accountId, deviceId, id) {
 // A file revision describes the source on disk, not its current privacy
 // settings. Re-keying the excerpt or locking a room must also retire a
 // previous plaintext cache and any read that began under the old policy.
-function previewPolicy(device, row, config, store) {
+function previewPolicy(device, row, config, store, rooms) {
   return row.firstMessageEnc?.ct ||
-    !!(device.requiresSealedContent || config.cryptoPlaintextRooms === "deny" || store?.encInfo(row.id));
+    !!(device.requiresSealedContent || config.cryptoPlaintextRooms === "deny" ||
+      (store && knownProtected(store, rooms, row.id)));
+}
+
+function revision(device, row) {
+  return JSON.stringify([selectionKey(row), device.platform, device.sessionPolicy?.revision]);
+}
+
+function beginRead(device, row, policy, rooms, config, index, store) {
+  const { accountId, id: deviceId } = device;
+  const access = { selection: revision(device, row) };
+  if (!policy && store?.persist) {
+    const scope = { accountId, rooms, store };
+    access.inspect = (reader, submit) => inspectFile(scope, device, reader, row, checks => {
+      const blocked = status(rooms, accountId, deviceId, row.id);
+      if (blocked) throw new ReadFailure(blocked);
+      const latest = index.getSession(accountId, deviceId, row.id);
+      if (!latest || latest.deleted) throw new ReadFailure("not_found");
+      if (device.accessFailed || access.selection !== revision(device, latest)) throw new ReadFailure("session_switched");
+      if (previewPolicy(device, latest, config, store, rooms)) throw new ReadFailure("crypto_required");
+      checkPlaintext(scope, checks, latest);
+      submit(checks);
+    });
+  }
+  return fetchPreview(device, row.id, rooms, config, row.fileRevision, policy, access);
 }
 
 function requestPreview(socket, frame, { devices, rooms, index, accountId, config, store }) {
@@ -100,15 +132,19 @@ function requestPreview(socket, frame, { devices, rooms, index, accountId, confi
   if (blocked) return report(blocked);
   if (!row || row.deleted) return report("not_found");
   if (!device?.online || !device.conn) return report("device_offline");
+  watch.selection = revision(device, row);
   watch.fileRevision = row.fileRevision;
-  watch.policy = previewPolicy(device, row, config, store);
+  watch.policy = previewPolicy(device, row, config, store, rooms);
+  const saved = device.archives?.get(id);
+  if (saved && (saved.selection !== watch.selection || saved.policy !== watch.policy ||
+      (!watch.policy && store?.persist && (!saved.checks || !mayRead({ store, rooms }, saved.checks, id, new Map()))))) {
+    rooms.archiveCache.forget(device, id);
+  }
   if (watch.policy && !hasCap(socket, "crypto.content")) return report("crypto_required");
   const cached = rooms.archiveCache.get(device, id, row.fileRevision, watch.policy);
   if (cached) return publish(socket, config, null, cached);
-  report(fetchPreview(device, id, rooms, config, row.fileRevision, watch.policy));
+  report(beginRead(device, row, watch.policy, rooms, config, index, store));
 }
-
-const NEGATIVE = new Set(["not_found", "session_switched", "payload_too_large", "crypto_required", "busy", "timeout", "server_error"]);
 
 function receiveArchive(socket, frame, { devices, rooms, config, index, store }) {
   const device = devices.get(frame.deviceId);
@@ -117,6 +153,7 @@ function receiveArchive(socket, frame, { devices, rooms, config, index, store })
   if (socket._state.accountId && socket._state.accountId !== accountId) return;
   const failed = frame.type === "session_preview_result";
   const id = failed ? frame.sessionId : frame.session?.id;
+  const read = socket._previewRequests?.get(id);
   if (!id || !acceptPreview(socket, id, frame)) return;
   const report = (code, session) => updateWatchers(rooms, accountId, deviceId, id, code, config, session);
   rooms.archiveCache.forget(device, id);
@@ -125,13 +162,16 @@ function receiveArchive(socket, frame, { devices, rooms, config, index, store })
   let row;
   try { row = index.getSession(accountId, deviceId, id); } catch { return report("server_error"); }
   if (!row || row.deleted) return report("not_found");
-  if (row.fileRevision !== frame.fileRevision) return report("session_switched");
-  if (failed) return report(frame.ok === false && NEGATIVE.has(frame.code) ? frame.code : "invalid_response");
+  if (device.accessFailed || read.selection !== revision(device, row)) return report("session_switched");
+  if (!previewReply.is(frame)) return report("invalid_response");
+  if (failed) return report(frame.code);
   const body = frame.session;
-  if (!isArchive(body)) return report("invalid_response");
-  const policy = previewPolicy(device, row, config, store);
-  if (policy && body.enc !== 1) return report("crypto_required");
-  if (!rooms.archiveCache.put(device, body, row.fileRevision, policy)) return report("payload_too_large");
+  const policy = previewPolicy(device, row, config, store, rooms);
+  if (policy !== read.policy || (policy && body.enc !== 1)) return report("crypto_required");
+  if (!policy && store?.persist && (!read.checks || !mayRead({ store, rooms }, read.checks, id, new Map()))) {
+    return report("crypto_required");
+  }
+  if (!rooms.archiveCache.put(device, body, row.fileRevision, policy, read)) return report("payload_too_large");
   report(null, body);
 }
 
@@ -141,7 +181,7 @@ function refreshPreviews(device, rooms, changed, config, index, store) {
   const { id: deviceId, accountId } = device;
   for (const row of changed) {
     const saved = device.archives?.get(row.id);
-    if (saved && (saved.fileRevision !== row.fileRevision || saved.policy !== previewPolicy(device, row, config, store))) {
+    if (saved && (saved.selection !== revision(device, row) || saved.policy !== previewPolicy(device, row, config, store, rooms))) {
       rooms.archiveCache.forget(device, row.id);
     }
   }
@@ -153,10 +193,11 @@ function refreshPreviews(device, rooms, changed, config, index, store) {
     if (!rows.has(watch.id)) {
       try {
         const row = index.getSession(accountId, deviceId, watch.id);
-        const policy = row && previewPolicy(device, row, config, store);
-        rows.set(watch.id, { row, policy });
+        const policy = row && previewPolicy(device, row, config, store, rooms);
+        const key = row && revision(device, row);
+        rows.set(watch.id, { row, policy, key });
         const pending = device.conn?._previewRequests?.get(watch.id);
-        if (pending && (policy !== pending.policy || row?.fileRevision !== pending.fileRevision)) {
+        if (pending && (policy !== pending.policy || key !== pending.selection)) {
           discardPreview(device.conn, watch.id);
         }
       } catch {
@@ -173,16 +214,17 @@ function refreshPreviews(device, rooms, changed, config, index, store) {
       publish(viewer, config, "server_error");
       continue;
     }
-    const { row, policy } = selection;
+    const { row, policy, key } = selection;
     if (!row || row.deleted) continue;
-    if (watch.fileRevision === row.fileRevision && watch.policy === policy) continue;
+    if (watch.fileRevision === row.fileRevision && watch.policy === policy && watch.selection === key) continue;
+    watch.selection = key;
     watch.fileRevision = row.fileRevision;
     watch.policy = policy;
     if (policy && !hasCap(viewer, "crypto.content")) {
       publish(viewer, config, "crypto_required");
       continue;
     }
-    publish(viewer, config, fetchPreview(device, row.id, rooms, config, row.fileRevision, policy));
+    publish(viewer, config, beginRead(device, row, policy, rooms, config, index, store));
   }
 }
 

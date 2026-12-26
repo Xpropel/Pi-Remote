@@ -12,6 +12,7 @@
  *   node scripts/build-extension.mjs --check  # exit 0 if up-to-date, 1 if drifted
  */
 import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -47,8 +48,13 @@ export const MANIFEST = [
   "message-preview.ts",
   "message-view.ts",
   "room-history.ts",
+  "migration-source.ts",
+  "room-migration.ts",
   "branch-history.ts",
+  "session-tree.ts",
   "bridge-sync.ts",
+  "prompt-args.ts",
+  "message-delivery.ts",
   "bridge-queue.ts",
   "room-commands.ts",
   "live-preview.ts",
@@ -395,7 +401,14 @@ function main() {
     .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
     .replace(/^export (function|const) /gm, "$1 ");
   const preview = fs.readFileSync(path.join(SRC_DIR, "message-preview.ts"), "utf8").replace(/\r\n/g, "\n");
+  const promptBanner = "// Generated from extension/src/prompt-args.ts. Run npm run build:extension.\n";
+  const promptArgs = fs.readFileSync(path.join(SRC_DIR, "prompt-args.ts"), "utf8").replace(/\r\n/g, "\n");
+  const relayPrompt = stripTypeScriptTypes(promptArgs).replace(/[ \t]+$/gm, "")
+    .replace("export function validPromptArgs", "function validPromptArgs");
   const copies = [
+    [path.join(ROOT, "ui/src/relay/promptArgs.generated.ts"), promptBanner + promptArgs],
+    [path.join(ROOT, "relay/promptArgs.js"), promptBanner + '"use strict";\n' +
+      relayPrompt + "\nmodule.exports = { validPromptArgs };\n"],
     [path.join(ROOT, "ui/src/relay/messagePreview.generated.ts"), "// Generated from extension/src/message-preview.ts. Run npm run build:extension.\n" + preview],
     [path.join(ROOT, "deploy/lib/account-keys.cjs"), "// Generated from extension/src/account-keys.ts. Run npm run build:extension.\n" +
       '"use strict";\n' + accounts + "\nmodule.exports = { readIdentityDocument, contentKeyFingerprint, heldContentKey, heldPrevContentKey, planContentKeyInstall, installContentKeyInKeyFile, wrapAckGrant, unwrapAckGrant, storeAckInKeyFile, storeRoomKeyInKeyFile, acceptAccountGrant, answerAccountRequest, observeIdentityFile };\n"],

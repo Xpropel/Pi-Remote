@@ -1,4 +1,5 @@
-import type { PromptSelection } from "./initialPrompt.ts"
+import { isCid } from "./protocol.ts"
+import type { PromptSelection, PromptIntent } from "./initialPrompt.ts"
 import { previewHistoryMessage } from "./messagePreview.generated.ts"
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
@@ -194,9 +195,8 @@ export type Usage = {
   cost?: { total?: number }
 }
 
-/** Delivery progress of an optimistic bubble (v4 keyed by cid, DOC/71 §3): sending -> echoed (extension received) -> delivered (entered pi). Errors set `failed`.
- *  awaiting (B-3/B-2 round 2): device accepted the message, still queued ahead of pi
- *  (command reply disposition=queued, or viewer in a crypto-required room with no event channel) -- never pretend it is still "sending". */
+/** A request or echo confirms only workstation acceptance, never delivery
+ * to Pi. Only its matching terminal receipt can settle this message. */
 export type SendStatus = "sending" | "awaiting" | "echoed" | "delivered"
 
 export type UserItem = {
@@ -215,6 +215,7 @@ export type UserItem = {
   from?: "local" | "remote"
   cid?: string
   expectedSelection?: PromptSelection
+  intent?: PromptIntent
   status?: SendStatus
   /** View-layer mark (F4): this bubble is a remote-queue entry still waiting
    *  to be injected; queueId is that entry's id. The reducer never sets
@@ -395,32 +396,11 @@ export type Transcript = {
 /** Track estimated byte size alongside the state object without adding fields to the public Transcript shape (fixtures use old literals). */
 const stateBytes = new WeakMap<Transcript, number>()
 
-/*
- * Backfill ledger (R2-5 / round 2 review B-6): attached to state via WeakMap like byte accounting.
- * head = how many leading items came from prepended backfill pages; trimmed = cumulative prepended items dropped
- * from the head by trimTranscript. prepend increments head, trim decreases head and increases trimmed;
- * useRelay watches trimmed growth to invalidate the cursor past that segment and re-fetch cleanly without silent gaps.
- */
-type BackfillMark = { head: number; trimmed: number; dropped: number }
-const stateBackfill = new WeakMap<Transcript, BackfillMark>()
-
-function backfillOf(state: Transcript): BackfillMark {
-  return stateBackfill.get(state) ?? { head: 0, trimmed: 0, dropped: 0 }
-}
-
-function setBackfill(state: Transcript, mark: BackfillMark): void {
-  stateBackfill.set(state, mark)
-}
-
-/** Read-only backfill ledger accessor (for useRelay trim seam and tests): head = current leading backfilled count, trimmed = cumulative trimmed count. */
-export function backfillInfoOf(state: Transcript): Pick<BackfillMark, "head" | "trimmed"> {
-  const { head, trimmed } = backfillOf(state)
-  return { head, trimmed }
-}
-
-/** Includes entries evicted on the initial snapshot and during ordinary appends. */
+/** Absolute offset of the live buffer, including items evicted at
+ * snapshot time. A reading page never changes that offset. */
+const stateDrops = new WeakMap<Transcript, number>()
 export function historyDroppedOf(state: Transcript): number {
-  return backfillOf(state).dropped
+  return stateDrops.get(state) ?? 0
 }
 
 export const emptyTranscript = (): Transcript => {
@@ -432,7 +412,6 @@ export const emptyTranscript = (): Transcript => {
     pendingTools: {},
   }
   stateBytes.set(state, 0)
-  setBackfill(state, { head: 0, trimmed: 0, dropped: 0 })
   return state
 }
 
@@ -452,17 +431,15 @@ export type AssistantEvent = {
 
 export type TranscriptAction =
   | { type: "reset" }
-  | { type: "snapshot"; messages: AgentMessage[] }
+  | { type: "snapshot"; messages: AgentMessage[]; carryLocal?: true; settled?: ReadonlySet<string> }
   /** Incremental snapshot (reconnect / extension tail catch-up): append settled messages in order */
-  | { type: "append"; messages: AgentMessage[] }
-  /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/branchPages.ts */
-  | { type: "prepend"; messages: AgentMessage[] }
+  | { type: "append"; messages: AgentMessage[]; settled?: ReadonlySet<string> }
   | { type: "message-preview"; message: AgentMessage; resume?: true }
   | { type: "message-start"; message: AgentMessage }
   | { type: "message-update"; event: AssistantEvent }
   /** useRelay batches streaming events within 50ms so items is copied once instead of per delta */
   | { type: "message-update-batch"; events: AssistantEvent[] }
-  | { type: "message-end"; message: AgentMessage }
+  | { type: "message-end"; message: AgentMessage; cid?: string }
   | { type: "tool"; id: string; patch: ToolPatch }
   | { type: "bash-delta"; delta: string }
   /**
@@ -470,8 +447,8 @@ export type TranscriptAction =
    * equivalent to applying individual bash-delta actions in order.
    */
   | { type: "bash-delta-batch"; deltas: string[] }
-  /** Match by cid when relay supports msg.cid; else fall back to text matching. images only appear on local optimistic bubbles */
-  | { type: "echo"; outboxOrigin?: boolean; text: string; cid?: string; images?: ImagePart[]; expectedSelection?: PromptSelection }
+  /** An optimistic bubble is only created with a valid correlation id. */
+  | { type: "echo"; outboxOrigin?: boolean; text: string; cid: string; images?: ImagePart[]; expectedSelection?: PromptSelection; intent?: PromptIntent }
   | { type: "remote"; text: string; cid?: string }
   | { type: "remote-failed"; text: string; error: string; cid?: string }
   /** Extension confirmed this message actually entered pi */
@@ -494,9 +471,8 @@ export type TranscriptAction =
 const ECHO_WINDOW = 50
 
 /*
- * Long-session state caps. Renderer mounts 300 items at a time (TRANSCRIPT_PAGE in parts.tsx);
- * 10k items ~= 33 screens, with full older history still in pi's local session file.
- * Kept at 10k to stay compatible with the existing 10k-message snapshot contract test.
+ * The hot buffer stores recent updates. Older pages belong to the
+ * reader, so they cannot force live turns out or delay new arrivals.
  * Byte cap prevents huge tool output / images from exhausting browser memory (~2 bytes/char for UTF-16 base64).
  */
 export const TRANSCRIPT_MAX_ITEMS = 10_000
@@ -507,14 +483,6 @@ export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024
 export const LIVE_TEXT_MAX_CHARS = 512 * 1024
 const LIVE_HEAD = 192 * 1024
 const LIVE_TAIL = 64 * 1024
-/*
- * Extra headroom for backfill (prepend) (UI perf M-4): each "Load earlier" click prepends a page,
- * and prepend skips the normal trim (which would immediately drop what was just loaded). Without a hard ceiling,
- * repeated clicks could grow memory unboundedly. Above TRANSCRIPT_BACKFILL_MAX_*, trimTranscript evicts from the head
- * while recording trimmed count so useRelay invalidates the cursor and evicted pages remain re-fetchable.
- */
-export const TRANSCRIPT_BACKFILL_MAX_ITEMS = TRANSCRIPT_MAX_ITEMS + 3_000
-export const TRANSCRIPT_BACKFILL_MAX_BYTES = TRANSCRIPT_MAX_BYTES + 4 * 1024 * 1024
 /**
  * Per-item cap for live bash output (chars, keeping tail = newest output, UI perf M-3).
  * bash items are protected as "live" in trimTranscript, so an uncapped bash output would bypass the global byte cap forever.
@@ -890,7 +858,7 @@ function setEstimatedBytes(state: Transcript, bytes: number): void {
 function draftOf(state: Transcript): Draft {
   const d: Draft = { ...state, items: state.items.slice() }
   setEstimatedBytes(d, estimatedBytesOf(state))
-  setBackfill(d, { ...backfillOf(state) })
+  stateDrops.set(d, historyDroppedOf(state))
   return d
 }
 
@@ -957,9 +925,8 @@ function indexOfKey(items: Item[], key: string | null): number {
  * Trim from the head down to item/byte caps while preserving the tail (newest messages, live item, active bash output)
  * and dropping pendingTools for evicted tool cards so stale patches never resurrect.
  * Runs only at the end of an action; O(1) check during streaming deltas via incremental WeakMap totals.
- * Caps are configurable so prepend backfill can use a higher ceiling (UI perf M-4).
  */
-function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytesMax: number = TRANSCRIPT_MAX_BYTES): void {
+function trimTranscript(d: Draft): void {
   const items = d.items
   if (!items.length) return
   // Both the live bubble and active bash output may sit before the tail (e.g. !cmd before a streaming reply): protect the earlier one
@@ -969,12 +936,12 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   }
   if (protectedAt === 0) return
   const total = estimatedBytesOf(d)
-  let remove = Math.max(0, items.length - itemsMax)
-  if (total > bytesMax) {
+  let remove = Math.max(0, items.length - TRANSCRIPT_MAX_ITEMS)
+  if (total > TRANSCRIPT_MAX_BYTES) {
     let remaining = total
     let k = 0
     // Always keep at least the last item and never cross live/bash (no choice if a single image/output exceeds cap)
-    while (k < items.length - 1 && k < protectedAt && remaining > bytesMax) {
+    while (k < items.length - 1 && k < protectedAt && remaining > TRANSCRIPT_MAX_BYTES) {
       remaining -= estimateItemBytes(items[k])
       k += 1
     }
@@ -999,11 +966,7 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   if (pending) d.pendingTools = pending
   items.splice(0, remove)
   setEstimatedBytes(d, total - removedBytes)
-  // Backfill ledger: record how many removed leading items belonged to backfill pages (round 2 review B-6)
-  // so useRelay invalidates the cursor past that segment and keeps it re-fetchable with no silent gap.
-  const mark = backfillOf(d)
-  const eaten = Math.min(remove, mark.head)
-  setBackfill(d, { head: mark.head - eaten, trimmed: mark.trimmed + eaten, dropped: mark.dropped + remove })
+  stateDrops.set(d, historyDroppedOf(d) + remove)
 }
 
 /** Scan all items from the tail for a cid (long-queued messages may have been pushed behind dozens of tool cards) */
@@ -1015,8 +978,33 @@ function indexOfCid(items: Item[], cid: string): number {
   return -1
 }
 
-function echoedStatus(item: UserItem): SendStatus {
-  return item.status === "delivered" ? "delivered" : "echoed"
+/** A late echo cannot clear an earlier delivery failure or cancellation. */
+function remoteEcho(item: UserItem): UserItem {
+  if (item.status === "delivered" || item.failed) return item
+  return { ...item, remote: true, from: item.from ?? "remote", status: "echoed" }
+}
+
+/** Rebuilding a mirror must not lose the original text, images or retry
+ * choices of a pending send. Never combine by text: another tab may have
+ * sent the same words. Scope and revision are checked by the caller. */
+function keepLocalSends(d: Draft, previous: Item[], settled?: ReadonlySet<string>) {
+  const local = previous.filter((item): item is UserItem => item.kind === "user" && item.from === "local" &&
+    isCid(item.cid) && item.echo !== undefined && item.status !== "delivered" && !settled?.has(item.cid))
+  if (!local.length) return
+  const positions = new Map<string, number>()
+  d.items.forEach((item, index) => {
+    if (item.kind === "user" && item.cid) positions.set(item.cid, index)
+  })
+  for (const item of local) {
+    const at = positions.get(item.cid!)
+    const found = at === undefined ? null : d.items[at]
+    if (at !== undefined && found?.kind === "user") {
+      if (found.status === "delivered") continue
+      setItem(d, at, { ...remoteEcho(item), timestamp: found.timestamp, key: found.key })
+    } else {
+      addItem(d, { ...item, key: issueKey(d, "e") })
+    }
+  }
 }
 
 function liveBlock(block: unknown): boolean {
@@ -1090,7 +1078,7 @@ function takeStandaloneTools(d: Draft, content: unknown) {
   }
   if (!ids) return
   const found: [string, ToolPatch][] = []
-  const stop = Math.max(backfillOf(d).head, d.items.length - ECHO_WINDOW)
+  const stop = Math.max(0, d.items.length - ECHO_WINDOW)
   for (let i = d.items.length - 1; i >= stop && ids.size; i--) {
     const item = d.items[i]
     if (item.kind === "user") break
@@ -1124,7 +1112,7 @@ function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage
   }
 }
 
-function appendSettled(d: Draft, source: AgentMessage): void {
+function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string }): void {
   if (!source || source.role === "system") return
   if (source.role === "custom" && source.display === false) return
   // Stored records (including decrypted migrations) can contain the full
@@ -1140,48 +1128,27 @@ function appendSettled(d: Draft, source: AgentMessage): void {
     const text = raw.trim()
     const images = imagesOf(message.content)
     const timestamp = stampOf(message.timestamp)
-    let remote = source.remote === true
-    const cid = remote && typeof source.cid === "string" ? source.cid : ""
-    if (cid) {
-      // Unreplaced remote echo stored in relay (v4 with cid): merge into matching optimistic bubble,
-      // or insert as echoed bubble until pi's user message replaces it
+    const remote = !event && source.remote === true
+    const cid = event ? isCid(event.cid) ? event.cid : undefined : remote && isCid(source.cid) ? source.cid : undefined
+    if (cid && remote) {
+      // A snapshot can still contain a pending remote echo.
       const at = indexOfCid(items, cid)
       const item = at >= 0 ? items[at] : undefined
       if (item && item.kind === "user") {
-        setItem(d, at, { ...item, remote: true, failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item), timestamp: item.timestamp ?? timestamp })
+        setItem(d, at, { ...remoteEcho(item), timestamp: item.timestamp ?? timestamp })
         return
       }
       addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp, ...preview })
       return
     }
-    // pi's user message replaces a matching optimistic bubble FIFO (excluding failed ones, DOC/71 §3).
-    // Check `echo !== undefined` instead of truthiness: image-only bubbles have echo === "" and would otherwise never be replaced
-    for (let k = Math.max(0, items.length - ECHO_WINDOW); k < items.length; k += 1) {
-      const item = items[k]
-      // An excerpt can resemble another user's complete prompt. Only an
-      // explicit client id above may identify it with a local bubble.
-      if (!preview && item.kind === "user" && !item.truncated && item.echo !== undefined && !item.failed && item.echo.trim() === text) {
-        if (item.remote) remote = true
-        removeItemAt(d, k)
-        break
-      }
+    // Only the live event has an authorized id for a committed Pi entry.
+    // A snapshot or an unverified event must never guess by prompt text.
+    if (cid) {
+      const at = indexOfCid(items, cid)
+      if (at >= 0) removeItemAt(d, at)
     }
-    const last = items[items.length - 1]
-    // Merge only legacy snapshot remote records (no echo); never merge optimistic bubbles (failed or other cid)
-    if (
-      last &&
-      last.kind === "user" &&
-      !last.truncated && !preview &&
-      !last.echo &&
-      last.images.length === 0 &&
-      images.length === 0 &&
-      last.text.trim() === text &&
-      !!last.remote !== remote
-    ) {
-      setItem(d, items.length - 1, { kind: "user", key: last.key, text: raw || last.text, images, remote: true, timestamp: timestamp ?? last.timestamp })
-      return
-    }
-    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || undefined, timestamp, ...preview })
+    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || !!cid || undefined,
+      ...(cid ? { cid, status: "delivered" as const } : {}), timestamp, ...preview })
     return
   }
   if (message.role === "assistant") {
@@ -1538,6 +1505,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         setItem(d, d.items.length - 1, { ...last, live: true })
         d.liveKey = last.key
       }
+      if (action.carryLocal) keepLocalSends(d, state.items, action.settled)
       trimTranscript(d)
       return d
     }
@@ -1546,33 +1514,18 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       // An in-flight assistant reply that finalized while disconnected arrives as the first assistant item and replaces the live bubble
       const d = draftOf(state)
       for (const message of action.messages) appendSettled(d, message)
+      // The durable log intentionally omits live delivery bindings. A gap
+      // replay with committed user records replaces only explicitly
+      // confirmed placeholders, never cards inferred from equal text.
+      if (action.messages.some(message => message.role === "user" && message.remote !== true)) {
+        for (let i = d.items.length - 1; i >= 0; i--) {
+          const item = d.items[i]
+          if (item.kind === "user" && item.echo !== undefined && item.cid &&
+              (item.status === "delivered" || action.settled?.has(item.cid))) removeItemAt(d, i)
+        }
+      }
       prunePending(d)
       trimTranscript(d)
-      return d
-    }
-    case "prepend": {
-      if (!action.messages.length || !state.items.length) return state
-      const d = draftOf(state)
-      const mainItems = d.items
-      const liveKey = d.liveKey
-      const bashKey = d.bashKey
-      // Build the prepended slice on an empty array via appendSettled, then prepend in one piece: shares d.seq to avoid key collisions;
-      // detach and restore live/bash pointers so historical messages never clobber in-flight state.
-      d.items = []
-      d.liveKey = null
-      d.bashKey = null
-      for (const message of action.messages) appendSettled(d, message)
-      const pageItems = d.items
-      d.items = [...pageItems, ...mainItems]
-      d.liveKey = liveKey
-      d.bashKey = bashKey
-      // Backfill ledger: record prepended items on head count for trim reconciliation (B-6)
-      const mark = backfillOf(d)
-      setBackfill(d, { ...mark, head: mark.head + pageItems.length })
-      // Byte count updated incrementally during addItem/setItem (no full rescan needed, UI perf M-4).
-      // Skip regular trim so explicitly loaded pages aren't dropped immediately, but enforce the higher backfill cap
-      // (UI perf M-4) so repeated "Load earlier" clicks evict from head and invalidate cursors cleanly.
-      trimTranscript(d, TRANSCRIPT_BACKFILL_MAX_ITEMS, TRANSCRIPT_BACKFILL_MAX_BYTES)
       return d
     }
     case "settle": {
@@ -1580,7 +1533,8 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         // Stale pendingTools may remain even without an active bubble (interrupted tool call): clear them too
         if (!Object.keys(state.pendingTools).length) return state
         const next: Transcript = { ...state, pendingTools: {} }
-        setBackfill(next, { ...backfillOf(state) })
+        stateDrops.set(next, historyDroppedOf(state))
+        setEstimatedBytes(next, estimatedBytesOf(state))
         return next
       }
       const d = draftOf(state)
@@ -1642,7 +1596,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return updateLiveBatch(state, action.events)
     case "message-end": {
       const d = draftOf(state)
-      appendSettled(d, action.message)
+      appendSettled(d, action.message, action)
       prunePending(d)
       trimTranscript(d)
       return d
@@ -1665,93 +1619,33 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const text = action.text.trim()
       if (!text && !action.images?.length) return state
       const images = action.images?.length ? action.images : []
-      if (action.cid) {
-        // Match by cid: two consecutive sends with identical text produce two bubbles
-        if (indexOfCid(state.items, action.cid) >= 0) return state
-        const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending", ...(action.outboxOrigin ? { outboxOrigin: true } : {}), ...(action.expectedSelection ? { expectedSelection: action.expectedSelection } : {}) })
-        trimTranscript(d)
-        return d
-      }
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && item.echo?.trim() === text) return state
-      }
+      if (!isCid(action.cid) || indexOfCid(state.items, action.cid) >= 0) return state
       const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local" })
+      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending",
+        ...(action.intent && { intent: action.intent }), ...(action.outboxOrigin ? { outboxOrigin: true } : {}), ...(action.expectedSelection ? { expectedSelection: action.expectedSelection } : {}) })
       trimTranscript(d)
       return d
     }
-    case "remote": {
-      const text = action.text.trim()
-      if (action.cid) {
-        const at = indexOfCid(state.items, action.cid)
-        const item = at >= 0 ? state.items[at] : undefined
-        if (item && item.kind === "user") {
-          // When matched by cid, an empty-text frame is still valid: image-only bubbles carry images on the bubble,
-          // so simply mark it echoed here
-          const d = draftOf(state)
-          setItem(d, at, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item) })
-          trimTranscript(d)
-          return d
-        }
-        // No matching bubble and frame has no text: frame carries no image bytes, so drop it and wait for pi's
-        // settled message with images to avoid creating a blank ghost bubble
-        if (!text) return state
-        // Sent from another tab, or own optimistic bubble was wiped by a full snapshot
-        const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], echo: text, remote: true, from: "remote", cid: action.cid, status: "echoed" })
-        trimTranscript(d)
-        return d
-      }
-      if (!text) return state
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && item.echo && item.text.trim() === text) {
-          const d = draftOf(state)
-          setItem(d, k, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined })
-          trimTranscript(d)
-          return d
-        }
-      }
-      const last = state.items[state.items.length - 1]
-      if (last && last.kind === "user" && last.remote && last.text.trim() === text) return state
-      const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], echo: text, remote: true, from: "remote" })
-      trimTranscript(d)
-      return d
-    }
+    case "remote":
     case "remote-failed": {
       const text = action.text.trim()
-      const error = action.error || t("Send failed")
-      if (action.cid) {
-        const at = indexOfCid(state.items, action.cid)
-        const item = at >= 0 ? state.items[at] : undefined
-        if (item && item.kind === "user") {
-          if (item.status === "delivered") return state
-          const d = draftOf(state)
-          setItem(d, at, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
-          trimTranscript(d)
-          return d
-        }
-        if (!text) return state
+      const cid = isCid(action.cid) ? action.cid : undefined
+      const at = cid ? indexOfCid(state.items, cid) : -1
+      const item = state.items[at]
+      const failed = action.type === "remote-failed" ? action.error || t("Send failed") : undefined
+      if (item?.kind === "user") {
+        if (item.status === "delivered" || (item.failed && !failed)) return state
         const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images: [], echo: text, remote: true, from: "remote", failed: error, cid: action.cid })
+        setItem(d, at, failed ? { ...item, failed, deliveryUnknown: undefined } : remoteEcho(item))
         trimTranscript(d)
         return d
       }
+      // An image-only echo carries no bytes. Wait for the actual Pi item
+      // instead of creating an empty card on another device.
       if (!text) return state
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && (item.echo || item.remote) && item.text.trim() === text) {
-          const d = draftOf(state)
-          setItem(d, k, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
-          trimTranscript(d)
-          return d
-        }
-      }
       const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images: [], echo: text, remote: true, from: "remote", failed: error })
+      addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], remote: true, from: "remote",
+        ...(cid && { cid, echo: text, status: "echoed" as const }), ...(failed && { failed }) })
       trimTranscript(d)
       return d
     }
@@ -1772,7 +1666,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       // command result this action was built from.
       const at = indexOfCid(state.items, action.cid)
       const item = at >= 0 ? state.items[at] : undefined
-      if (!item || item.kind !== "user" || item.status !== "sending") return state
+      if (!item || item.kind !== "user" || item.failed || item.status !== "sending") return state
       const d = draftOf(state)
       setItem(d, at, { ...item, status: "awaiting" })
       trimTranscript(d)
@@ -1788,7 +1682,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const item = state.items[k]
         if (item.kind !== "user" || !item.cid) continue
         const queued = byCid.get(item.cid)
-        if (!queued) continue
+        if (!queued || item.status === "delivered" || (item.failed && queued.status !== "failed")) continue
         const failed = queued.status === "failed" ? queued.error || t("Injection failed") : undefined
         const text = queued.truncated ? item.text : queued.text || item.text
         // A pending entry holding this cid is the same fact the send
@@ -1820,7 +1714,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const item = at >= 0 ? state.items[at] : undefined
       // Also accept awaiting: if reply said queued and later timed out (result_unknown),
       // settle as failed (keeping text) instead of leaving it stuck on "accepted by device".
-      if (!item || item.kind !== "user" || (item.status !== "sending" && item.status !== "awaiting")) return state
+      if (!item || item.kind !== "user" || item.status === "delivered" || (action.drop && item.status === "echoed")) return state
       const d = draftOf(state)
       if (action.drop) removeItemAt(d, at)
       else if (item.failed && !item.deliveryUnknown && action.unknown) return state

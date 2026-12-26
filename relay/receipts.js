@@ -12,7 +12,7 @@ const { log } = require("./util");
 
 const FINAL_FRAMES_TTL_MS = 10 * 60 * 1000;
 const FINAL_FRAMES_MAX_PER_ROOM = 200;
-const DISPOSITIONS = new Set(["failed", "delivered", "canceled"]);
+const DISPOSITIONS = new Set(["failed", "delivered", "canceled", "unknown"]);
 const SWEEP_MS = 60000;
 
 function pruneFinalFrames(room, now) {
@@ -24,13 +24,23 @@ function pruneFinalFrames(room, now) {
   while (table.size > FINAL_FRAMES_MAX_PER_ROOM) table.delete(table.keys().next().value);
 }
 
+// A missing verdict can be corrected. Once an injection, cancellation
+// or failure is known, duplicates cannot move its timestamp or rewrite it.
+function acceptsReceipt(room, cid, disposition, now = Date.now()) {
+  if (!room || !cleanCid(cid) || !DISPOSITIONS.has(disposition)) return false;
+  const prior = room.finalFrames?.get(cid);
+  return !prior || now - prior.at >= FINAL_FRAMES_TTL_MS ||
+    (prior.disposition === "unknown" && disposition !== "unknown");
+}
+
 function recordFinalFrame(room, cid, disposition, at) {
-  if (!room || !cleanCid(cid) || !DISPOSITIONS.has(disposition)) return;
+  if (!acceptsReceipt(room, cid, disposition)) return false;
   if (!room.finalFrames) room.finalFrames = new Map();
   const stamp = typeof at === "number" && Number.isFinite(at) ? at : Date.now();
   room.finalFrames.delete(cid);
   room.finalFrames.set(cid, { disposition, at: stamp });
   pruneFinalFrames(room, Date.now());
+  return true;
 }
 
 function finalFramesOf(room, now = Date.now()) {
@@ -210,7 +220,9 @@ class DeliveryReceipts {
       if (seen.has(e.cid)) return false;
       seen.add(e.cid);
       const existing = prior.get(e.cid);
-      if (existing && now - e.at < FINAL_FRAMES_TTL_MS && existing.disposition !== e.disposition) return false;
+      if (!existing || now - e.at >= FINAL_FRAMES_TTL_MS || existing.disposition === e.disposition) continue;
+      if (existing.disposition === "unknown") prior.delete(e.cid);
+      else if (e.disposition !== "unknown") return false;
     }
     record.revision = info;
     record.validUntil = 0;
@@ -384,9 +396,9 @@ class DeliveryReceipts {
           this.remove(accountId, deviceId, [roomId]);
           continue;
         }
-        const known = new Set(record.finalFrames.keys());
+        const known = new Map(record.finalFrames);
         if (!this._restore(record)) continue;
-        const recovered = finalFramesOf(record, this.now()).filter(entry => !known.has(entry.cid));
+        const recovered = finalFramesOf(record, this.now()).filter(entry => known.get(entry.cid)?.disposition !== entry.disposition);
         onRecovered?.(record.roomId, record.finalFrames, recovered);
       }
       this._write(record);
@@ -446,4 +458,4 @@ class DeliveryReceipts {
   }
 }
 
-module.exports = { DeliveryReceipts, recordFinalFrame, finalFramesOf, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
+module.exports = { DeliveryReceipts, acceptsReceipt, recordFinalFrame, finalFramesOf, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };

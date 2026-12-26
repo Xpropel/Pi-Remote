@@ -275,6 +275,7 @@ describe("Current branch history pages", async () => {
       const result = read(args)
       assert.equal(result.view, "history")
       assert.equal(result.sessionId, room)
+      assert.match(result.branchRevision, /^[0-9a-f]{32}$/)
       assert.equal(result.limited, !result.reachedRoot)
       assert.ok(!JSON.stringify(result).includes(privateMarker), "side branches and private entries were not exposed")
       assert.ok(Buffer.byteLength(JSON.stringify(result)) < 4 * 1024 * 1024)
@@ -314,7 +315,7 @@ describe("Current branch history pages", async () => {
       assert.equal(first.oldestEntryId, "e781")
       assert.equal(first.entries.length, 60)
       const before = counts.lookup
-      const second = page({ beforeEntryId: first.oldestEntryId })
+      const second = page({ beforeEntryId: first.oldestEntryId, branchRevision: first.branchRevision })
       assert.equal(second.oldestEntryId, "e721")
       assert.equal(second.entries.at(-1).id, first.entries[0].parentId)
       if (!flat) assert.ok(counts.lookup - before <= 64)
@@ -343,22 +344,23 @@ describe("Current branch history pages", async () => {
     ])
     const { page, indexed, read } = active(t, data)
     indexed.set("other", { id: "other", parentId: "e1", ...message("user", 99, privateMarker) })
-    assert.throws(() => read({ beforeEntryId: "other" }), error("stale_cursor"))
     const p = page({ head: head(data.slice(5)), limit: 1 })
+    const { branchRevision } = p
+    assert.throws(() => read({ beforeEntryId: "other", branchRevision }), error("stale_cursor"))
     assert.equal(p.reachedRoot, true)
     assert.equal(p.oldestEntryId, "e1")
     assert.deepEqual(p.entries.map(x => x.id), ["e1", "e2", "e3", "e4"])
     const msgs = hist.entriesToMessages(p.entries)
     assert.deepEqual(msgs.map(x => x.role), ["assistant", "toolResult"])
     assert.equal(msgs[1].toolCallId, msgs[0].content[0].id)
-    const empty = page({ beforeEntryId: "e1" })
+    const empty = page({ beforeEntryId: "e1", branchRevision })
     assert.equal(empty.entries.length, 0)
     assert.equal(empty.reachedRoot, true)
-    const p2 = page({ beforeEntryId: "e11", limit: 5 })
+    const p2 = page({ beforeEntryId: "e11", branchRevision, limit: 5 })
     assert.deepEqual(hist.entriesToMessages(p2.entries).map(x => x.role),
       ["compactionSummary", "branchSummary", "custom", "bashExecution", "assistant", "toolResult"])
     assert.equal(p2.reachedRoot, false)
-    assert.throws(() => read({ beforeEntryId: "e10" }), error("stale_cursor"))
+    assert.throws(() => read({ beforeEntryId: "e10", branchRevision }), error("stale_cursor"))
   })
 
   test("a valid cursor is checked against the new branch even when the prior leaf, record count and cursor remain on disk", t => {
@@ -366,44 +368,53 @@ describe("Current branch history pages", async () => {
     const { page, read, indexed, select, counts, bridge } = active(t, data)
     const other = { ...message("assistant", 223, privateMarker), id: "s1", parentId: "e1" }
     indexed.set(other.id, other)
-    const first = page({ beforeEntryId: "e580" })
+    const first = page({ head: head(data.slice(580)) })
     const before = counts.lookup
-    const next = page({ beforeEntryId: first.oldestEntryId })
+    const next = page({ beforeEntryId: first.oldestEntryId, branchRevision: first.branchRevision })
     assert.ok(counts.lookup - before <= 64)
     assert.equal(next.oldestEntryId, "e460")
     select(other)
-    assert.throws(() => read({ beforeEntryId: first.oldestEntryId }), error("stale_cursor"))
-    assert.throws(() => read({ beforeEntryId: "e580" }), error("stale_cursor"))
+    const old = { beforeEntryId: first.oldestEntryId, branchRevision: first.branchRevision }
+    assert.throws(() => read(old), error("stale_cursor"))
+    assert.throws(() => read({ beforeEntryId: "e580", branchRevision: first.branchRevision }), error("stale_cursor"))
     select(data.at(-1))
-    page({ beforeEntryId: first.oldestEntryId })
-    const mark = counts.lookup
+    assert.throws(() => read(old), error("stale_cursor"), "returning to a prior leaf cannot revive an old cursor")
+    const fresh = page({ head: head(data.slice(520)) })
+    assert.notEqual(fresh.branchRevision, next.branchRevision)
     bridge.gen++
-    page({ beforeEntryId: next.oldestEntryId })
+    assert.throws(() => read({ beforeEntryId: fresh.oldestEntryId, branchRevision: fresh.branchRevision }), error("stale_cursor"))
+    const mark = counts.lookup
+    page({ head: head(data.slice(460)) })
     assert.ok(counts.lookup - mark >= 600, "changes to the bridge generation invalidate weak cursor proofs")
   })
 
   test("all active history requests are session-bound, exclusive and limited", t => {
-    const { read, sm } = active(t, rows(serial(10)))
+    const data = rows(serial(10))
+    const { read, sm } = active(t, data)
+    const { branchRevision } = read({ head: head(data.slice(8)) })
     for (const change of [
       { limit: 0 }, { limit: 61 }, { limit: "1" }, { limit: 0.5 }, { beforeEntryId: "" },
       { beforeEntryId: "x/x" }, { beforeEntryId: ".." }, { sessionId: "" }, { since: "e3" },
       { head: [{ kind: "user", text: "1" }] }, { view: "other" }, { arbitrary: 1 },
-    ]) assert.throws(() => read({ beforeEntryId: "e8", ...change }), error("bad_args"))
+      { branchRevision: undefined }, { branchRevision: "invalid" }, { branchRevision: 1 },
+    ]) assert.throws(() => read({ beforeEntryId: "e8", branchRevision, ...change }), error("bad_args"))
     for (const value of [[], [{}], ["bad"], [{ kind: "image", text: "" }], [{ kind: "assistant", text: "a".repeat(81) }],
       [{ kind: "user", text: "a", timestamp: -1 }], [{ kind: "user", text: "a", id: "e8" }],
       Array(11).fill({ kind: "user", text: "b" })]) {
       assert.throws(() => read({ head: value }), error("bad_args"))
     }
-    assert.throws(() => read({ beforeEntryId: "e5", sessionId: "other" }), error("session_switched"))
+    assert.throws(() => read({ beforeEntryId: "e5", sessionId: "other", branchRevision }), error("session_switched"))
     sm.getSessionId = () => "other"
-    assert.throws(() => read({ beforeEntryId: "e5" }), error("session_switched"))
+    assert.throws(() => read({ beforeEntryId: "e5", branchRevision }), error("session_switched"))
   })
 
   test("broken and cyclic branch links fail in a finite number of indexed lookups", t => {
     const data = rows(serial(12))
     const { read, counts } = active(t, data)
+    const { branchRevision } = read({ head: head(data.slice(8)) })
+    counts.lookup = 0
     data[5].parentId = "e6"
-    assert.throws(() => read({ beforeEntryId: "e9" }), error("stale_cursor"))
+    assert.throws(() => read({ beforeEntryId: "e9", branchRevision }), error("stale_cursor"))
     assert.ok(counts.lookup <= data.length)
     data[5].parentId = "missing"
     assert.throws(() => read({ head: head(data.slice(8)) }), error("stale_cursor"))
@@ -421,8 +432,8 @@ describe("Current branch history pages", async () => {
       })),
       message("user", 100, "cursor"),
     ])
-    const { page } = active(t, data)
-    const p = page({ beforeEntryId: data.at(-1).id })
+    const { read, page } = active(t, data)
+    const p = page({ head: head(data.slice(-1)) })
     const messages = hist.entriesToMessages(p.entries)
     const first = messages.find(m => m.role === "assistant" && m.timestamp === 10)
     const results = messages.filter(m => m.role === "toolResult")
@@ -430,7 +441,19 @@ describe("Current branch history pages", async () => {
     assert.deepEqual(results.map(m => m.toolCallId), first.content.map(c => c.id))
     assert.ok(results.every(m => m.truncated && m.content[1].blockIndex === 1 && !!m.content[1].entryId))
     assert.equal(p.reachedRoot, false)
-    const next = page({ beforeEntryId: p.oldestEntryId })
+    const next = page({ beforeEntryId: p.oldestEntryId, branchRevision: p.branchRevision })
+    let afterEntryId = p.entries[0].parentId
+    const seen = []
+    for (let step = 0; step < 8 && afterEntryId !== p.anchorParentId; step++) {
+      const forwards = read({ view: "newer", afterEntryId, branchRevision: p.branchRevision, limit: 1 })
+      assert.equal(forwards.entries[0].parentId, afterEntryId)
+      assert.equal(forwards.entries.at(-1).id, forwards.newestEntryId)
+      assert.equal(forwards.limited, true)
+      assert.ok(Buffer.byteLength(JSON.stringify(forwards)) < 4 * 1024 * 1024)
+      seen.push(...forwards.entries.map(e => e.id))
+      afterEntryId = forwards.newestEntryId
+    }
+    assert.deepEqual(seen, p.entries.map(e => e.id))
     assert.equal(next.entries.at(-1).id, p.entries[0].parentId)
     assert.ok(next.entries.length < 8)
     assert.equal(data[9].message.content[0].text.length, text.length)
@@ -448,14 +471,155 @@ describe("Current branch history pages", async () => {
       return read(args)
     }
     const items = tr.reduceTranscript(tr.emptyTranscript(), { type: "snapshot", messages: ext.mirrorMessages(data.slice(310)) }).items
-    const page1 = await readBranchPage(room, items, null, request)
+    const page1 = await readBranchPage(room, { view: "history", items }, request)
+    const { branchRevision } = page1
     assert.equal(page1.messages.length, 60)
-    assert.equal(page1.cursor.entryId, "e250")
-    const page2 = await readBranchPage(room, items, page1.cursor, request)
-    assert.equal(page2.cursor.entryId, "e190")
+    assert.equal(page1.entries[0].id, "e250")
+    const page2 = await readBranchPage(room, { view: "history", items, edge: page1.entries[0], branchRevision }, request)
+    assert.equal(page2.entries[0].id, "e190")
     assert.equal(page2.messages.length, 60)
+    const next = { view: "newer", items, edge: page2.entries.at(-1), branchRevision }
+    const restored = await readBranchPage(room, next, request)
+    assert.deepEqual(restored.messages, page1.messages)
+    assert.deepEqual(restored.entries, page1.entries)
     select(data[160])
-    await assert.rejects(readBranchPage(room, items, page2.cursor, request), error("stale_cursor"))
-    assert.equal(requested, 3)
+    await assert.rejects(readBranchPage(room, next, request), error("stale_cursor"))
+    assert.equal(requested, 4)
+  })
+
+  for (const flat of [false, true]) {
+    test((flat ? "branch array" : "indexed manager") + " pages forward from a visible tail without including its hidden tool links twice", async t => {
+      const { readBranchPage, branchItems } = await jiti.import(new URL("../ui/src/relay/branchPages.ts", import.meta.url).pathname)
+      const data = rows([
+        { type: "model_change", details: privateMarker },
+        message("user", 100, "make a file"),
+        message("assistant", 101, "", { content: [{ type: "toolCall", name: "write", id: "first", arguments: {} }] }),
+        { type: "custom", data: privateMarker },
+        message("toolResult", 102, "written", { toolName: "write", toolCallId: "first" }),
+        { type: "custom_message", display: false, customType: "private", content: privateMarker },
+        message("user", 103, "read it"),
+        message("assistant", 104, "", { content: [{ type: "toolCall", name: "read", id: "second", arguments: {} }] }),
+        message("toolResult", 105, "present", { toolName: "read", toolCallId: "second" }),
+        { type: "custom", data: privateMarker },
+        { type: "branch_summary", summary: "completed", timestamp: 106 },
+      ])
+      const { read, counts } = active(t, data, { flat })
+      const messages = ext.mirrorMessages(data.slice(0, 5))
+      const items = tr.reduceTranscript(tr.emptyTranscript(), { type: "snapshot", messages }).items
+      const testRun = async (_, params) => {
+        const value = read({ ...params, limit: 1 })
+        assert.ok(!JSON.stringify(value).includes(privateMarker))
+        assert.equal(value.limited, !value.reachedLeaf)
+        assert.equal(value.leafId, "e10")
+        if (value.entries.length) {
+          assert.equal(value.entries[0].parentId, value.afterEntryId)
+          assert.equal(value.entries.at(-1).id, value.newestEntryId)
+        }
+        return value
+      }
+      const start = await readBranchPage(room, { view: "newer", items }, testRun)
+      const { branchRevision } = start
+      assert.deepEqual(start.entries, [{ id: "e6", last: "e6", parentId: "e5" }])
+      assert.equal(start.messages.length, 1)
+      const page = async prior => readBranchPage(room, { view: "newer", items: [], edge: prior.entries.at(-1), branchRevision }, testRun)
+      const next = await page(start)
+      assert.deepEqual(next.entries, [{ id: "e7", last: "e9", parentId: "e6" }])
+      assert.deepEqual(next.messages.map(m => m.role), ["assistant", "toolResult"])
+      assert.equal(branchItems(next).length, 1)
+      const end = await page(next)
+      assert.equal(end.reached, true)
+      assert.deepEqual(end.entries, [{ id: "e10", last: "e10", parentId: "e9" }])
+      const empty = await page(end)
+      assert.equal(empty.reached, true)
+      assert.deepEqual(empty.entries, [])
+      assert.equal(counts.all, 0)
+      if (!flat) assert.equal(counts.branch, 0)
+    })
+  }
+
+  test("a read cursor survives strictly ordered appends, including tool-only additions at the former live edge", async t => {
+    const { readBranchPage } = await jiti.import(new URL("../ui/src/relay/branchPages.ts", import.meta.url).pathname)
+    const data = rows([
+      message("user", 100, "request"),
+      message("assistant", 101, "", { content: [{ type: "toolCall", name: "write", id: "future", arguments: {} }] }),
+      { type: "label", label: privateMarker },
+      message("toolResult", 102, "done", { toolName: "write", toolCallId: "future" }),
+      { type: "custom", data: privateMarker },
+      message("user", 103, "next"),
+    ])
+    const { bridge, read, select, indexed, sm } = active(t, data.slice(0, 2))
+    const page = input => readBranchPage(room, { view: "newer", items: [], ...input }, async (_, params) => read(params))
+    const items = tr.reduceTranscript(tr.emptyTranscript(), { type: "snapshot", messages: ext.mirrorMessages(data.slice(0, 1)) }).items
+    const first = await page({ items })
+    const { branchRevision } = first
+    assert.equal(first.reached, true)
+    assert.equal(first.entries[0].id, "e1")
+    const proof = ext.activeBranchProof(bridge, sm)
+    const add = e => { indexed.set(e.id, e); select(e) }
+    add(data[2]); add(data[3]); add(data[4])
+    const resumed = await page({ edge: first.entries.at(-1), branchRevision })
+    assert.equal(resumed.reached, true)
+    assert.equal(resumed.entries.length, 0)
+    assert.equal(resumed.continuedThrough, "e4")
+    assert.equal(resumed.continuation[0].toolCallId, "future")
+    assert.notEqual(proof, ext.activeBranchProof(bridge, sm), "a previous write revision must not be revived")
+    add(data[5])
+    const newest = await page({ edge: { ...first.entries[0], last: "e4" }, branchRevision })
+    assert.deepEqual(newest.entries, [{ id: "e5", last: "e5", parentId: "e4" }])
+    assert.equal(newest.continuation.length, 0)
+    const earlier = read({ beforeEntryId: "e5", branchRevision })
+    assert.deepEqual(earlier.entries.map(e => e.id), ["e0", "e1", "e2", "e3", "e4"])
+  })
+
+  test("new registrations and permission or session identities retire both directions of read cursors", t => {
+    for (const lose of ["registration", "socket", "access", "account", "device", "key", "auth", "generation", "manager", "leaf"]) {
+      const data = rows(serial(12, () => "the same"))
+      const { bridge, read, sm, select } = active(t, data)
+      bridge.ws = { readyState: 1, bufferedAmount: 0, send() {} }
+      const headHint = head(data.slice(5, 9))
+      const { branchRevision } = read({ head: headHint })
+      const newer = { view: "newer", branchRevision, afterEntryId: "e1" }
+      bridge.requestSync("ordinary probe")
+      assert.equal(read(newer).entries[0].id, "e2")
+      if (lose === "registration") bridge.requestSync("rebind", true)
+      if (lose === "socket") bridge.ws = { ...bridge.ws }
+      if (lose === "access") bridge.shareGeneration = 12
+      if (lose === "account") bridge.keyState = { accountId: "other" }
+      if (lose === "device") bridge.deviceKey = { deviceId: "other" }
+      if (lose === "key") bridge.ackReportedFp = "other"
+      if (lose === "auth") bridge.relayAuth = "key"
+      if (lose === "generation") bridge.gen++
+      if (lose === "manager") bridge.ctx.sessionManager = { ...sm }
+      if (lose === "leaf") select(data[9])
+      assert.throws(() => read(newer), error("stale_cursor"), lose)
+      assert.throws(() => read({ head: headHint, branchRevision }), error("stale_cursor"), lose)
+      assert.throws(() => read({ view: "newer", tail: headHint, branchRevision }), error("stale_cursor"), lose)
+      assert.throws(() => read({ beforeEntryId: "e2", branchRevision }), error("stale_cursor"), lose)
+    }
+  })
+
+  test("newer page arguments cannot expose side branches, missing anchors, queued rows or raw entry fallback", t => {
+    const data = rows(serial(20, () => "repeated"))
+    const { read, indexed, bridge, sm } = active(t, data)
+    indexed.set("s1", { id: "s1", parentId: "e13", ...message("user", 46, privateMarker) })
+    const tail = head(data.slice(3, 9))
+    const { branchRevision, afterEntryId } = read({ view: "newer", tail })
+    assert.equal(afterEntryId, "e8")
+    const position = { view: "newer", afterEntryId, branchRevision }
+    for (const invalid of [
+      { beforeEntryId: "e1" }, { afterEntryId: "" }, { afterEntryId: ".." }, { afterEntryId: "a/b" },
+      { head: tail }, { tail }, { since: "e3" }, { branchRevision: "0" }, { branchRevision: undefined },
+      { limit: 61 }, { limit: 0 }, { limit: 1.5 }, { limit: true }, { view: "history" },
+    ]) assert.throws(() => read({ ...position, ...invalid }), error("bad_args"))
+    for (const invalid of [{ branchRevision }, { afterEntryId }, { tail }]) {
+      assert.throws(() => bridge.cmdGetEntries(invalid), error("bad_args"))
+    }
+    for (const missing of ["s1", "missing"]) {
+      assert.throws(() => read({ ...position, afterEntryId: missing }), error("stale_cursor"))
+    }
+    assert.throws(() => read({ view: "newer", tail: tail.map(({ kind, text }) => ({ kind, text })) }), error("stale_cursor"))
+    assert.throws(() => read({ ...position, sessionId: "other" }), error("session_switched"))
+    sm.getSessionId = () => "other"
+    assert.throws(() => read(position), error("session_switched"))
   })
 })

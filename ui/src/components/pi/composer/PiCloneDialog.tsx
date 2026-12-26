@@ -7,7 +7,7 @@ import { t } from "../../../i18n/index.ts"
  * Clone branch (G09, design §2 H: PiDialog confirmation). Desktop PiDialog 360; mobile full-height sheet. Layout inferred.
  * Command clone: duplicates the current branch into a new session without altering the original; the new session appears in the list.
  */
-export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, busy, offline, working, error, onConfirm }: PiConfirmDialogProps) {
+export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, busy, offline, working, error, onConfirm, onRefresh }: PiConfirmDialogProps & { onRefresh?: () => void }) {
   const isStatic = usePiStatic(staticProp)
   const phone = viewport === "phone"
   const v = phone ? "phone" : "desktop"
@@ -38,6 +38,7 @@ export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp
         {busy && <PiDialogNote variant={v}>{t("pi is generating; cloning will be available when it finishes.")}</PiDialogNote>}
         {offline && <PiDialogNote variant={v}>{offline}</PiDialogNote>}
         <PiDialogError>{error}</PiDialogError>
+        {onRefresh && <button type="button" onClick={onRefresh} className="min-h-11 self-start underline">{t("Refresh")}</button>}
       </div>
     </PiDialog>
   )

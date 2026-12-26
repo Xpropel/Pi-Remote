@@ -27,7 +27,7 @@ export function useMessageRetry(relay: Relay) {
       return
     }
     if (!item.expectedSelection && !item.images.length) {
-      void relay.sendText(item.text, item.key)
+      void relay.sendText(item.text, item.key, item.intent ? { intent: item.intent } : undefined)
       return
     }
     const roomId = relay.roomId
@@ -48,7 +48,7 @@ export function useMessageRetry(relay: Relay) {
         })
         if (expected && ticket.active()) {
           if (item.cid) relay.retractNoticeScope(`first-send:${item.cid}`)
-          await relay.sendText(item.text, item.key, { roomId, deviceId, expected, unchanged: ticket.active, retryImages: plan.images })
+          await relay.sendText(item.text, item.key, { roomId, deviceId, expected, intent: item.intent === "follow" ? "follow" : undefined, unchanged: ticket.active, retryImages: plan.images })
         }
       } catch (error) {
         if (ticket.active()) relay.notify(commandErrorText(error, t("Send failed")), "bad")

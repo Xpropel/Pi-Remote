@@ -23,6 +23,7 @@ import {
   snapshotKeyInfoOf,
   undecryptableMessage,
 } from "../ui/src/relay/contentDecrypt.ts"
+import { branchItems } from "../ui/src/relay/branchPages.ts"
 import { emptyTranscript, reduceTranscript } from "../ui/src/relay/transcript.ts"
 import { toolExecutionEndPatch } from "../ui/src/relay/relayFrameParsers.ts"
 import { turnTextOf } from "../ui/src/pi/model/transcriptView.ts"
@@ -119,7 +120,7 @@ test("rckWrap: unwrap under the held ACK yields a working RCK; wrong ACK and gar
 function dispatchEvent(state, event) {
   if (event.type === "message_start") return reduceTranscript(state, { type: "message-start", message: event.message })
   if (event.type === "message_update") return reduceTranscript(state, { type: "message-update", event: event.assistantMessageEvent })
-  if (event.type === "message_end") return reduceTranscript(state, { type: "message-end", message: event.message })
+  if (event.type === "message_end") return reduceTranscript(state, { type: "message-end", message: event.message, cid: event.cid })
   return state
 }
 
@@ -728,11 +729,75 @@ test("a full migrated record projects exactly like a live excerpt in plaintext a
     assert.equal(tool.images[0].data, "")
     const appended = reduceTranscript(snapshot([start]), { type: "append", messages: records.slice(1) })
     assert.deepEqual(appended.items, timeline.items)
-    const prepended = reduceTranscript(snapshot([end]), { type: "prepend", messages: records.slice(0, -1) })
-    assert.equal(prepended.items.length, 3)
-    assert.deepEqual(prepended.items[1].blocks, shown.blocks)
+    const earlier = branchItems({ entries: [{ id: "before" }, { id: "answer" }], messages: records.slice(0, -1) })
+    assert.equal(earlier.length, 2)
+    assert.deepEqual(earlier[1].blocks, shown.blocks)
   }
   assert.equal(original.content[0].text.length, text.length, "no stored plaintext is edited")
   assert.equal(restored.messages[1].content[0].text.length, text.length)
   assert.equal(output.content[1].data, "AAAA")
+})
+
+test("only the encrypted receipt attached to this room, id and ciphertext can replace a pending card", async () => {
+  const owner = { room: "qa", encrypted: true }
+  const cid = "one"
+  const message = nodeEnvelope(RCK, { role: "user", content: "Same text" })
+  const proof = { type: "message.delivery", room: owner.room, cid,
+    bodyHash: crypto.createHash("sha256").update(message.ct).digest("hex") }
+  const bind = body => ({ enc: 1, ct: nodeSeal(RCK, Buffer.from(JSON.stringify(body))) })
+  const event = { type: "message_end", message, cid, delivery: bind(proof) }
+  const key = await webKey(RCK)
+  const pending = reduceTranscript(emptyTranscript(), { type: "echo", text: "Same text", cid })
+  const result = await decryptRoomEvent(key, event, subtle, owner)
+  assert.equal(result.failures, 0)
+  assert.equal(result.event.delivery, undefined)
+  assert.equal(result.event.cid, cid)
+  const complete = reduceTranscript(pending, { type: "message-end", message: result.event.message, cid: result.event.cid })
+  assert.equal(complete.items.length, 1)
+  assert.equal(complete.items[0].status, "delivered")
+  assert.equal(complete.items[0].echo, undefined)
+  for (const altered of [
+    { cid: "two" }, { cid: undefined }, { delivery: undefined },
+    { delivery: bind({ ...proof, room: "old" }) }, { delivery: bind({ ...proof, type: "other" }) },
+    { delivery: bind({ ...proof, cid: "two" }) }, { delivery: bind({ ...proof, extra: true }) },
+    { delivery: bind({ ...proof, bodyHash: message.h }) }, { delivery: { enc: 1, ct: "a".repeat(2049) } },
+    { delivery: { ...event.delivery, other: true } },
+    // Also covers a valid but unrelated ciphertext with the same text and outer h.
+    { message: nodeEnvelope(RCK, { role: "user", content: "Same text", cid }) },
+  ]) {
+    const bad = await decryptRoomEvent(key, { ...event, ...altered }, subtle, owner)
+    assert.equal(bad.failures, 1)
+    assert.equal(bad.event.delivery, undefined)
+    assert.equal(bad.event.cid, undefined)
+    const separated = reduceTranscript(pending, { type: "message-end", message: bad.event.message, cid: bad.event.cid })
+    assert.equal(separated.items.length, 2)
+    assert.equal(separated.items[0], pending.items[0])
+  }
+})
+
+test("an image-only sealed echo authenticates its empty text and still advances the event sequence", async () => {
+  const owner = { room: "qa", encrypted: true }
+  const cid = "only-image"
+  const key = await webKey(RCK)
+  const ct = nodeSeal(RCK, Buffer.alloc(0))
+  assert.equal(Buffer.from(ct, "base64").length, 28)
+  const echo = { type: "remote_message", enc: 1, ct, cid }
+  const opened = await decryptRoomEvent(key, echo, subtle, owner)
+  assert.equal(opened.failures, 0)
+  assert.equal(opened.drop, false)
+  assert.equal(opened.event.text, "")
+  assert.equal(opened.event.cid, cid)
+  const changed = Buffer.from(ct, "base64")
+  changed[changed.length - 1] ^= 1
+  const invalid = await decryptRoomEvent(key, { ...echo, ct: changed.toString("base64") }, subtle, owner)
+  assert.equal(invalid.drop, true)
+  assert.equal(invalid.failures, 1)
+})
+
+test("an ambiguous injection can be reported without the room key, only in the text-free wire format", () => {
+  const receipt = { type: "remote_message_unknown", cid: "one", at: 20 }
+  assert.equal(isKeylessDeliveryReceipt(receipt), true)
+  for (const patch of [{ cid: "" }, { at: undefined }, { at: -1 }, { text: "private" }, { message: {} }, { delivery: {} }]) {
+    assert.equal(isKeylessDeliveryReceipt({ ...receipt, ...patch }), false)
+  }
 })

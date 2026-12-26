@@ -1,7 +1,8 @@
-import * as crypto from "node:crypto";
+import { validPromptArgs } from "./prompt-args";
+import { clearMessageDelivery, duringDeferredBatch, observeUserInput, releaseUserInput, submitUserInput, unknownDelivery } from "./message-delivery";
 import { RemoteError, remoteErrorCode, validCid } from "./constants";
 import { deviceIdentity, log } from "./diag";
-import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUEUE_FULL_TEXT_MAX_BYTES, REMOTE_QUEUE_PENDING_MAX, REMOTE_QUEUE_SOURCE, REMOTE_QUEUE_TERMINAL_MAX, clipQueueBody, contentHasImage, msgText, newRemoteQueueId, normalizeImages, projectRemoteQueueItem, queueBody, remoteQueueTextHash, toModel } from "./event-projection";
+import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUEUE_FULL_TEXT_MAX_BYTES, REMOTE_QUEUE_PENDING_MAX, REMOTE_QUEUE_SOURCE, REMOTE_QUEUE_TERMINAL_MAX, clipQueueBody, contentHasImage, msgText, newRemoteQueueId, projectRemoteQueueItem, queueBody, remoteQueueTextHash, toModel } from "./event-projection";
 import type { RemoteQueueItem, RemoteQueueSegment } from "./event-projection";
 import { encryptTextCt, remoteEchoMatchesText, remoteHashOf } from "./crypto";
 import { roomRequiresSealing } from "./room-commands";
@@ -22,7 +23,7 @@ function rememberAcceptedCid(bridge: any, cid?: string | null) {
   if (seen.size > ACCEPTED_CID_LIMIT) seen.delete(seen.keys().next().value!);
 }
 
-const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
+const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled", "remote_message_unknown"]);
 const MESSAGE_FINAL_LIMIT = 200;
 
 function receiptScope(bridge: any) {
@@ -37,6 +38,7 @@ export function rememberMessageReceipt(bridge: any, event: any): string | undefi
   const cid = validCid(event.cid);
   if (!cid) return;
   const pending = bridge.pendingMessageReceipts;
+  if (event.type === "remote_message_unknown" && pending.has(cid) && pending.get(cid).type !== event.type) return;
   pending.delete(cid);
   // Elapsed time in this process is independent of wall-clock corrections.
   // Keep the calendar timestamp only for the outgoing event.
@@ -112,15 +114,16 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
  * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
  *   So delivery must be observed: watchDelivery waits for the user message to actually appear (user message_start or an end-only fallback).
  * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
- *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
- *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
+ *   and dispatches extension commands directly. An expanded template has a real user entry to confirm. A standalone
+ *   extension command may emit none, so acknowledge dispatch only. Neither path should echo the original command text.
  */
 export function bridgeDeliverText(bridge: any, text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) {
   const expand = options?.expandPromptTemplates === true;
   const queueId = options?.queueId;
+  const dispatch = expand && bridge.isExtensionCommand(text);
   const blocked = bridge.cannotPrompt();
   // Extension commands bypass the model; templates/skills still require a model and must be rejected during compaction.
-  if (blocked && !(expand && bridge.isExtensionCommand(text))) throw blocked;
+  if (blocked && !dispatch) throw blocked;
   // Show in the TUI notification area first (doesn't occupy the input box or disappear on typing), then inject into session
   bridge.notifyRemote(text || " (image attached)");
   // Emit echo before injecting: ensures the relay stores the remote record before pi's user message_end so the latter supersedes it
@@ -128,24 +131,23 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
   // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
-  // Image-only messages lack a text identity, so skip watch
-  // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
-  const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
+  const watch = dispatch ? null : bridge.watchDelivery(expand ? "" : text, cid, queueId);
   // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
   const deliverAs = behavior === "followUp" || behavior === "follow_up" ? "followUp" : "steer";
   const sendOptions: any = { deliverAs };
   if (expand) sendOptions.expandPromptTemplates = true;
   try {
-    const r = bridge.pi.sendUserMessage(content, sendOptions);
+    const r = submitUserInput(bridge, watch, text, images, expand, () => bridge.pi.sendUserMessage(content, sendOptions));
     rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
-        if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
+        if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
+    return dispatch;
   } catch (e: any) {
     if (watch) bridge.dropDeliveryEntry(watch);
     const m = String(e?.message || e);
@@ -154,7 +156,6 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     // Expanded injections have no echo bubble, so command_result carries the error back to the web client.
     bridge.markRemoteQueueFailed(queueId, err.message, err.code);
     if (!expand) bridge.failRemote(text, err.message, null, cid, err.code);
-    err.reported = true;
     throw err;
   }
 }
@@ -164,6 +165,7 @@ export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
   const i = entry ? bridge.pendingDeliveries.indexOf(entry) : -1;
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
+  releaseUserInput(bridge.pendingDeliveries[i]);
   bridge.pendingDeliveries.splice(i, 1);
   return true;
 }
@@ -172,25 +174,9 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
   const i = bridge.pendingDeliveries.findIndex((p) => p.text === text);
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
+  releaseUserInput(bridge.pendingDeliveries[i]);
   bridge.pendingDeliveries.splice(i, 1);
   return true;
-}
-
-export async function bridgeInject(bridge: any, text: string, cid?: string) {
-  if (!text || alreadyAcceptedCid(bridge, cid)) return;
-  try {
-    // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
-    if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
-      const blocked = bridge.cannotPrompt();
-      if (blocked) throw blocked;
-      bridge.enqueueRemoteMessage("steer", text, [], cid);
-      if (bridge.isIdleNow()) bridge.flushRemoteQueue("idle");
-      return;
-    }
-    bridge.deliverText(text, "steer", undefined, cid);
-  } catch (e: any) {
-    if (!e?.reported) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
-  }
 }
 
 export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): any {
@@ -209,17 +195,18 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
       return;
     }
     bridge.pendingDeliveries.splice(bridge.pendingDeliveries.indexOf(entry), 1);
-    bridge.markRemoteQueueFailed(entry.queueId, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", "timeout");
-    bridge.failRemote(text, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", entry.room, entry.cid, "timeout");
+    unknownDelivery(bridge, entry);
   };
-  entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
+  // No periodic work during the initial grace window. A long busy turn
+  // gets the same opportunity to consume its pending prompts as before.
+  entry.timer = setTimeout(check, DELIVERY_MAX_WAIT_MS);
+  entry.timer.unref?.();
   bridge.pendingDeliveries.push(entry);
   if (bridge.pendingDeliveries.length > 50) {
     const old = bridge.pendingDeliveries.shift();
     if (old) {
       clearTimeout(old.timer);
-      bridge.markRemoteQueueFailed(old.queueId, "Too many messages awaiting delivery confirmation; this message was not confirmed", "busy");
-      bridge.failRemote(old.text, "Too many messages awaiting delivery confirmation; this message was not confirmed", old.room, old.cid, "busy");
+      unknownDelivery(bridge, old);
     }
   }
   return entry;
@@ -227,6 +214,7 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
 
 /** On session switch, fail all unconfirmed remote messages from the old session (so identical text in the new session cannot falsely confirm them). */
 export function bridgeAbandonDeliveries(bridge: any, error: string) {
+  clearMessageDelivery(bridge);
   const pending = bridge.pendingDeliveries.splice(0);
   for (const p of pending) {
     clearTimeout(p.timer);
@@ -241,46 +229,13 @@ function matchesDeliveryText(expected: string, seen: string) {
   return !!expected && !!seen && remoteEchoMatchesText(expected.trim(), seen.trim());
 }
 
-/** Only a user message confirms delivery. before_agent_start can still be aborted.
- * Pi emits a start and end for one user entry. Remember bounded start identities
- * so the end cannot acknowledge the next copy, even if another send intervenes. */
-export function bridgeTrackDelivery(bridge: any, event: any) {
-  const { type, message } = event;
-  if ((type !== "message_start" && type !== "message_end") || message?.role !== "user") return;
-  const seen = msgText(message);
-  if (!seen) return;
-  const now = Date.now();
-  const starts = bridge.startedUserMessages;
-  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
-  const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
-  const digest = crypto.createHash("sha256").update(seen).digest("hex");
-  if (type === "message_start") {
-    starts.push({ stamp, digest, at: now });
-    if (starts.length > 50) starts.shift();
-  } else {
-    const index = starts.findIndex(start => start.digest === digest && (stamp == null || start.stamp == null || start.stamp === stamp));
-    if (index >= 0) {
-      starts.splice(index, 1);
-      return;
-    }
-  }
-  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, seen));
-  if (i < 0) return;
-  const hit = bridge.pendingDeliveries[i];
-  clearTimeout(hit.timer);
-  bridge.pendingDeliveries.splice(i, 1);
-  if (hit.cid && bridge.roomId) {
-    bridge.flushPending();
-    bridge.sendEvent({ type: "remote_message_delivered", cid: hit.cid, at: Date.now() }, true);
-  }
-}
-
 /**
  * Busy input: record only when streamingBehavior is steer / followUp. Idle prompts omit this field.
  * Do not mutate event.text. Callers must return undefined so user input isn't treated as handled.
  */
 export function bridgeNoteQueuedInput(bridge: any, event: any) {
   if (!event || typeof event !== "object") return;
+  if (observeUserInput(bridge, event)) return;
   const behavior = event.streamingBehavior;
   if (behavior !== "steer" && behavior !== "followUp") return;
   const body = queueBody(event.text, event.images);
@@ -650,12 +605,14 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
   }
   if (!batch.length) return;
   bridge.remoteQueueFlushing = true;
+  if (kind === "settled") duringDeferredBatch(bridge, true);
   try {
     for (const item of batch) {
       if (item.status !== "pending") continue;
       bridge.injectRemoteQueueItem(item);
     }
   } finally {
+    if (kind === "settled") duringDeferredBatch(bridge, false);
     bridge.remoteQueueFlushing = false;
   }
 }
@@ -731,7 +688,7 @@ export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   const entry = bridge.encEntry(bridge.roomId);
   if (entry) {
     const h = remoteHashOf(entry.rck, text);
-    bridge.pendingRemoteEchoes.push({ text, h, cid: cid || null });
+    bridge.pendingRemoteEchoes.push({ ...(cid ? {} : { text }), h, cid: cid || null });
     if (bridge.pendingRemoteEchoes.length > 200) bridge.pendingRemoteEchoes.shift();
     const ev: any = { type: "remote_message", enc: 1, ct: encryptTextCt(entry.rck, text), h, at: Date.now() };
     if (cid) ev.cid = cid;
@@ -777,15 +734,15 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
  *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
  *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
+  if (!validPromptArgs(kind, args)) throw new RemoteError("bad_args", "Invalid message, attachment or delivery options");
   if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
-  const text = String((args && (args.message ?? args.text)) ?? "").trim();
-  // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
-  const images = normalizeImages(args && args.images);
-  // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
-  if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
+  const text = args.message.trim();
+  // Validate the entire request before enqueueing or echoing. Invalid
+  // images cannot disappear silently while the accompanying text sends.
+  const images = (args.images || []).map((image: any) => ({ type: "image", data: image.data, mimeType: image.mimeType }));
   // An outbox retry can carry a different command or dedupeKey after a reconnect.
   // Reuse a still-pending item, but never infer successful delivery from an old cid.
-  const cid = validCid(args && args.cid);
+  const cid = args.cid;
   if (alreadyAcceptedCid(bridge, cid)) {
     const pending = bridge.remoteQueue.find((item) => item.cid === cid && item.status === "pending");
     if (pending) return { disposition: "queued", queueId: pending.id, queue: bridge.remoteQueueSnapshot() };
@@ -793,12 +750,12 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   }
   const selectionError = promptSelectionError(bridge, args?.expectedSelection, images);
   if (selectionError) throw selectionError;
-  let behavior = String((args && args.streamingBehavior) || "").trim();
+  let behavior = args.streamingBehavior;
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
   // Only prompt may dispatch extension commands (rpc-commands.md §Prompting);
   // enable expansion only when web explicitly picks a command from get_commands, never for arbitrary text starting with /.
-  const expandPromptTemplates = kind === "prompt" && !!args && args.expandPromptTemplates === true;
+  const expandPromptTemplates = args.expandPromptTemplates === true;
   if (expandPromptTemplates) {
     const catalog = bridge.commandCatalog();
     if (catalog) {
@@ -823,7 +780,8 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   }
   // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
-  bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
+  const dispatched = bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
+  if (dispatched) return { disposition: "dispatched", expanded: true };
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
 

@@ -664,7 +664,7 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const { v: dV } = await tokenViewer(denyRelay, ["room.schedule", "dialog.respond"]);
   t.after(() => dV.close());
 
-  dV.send({ type: "message", id: "dm1", room: "plain-deny", text: "hi" });
+  dV.send({ type: "command", command: "steer", id: "dm1", room: "plain-deny", args: { message: "hi", cid: "dm1" } });
   assert.equal((await dV.type("ack", (f) => f.id === "dm1")).code, "unsupported");
   dV.send({ type: "command", id: "dc1", room: "plain-deny", command: "get_state", args: {} });
   assert.equal((await dV.type("ack", (f) => f.id === "dc1")).code, "unsupported");
@@ -683,9 +683,9 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const { v: rV } = await tokenViewer(roRelay, ["room.schedule", "dialog.respond"]);
   t.after(() => rV.close());
 
-  rV.send({ type: "message", id: "rm1", room: "plain-ro", text: "hi" });
+  rV.send({ type: "command", command: "steer", id: "rm1", room: "plain-ro", args: { message: "hi", cid: "rm1" } });
   assert.equal((await rV.type("ack", (f) => f.id === "rm1")).code, "unsupported");
-  rV.send({ type: "command", id: "rc-mut", room: "plain-ro", command: "prompt", args: { message: "x" } });
+  rV.send({ type: "command", id: "rc-mut", room: "plain-ro", command: "prompt", args: { message: "x", cid: "denied" } });
   assert.equal((await rV.type("ack", (f) => f.id === "rc-mut")).code, "unsupported");
   rV.send({ type: "schedule_create", id: "rs1", roomId: "plain-ro", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
   assert.equal((await rV.type("ack", (f) => f.id === "rs1")).code, "unsupported");
@@ -956,14 +956,14 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   const relay = await boot();
   t.after(() => relay.close());
 
-  const dev = await tokenLocal(relay, ["msg.cid"]);
+  const dev = await tokenLocal(relay, []);
   t.after(() => dev.close());
   dev.send({ type: "room_register", room: { id: "r-m5", deviceId: "d-m5", label: "m5", cwd: "/tmp" } });
   await dev.type("room_registered", (f) => f.room === "r-m5");
   dev.send({ type: "event", room: "r-m5", event: { type: "message_end", message: { role: "user", content: [{ type: "text", text: "first" }], timestamp: 1 } } });
   await sleep(60);
 
-  const { v } = await tokenViewer(relay, ["msg.cid", "room.schedule"]);
+  const { v } = await tokenViewer(relay, ["room.schedule"]);
   t.after(() => v.close());
   v.send({ type: "subscribe", room: "r-m5" });
   const snap1 = await v.type("snapshot", (f) => f.room === "r-m5");
@@ -1001,15 +1001,15 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   await vEnc.type("snapshot", (f) => f.room === "r-m5-enc");
 
   const remH = H("enc-remote-fail");
-  devEnc.send({ type: "event", room: "r-m5-enc", event: { type: "remote_message", enc: 1, h: remH, ct: "REM-CT", at: 100 } });
+  devEnc.send({ type: "event", room: "r-m5-enc", event: { type: "remote_message", cid: "enc-remote", enc: 1, h: remH, ct: "REM-CT", at: 100 } });
   await vEnc.wait((f) => f.type === "room_event" && f.event && f.event.type === "remote_message", 3000);
   assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 1);
 
-  devEnc.send({ type: "remote_message_failed", room: "r-m5-enc", enc: 1, h: remH, error: "fail", code: "session_switched" });
+  devEnc.send({ type: "remote_message_failed", room: "r-m5-enc", cid: "enc-remote", enc: 1, h: remH, error: "fail", code: "session_switched" });
   const failEv = await vEnc.wait((f) => f.type === "room_event" && f.event && f.event.type === "remote_message_failed", 3000);
   assert.equal(failEv.event.enc, 1);
   assert.equal(failEv.event.h, remH);
-  assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 0, "pending encrypted remote dropped by h");
+  assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 0, "pending encrypted remote dropped by cid");
 });
 
 /* =========================================================================

@@ -253,6 +253,9 @@
 .pt-empty p { max-width: 360px; }
 .pt-admin-item { display: flex; align-items: center; gap: 10px; padding-right: 16px; }
 .pt-admin-item .pt-item { flex: 1; }
+.pt-activity-head { position: sticky; top: 0; z-index: 1; background: var(--cw-bg); }
+.pt-activity-head .pt-link { min-height: 44px; }
+.pt-activity .pt-item :is(strong,small) { white-space: normal; overflow-wrap: anywhere; }
 .pt-admin-item .pt-link { font-size: 13px; max-width: 25%; line-height: 1.25; }
 .pt-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--pt-border); }
 .pt-tabs button { padding: 0 14px 5px; border-bottom: 2px solid transparent; color: var(--pt-muted); }
@@ -305,6 +308,21 @@
   grid-template-rows: auto minmax(min(14%, 68px), 1fr) auto;
 }
 .pt-chat-title { position: relative; padding: 10px 22px; gap: 6px; }
+.pt-title-search {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 0;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+}
+.pt-title-search svg { color: var(--pt-muted); margin-inline-end: 5px; }
+.pt-title-search:hover svg { color: var(--pt-brand); }
 .pt-transcript { overflow-anchor: none; }
 /* Keep navigation outside text, gap controls and the message send target. */
 .pt-link.pt-latest { flex-shrink: 0; padding-inline: 12px; border-radius: 20px; background: var(--pt-tint); }
@@ -312,6 +330,24 @@
 .pt-thread { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; padding-bottom: 24px; }
 .pt-thread article > small { display: block; font-size: 12px; margin-bottom: 7px; }
 .pt-thread article[data-sender="user"] > small { text-align: end; }
+.pt-found pre { margin: 8px 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.pt-found pre[data-earlier]::before, .pt-found pre[data-later]::after { content: "…"; display: block; color: var(--pt-muted); }
+.pt-found-actions {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  min-height: 44px;
+  width: 100%;
+  border-bottom: 1px solid var(--pt-border);
+  background: var(--cw-bg);
+}
+.pt-found-actions .pt-link { min-height: 44px; text-align: start; }
+.pt-found-actions .pt-icon { width: 44px; height: 44px; }
+.pt-found mark, .pt-search-hit mark {
+  color: var(--cw-text);
+  background: color-mix(in srgb, var(--pt-brand) 24%, transparent);
+  box-shadow: inset 0 -2px var(--pt-brand);
+}
 .pt-gap {
   display: flex;
   align-items: center;
@@ -383,6 +419,7 @@
   .pt-modal .pt-checks { gap: 3px 8px; }
   .pt-admin-item { gap: 7px; padding-right: 12px; }
   .pt-header, .pt-chat-title { padding: 8px 14px; gap: 7px; }
+  .pt-title-search { min-height: 44px; }
   .pt-link.pt-latest { width: 44px; height: 44px; border-radius: 50%; }
   .pt-latest span { display: none; }
   .pt-project { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
@@ -422,6 +459,10 @@
 }
 @keyframes pt-fade-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 370px) {
+  .pt-chat-title, .pt-header { gap: 4px; padding-inline: 10px; }
+  .pt-title-search { gap: 4px; }
+  .pt-title-search svg { margin-inline-end: 2px; }
+  .pt-chat-title .pt-work svg, .pt-header .pt-link svg { display: none; }
   .pt-checks.pt-checks { grid-template-columns: 1fr; }
   .pt-admin > .pt-row { align-items: flex-start; flex-direction: column; }
   .pt-title { gap: 10px; }
@@ -453,6 +494,15 @@
 }
 .pt-search input::-webkit-search-cancel-button { display: none; }
 .pt-pager { display: flex; gap: 14px; justify-content: flex-end; flex-wrap: wrap; }
+.pt-find-dialog[open] { display: flex; flex-direction: column; }
+.pt-find-dialog > :not(.pt-find-results) { flex-shrink: 0; }
+.pt-find-dialog :is(.pt-link,.pt-icon,.pt-search input) { min-height: 44px; min-width: 44px; }
+.pt-find-actions { flex-wrap: wrap; gap: 6px; }
+.pt-find-actions .pt-action { margin-inline-start: auto; }
+.pt-find-results { min-height: min(125px, 24dvh); margin-block: 12px 6px; }
+.pt-search-hit small { margin: 0 0 6px; white-space: normal; }
+.pt-search-hit { overflow-wrap: anywhere; line-height: 1.5; }
+.pt-find-dialog p { margin-top: 12px; }
 .pt-side .pt-pager { gap: 8px; }
 .pt-side .pt-search { background: var(--cw-bg); }
 .pt-grant-pages {

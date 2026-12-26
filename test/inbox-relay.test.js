@@ -15,7 +15,7 @@ const { startRelay } = require("../relay/server.js");
 const LOCAL_TOKEN = ["inbox", "local", "token"].join("-");
 const VIEWER_TOKEN = ["inbox", "viewer", "token"].join("-");
 const R1 = "room-inbox-1";
-const CAPS = ["err.v5", "msg.cid", "dialog.respond", "room.dialogs", "room.attention", "room.inbox"];
+const CAPS = ["err.v5", "dialog.respond", "room.dialogs", "room.attention", "room.inbox"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-inbox-relay-"));

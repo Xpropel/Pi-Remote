@@ -227,15 +227,12 @@ export function PiUserTurn({
     )
   } else if (item.outbox) {
     status = <span className={T_SECONDARY}>{item.awaiting ? "Queued on device · waiting" : "Will send on reconnect"}</span>
-  } else if (item.status === "awaiting") {
-    // B-3/B-2 round 2: the device accepted the message but pi has not
-    // consumed it yet (queued behind a busy pi, or in a crypto-required
-    // room this viewer cannot observe). It must not sit at "sending":
-    // same awaiting words as the outbox surfaces, with the F4 queue
-    // actions still attached when the queue entry is known.
+  } else if (item.status === "awaiting" || item.status === "echoed") {
+    // A workstation echo can precede insertion (or fail afterwards).
+    // Keep the pending state visible until the matching receipt.
     status = (
       <span className={cn("inline-flex items-center gap-2", T_SECONDARY)}>
-        <span>Queued on device · waiting for pi</span>
+        <span>{item.queued ? "Queued on device · waiting for pi" : "Waiting for Pi to confirm receipt"}</span>
         {queueButtonsSpan}
       </span>
     )

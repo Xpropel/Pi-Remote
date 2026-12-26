@@ -1,34 +1,63 @@
-# Build context guard for deploy/docker/Dockerfile.
-# Stage 1 builds web/ from ui/; Stage 2 ships only package.json,
-# package-lock.json, relay/, built web/, deploy/docker/pre-upgrade-check.cjs
-# and LICENSE. Local secrets (.env, relay/config.json), state, and unrelated
-# trees stay out of the Docker build context.
-.git
-node_modules
+# Both targets use the same frontend. Only checked build inputs enter
+# Docker's context. Keep private directories, profiles and service state
+# out of the builder as well as the final image.
+**
+!LICENSE
+!package.json
+!package-lock.json
+!relay/**/*.js
+!relay/**/*.cjs
+!relay/**/*.mjs
+!relay/protocol.json
+!team/*.js
+!team/protocol/*.mjs
+!team/protocol/openapi.cjs
+!deploy/team.cjs
+!deploy/qrcode.js
+!deploy/qr.cjs
+!deploy/lib/local-qr.cjs
+!deploy/docker/pre-upgrade-check.cjs
+!deploy/docker/team-tls.cjs
+!ui/package.json
+!ui/package-lock.json
+!ui/index.html
+!ui/vite.config.ts
+!ui/i18n-plugin.ts
+!ui/tsconfig*.json
+!ui/src/**/*.ts
+!ui/src/**/*.tsx
+!ui/src/**/*.css
+!ui/src/**/*.svg
+!ui/src/lib/qrEncodeCore.js
+!ui/vendor/beautifului/*.json
+!ui/vendor/more/*.json
+!ui/public/favicon.ico
+!ui/public/favicon.svg
+!ui/public/icon-192.png
+!ui/public/icon-512.png
+!ui/public/icons.svg
+!ui/public/manifest.webmanifest
+!ui/public/pi-badge-mono.svg
+!ui/public/pi-mark-mono.svg
+
+# Hard exclusions also apply inside allowed source trees.
+**/node_modules
 ui/node_modules
-ui/dist
-data
-!ui/src/relay/data
-backup
-**/backup
-deploy/docker/data
-*.tgz
-**/*.tgz
-*.tar.gz
-**/*.tar.gz
-web
-logs
-.env
 **/.env
 **/.env.*
-!**/.env.example
+**/backup
+**/logs
 relay/config.json
-*.log
-test
-extension
-DOC
-assets
-readyUI
-.agents
-deploy/known_hosts
-mock-evidence
+team/config.json
+team/data
+relay/data
+relay/**/data
+**/.pi
+**/.git
+**/*.pem
+**/*.key
+**/*.jks
+**/*.p12
+**/*.pfx
+**/*.keystore
+**/keystore.properties

@@ -83,6 +83,7 @@ function object<F extends Fields>(fields: F, extensions = false) {
 export const DATA_PROTOCOL = 5 as const
 export const DATA_LIMITS = {
   roomCommandBytes: 8388608, roomCommandCtMax: 11534336, livePreviewCtMax: 262144,
+  messageDeliveryCtMax: 2048, messageDeliveryBytes: 1024,
   shellInputChars: 65536, shellPacketCtMax: 1048576,
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
@@ -179,6 +180,22 @@ export type SessionMatches = Value<typeof sessionSearch.data>
 export type SessionCheck = Value<typeof sessionCheck.data>
 export type SessionPreviewData = Value<typeof sessionPreview.data>
 export const isArchive = archive.is
+
+// A host can read only its own named catalog selection. The relay sends
+// an explicit minimum protection mode, never a filesystem path.
+const previewRef = { deviceId: sessionId, previewId: requestId }
+const previewFile = { ...previewRef, sessionId, fileRevision }
+export const previewRead = named("PreviewRead", object({
+  type: literal("session_preview"), ...previewFile, requireSealed: bool,
+}))
+export const previewCancel = named("PreviewCancel", object({
+  type: literal("session_preview_cancel"), ...previewRef, sessionId,
+}))
+export const previewReply = named("PreviewReply", oneOf(
+  object({ type: literal("session_archive"), ...previewRef, fileRevision, session: archive }),
+  object({ type: literal("session_preview_result"), ...previewFile, ok: literal(false),
+    code: choices("not_found", "session_switched", "payload_too_large", "crypto_required", "busy", "timeout", "server_error") }),
+))
 
 // A usage summary is a closed schema all the way to the daily records.
 // No caller can attach an extra free-form field to the aggregate cache.
@@ -820,10 +837,11 @@ export function dataSchema() {
   return {
     $schema: "https://json-schema.org/draft/2020-12/schema",
     title: "Pi Remote personal data frames",
-    description: "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for catalog frames. Only the server assigns account scope.",
+    description: "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for computer operations. Only the server assigns account scope.",
     oneOf: [...names.flatMap(op => Object.values(envelopes[op]).map(frame => frame.schema)),
       ...mutationNames.flatMap(op => Object.values(mutationEnvelopes[op]).map(frame => frame.schema)),
       update.schema, catalogCheck.schema, catalogPatch.schema, catalogPage.schema, catalogReceipt.schema, catalogHint.schema,
+      previewRead.schema, previewCancel.schema, previewReply.schema,
       fileCommand.schema, modelsCommand.schema, mcpCommand.schema],
     $defs: definitions,
   }

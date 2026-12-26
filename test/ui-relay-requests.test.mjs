@@ -562,7 +562,7 @@ test("only boolean command acks on their original target can settle success", as
     { ok: "false" }, { ok: 1 }, { ok: true, room: "wrong" },
     { ok: true, deviceId: "other" }, { ok: true, notForwarded: true },
   ]) {
-    const task = ch.command("chat", "prompt", { message: "check" })
+    const task = ch.command("chat", "prompt", { cid: "test-565", message: "check" })
     ch.ack({ id: ws.sent.at(-1).id, ...ack })
     await rejected(task, "result_unknown")
   }
@@ -588,7 +588,7 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
   channel.accepted(initial.sent.at(-1).id, 300)
   const read = channel.deviceCommand("d", "get_host_diag", {}, 1_000, "lost")
   const raw = channel.raw({ type: "device_revoke", deviceId: "d" })
-  const prompt = channel.command("chat", "prompt", { cid: "once" })
+  const prompt = channel.command("chat", "prompt", { message: "sample", cid: "once" })
   const id = initial.sent.at(-1).id
   const update = channel.command("chat", "set_session_name", {})
   channel.disconnected()
@@ -611,7 +611,7 @@ test("repeated short reconnects cannot keep an unaccepted write alive indefinite
   const channel = new CommandChannel({ acceptTimeoutMs: 250, graceMs: 60 })
   channel.attach(socket(), () => ({ deviceId: "d", accountId: "a", enc: false, accessRevision: "b".repeat(32) }))
   channel.connected("same", true)
-  const pending = rejected(channel.command("chat", "prompt", { cid: "once" }), "result_unknown")
+  const pending = rejected(channel.command("chat", "prompt", { message: "sample", cid: "once" }), "result_unknown")
   for (let i = 0; i < 3; i++) {
     channel.disconnected()
     t.mock.timers.tick(15)

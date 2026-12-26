@@ -509,7 +509,7 @@ describe("Room history frames and stream continuity", () => {
       assert.equal(image.blockIndex, undefined)
       assert.equal(scans, 0)
       const [fromDisk] = ext.mirrorMessages([leaf])
-      const fresh = JSON.parse(bridge.serializeSnapshot([fromDisk], {}).json).messages[0]
+      const fresh = JSON.parse(bridge.serializeSnapshot([fromDisk], {}, true).json).messages[0]
       assert.ok(hash(fresh) === hash(body))
     }
   })

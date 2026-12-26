@@ -1,3 +1,6 @@
+import { clearMessageDelivery } from "./message-delivery";
+import { discardMigration } from "./room-migration";
+import { clearBranchProof } from "./branch-history";
 import { discardRoomReplies, waitForRoomActivation } from "./room-commands";
 import { finishHistory, queueHistoryFrame } from "./room-history";
 import { historyMessage } from "./message-view";
@@ -242,6 +245,9 @@ export function bridgeStop(bridge: any) {
 }
 
 export function bridgeClearTimers(bridge: any) {
+  clearMessageDelivery(bridge);
+  discardMigration(bridge);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   resetLiveUsage(bridge);
@@ -584,6 +590,8 @@ export function bridgeClearAuthDeadline(bridge: any) {
 
 /** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
+  discardMigration(bridge);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   resetLiveUsage(bridge);
@@ -613,7 +621,6 @@ export function bridgeSocketGone(bridge: any) {
   // verification trailer must be re-offered after reconnect.
   bridge.encWriteRejected = false;
   bridge.encRejectLogged = false;
-  bridge.migrationTrailerSent = false;
   // Dialog takeover gate resets with the connection (relay re-sends on reconnect); release held dialogs back to local —
   // the answer channel is gone, so holding them would only stall the caller until timeout (fail-open invariant).
   bridge.dialogGateHasViewers = false;
@@ -735,7 +742,8 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
   if (stage && stage !== "ready") {
     const custody = what === "ack_report" || what === "content_key_request" || what === "content_key_grant";
     const registration = (stage === "probe" || stage === "declare") && what === "room_register";
-    const migration = stage === "migrate" && (what === "sync" || (what === "snapshot" && bridge.migrationPending));
+    const migration = stage === "migrate" && (what === "sync" || what === "migration_cancel" ||
+      (what === "snapshot" && bridge.migrationPending));
     if (!custody && !registration && !migration) return false;
   }
   const essential = !!(opts && opts.essential);
@@ -757,6 +765,9 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
   }
   try {
     bridge.ws.send(payload);
+    // Even a new registration of this same session must obtain fresh
+    // read cursors. A lightweight synchronization probe is not a claim.
+    if (what === "room_register") clearBranchProof(bridge);
     return true;
   } catch (e: any) {
     log("Send failed:", what || "raw", e?.message);
@@ -791,7 +802,11 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   if (!bridge.roomId) return;
   // A snapshot can recover messages but cannot reconstruct the client id of
   // a delivery that finished while the transport was down. Keep only its verdict.
-  rememberMessageReceipt(bridge, ev);
+  const receipt = rememberMessageReceipt(bridge, ev);
+  if (ev?.type === "remote_message_unknown") {
+    if (!receipt) return;
+    ev = { type: "remote_message_unknown", cid: receipt, at: Date.now() };
+  }
   // No traffic before auth_result, including recovery metadata.
   if (!bridge.authed) return;
   // A rejected migration leaves a plaintext generation. Do not mix live

@@ -1,9 +1,10 @@
+import { checkTreeAction, readSessionTree } from "./session-tree";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { NAME_SCAN_FILES, PROTOCOL, RemoteError, relayUrlOf } from "./constants";
 import { attachDiagState, deviceIdentity, log, readFdBytes } from "./diag";
 import { setWindowControl, stopAttachWindow } from "./auto-online";
-import { msgText, shrinkEntryDeep } from "./event-projection";
+import { msgText } from "./event-projection";
 import { modelPreferences } from "./config-bridge";
 import { canShareSession, previewTarget, readSessionHeaderLine, sessionIdFromPath, sessionProjects } from "./session-files";
 import { sessionProjectKey } from "./config-io";
@@ -103,56 +104,9 @@ export function bridgeCmdGetForkMessages(bridge: any) {
   return { messages: out };
 }
 
-/** Session tree. Defaults to lightweight entry summaries (id/parentId/type/timestamp/role/preview/customType)
- *  so large sessions stay under the frame limit; args.full=true returns full entries (images degraded). */
+/** Session tree reads project a bounded page or resolve one selected turn. */
 export function bridgeCmdGetTree(bridge: any, args?: any) {
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  if (!sm || typeof sm.getTree !== "function") return { tree: [], leafId: null };
-  let r: any = null;
-  try { r = sm.getTree(); } catch (e: any) { return { tree: [], leafId: null, error: e?.message }; }
-  const raw = Array.isArray(r) ? r : (r && r.tree) || [];
-  const leafId = r && r.leafId !== undefined ? r.leafId : (typeof sm.getLeafId === "function" ? sm.getLeafId() : null);
-  const full = !!(args && args.full);
-  const lite = (e: any) => {
-    if (!e || typeof e !== "object") return e;
-    const o: any = { id: e.id, parentId: e.parentId ?? null, type: e.type, timestamp: e.timestamp };
-    const m = e.type === "message" ? e.message : null;
-    if (m && m.role) o.role = m.role;
-    if (e.customType) o.customType = e.customType;
-    const text = m ? msgText(m) : typeof e.summary === "string" ? e.summary : e.type === "custom_message" ? msgText(e) : "";
-    if (text) o.preview = text.trim().slice(0, 120);
-    return o;
-  };
-  // Rebuild nodes iteratively (avoid mutating pi's objects and avoid stack overflow on long branches)
-  const tree: any[] = [];
-  const byId = new Map<string, any>();
-  const st: { list: any[]; i: number; dest: any[] }[] = [{ list: raw, i: 0, dest: tree }];
-  while (st.length) {
-    const top = st[st.length - 1];
-    if (top.i >= top.list.length) { st.pop(); continue; }
-    const nd = top.list[top.i++];
-    if (!nd || typeof nd !== "object") continue;
-    const node: any = { ...nd, entry: full ? shrinkEntryDeep(nd.entry) : lite(nd.entry), children: [] };
-    top.dest.push(node);
-    const id = nd.entry && nd.entry.id ? String(nd.entry.id) : null;
-    if (id) byId.set(id, node);
-    if (Array.isArray(nd.children) && nd.children.length) st.push({ list: nd.children, i: 0, dest: node.children });
-  }
-  // Active path (root -> leaf entry id chain), computed server-side since pi's get_tree omits it
-  const path: string[] = [];
-  const onPath = new Set<string>();
-  let cur: any = leafId ? byId.get(String(leafId)) : null;
-  let guard = 0;
-  while (cur && guard++ < 1000000) {
-    const id = String(cur.entry.id);
-    path.push(id);
-    onPath.add(id);
-    const pid = cur.entry.parentId;
-    cur = pid ? byId.get(String(pid)) : null;
-  }
-  path.reverse();
-  for (const [id, node] of byId) node.onPath = onPath.has(id);
-  return { tree, leafId: leafId ?? null, path };
+  return readSessionTree(bridge, args);
 }
 
 /** pi session directory (base for path jail) */
@@ -468,6 +422,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   if (kind === "navigate_tree" && bridge.compacting) {
     throw new RemoteError("busy", "pi is compacting context; cannot navigate");
   }
+  checkTreeAction(bridge, kind, args);
   const opArgs = bridge.normalizeOpArgs(kind, args || {});
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
@@ -482,7 +437,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const parentId = selected?.parentId, selectedType = selected?.type;
   const user = selectedType === "message" && selected?.message?.role === "user";
   const forkBefore = kind === "fork" && (opArgs.position ?? (user ? "before" : "at")) === "before";
-  const forkText = forkBefore && user ? msgText(selected.message).trim() || null : null;
+  const forkText = forkBefore && user ? msgText(selected.message) || null : null;
   if (forkText && !commandCtx) {
     // A successful fork must return the complete draft, or the user can
     // mistake an oversized result for a failed operation and retry it.
@@ -496,15 +451,19 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   if (kind === "switch_session" && args?.fileRevision !== undefined && args.fileRevision !== revision) {
     throw new RemoteError("revision_conflict", "The selected session changed. Refresh the list and try again.");
   }
+  const assertCurrent = () => {
+    if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+        access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
+      throw new RemoteError("session_switched", "The target session is no longer shared.");
+    }
+    checkTreeAction(bridge, kind, args);
+    if (selected) {
+      const current = currentSessionNode(sm, nodeId);
+      if (current.parentId !== parentId || current.type !== selectedType) throw new RemoteError("session_switched");
+    }
+  };
   await bridge.settleBeforeSessionOp(kind);
-  if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
-      access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
-    throw new RemoteError("session_switched", "The target session is no longer shared.");
-  }
-  if (selected) {
-    const current = currentSessionNode(sm, nodeId);
-    if (current.parentId !== parentId || current.type !== selectedType) throw new RemoteError("session_switched");
-  }
+  assertCurrent();
   const before = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   const norm = (p: any) => (p ? String(p).replace(/\\/g, "/") : null);
   const readSessionId = () => {
@@ -512,6 +471,11 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     return sid ? String(sid) : null;
   };
 
+  if (kind === "navigate_tree" && sm.getLeafId?.() === opArgs.targetId &&
+      !user && selectedType !== "custom_message") {
+    return { ok: true, cancelled: false, kind, sessionId: readSessionId(), sessionFile: norm(before),
+      noop: true, summary: false, ...(opArgs.summarize && { summarize: true }) };
+  }
   if (kind === "navigate_tree" && opArgs.summarize) {
     // Prefer pi's public navigateTree (fires session_before_tree / session_tree hooks like /tree); fall back when unavailable.
     const navigate = bridge.resolveNavigateTree(commandCtx);
@@ -547,8 +511,8 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
       return out;
     }
     // Fallback: public navigateTree unavailable; matches AgentSession summary logic atomically without hooks.
-    const extra = await bridge.navigateTreeWithSummary(opArgs.targetId, commandCtx);
-    bridge.bumpEpoch("navigate_tree");
+    const extra = await bridge.navigateTreeWithSummary(opArgs.targetId, commandCtx, assertCurrent);
+    if (!extra.noop) bridge.bumpEpoch("navigate_tree");
     return { ok: true, cancelled: false, kind, sessionFile: norm(before), sessionId: readSessionId(), summarize: true, ...extra };
   }
 
@@ -620,7 +584,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
 /** Navigate tree and summarize the abandoned branch (fallback path when resolveNavigateTree() returns null).
  *  Uses collectEntriesForBranchSummary + generateBranchSummary + SessionManager.branchWithSummary directly.
  *  Known difference: does not fire session_before_tree / session_tree hooks, and keeps the leaf on the selected node. */
-export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: string, commandCtx?: any): Promise<any> {
+export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: string, commandCtx?: any, assertCurrent?: () => void): Promise<any> {
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getLeafId !== "function" || typeof sm.branchWithSummary !== "function" || typeof sm.getEntry !== "function") {
     throw new RemoteError("not_ready", "Navigation with summary is not supported in the current context");
@@ -630,7 +594,15 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   const oldLeaf = bridge.safeRead(() => sm.getLeafId(), null);
   if (oldLeaf && String(oldLeaf) === String(targetId)) return { summary: false, noop: true };
 
+  const original = bridge.ctx?.model;
+  const stillCurrent = () => {
+    assertCurrent?.();
+    const model = bridge.ctx?.model;
+    if (sm.getLeafId() !== oldLeaf || model?.provider !== original?.provider || model?.id !== original?.id ||
+        model?.baseUrl !== original?.baseUrl) throw new RemoteError("stale_cursor");
+  };
   const pkg = await bridge.loadPiPackage();
+  stillCurrent();
   const collect = pkg && typeof pkg.collectEntriesForBranchSummary === "function" ? pkg.collectEntriesForBranchSummary : null;
   const generate = pkg && typeof pkg.generateBranchSummary === "function" ? pkg.generateBranchSummary : null;
   if (!collect || !generate) {
@@ -656,39 +628,39 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   const model = bridge.ctx ? bridge.ctx.model : null;
   if (!model) throw new RemoteError("no_model", "No model selected in pi, so a branch summary cannot be generated; use direct navigation instead");
 
-  // Resolve auth through modelRegistry like pi internals; fall back to provider env vars.
-  let auth: any = {};
-  try {
-    const registry: any = bridge.ctx ? bridge.ctx.modelRegistry : null;
-    if (registry && typeof registry.getApiKeyAndHeaders === "function") {
-      const resolved = await registry.getApiKeyAndHeaders(model);
-      if (resolved && resolved.ok) auth = resolved;
-    }
-  } catch (e: any) {
-    log("Failed to fetch auth for branch summary (continuing with env vars):", e?.message);
-  }
-
+  // Only Pi's successful resolution authorizes the request, including
+  // its selected endpoint. A failed lookup must not pick another identity.
+  let auth: any;
+  try { auth = await bridge.ctx.modelRegistry?.getApiKeyAndHeaders?.(model); } catch {}
+  if (auth?.ok !== true) throw new RemoteError("no_model", "Pi could not authorize the selected model for a branch summary.");
+  stillCurrent();
+  const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+  const headers = auth.headers && Object.fromEntries(Object.entries(auth.headers).filter(([, value]) => value != null));
+  if (bridge.branchSummaryRequest) throw new RemoteError("busy");
   // Relay summarize timeout is 120s; leave 10s margin and abort without writing a summary on timeout.
   const ac = new AbortController();
+  if (!commandCtx) bridge.branchSummaryRequest = ac;
   const timer = setTimeout(() => ac.abort(), 110000);
   if (timer.unref) timer.unref();
   let result: any = null;
   try {
     result = await generate(entries, {
-      model,
+      model: requestModel,
       apiKey: auth.apiKey,
-      headers: auth.headers,
+      headers,
       env: auth.env,
       signal: ac.signal,
     });
   } catch (e: any) {
     if (ac.signal.aborted) throw new RemoteError("timeout", "Branch summary timed out; did not navigate");
-    throw new RemoteError("internal", "Failed to generate branch summary: " + String((e && e.message) || e));
+    throw new RemoteError("internal", "Pi could not generate a branch summary.");
   } finally {
+    if (bridge.branchSummaryRequest === ac) bridge.branchSummaryRequest = null;
     clearTimeout(timer);
   }
+  stillCurrent();
   if (ac.signal.aborted || (result && result.aborted)) throw new RemoteError("timeout", "Branch summary aborted; did not navigate");
-  if (result && result.error) throw new RemoteError("internal", "Failed to generate branch summary: " + String(result.error));
+  if (result && result.error) throw new RemoteError("internal", "Pi could not generate a branch summary.");
   const summary = String((result && result.summary) || "").trim();
   if (!summary) throw new RemoteError("internal", "Branch summary is empty; did not navigate");
 

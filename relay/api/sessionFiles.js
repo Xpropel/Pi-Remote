@@ -4,6 +4,7 @@ const { ReadFailure } = require("./replies");
 const { contentGrant } = require("./settings");
 const { validCiphertext } = require("../protectedPayload");
 const { normPath } = require("../devices");
+const { inspectFile, checkPlaintext, selectionKey } = require("./filePrivacy");
 
 // Require the exact visible file version that was selected. Neither a
 // path supplied by the viewer nor a similarly named live room can select
@@ -46,33 +47,51 @@ function sameReply(op, params, data) {
   return isSessionFileData(op, data) && params.deviceId === data.deviceId && params.sessionId === data.sessionId;
 }
 
-function sealedOnly(scope, device, row) {
-  return device.requiresSealedContent !== false || row.firstMessageEnc ||
-    scope.config.cryptoPlaintextRooms === "deny" || scope.store.encInfo(row.id);
-}
-
 function exportSession(scope, socket, { op, params }, reader) {
   const { accountId, host } = scope;
   const device = host.select(accountId, params.deviceId);
+  const owner = device.conn;
   const row = selected(scope, params);
+  const original = selectionKey(row);
   const { deviceId, clearedAt, accessRevision, ...fields } = params;
   const sealed = !!params.binding;
   const verify = sealed ? contentGrant(socket, device) : null;
-  if (!sealed && sealedOnly(scope, device, row)) throw new ReadFailure("crypto_required");
   const args = { ...fields, op, format: fields.format || "text" };
-  host.request({
-    device, params: args, type: "session_file", result: "session_file_result",
-    cancel: "session_file_cancel", timeout: 20000, check: isSessionFileFrame,
-  }, reader, data => {
-    if (!sameReply(op, params, data) || data.fileRevision !== params.fileRevision || data.format !== args.format) return null;
+
+  function authorize(checks) {
+    if (host.select(accountId, deviceId) !== device || device.conn !== owner) throw new ReadFailure("device_offline");
+    if (device.accessFailed || scope.index.sessionPolicy(accountId, deviceId)?.revision !== accessRevision) {
+      throw new ReadFailure("access_changed");
+    }
     const latest = selected(scope, params);
-    if (typeof data.text === "string") {
-      if (sealed || sealedOnly(scope, device, latest)) throw new ReadFailure("crypto_required");
-      if (data.chars !== data.text.length || data.bytes !== Buffer.byteLength(data.text)) return null;
-    } else if (!sealed || !validCiphertext(data.text.ct, 2 * 1024 * 1024)) return null;
-    verify?.();
-    return data;
-  });
+    if (selectionKey(latest) !== original) throw new ReadFailure("revision_conflict");
+    if (sealed) return verify();
+    if (device.requiresSealedContent !== false || latest.firstMessageEnc || scope.config.cryptoPlaintextRooms === "deny") {
+      throw new ReadFailure("crypto_required");
+    }
+    checkPlaintext(scope, checks, latest);
+  }
+
+  function submit(checks) {
+    authorize(checks);
+    host.request({
+      device, params: args, type: "session_file", result: "session_file_result",
+      cancel: "session_file_cancel", timeout: 20000, check: isSessionFileFrame,
+    }, reader, data => {
+      if (!sameReply(op, params, data) || data.fileRevision !== params.fileRevision || data.format !== args.format) return null;
+      authorize(checks);
+      if (typeof data.text === "string") {
+        if (sealed) throw new ReadFailure("crypto_required");
+        if (data.chars !== data.text.length || data.bytes !== Buffer.byteLength(data.text)) return null;
+      } else if (!sealed || !validCiphertext(data.text.ct, 2 * 1024 * 1024)) return null;
+      return data;
+    });
+  }
+  if (sealed) return submit(null);
+  if (device.requiresSealedContent !== false || row.firstMessageEnc || scope.config.cryptoPlaintextRooms === "deny") {
+    throw new ReadFailure("crypto_required");
+  }
+  inspectFile(scope, device, reader, row, submit);
 }
 
 function verifyCommitted(scope, device, op, params, data) {

@@ -2,18 +2,23 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { stamp, sameVersion } = require("./pressure");
 const { encMetaOf, safeRoomId, ROOM_FILE_MAX_BYTES } = require("./codec");
 const { limits } = require("../protocol.json");
 const { projectKey } = require("../sessionAccess");
 
-// A plaintext content search cannot rely on the current host preference
+// A plaintext search, preview or export cannot rely on the host preference
 // alone. Previous generations can be encrypted, even with a plain first
 // record. Inspect each relevant directory once for a whole catalog page.
 // Normal room opens retain their independent recovery and checkpoint path.
 const chunkSize = 128 * 1024;
 const maxEntries = 512;
 const cache = new WeakMap();
+const listingBudget = 4 * 1024 * 1024;
+const directoryLimit = 128;
+const statOptions = { bigint: true };
+const syncOptions = { bigint: true, throwIfNoEntry: false };
 const marker = Buffer.from('"enc"');
 const overlap = marker.length + 64;
 
@@ -49,7 +54,7 @@ function currentFile(file) {
 
 function sameDirectory(a, b) {
   return a && b && a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino &&
-    a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function stable(proof, checked) {
@@ -57,7 +62,7 @@ function stable(proof, checked) {
     if (!checked.has(directory)) {
       let ok = false;
       try {
-        const now = fs.lstatSync(directory, { throwIfNoEntry: false });
+        const now = fs.lstatSync(directory, syncOptions);
         ok = before ? sameDirectory(before, now) : !now;
       } catch {}
       checked.set(directory, ok);
@@ -123,47 +128,101 @@ function filenameId(name) {
   return null;
 }
 
-async function listDirectory(dir, rows, files) {
+// Repeated single-file previews used to enumerate all siblings three
+// times per read. Only retain names, never authority or message bytes.
+// Each hit requires the same directory identity and nanosecond stamps.
+// Every selected file is still checked separately, including on cache hits.
+function forgetListing(index, dir) {
+  const entry = index.dirs.get(dir);
+  if (!entry) return;
+  index.dirs.delete(dir);
+  index.weight -= entry.weight;
+}
+
+function rememberListing(index, dir, entry) {
+  forgetListing(index, dir);
+  index.dirs.set(dir, entry);
+  index.weight += entry.weight;
+  while (index.dirs.size > directoryLimit || index.weight > listingBudget) {
+    forgetListing(index, index.dirs.keys().next().value);
+  }
+}
+
+function offer(dir, proof, name, files) {
+  if (!name) proof.protected = true;
+  else files.push({ file: path.join(dir, name), proof });
+}
+
+async function listDirectory(dir, rows, files, index, signal) {
   let before, names;
   try {
-    before = await fs.promises.lstat(dir);
+    before = await fs.promises.lstat(dir, statOptions);
     if (!before.isDirectory()) throw new Error("Not a transcript directory");
+    const saved = index.dirs.get(dir);
+    if (saved && sameDirectory(saved.before, before)) {
+      rememberListing(index, dir, saved);
+      for (const [id, proof] of rows) {
+        proof.directories.push([dir, before]);
+        const matches = saved.names.get(id);
+        if (Array.isArray(matches)) for (const name of matches) offer(dir, proof, name, files);
+        else if (matches !== undefined) offer(dir, proof, matches, files);
+      }
+      return;
+    }
+    forgetListing(index, dir);
     names = await fs.promises.readdir(dir);
-    if (!sameDirectory(before, await fs.promises.lstat(dir))) throw new Error("Changing transcript directory");
+    if (!sameDirectory(before, await fs.promises.lstat(dir, statOptions))) throw new Error("Changing transcript directory");
   } catch (error) {
+    forgetListing(index, dir);
     if (!before && error.code === "ENOENT") names = [];
     else {
       for (const proof of rows.values()) proof.protected = true;
       return;
     }
   }
+  signal.throwIfAborted();
   for (const proof of rows.values()) proof.directories.push([dir, before]);
-  for (const name of names) {
+  if (!before) return;
+  let entry = { before, names: new Map(), weight: 256 + 2 * dir.length };
+  function add(id, name) {
+    const proof = rows.get(id);
+    if (proof) offer(dir, proof, name, files);
+    if (!entry) return;
+    entry.weight += 128 + 2 * (id.length + name.length);
+    if (entry.weight > listingBudget) { entry = null; return; }
+    const prior = entry.names.get(id);
+    if (prior === undefined) entry.names.set(id, name);
+    else if (Array.isArray(prior)) prior.push(name);
+    else entry.names.set(id, [prior, name]);
+  }
+  for (let i = 0; i < names.length; i++) {
+    if (i && !(i % 2048)) {
+      await yieldTurn();
+      signal.throwIfAborted();
+    }
+    const name = names[i];
     const id = filenameId(name);
     if (!id) {
-      if (name.startsWith(".migrate!")) {
-        const affected = rows.get(name.split("!")[1]);
-        if (affected) affected.protected = true;
-      }
+      if (name.startsWith(".migrate!")) add(name.split("!")[1], "");
       continue;
     }
-    const proof = rows.get(id);
-    if (proof) files.push({ file: path.join(dir, name), proof });
-    // If the ID itself ends in ".0001", check the file both as a
-    // potential segment and as the exact transcript of the longer ID.
+    add(id, name);
+    // An ID ending in ".0001" can be both a segment of the shorter ID
+    // and the exact file of the longer one.
     if (name.endsWith(".jsonl")) {
       const literal = name.slice(0, -6);
-      const other = literal === id ? null : rows.get(literal);
-      if (other) files.push({ file: path.join(dir, name), proof: other });
+      if (literal !== id) add(literal, name);
     }
   }
+  if (entry) rememberListing(index, dir, entry);
 }
 
 async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
   const checks = new Map();
   if (!store.persist || !rows.length) return checks;
-  let versions = cache.get(store);
-  if (!versions) cache.set(store, versions = new Map());
+  let index = cache.get(store);
+  if (!index) cache.set(store, index = { dirs: new Map(), weight: 0, versions: new Map() });
+  const { versions } = index;
   const groups = new Map();
   const { id: deviceId, platform } = device;
   for (const row of rows) {
@@ -184,7 +243,7 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
     }
   }
   const files = [];
-  await bounded([...groups], signal, ([dir, group]) => listDirectory(dir, group, files));
+  await bounded([...groups], signal, ([dir, group]) => listDirectory(dir, group, files, index, signal));
   function observe({ file, proof }, version) {
     if (!version) { proof.protected = true; return; }
     const cached = versions.get(file);
@@ -246,4 +305,4 @@ function mayRead(scope, checks, id, directories) {
   return !scope.store.persist || !!proof && !proof.protected && !proof.pending && stable(proof, directories);
 }
 
-module.exports = { inspectPage, mayRead };
+module.exports = { inspectPage, mayRead, knownProtected };

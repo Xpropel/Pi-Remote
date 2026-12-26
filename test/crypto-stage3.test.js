@@ -1027,6 +1027,14 @@ test("stage3 T5: relay blindness - no body markers, ACK or RCK anywhere in the d
 /* T6: legacy migration mini-flow (conditional on the bridge surface)  */
 /* ------------------------------------------------------------------ */
 
+function migrationDigest(room, registration) {
+  const { rev, nonce, count } = registration.migrationSource;
+  assert.equal(count, CORPUS.length);
+  const hash = crypto.createHash("sha256").update("pi-remote-migration-source-v1\n" + room + "\n" + rev + "\n" + nonce + "\n");
+  for (const row of CORPUS) hash.update(canonicalJson(row)).update("\n");
+  return hash.digest("hex");
+}
+
 test("stage3 T6: legacy plaintext room migration via the device path", { timeout: 60000 }, async (t) => {
   if (!needRelay(t)) return;
   // The relay half of migration is a protocol surface (snapshot frame +
@@ -1067,7 +1075,7 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
   assert.equal(probe.enc, 0);
   assert.equal(relay.rooms.peek(roomId).online, false);
   const envelopes = await sealCorpus(rck);
-  const trailer = { msgCount: CORPUS.length, lastHash: envelopes[envelopes.length - 1].h };
+  const trailer = { msgCount: CORPUS.length, lastHash: envelopes[envelopes.length - 1].h, sourceDigest: migrationDigest(roomId, probe) };
 
   const migrate = (tr) => {
     dev.send({ type: "snapshot", room: roomId, messages: envelopes, enc: { ...keyInfo }, migration: tr });
@@ -1076,7 +1084,7 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
 
   // Attempt 1: a wrong trailer must be refused and the plaintext generation
   // kept (deletion only ever follows a successful verification, design 5).
-  const bad = await migrate({ msgCount: trailer.msgCount, lastHash: "0".repeat(64) });
+  const bad = await migrate({ ...trailer, lastHash: "0".repeat(64) });
   assert.equal(bad.ok, false, `bad trailer must be refused (got ${JSON.stringify(bad)})`);
   assert.ok(
     readAllFiles(relay.__dir).map((f) => f.text).join("\n").includes(`${MARK}-USER`),
@@ -1144,7 +1152,7 @@ test("stage3 T7: refused migration leaves the room plaintext and readable (no st
     room: roomId,
     messages: envelopes,
     enc: { ...keyInfo },
-    migration: { msgCount: CORPUS.length, lastHash: "0".repeat(64) },
+    migration: { msgCount: CORPUS.length, lastHash: "0".repeat(64), sourceDigest: migrationDigest(roomId, probe) },
   });
   const bad = await dev.type("migration_result", (f) => f.room === roomId, 8000);
   assert.equal(bad.ok, false, `bad trailer must be refused (got ${JSON.stringify(bad)})`);

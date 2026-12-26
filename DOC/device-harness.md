@@ -1,5 +1,7 @@
 # Multi-Device Support and Remote PI Launch
 
+> The design history below includes commands from earlier releases. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > This document explains the design of devices and connection windows, and why pi does not run on the server. Protocol contracts live in `protocol/` and `readyUI/data-interface.md`; implementation details live in `DOC/10-relay-backend.md` and `DOC/20-local-device.md`.
 
 A personal relay can run on the same computer or on a separate private host. Select a Windows, macOS or Linux device in the web or mobile UI. While it is connected, you can control Pi, open new sessions or resume work on that computer.

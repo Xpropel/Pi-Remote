@@ -10,7 +10,9 @@ import { adjust, enterTeam, has, rejectedWrite, rights, TeamClient, TeamError, t
 import access from "../team/access.js"
 import { appendProgress, TeamPreview } from "../ui/src/pi/team/stream.ts"
 import { plainParagraph, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
-import { addEarlierPage, fillInterval, holdPage, visibleRows } from "../ui/src/pi/team/reading.ts"
+import { addEarlierPage, fillInterval, holdPage, readingLimit, visibleRows } from "../ui/src/pi/team/reading.ts"
+import { limits } from "../ui/src/pi/team/generated/models.ts"
+import { findMessages, searchBudget, sourceWindow } from "../ui/src/pi/team/messageSearch.ts"
 
 test("the private team address uses HTTPS except for explicit local HTTP, and accepts the team landing link", () => {
   for (const [input, expected] of [
@@ -654,4 +656,207 @@ test("a reading window holds one page while a sparse live transcript rolls over 
   assert.equal(joined.gap, false)
   assert.deepEqual([...joined.first, ...joined.recent], all.slice(0, 200))
   assert.equal(fillInterval(closed, all.slice(160, 165), all[159].seq), closed)
+})
+
+test("activity requests preserve ordered labels and reject rows outside the selected union", async t => {
+  const requests = []
+  const item = { seq: 37, created: 1700000000000, actor: null, action: "publish_files", version: 1,
+    requestId: access.opaqueId(), target: access.opaqueId(), targetName: "Café", relatedMember: null }
+  const origin = await endpoint(t, (req, send) => {
+    requests.push(new URL(req.url, "http://127.0.0.1").searchParams)
+    send(200, { items: [item], page })
+  })
+  const client = clientAt(t, origin)
+  const read = query => client.read("audit", {}, query)
+  assert.deepEqual((await read({ q: "Shared files", labels: ["login", "publish_files"] })).items, [item])
+  assert.deepEqual(requests[0].getAll("labels"), ["login,publish_files"])
+  assert.equal(requests[0].get("q"), "Shared files")
+  for (const query of [{ labels: ["system"] }, { q: "cafe\u0301", labels: ["login"] },
+    { q: item.requestId.toUpperCase() }, { q: item.target }]) {
+    assert.deepEqual((await read(query)).items, [item])
+  }
+  for (const query of [{ labels: ["denied"] }, { q: access.opaqueId() }, { q: "other", labels: ["login"] }]) {
+    await assert.rejects(read(query), { message: "invalid_response" })
+  }
+  const length = requests.length
+  for (const labels of [["absent"], ["done", "done"], [], ["login,logout"], "login"]) {
+    await assert.rejects(read({ labels }), error => error instanceof TeamError && error.message === "invalid" && error.status === 400)
+  }
+  assert.equal(requests.length, length)
+})
+
+test("manual paging keeps a bounded contiguous neighborhood and can walk back over both limits without skipping a row", () => {
+  for (const [length, body] of [[1200, "note"], [180, "中".repeat(21845)], [70, "x".repeat(limits.responseBytes)]]) {
+    const rows = Array.from({ length }, (_, i) => ({ ...message(1 + i * 11),
+      ...(i % 2 ? { role: "assistant", body } : {}) }))
+    const bytes = items => items.reduce((n, item) => n + Buffer.byteLength(item.body), 0)
+    const at = item => (item.seq - 1) / 11
+    function read(start, step) {
+      const selected = []
+      for (let i = start; i >= 0 && i < rows.length && selected.length < limits.page; i += step) {
+        if (bytes(selected) + Buffer.byteLength(rows[i].body) > limits.historyBytes) break
+        selected.push(rows[i])
+      }
+      const messages = step < 0 ? selected.reverse() : selected
+      return { messages, more: messages[0] !== rows[0], thread, running: null }
+    }
+    const tail = read(length - 1, -1)
+    const boundary = at(tail.messages[0])
+    const seen = new Set(tail.messages)
+    let held = holdPage(tail)
+    const verify = () => {
+      assert(held.messages.length <= readingLimit.rows && bytes(held.messages) <= readingLimit.bytes)
+      const list = visibleRows(held, tail)
+      const first = at(list.first[0]), last = at(list.first.at(-1))
+      assert.deepEqual(list.first, rows.slice(first, last + 1))
+      assert.equal(list.earlier, first > 0)
+      assert.equal(list.gap, last + 1 < boundary)
+      assert.deepEqual(list.recent, rows.slice(Math.max(last + 1, boundary)))
+      for (const item of list.first) seen.add(item)
+    }
+    while (held.more) {
+      const prior = held.messages[0]
+      held = addEarlierPage(held, read(at(prior) - 1, -1))
+      assert(held.messages.includes(prior))
+      assert(at(held.messages[0]) < at(prior))
+      verify()
+    }
+    assert.equal(seen.size, rows.length)
+    assert(visibleRows(held, tail).gap)
+    while (visibleRows(held, tail).gap) {
+      const prior = held.messages.at(-1)
+      held = fillInterval(held, read(at(prior) + 1, 1).messages, rows.at(-1).seq)
+      assert(held.messages.includes(prior))
+      assert(at(held.messages.at(-1)) > at(prior))
+      verify()
+    }
+    assert(held.more)
+  }
+})
+
+test("search uses a private request body, validates result scope and opens only a verified matching history row", async t => {
+  const source = "A meeting with Camille"
+  const row = { ...message(41), role: "assistant", author: "Pi", body: source }
+  const { body: _body, ...identity } = row
+  const hit = { ...identity, offset: 2, match: "meeting", units: source.length, prefix: "A ", suffix: " with Camille", newer: null }
+  const good = {
+    threadId: thread.id, projectId: thread.projectId, projectRevision: 1, upper: 41, page, items: [hit],
+    scan: { first: 41, last: 41, count: 1, bytes: source.length },
+  }
+  const seen = []
+  let result = good, target = row
+  const origin = await endpoint(t, (req, send) => {
+    seen.push([req.method, req.url, req.headers.referer])
+    if (req.method === "POST") send(200, result)
+    else send(200, { thread, running: null, items: [target], page })
+  })
+  const client = clientAt(t, origin)
+  const read = term => client.searchMessages(thread.id, thread.projectId, { projectRevision: 1, term }, signal)
+  assert.deepEqual(await read("MEETING"), good)
+  const open = () => client.matchedPage(thread.id, thread.projectId, hit, signal)
+  assert.deepEqual((await open()).messages, [row])
+  const route = "/team/v2/threads/" + thread.id + "/messages"
+  assert.deepEqual(seen, [["POST", route + "/search", undefined], ["GET", route + "?before=42", undefined]])
+  const invalid = { message: "invalid_response" }
+  for (const changes of [
+    { threadId: access.opaqueId() }, { projectId: access.opaqueId() }, { projectRevision: 2 }, { upper: 43 },
+    { items: [{ ...hit, newer: 42 }] }, { items: [{ ...hit, match: "opinion" }] }, { items: [{ ...hit, offset: 12 }] },
+    { items: [hit, hit] }, { scan: { ...good.scan, bytes: 2 } },
+    { items: [], scan: { first: null, last: null, count: 0, bytes: 0 }, upper: null, page: { previous: null, next: "cursor" } },
+  ]) {
+    result = { ...good, ...changes }
+    await assert.rejects(read("MEETING"), invalid)
+  }
+  for (const changes of [
+    { seq: 40 }, { taskId: access.opaqueId() }, { author: "Other" }, { body: "A meeting with Anabela" },
+  ]) {
+    target = { ...row, ...changes }
+    await assert.rejects(open(), invalid)
+  }
+  const count = seen.length
+  await assert.rejects(read("ptm1." + "9".repeat(32) + "."), { message: "private_content" })
+  assert.equal(seen.length, count)
+})
+
+test("search actions stop on a match, a request or byte budget, and reject stale, repeated or non-advancing continuations", async () => {
+  const scenario = (bytes, change = () => ({})) => {
+    let requests = 0
+    const mock = {
+      async searchMessages(_threadId, _projectId, body) {
+        requests++
+        const n = requests
+        assert.equal(body.cursor, n === 1 ? undefined : "p" + (n - 1))
+        return {
+          upper: 1000, scan: { first: 1001 - n, last: 1001 - n, count: 1, bytes },
+          items: [], page: { previous: null, next: "p" + n }, ...change(n),
+        }
+      },
+    }
+    return {
+      read: position => findMessages(mock, thread.id, thread.projectId, 1, "search", signal, position),
+      requests: () => requests,
+    }
+  }
+  for (const bytes of [1, limits.searchBytes]) {
+    const task = scenario(bytes)
+    const first = await task.read()
+    const stopsAt = Math.min(searchBudget.requests, Math.floor(searchBudget.bytes / bytes))
+    assert.equal(task.requests(), stopsAt)
+    assert.equal(first.next.checked, stopsAt)
+    const more = await task.read(first.next)
+    assert.equal(more.checked, 2 * stopsAt)
+    assert(more.next.before < first.next.before)
+  }
+  const hit = scenario(10, n => n === 3 ? { items: [{ seq: 998 }] } : {})
+  assert.equal((await hit.read()).items.length, 1)
+  assert.equal(hit.requests(), 3)
+  for (const change of [{ upper: 1001 }, { scan: { first: 1000, last: 999, count: 2, bytes: 5 } },
+    { page: { previous: null, next: "p1" } }]) {
+    const broken = scenario(10, n => n === 2 ? change : {})
+    await assert.rejects(broken.read(), { message: "invalid_response" })
+    assert.equal(broken.requests(), 2)
+  }
+})
+
+test("search deadline returns only confirmed progress and cancellation suppresses late matches", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const pending = Promise.withResolvers()
+  const mock = {
+    async searchMessages(_thread, _project, body, cancel) {
+      if (!body.cursor) return {
+        upper: 17, scan: { first: 17, last: 16, count: 2, bytes: 17 }, page: { previous: null, next: "continue" }, items: [],
+      }
+      pending.resolve()
+      return new Promise((_, reject) => cancel.addEventListener("abort", () => reject(cancel.reason), { once: true }))
+    },
+  }
+  const read = findMessages(mock, thread.id, thread.projectId, 1, "search", signal)
+  await pending.promise
+  t.mock.timers.tick(searchBudget.milliseconds)
+  const partial = await read
+  assert.equal(partial.next.cursor, "continue")
+  assert.equal(partial.checked, 2)
+  const controller = new AbortController()
+  const late = Promise.withResolvers()
+  const stalled = findMessages({ searchMessages: () => late.promise }, thread.id, thread.projectId, 1, "search", controller.signal)
+  controller.abort()
+  late.resolve({ items: [{ seq: 13 }] })
+  await assert.rejects(stalled, { name: "AbortError" })
+})
+
+test("source context preserves exact UTF-16 offsets and complete expansion even beside surrogate pairs", () => {
+  const phrase = "📖  本期"
+  for (const [before, after] of [[0, 13], [0, 4000], [7000, 0], [3000, 4000]]) {
+    const prefix = "📕".repeat(before) + " ", suffix = " " + "📗".repeat(after)
+    const body = prefix + phrase + suffix
+    const start = prefix.length, end = start + phrase.length
+    const excerpt = sourceWindow(body, start, end)
+    assert.equal(excerpt.expandable, before + after > 13)
+    assert(excerpt.right - excerpt.left <= 4096 + phrase.length)
+    assert(excerpt.left <= start && excerpt.right >= end)
+    const visible = body.slice(excerpt.left, excerpt.right)
+    assert(visible.isWellFormed() && visible.includes(phrase))
+    const full = sourceWindow(body, start, end, true)
+    assert.equal(body.slice(full.left, full.right), body)
+  }
 })

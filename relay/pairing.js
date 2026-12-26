@@ -1,6 +1,7 @@
 "use strict";
 /** Device pairing and tokens (device.token): pairing codes, per-source rate limiting, token verification */
 const crypto = require("node:crypto");
+const { canonicalJson } = require("./canonicalJson");
 const net = require("node:net");
 const PROTOCOL = require("./protocol.json");
 const { safeEqual } = require("./util");
@@ -177,17 +178,6 @@ function cleanViewerPubKeys(raw) {
   const boxPub = typeof raw.boxPub === "string" ? raw.boxPub : "";
   if (!p256PubKey(signPub) || !p256PubKey(boxPub)) return null;
   return { signPub, boxPub };
-}
-
-/** Canonical JSON for admin signatures: object keys sorted recursively, array order
- *  preserved, no whitespace. Deterministic for any JSON-parsed frame, so the relay and
- *  the web end derive byte-identical payloads from the same logical frame. */
-function canonicalJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
-  const parts = [];
-  for (const key of Object.keys(value).sort()) parts.push(JSON.stringify(key) + ":" + canonicalJson(value[key]));
-  return "{" + parts.join(",") + "}";
 }
 
 /**

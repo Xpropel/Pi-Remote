@@ -4,6 +4,9 @@
  *  harness_start and submit once after the room comes online. Transitions are pure functions because
  *  "duplicate sends" and "sending to old session after switching" are the two easiest bugs here. */
 
+import type { PromptSelection } from "./initialPrompt.ts"
+import type { SendImage } from "./transcript.ts"
+import type { SendMode } from "../chat/composerTools.ts"
 import type { ListedSession, RoomInfo } from "./devices.ts"
 import { accessRevision } from "./data/contract.generated.ts"
 import { sessionTitleOf } from "./titleText.ts"
@@ -48,8 +51,6 @@ export function parseLazySelection(raw: string | null): StoredSelection | null {
   return { id, deviceId, accountId, loginId, relayId, accessRevision: revision, clearedAt }
 }
 
-export type LazySendImage = { data: string; mimeType: string }
-
 export type LazySendPhase = "starting" | "waiting" | "sending"
 
 export type LazySend = {
@@ -59,9 +60,11 @@ export type LazySend = {
   deviceId: string
   phase: LazySendPhase
   text: string
-  /** Images already validated for sending (normalized mime, within size limit) */
-  image: LazySendImage | null
-  /** Matches optimistic bubble with delivery ack when relay supports msg.cid */
+  /** Capture all choices when the user presses Send. A later model or
+   * delivery-mode change belongs to the next message. */
+  images?: SendImage[]
+  expectedSelection?: PromptSelection
+  mode: SendMode
   cid: string
 }
 

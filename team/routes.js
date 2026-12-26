@@ -3,8 +3,9 @@
 const { check, TeamError } = require("./access");
 const { requireAdmin } = require("./members");
 const { readUsage } = require("./usage");
+const { searchMessages } = require("./message-search");
 const { BASE, VERSION, id } = require("./protocol/models.mjs");
-const { operations, validQuery } = require("./protocol/contract.mjs");
+const { operations, parseQuery } = require("./protocol/contract.mjs");
 
 // Routes contain literal segments and named opaque IDs. HTTP methods, paths,
 // access levels, request schemas and replies all come from the public contract.
@@ -26,8 +27,8 @@ function resolve(method, url) {
     })) continue;
     known = true;
     if (method !== spec.method) continue;
-    const query = Object.fromEntries(url.searchParams);
-    check(Object.keys(query).length === url.searchParams.size && validQuery(operation, query));
+    const query = parseQuery(operation, url.searchParams);
+    check(query);
     return { operation, spec, params, query };
   }
   throw known ? new TeamError("method", 405) : new TeamError("missing", 404);
@@ -67,6 +68,7 @@ const handlers = {
   threads: ({ store, actor, params, query }) => store.threads(actor, params.projectId, query),
   createThread: ({ store, actor, params, body, outcome }) => store.start(actor, params.projectId, body, outcome),
   messages: ({ store, actor, params, query }) => store.history(actor, params.threadId, query),
+  searchMessages: ({ store, actor, params, body }) => searchMessages(store, actor, params.threadId, body),
   deleteThread: ({ store, actor, params, body, outcome }) => store.removeThread(actor, params.threadId, body, outcome),
   summary: ({ store, actor, params }) => store.taskSummary(actor, params.projectId),
   usage: ({ store, actor, params, query }) => readUsage(store, actor, params.projectId, query),
@@ -180,7 +182,7 @@ function execute(context, req, limiter) {
   if (spec.durable) {
     response.receipt = { operationId: body.operationId, resourceId: data.id, replayed: !!outcome.replayed };
   }
-  if (spec.method !== "GET" && !outcome.replayed && !outcome.unchanged) {
+  if (spec.method !== "GET" && !spec.readOnly && !outcome.replayed && !outcome.unchanged) {
     // A transport failure after commit must never turn a single-use ticket
     // into an apparent failure. Reconnect for an authoritative snapshot.
     try { notify(context, data); }

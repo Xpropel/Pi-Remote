@@ -7,6 +7,7 @@ const os = require("node:os");
 const { configure, readyNode, webReady, prepareWeb } = require("../deploy/personal.cjs");
 const { parseEnv } = require("../deploy/lib/attach-env.cjs");
 const { prepareRuntime, probePi, runtimeReady } = require("../deploy/lib/personal-runtime.cjs");
+const { kitProtocol, extension } = require("./helpers/device-kit.cjs");
 const inspectPi = () => "1.10.0";
 
 function fixture(t) {
@@ -17,7 +18,7 @@ function fixture(t) {
   t.after(() => fs.rmSync(root, { force: true, recursive: true }));
   for (const dir of ["deploy", "relay", "extension", "ui"]) fs.mkdirSync(path.join(root, dir));
   fs.copyFileSync(path.resolve(__dirname, "../.env.example"), path.join(root, ".env.example"));
-  fs.writeFileSync(path.join(root, "extension/pi-remote-sync.ts"), "export default function sample() {}");
+  kitProtocol(root, "export default function sample() {}");
   fs.writeFileSync(path.join(root, "deploy/attach.cjs"), "module.exports = { AttachController: class {} }");
   fs.writeFileSync(path.join(root, "relay/server.js"), "module.exports = { startRelay() {} }");
   const spec = { dependencies: { ws: "^8.18.0" } };
@@ -268,7 +269,7 @@ test("setup rejects incomplete source before issuing credentials or overwriting 
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.writeFileSync(dest, "known prior build");
   for (const [target, source] of [
-    ["extension/pi-remote-sync.ts", "export default )"],
+    ["extension/pi-remote-sync.ts", extension("export default )")],
     ["deploy/attach.cjs", "module.exports = {}"],
     ["relay/server.js", 'throw new Error("fixture private marker")'],
   ]) {

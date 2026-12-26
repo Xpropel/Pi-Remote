@@ -90,15 +90,15 @@ test("transcript: assistant message in append replaces pre-disconnect live bubbl
 })
 
 test("transcript: optimistic echo replaced by real user message; remote echo deduplicates", () => {
-  let s = reduce(emptyTranscript(), { type: "echo", text: "hello" }, { type: "echo", text: "hello" })
+  let s = reduce(emptyTranscript(), { type: "echo", text: "hello", cid: "hello" }, { type: "echo", text: "hello", cid: "hello" })
   assert.equal(s.items.length, 1)
-  s = reduce(s, { type: "message-end", message: user("hello") })
+  s = reduce(s, { type: "delivered", cid: "hello" }, { type: "message-end", cid: "hello", message: user("hello") })
   assert.deepEqual(kinds(s), ["user:hello"])
   assert.equal(s.items[0].echo, undefined)
 
-  let r = reduce(emptyTranscript(), { type: "remote", text: "yo" }, { type: "echo", text: "yo" })
+  let r = reduce(emptyTranscript(), { type: "remote", text: "yo", cid: "yo" }, { type: "echo", text: "yo", cid: "yo" })
   assert.equal(r.items.length, 1, "arriving remote echo suppresses sender's own echo")
-  r = reduce(r, { type: "message-end", message: user("yo") })
+  r = reduce(r, { type: "delivered", cid: "yo" }, { type: "message-end", cid: "yo", message: user("yo") })
   assert.equal(r.items.length, 1)
   assert.equal(r.items[0].remote, true)
 })
@@ -358,7 +358,7 @@ test("CommandChannel: retries once with same dedupeKey if unaccepted, then repor
   ch.connected("boot1", true)
   const ws = fakeSocket()
   ch.attach(ws, plainRoom)
-  const p = ch.command("r", "prompt", { message: "x" }, "LOST")
+  const p = ch.command("r", "prompt", { cid: "test-361", message: "x" }, "LOST")
   await sleep(30)
   assert.equal(ws.sent.length, 2)
   assert.equal(ws.sent[1].id, ws.sent[0].id)
@@ -373,7 +373,7 @@ test("CommandChannel: parks on disconnect and replays on reconnect to same relay
   ch.connected("boot1", true)
   const a = fakeSocket()
   ch.attach(a, plainRoom)
-  const p = ch.command("r", "steer", { message: "x" })
+  const p = ch.command("r", "steer", { cid: "test-376", message: "x" })
   ch.accepted(a.sent[0].id, 1000)
   ch.disconnected()
   const b = fakeSocket()
@@ -412,7 +412,7 @@ test("CommandChannel: an incomplete or contradictory not-forwarded hint leaves t
     const first = fakeSocket()
     ch.attach(first, plainRoom)
     ch.connected("boot", true)
-    const p = ch.command("r", kind === "other command" ? "compact" : "prompt", { cid: "id" }, "lost", "once")
+    const p = ch.command("r", kind === "other command" ? "compact" : "prompt", { message: "sample", cid: "id" }, "lost", "once")
     const { id } = first.sent[0]
     if (kind === "accepted") ch.accepted(id, 500)
     if (kind !== "normal") {
@@ -984,10 +984,10 @@ test("resource commands: get_commands accepts extension/prompt/skill only; ignor
 test("resource command execution: injects via prompt with template expansion and preserves raw args", () => {
   const text = resourceCommandText("review", "$1 $@ ${1:-default} \"a b\" 'c d'")
   assert.equal(text, "/review $1 $@ ${1:-default} \"a b\" 'c d'", "web does not rewrite args; pi expands them")
-  assert.deepEqual(resourceExecArgs(text), { message: text, expandPromptTemplates: true })
-  assert.deepEqual(resourceExecArgs(text, { busy: true, followUp: true }), { message: text, expandPromptTemplates: true, streamingBehavior: "followUp" })
-  assert.deepEqual(resourceExecArgs(text, { busy: true }), { message: text, expandPromptTemplates: true, streamingBehavior: "steer" })
-  assert.deepEqual(resourceExecArgs(text, { busy: false, followUp: true }), { message: text, expandPromptTemplates: true }, "does not queue when idle")
+  assert.deepEqual(resourceExecArgs(text, "test"), { message: text, cid: "test", expandPromptTemplates: true })
+  assert.deepEqual(resourceExecArgs(text, "test", { busy: true, followUp: true }), { message: text, cid: "test", expandPromptTemplates: true, streamingBehavior: "followUp" })
+  assert.deepEqual(resourceExecArgs(text, "test", { busy: true }), { message: text, cid: "test", expandPromptTemplates: true, streamingBehavior: "steer" })
+  assert.deepEqual(resourceExecArgs(text, "test", { busy: false, followUp: true }), { message: text, cid: "test", expandPromptTemplates: true }, "does not queue when idle")
   assert.equal(resourceCommandText("release", null), "/release")
 
 })
@@ -1054,15 +1054,15 @@ test("v5 handshake requires an explicit version, authenticated owner and roster"
   assert.ok(!frame.caps.includes("sync.v3") && !frame.caps.includes("room.label"), "local-only caps excluded")
 
   const hello = {
-    type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, boot: "test", accountId: "account", caps: ["err.v5", "msg.cid", "msg.cid"],
+    type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, boot: "test", accountId: "account", caps: ["err.v5", "command.lookup", "command.lookup"],
     rooms: [], devices: [], inbox: [], cleanupPending: false, rosterRev: 1,
   }
   assert.equal(viewerHandshake({}), null)
   assert.equal(viewerHandshake({ ...hello, proto: 4 }), null)
-  assert.equal(viewerHandshake({ ...hello, caps: ["msg.cid", 7] }), null)
+  assert.equal(viewerHandshake({ ...hello, caps: ["command.lookup", 7] }), null)
   const { server } = viewerHandshake(hello)
-  assert.deepEqual(server.caps, ["err.v5", "msg.cid"])
-  assert.equal(hasCap(server, "msg.cid"), true)
+  assert.deepEqual(server.caps, ["err.v5", "command.lookup"])
+  assert.equal(hasCap(server, "command.lookup"), true)
   assert.equal(hasCap(server, "device.token"), false)
   assert.equal(hasCap(SIGNED_OUT_SERVER, "err.v5"), false)
 })
@@ -1097,21 +1097,29 @@ test("transcript cid: duplicate text with distinct cids settles echo/delivered/f
   s = reduce(s, { type: "delivered", cid: "c1" })
   assert.deepEqual(userItems(s), ["continue:c1:delivered", "continue:c2:failed"])
   // Real user message replaces delivered bubble; failed bubble stays retryable
-  s = reduce(s, { type: "message-end", message: user("continue") })
-  assert.deepEqual(userItems(s), ["continue:c2:failed", "continue:-:settled"])
+  s = reduce(s, { type: "message-end", cid: "c1", message: user("continue") })
+  assert.deepEqual(userItems(s), ["continue:c2:failed", "continue:c1:delivered"])
   // Late delivery receipt after replacement is a no-op
   assert.equal(reduce(s, { type: "delivered", cid: "c1" }), s)
 })
 
-test("transcript: multiple optimistic bubbles with same text settle FIFO on user message", () => {
-  let s = reduce(emptyTranscript(), { type: "echo", text: "ok", cid: "a" }, { type: "echo", text: "ok", cid: "b" })
-  s = reduce(s, { type: "remote", text: "ok", cid: "b" }, { type: "delivered", cid: "b" })
-  s = reduce(s, { type: "message-end", message: user("ok") })
-  assert.deepEqual(userItems(s), ["ok:b:delivered", "ok:-:settled"], "replaces oldest a rather than newest b")
-  // Legacy relay without cid also uses FIFO
-  let t = reduce(emptyTranscript(), { type: "echo", text: "x" }, { type: "remote", text: "x" })
-  t = reduce(t, { type: "message-end", message: user("x") })
-  assert.deepEqual(kinds(t), ["user:x"])
+test("identical text belongs to the confirmed cid; anonymous history never settles a local send", () => {
+  const pending = reduce(emptyTranscript(), { type: "echo", text: "ok", cid: "a" }, { type: "echo", text: "ok", cid: "b" })
+  const confirmed = reduce(pending, { type: "remote", text: "ok", cid: "b" }, { type: "delivered", cid: "b" })
+  const settled = reduce(confirmed, { type: "message-end", cid: "b", message: user("ok") })
+  assert.deepEqual(userItems(settled), ["ok:a:sending", "ok:b:delivered"])
+  for (const event of [
+    { type: "remote", text: "ok" },
+    { type: "remote-failed", text: "ok", error: "Other sender" },
+    { type: "append", messages: [user("ok")] },
+    { type: "message-end", message: { ...user("ok"), remote: true } },
+  ]) {
+    const next = reduce(pending, event)
+    assert.deepEqual(userItems(next).slice(0, 2), userItems(pending))
+    assert.equal(next.items.length, 3)
+    assert.equal(next.items[2].cid, undefined)
+  }
+  assert.equal(reduce(pending, { type: "echo", text: "no id" }), pending)
 })
 
 test("transcript: send-failed drops or marks sending bubble; echoed bubble stays intact", () => {
@@ -1131,13 +1139,13 @@ test("transcript: snapshot remote echo merges into matching cid bubble then yiel
   const echoRecord = { role: "user", remote: true, cid: "c1", content: [{ type: "text", text: "check" }] }
   s = reduce(s, { type: "append", messages: [echoRecord] })
   assert.deepEqual(userItems(s), ["check:c1:echoed"])
-  s = reduce(s, { type: "message-end", message: user("check") })
-  assert.deepEqual(userItems(s), ["check:-:settled"])
+  s = reduce(s, { type: "delivered", cid: "c1" }, { type: "message-end", cid: "c1", message: user("check") })
+  assert.deepEqual(userItems(s), ["check:c1:delivered"])
   assert.equal(s.items[0].remote, true)
   // Full snapshot preserves remote echoes from other viewers for replacement
   const full = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [user("q"), { ...echoRecord, cid: "z9" }] })
   assert.deepEqual(userItems(full), ["q:-:settled", "check:z9:echoed"])
-  assert.deepEqual(userItems(reduce(full, { type: "message-end", message: user("check") })), ["q:-:settled", "check:-:settled"])
+  assert.deepEqual(userItems(reduce(full, { type: "delivered", cid: "z9" }, { type: "message-end", cid: "z9", message: user("check") })), ["q:-:settled", "check:z9:delivered"])
 })
 
 test("CommandChannel: assigns codes for local failures (result_unknown/offline/closed) and forwards ack code/retryable", async () => {
@@ -1145,10 +1153,10 @@ test("CommandChannel: assigns codes for local failures (result_unknown/offline/c
   const ws = fakeSocket()
   ch.attach(ws, plainRoom)
   ch.connected("boot1")
-  const lost = ch.command("r", "prompt", { message: "x" }, "LOST")
+  const lost = ch.command("r", "prompt", { cid: "test-1148", message: "x" }, "LOST")
   await assert.rejects(lost, (e) => e.code === "result_unknown" && e.message === "LOST")
 
-  const busy = ch.command("r", "prompt", { message: "y" })
+  const busy = ch.command("r", "prompt", { cid: "test-1151", message: "y" })
   ch.ack({ id: ws.sent.at(-1).id, ok: false, error: "Session is busy", code: "busy", retryable: true })
   await assert.rejects(busy, (e) => e.code === "busy" && e.retryable === true && e.message === "Session is busy")
 
@@ -1502,7 +1510,9 @@ test("chapter-5 delivery/lock: S4 routes by sendMode (default auto), locks befor
   assert.equal(deriveComposer(base).delivery.command, "follow_up", "omitted sendMode defaults to follow_up")
 
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(relay, /const plan = deliveryPlan\(sendModeRef\.current, busyRef\.current\)/)
+  assert.match(relay, /const mode = follow \? "follow_up" : sendModeRef\.current/)
+  assert.match(relay, /deliveryPlan\(mode, busyRef\.current\)/)
+  assert.match(relay, /deliveryPlan\(send\.mode, busyRef\.current\)/, "lazy send honors the mode chosen when submitted")
   assert.equal(relay.includes("planForSend("), false, "no longer hardcodes busy->follow_up")
   assert.match(relay, /parseSendMode\(safeStore\.get\(SEND_MODE_KEY\)\)/, "restores sendMode from localStorage, default auto")
   assert.match(relay, /sendModeRef\.current = next/)
@@ -2060,7 +2070,8 @@ test("completion signal wiring: emitted on busy true->false, errors distinguisha
   assert.match(relay, /item\.stopReason === "error" \|\| !!item\.errorMessage/)
   assert.match(relay, /ended\.stopReason === "aborted"[\s\S]{0,240}turnEmittedRef\.current = true/, "aborted does not count as completion")
   assert.match(relay, /case "agent_settled":[\s\S]{0,120}finishTurn\(\)/)
-  assert.match(relay, /case "message_end":[\s\S]{0,900}finishTurn\(ended\.stopReason === "error"/)
+  const end = relay.split('case "message_end":')[1].split("break")[0]
+  assert.match(end, /finishTurn\(ended\.stopReason === "error"/)
   assert.match(relay, /if \(!msg\.busy\) \{[\s\S]{0,140}finishTurn/, "snapshot/subscribe/room_state busy->false also closes turn")
   assert.match(relay, /\n\s+turnEnd,\n/, "Relay exposes turnEnd")
   assert.ok((relay.match(/setTurnEnd\(null\)/g) || []).length >= 5, "clears stale signal on room switch/clearRoom/offline/auth failure")
@@ -2892,7 +2903,7 @@ test("terminal clock offset: calibrated on first frame startedAt/at, elapsed use
   assert.match(relay, /terminalHistoryItems\(transcriptRef\.current\.items/)
   assert.match(
     relay,
-    /dispatch\(\{ type: "append", messages \}\)[\s\S]{0,160}terminalHistoryPendingRef\.current = true/,
+    /dispatch\(\{ type: "append", messages, settled \}\)[\s\S]{0,160}terminalHistoryPendingRef\.current = true/,
     "rebuilds history after incremental snapshot lands (tool blocks from disconnect window + staged metadata)",
   )
 })
@@ -3035,7 +3046,7 @@ test("CommandChannel: a resend transport failure is unknown after a successful s
   ch.connected("boot1", true)
   const a = fakeSocket()
   ch.attach(a, plainRoom)
-  const p = ch.command("r", "prompt", { message: "one" })
+  const p = ch.command("r", "prompt", { cid: "test-3038", message: "one" })
   ch.disconnected()
   ch.attach({ readyState: 1, send() { throw new Error("connection lost") } })
   ch.connected("boot1", true)
@@ -3047,7 +3058,7 @@ test("CommandChannel: a relay without safe lookup still refreshes reads but neve
   ch.connected("old", false)
   const a = fakeSocket()
   ch.attach(a, plainRoom)
-  const write = ch.command("r", "prompt", { message: "one" }).catch((e) => e.code)
+  const write = ch.command("r", "prompt", { cid: "test-3050", message: "one" }).catch((e) => e.code)
   const read = ch.command("r", "get_state", {})
   ch.disconnected()
   const b = fakeSocket()
@@ -3063,7 +3074,7 @@ test("CommandChannel: repeated disconnect notifications cannot extend the same r
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const ch = new CommandChannel({ acceptTimeoutMs: 100, graceMs: 50 })
   ch.attach(fakeSocket(), plainRoom)
-  const p = ch.command("r", "prompt", {}).catch(e => e.code)
+  const p = ch.command("r", "prompt", { message: "test", cid: "test" }).catch(e => e.code)
   ch.disconnected()
   t.mock.timers.tick(40)
   ch.disconnected()
@@ -3076,7 +3087,7 @@ test("CommandChannel uses the negotiated limit on complete UTF-8 frames includin
   const ch = new CommandChannel()
   const ws = fakeSocket()
   ch.attach(ws, plainRoom)
-  const images = [{ type: "image", mimeType: "image/png", data: "a".repeat(180) }]
+  const images = [{ mimeType: "image/png", data: "a".repeat(180) }]
   const args = {message: '🌍中\n"\\'.repeat(20), cid: "abc", images}
   const encoded = JSON.stringify({type:"command",id:"c1_000000",room:"r",command:"prompt",args,dedupeKey:"c1_000000",expectedDeviceId:"pc",expectedAccountId:"admin",expectedClearedAt:0,expectedAccessRevision:"a".repeat(32)})
   const limit = Buffer.byteLength(encoded)
@@ -3094,7 +3105,7 @@ test("CommandChannel uses the negotiated limit on complete UTF-8 frames includin
   await p
   for (const bad of [
     ch.raw({type:"other",text:"a".repeat(limit)}),
-    ch.command("r","prompt",{message:"中".repeat(limit)}),
+    ch.command("r","prompt",{cid: "test-3097", message:"中".repeat(limit)}),
     ch.deviceCommand("dev","get_file",{path:"b".repeat(limit)},1000,"timeout"),
   ]) await assert.rejects(bad, e=>e.code==="payload_too_large" && e.retryable===false)
   assert.equal(ch.size,0)
@@ -3109,7 +3120,7 @@ test("an exact-fit write becoming too large in lookup mode is unknown and the re
   const ws=fakeSocket()
   ch.attach(ws, plainRoom)
   ch.connected("boot",true)
-  const p=ch.command("r","prompt",{message:"hi"}).catch(e=>e.code)
+  const p=ch.command("r","prompt",{cid: "test-3112", message:"hi"}).catch(e=>e.code)
   const size=Buffer.byteLength(JSON.stringify(ws.sent[0]))
   ch.disconnected()
   ch.connected("boot",true,size)

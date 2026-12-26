@@ -703,7 +703,7 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
     assert.match(container, /forceRefresh: true/)
 
     const transcript = readSource("ui/src/pi/containers/TranscriptContainer.tsx")
-    assert.match(transcript, /fileRefChoices\(path, itemsRef\.current, origin\)/)
+    assert.match(transcript, /fileRefChoices\(path, pinned\.current \?\? itemsRef\.current, origin\)/)
 
     const relay = readSource("ui/src/relay/useRelayFilePreview.ts")
     assert.match(relay, /runDeviceCommand\(deviceId, "get_file", args\)/)

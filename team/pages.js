@@ -1,7 +1,7 @@
 "use strict";
 
 const { check, digest, TeamError } = require("./access");
-const { limits } = require("./protocol/models.mjs");
+const { limits, searchKey } = require("./protocol/models.mjs");
 
 // A cursor describes a position, never an entitlement. Bind it to the
 // principal, collection, filter and target so crossing tabs cannot silently
@@ -32,7 +32,7 @@ function decode(token, scope, keys) {
 
 // All SQL fragments are defined by the repository. Cursors and search text
 // are bound parameters. The boundary row may have moved or been deleted.
-function page(db, actor, query, { kind, target, fields, source, args }) {
+function page(db, actor, query, { kind, target, fields, source, args, prefix = "" }) {
   const { before, after, q } = query;
   const keys = order[kind];
   const scope = digest(JSON.stringify([kind, actor.id, actor.revision, target, q])).slice(0, 24);
@@ -48,14 +48,14 @@ function page(db, actor, query, { kind, target, fields, source, args }) {
     compare(newer) + " (" + keys.map(() => "?").join(",") + ")";
   const direction = ascending !== !!after ? " ASC" : " DESC";
   const sort = keys.map(([column]) => column + direction).join(",");
-  const rows = db.all("SELECT " + fields + " " + source +
+  const rows = db.all(prefix + "SELECT " + fields + " " + source +
     (boundary ? predicate(!!after) : "") + " ORDER BY " + sort + " LIMIT ?",
     ...args, ...pivot, limits.page + 1);
   const more = rows.length > limits.page;
   if (more) rows.pop();
   if (after) rows.reverse();
   const first = rows[0], last = rows.at(-1);
-  const exists = (row, newer) => row && db.one("SELECT 1 " + source + predicate(newer) + " LIMIT 1",
+  const exists = (row, newer) => row && db.one(prefix + "SELECT 1 " + source + predicate(newer) + " LIMIT 1",
     ...args, ...position(row));
   const previous = after ? more : before && exists(first, true);
   const next = !after ? more : exists(last, false);
@@ -64,9 +64,14 @@ function page(db, actor, query, { kind, target, fields, source, args }) {
 
 function search(query, columns) {
   if (!query.q) return { sql: "", args: [] };
+  // Stored labels are NFC. Keep ASCII and uncased terms in SQLite, whose
+  // built-in lower() only converts ASCII. Use the same Unicode folding at
+  // both ends for names such as Éléonore and Анна.
+  const value = searchKey(query.q);
+  const convert = value === value.toUpperCase() ? "" : /[\u0080-\uffff]/.test(value) ? "team_lower" : "lower";
   return {
-    sql: " AND (" + columns.map(column => "instr(lower(" + column + "),lower(?))>0").join(" OR ") + ")",
-    args: columns.map(() => query.q.trim()),
+    sql: " AND (" + columns.map(column => "instr(" + convert + "(" + column + "),?)>0").join(" OR ") + ")",
+    args: columns.map(() => value),
   };
 }
 

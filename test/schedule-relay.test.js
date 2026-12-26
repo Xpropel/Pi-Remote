@@ -15,7 +15,7 @@ const { startRelay } = require("../relay/server.js");
 const LOCAL_TOKEN = ["sched", "local", "token"].join("-");
 const VIEWER_TOKEN = ["sched", "viewer", "token"].join("-");
 const R1 = "room-sched-1";
-const CAPS = ["err.v5", "msg.cid", "room.schedule", "room.inbox"];
+const CAPS = ["err.v5", "room.schedule", "room.inbox"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-sched-relay-"));
@@ -151,7 +151,7 @@ test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire 
   assert.equal(entry.state, "armed");
 
   const cmd = await ext.type("command", (f) => f.command === "prompt");
-  assert.equal(cmd.args.text, "Submit weekly report");
+  assert.equal(cmd.args.message, "Submit weekly report");
   assert.equal(cmd.args.streamingBehavior, "followUp", "follow_up lane maps to followUp");
   assert.equal(cmd.args.cid, `${entry.id}_1`);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
@@ -184,7 +184,7 @@ test("list shape trimming: ack/update/list carry textPreview+hasText without ful
 
   // Dispatch reads the internal entry so the command frame carries full text.
   const cmd = await ext.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${entry.id}_1`);
-  assert.equal(cmd.args.text, longText);
+  assert.equal(cmd.args.message, longText);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
 
   const upd = await v.type("schedule_update", schedUpdateWith((f) => f.room === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired")));
@@ -573,7 +573,7 @@ test("a lost host receipt acknowledgement can be recovered without a second live
   const host = client(relay.localPort);
   t.after(() => host.close());
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.receipts"] });
   assert.ok((await host.type("auth_result")).caps.includes("msg.receipts"));
   host.send({ type: "room_register", room: { id: R1, label: R1, epoch: 1, cwd: "/tmp", instance: "fixture" } });
   await host.type("room_registered");
@@ -748,7 +748,7 @@ test("receipt recovery: disk failure withholds host acknowledgement until a succ
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.receipts"] });
   await host.type("auth_result");
   host.send({ type: "room_register", room: { id: R1, deviceId: "home-pc", instance: "disk-outage" } });
   await host.type("room_registered");
@@ -785,7 +785,7 @@ async function replayRoom(t) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.receipts"] });
   await host.type("auth_result");
   host.send({ type: "room_register", room: { id: R1, deviceId: "desktop", instance: "resume", epoch: 2 } });
   await host.type("room_registered");
@@ -922,3 +922,57 @@ for (const interrupted of [false, true]) {
     assert.deepEqual(events().map(e => e.cid), [...committed, ...fresh]);
   });
 }
+
+test("an unconfirmed injection remains visible until a durable verdict, never reversed by conflicting traffic", async t => {
+  const { room, receipts, file, host, v, events, replay } = await replayRoom(t);
+  const cid = "uncertain";
+  const alert = type => host.send({ type: "event", room: R1,
+    event: { type, cid, text: "private detail", error: "not a verdict", at: 1 } });
+  const ack = type => host.type("message_receipt", f => f.cid === cid && f.eventType === type);
+  host.send({ type: "event", room: R1, event: { type: "remote_message", cid, text: "pending" } });
+  alert("remote_message_unknown");
+  await ack("remote_message_unknown");
+  const initial = (await v.type("room_event", f => f.event?.type === "remote_message_unknown")).event;
+  assert.deepEqual(Object.keys(initial).sort(), ["at", "cid", "type"]);
+  assert.equal(initial.cid, cid);
+  assert.ok(initial.at > 1);
+  assert.equal(receipts.reserveSend(room, cid).state, "final");
+  const snapshot = () => room.store.snapshot(R1, { limit: 10, maxBytes: 8192 }).items.map(row => JSON.parse(row));
+  assert.deepEqual(snapshot().map(row => row.cid), [cid]);
+  assert.equal(JSON.parse(fs.readFileSync(file)).entries[0].disposition, "unknown");
+  replay(cid, "remote_message_unknown");
+  await ack("remote_message_unknown");
+  assert.equal(room.finalFrames.get(cid).at, initial.at);
+  replay(cid, "remote_message_delivered");
+  await ack("remote_message_delivered");
+  await v.type("room_event", f => f.event?.type === "remote_message_delivered");
+  assert.deepEqual(snapshot(), []);
+  const received = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(received).entries[0].disposition, "delivered");
+  assert.equal(received.includes("private detail"), false);
+  alert("remote_message_unknown");
+  alert("remote_message_canceled");
+  host.send({ type: "remote_message_failed", room: R1, cid, text: "private detail" });
+  replay(cid, "remote_message_failed");
+  host.send({ type: "event", room: R1, event: { type: "queue_update", items: [], marker: "after" } });
+  await v.type("room_event", f => f.event?.marker === "after");
+  assert.deepEqual(events().map(e => e.type), ["remote_message", "remote_message_unknown", "remote_message_delivered"]);
+  assert.equal(fs.readFileSync(file, "utf8"), received);
+});
+
+test("a replay burst chooses the first definite result ahead of an uncertain one, in either order", async t => {
+  const { replay, events, room, v, host } = await replayRoom(t);
+  const cid = "first";
+  replay(cid, "remote_message_unknown");
+  replay(cid, "remote_message_canceled");
+  replay(cid, "remote_message_delivered");
+  replay("second", "remote_message_failed");
+  replay("second", "remote_message_unknown");
+  host.send({ type: "event", room: R1, event: { type: "queue_update", items: [], marker: "flush" } });
+  await v.type("room_event", f => f.event?.marker === "flush");
+  assert.deepEqual(events().map(e => [e.cid, e.type]), [
+    [cid, "remote_message_canceled"], ["second", "remote_message_failed"],
+  ]);
+  assert.equal(room.finalFrames.get(cid).disposition, "canceled");
+  assert.equal(room.finalFrames.get("second").disposition, "failed");
+});

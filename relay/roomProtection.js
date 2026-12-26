@@ -1,6 +1,6 @@
 "use strict";
 
-const { cleanEncMeta, sameEncMeta, isEnvelope, remoteEnvelopeOf, cleanEchoH } = require("./store/codec");
+const { cleanEncMeta, sameEncMeta, isEnvelope, remoteEnvelopeOf, cleanEchoH, cleanCid } = require("./store/codec");
 const { hasCap } = require("./wire");
 const { validCiphertext } = require("./protectedPayload");
 const { limits } = require("./protocol.json");
@@ -50,12 +50,23 @@ function sealedTool(value) {
     validCiphertext(value.ct, limits.roomCommandCtMax));
 }
 
+// Correlation only applies to completed user messages. The delivery
+// proof binds the live event, never the Pi transcript or stored anchor.
+function validDelivery(event, sealed) {
+  if (event.cid === undefined && event.delivery === undefined) return true;
+  if (event.type !== "message_end" || event.message?.role !== "user" || !cleanCid(event.cid)) return false;
+  if (!sealed) return event.delivery === undefined;
+  const proof = event.delivery;
+  return proof?.enc === 1 && Object.keys(proof).length === 2 &&
+    validCiphertext(proof.ct, limits.messageDeliveryCtMax);
+}
+
 function sealedEvent(event) {
   switch (event.type) {
     case "message_start":
     case "message_end":
-      return sealedMessage(event.message) &&
-        Object.keys(event).every(key => key === "type" || key === "message");
+      return sealedMessage(event.message) && validDelivery(event, true) &&
+        Object.keys(event).every(key => key === "type" || key === "message" || key === "cid" || key === "delivery");
     case "message_update": {
       const delta = event.assistantMessageEvent;
       if (event.message !== undefined && !sealedMessage(event.message)) return false;
@@ -101,4 +112,4 @@ function sealedEvent(event) {
   }
 }
 
-module.exports = { declaration, pendingHistory, registration, sealedEvent, sealedMessage };
+module.exports = { declaration, pendingHistory, registration, sealedEvent, sealedMessage, validDelivery };

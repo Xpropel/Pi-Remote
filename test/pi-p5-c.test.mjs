@@ -21,7 +21,6 @@ import { SLASH_BUILTINS_COPY } from "../ui/src/pi/model/slashBuiltins.ts"
 import {
   bytesLabel,
   exportViewOf,
-  forkMessagesOf,
   INSPECT_PAGES,
   jsonTextOf,
   sameToolSet,
@@ -30,7 +29,6 @@ import {
   systemPromptChars,
   systemPromptViewOf,
   toolRowsOf,
-  treeDataOf,
   treeJumpNotice,
   usageStatsOf,
 } from "../ui/src/pi/model/dialogsData.ts"
@@ -333,11 +331,9 @@ describe("dialogsData: dialog family (G03-G18)", () => {
     assert.equal(sameToolSet(["a", "b"], ["b", "a"]), true)
     assert.equal(sameToolSet(["a"], ["a", "b"]), false)
   })
-  test("fork / export / tree / settings / inspect helpers", () => {
-    assert.deepEqual(forkMessagesOf({ messages: [{ entryId: "e1", text: "a\n  b" }, { text: "no id" }] }), [{ id: "e1", text: "a b" }])
+  test("export / tree / settings / inspect helpers", () => {
     assert.deepEqual(exportViewOf({ text: "x", truncated: true, chars: 10, bytes: 3 }), { text: "x", truncated: true, chars: 10, bytes: 3 })
     assert.equal(bytesLabel(512 * 1024), "512 KB")
-    assert.deepEqual(treeDataOf({ tree: [], leafId: 7 }), { tree: [], leafId: "7" })
     assert.equal(treeJumpNotice({ summary: true }, true), "Summarized the branch you left and jumped to the selected node")
     assert.equal(treeJumpNotice({ noop: true }, false), "Jumped to the selected node")
     assert.deepEqual(settingsOf({ settings: { a: 1 } }), { a: 1 })

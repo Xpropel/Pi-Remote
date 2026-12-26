@@ -165,12 +165,14 @@ describe("9) outbox replay claim distinguishes owner tabs", () => {
   })
   test("other tabs cannot re-claim or mutate via sent/fail/requeue", () => {
     assert.equal(outboxReducer(claimedA, { type: "replay", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
-    assert.equal(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
+    assert.equal(outboxReducer(claimedA, { type: "handoff", at: 500, roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "fail", roomId: "r1", cid: "c1", error: "x", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "requeue", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
   })
   test("owner outcome applies normally; recover clears claim", () => {
-    assert.equal(entryOf(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-A" })), undefined)
+    const sent = outboxReducer(claimedA, { type: "handoff", at: 500, roomId: "r1", cid: "c1", owner: "tab-A" })
+    assert.equal(entryOf(sent).status, "awaiting")
+    assert.equal(entryOf(outboxReducer(sent, { type: "delivered", roomId: "r1", cid: "c1" })), undefined)
     const recovered = outboxReducer(claimedA, { type: "recover", error: "Page closed during replay" })
     assert.equal(entryOf(recovered).status, "failed")
     assert.equal(entryOf(recovered).claim, undefined)

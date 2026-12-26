@@ -7,7 +7,7 @@ import { piCopyText } from "@/components/pi/conversation/clipboard"
 import { PiLightbox, type PiLightboxImage } from "@/components/pi/conversation/PiLightbox"
 import { PiStreamTopLine, type PiStreamTopLineItem } from "@/components/pi/conversation/PiStreamLines"
 import { PiTranscript, type PiOpenImage } from "@/components/pi/conversation/PiTranscript"
-import type { PiImagePart, PiUserItem } from "@/components/pi/shared/types"
+import type { PiImagePart, PiItem, PiUserItem } from "@/components/pi/shared/types"
 import { loadRemoteImage, remoteImageRef, type RemoteImageRef } from "@/conversation/remoteImage"
 import { hapticImpact } from "@/platform/haptics"
 import { useNow } from "@/pi/hooks/useNow"
@@ -19,9 +19,6 @@ import {
   previewTopLineOf,
   cryptoRequiredTopLineOf,
   EMPTY_THINKING_CLOCK,
-  forkEntryIdForTurn,
-  forkTurnOf,
-  historyTopLineOf,
   liveExpandedOf,
   observeThinking,
   outboxItemsOf,
@@ -31,15 +28,15 @@ import {
   turnTextOf,
   type PiThinkingClock,
   type PiTopLine,
-  type PiTreeLike,
 } from "@/pi/model/transcriptView"
 import { COPY } from "@/relay/devices"
+import { forkAtReply, treeError } from "@/relay/branchTree"
 import { useMessageRetry } from "./useMessageRetry"
 import { lazySendPhaseText } from "@/relay/lazySession"
 import { sessionIntent } from "../model/sessionActions.ts"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useSessionLaunching } from "@/pi/model/sessionLaunch"
-import type { Item } from "@/relay/transcript"
+import { historyDroppedOf, type Item } from "@/relay/transcript"
 import { fileRefChoices } from "@/shell/filePreview"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
 import { openPiDialog, piLayoutOf, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
@@ -49,7 +46,7 @@ import { t, tpl } from "../../i18n/index.ts"
 
 /**
  * Conversation stream (plan §7.2 conversation / conversation-streaming / stream-errors / session-archived, P5.4 lane b).
- * relay: transcript.items, history / loadEarlierHistory, snapshotPending, busy, dialogs / uiPrompt (suppress running row while a card awaits input),
+ * relay: transcript.items, history / readHistory, snapshotPending, busy, dialogs / uiPrompt (suppress running row while a card awaits input),
  * agentState (subagent rows), lazySession / sessionArchive (local archive for unloaded sessions, W1), getImage (fetch original), sendText (retry failed send).
  * - Items: piItemsOf in pi/model/transcriptView.ts (patch -> diff card, observed thinking duration); turns, tool weight, explore merging, and duration are rendered by PiTranscript
  *   per design §1.5 / §1.9 (tools.ts matches model/toolWeight.ts toolWeightOf / mergeExploreRuns and relay toolDisplayState).
@@ -229,6 +226,10 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const lightboxShown = lightbox && lightbox.room === owner ? lightbox : null
 
   const itemsRef = useRef(source)
+  const pinned = useRef<readonly Item[] | null>(null)
+  const showPinned = useCallback((rows: readonly PiItem[] | null) => {
+    pinned.current = rows ? rows.filter(row => row.kind !== "receipt") : null
+  }, [])
   useLayoutEffect(() => {
     itemsRef.current = source
   })
@@ -250,7 +251,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     () => ({
       openFile: (path, origin) => {
         if (handlers.current.owner !== owner) return
-        const targets = fileRefChoices(path, itemsRef.current, origin)
+        const targets = fileRefChoices(path, pinned.current ?? itemsRef.current, origin)
         if (targets.length > 1) setChoices({ scope, paths: targets })
         else act.openFile(targets[0])
       },
@@ -286,7 +287,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       },
       copyReply: async (item) => {
         if (handlers.current.owner !== owner) return false
-        const text = turnTextOf(itemsRef.current, item.key)
+        const text = turnTextOf(pinned.current ?? itemsRef.current, item.key)
         if (!text) return false
         const ok = await piCopyText(text)
         if (!ok) notify(t("Copy failed: Clipboard permission unavailable in this environment"), "bad")
@@ -312,25 +313,12 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           notify(t("Wait for the current response to finish before branching"))
           return
         }
-        const turn = forkTurnOf(itemsRef.current, item.key)
-        if (!turn) {
-          openPiDialog({ act, variant, relay }, { id: PI_UI_IDS.fork, arg: roomId })
-          return
-        }
         forkingRef.current = true
         try {
-          if (turn.isLatest) {
-            await runCommand("clone")
-          } else {
-            const tree = (await runCommand("get_tree")) as PiTreeLike | null
-            if (!selection.active()) return
-            const entryId = forkEntryIdForTurn(tree, turn)
-            if (!entryId) throw new Error(t("Could not locate this turn in the session tree"))
-            await runCommand("fork", { entryId, position: "at" })
-          }
-          notify(t("Branched from here into a new session"))
+          const done = await forkAtReply(runCommand, roomId, pinned.current ?? itemsRef.current, item.key, selection.active)
+          if (done) notify(t("Branched from here into a new session"))
         } catch (error) {
-          notify(commandErrorText(error, t("Branching failed")), "bad")
+          if (selection.active()) notify(treeError(error) || commandErrorText(error, t("Branching failed")), "bad")
         } finally {
           forkingRef.current = false
         }
@@ -360,7 +348,6 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   )
 
   // Stream top line: shell notice + local archive / loading snapshot + backfill status
-  const loadEarlier = relay.loadEarlierHistory
   const deviceName = lazy ? (relay.devices.find((d) => d.id === lazy.deviceId)?.name ?? relay.selectedDevice?.name ?? null) : null
   const own: PiTopLine[] = []
   if (lazy && relay.previewStatus) own.push(previewTopLineOf(relay.previewStatus, !!archive))
@@ -387,7 +374,12 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     ui.view === "session" && !ui.deviceHub && !ui.paletteOpen && !ui.dialog && !ui.sheet && !ui.menu && !ui.blockedBy &&
     (!storage?.deviceId || !relay.inbox.some(row => row.roomId === roomId && row.subkind === "turn" &&
       row.deviceId && row.deviceId !== storage.deviceId)))
-  const history = lazy ? null : historyTopLineOf(relay.history, roomId)
+  const evicted = historyDroppedOf(relay.transcript)
+  const history = lazy || !roomId || relay.history.room !== roomId ? undefined : {
+    history: evicted && relay.history.status === "done"
+      ? { ...relay.history, status: "more" as const, truncated: true } : relay.history,
+    read: relay.readHistory, refresh: relay.refreshHistory,
+  }
   const line = (l: PiTopLine): PiStreamTopLineItem => ({
     text: l.text,
     tone: l.tone,
@@ -395,7 +387,6 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     action: l.actionText,
     onAction:
       l.action === "retry-preview" ? relay.retrySessionPreview
-        : l.action === "load-earlier" ? () => void loadEarlier()
         : l.action === "enable-identity"
           ? () => {
               // The viewer identity is enabled on the settings devices
@@ -457,11 +448,13 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       <PiTranscript
         ref={stickRef}
         items={markedItems}
-        history={history ? { line: line(history), loads: relay.history.loads } : undefined}
+        history={history}
         variant={variant}
         density={ui.prefs.density}
         now={now}
-        sessionKey={owner}
+        sessionKey={JSON.stringify([owner, relay.history.generation, relay.historyEpoch])}
+        evicted={evicted}
+        onDetached={showPinned}
         topLine={topLine}
         running={running}
         runningLabel={runningLabel}

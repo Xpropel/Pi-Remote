@@ -546,3 +546,29 @@ test("a change of membership or too many edits cannot use the replacement shortc
   assert.equal(ctl.publishedSessions.has("entry-1"), false);
   assert.ok(ctl.publishedSessions.has("replacement-identity"));
 });
+
+test("an encrypted-only preview never reads the file with an unsealed host and rejects extra fields", async t => {
+  const { ctl, frames, save } = fixture(t);
+  const archive = require("../deploy/lib/attach-library.cjs");
+  const source = save("private", "local content");
+  await ctl.publishLibrary();
+  const { fileRevision } = ctl.publishedSessions.get("private").row;
+  const frame = { type: "session_preview", deviceId: ctl.deviceId, sessionId: "private",
+    previewId: "guarded", fileRevision, requireSealed: true };
+  const inspect = t.mock.method(fs, "lstatSync");
+  for (const patch of [{ requireSealed: undefined }, { requireSealed: 0 }, { path: source },
+    { fileRevision: undefined }, { previewId: "unsafe id" }, { sessionId: "../private" }]) {
+    await archive.preview(ctl, { ...frame, ...patch });
+  }
+  assert.equal(ctl.previewReads.size, 0);
+  assert.equal(frames.length, 1);
+  await archive.preview(ctl, frame);
+  assert.equal(frames.length, 2);
+  assert.deepEqual(frames[1], { type: "session_preview_result", deviceId: ctl.deviceId, sessionId: "private",
+    previewId: frame.previewId, fileRevision, ok: false, code: "crypto_required" });
+  assert.ok(!inspect.mock.calls.some(call => call.arguments[0] === source));
+  inspect.mock.restore();
+  await archive.preview(ctl, { ...frame, previewId: "allowed", requireSealed: false });
+  assert.equal(frames[2].type, "session_archive");
+  assert.equal(frames[2].session.messages.at(-1).text, "local content");
+});

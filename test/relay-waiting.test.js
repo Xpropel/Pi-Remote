@@ -17,7 +17,7 @@ const VIEWER_TOKEN = "test-viewer-token-7a3b9e";
 const R1 = "room-wait-1";
 const R2 = "room-wait-2";
 // Modern web viewer handshake caps: room.dialogs, dialog.respond, plus existing err.v5
-const NEW_CAPS = ["err.v5", "msg.cid", "dialog.respond", "room.dialogs"];
+const NEW_CAPS = ["err.v5", "dialog.respond", "room.dialogs"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-waiting-"));

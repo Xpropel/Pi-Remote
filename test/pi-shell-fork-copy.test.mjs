@@ -1,7 +1,8 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { forkEntryIdForTurn, forkTurnOf } from "../ui/src/pi/model/transcriptView.ts"
+import { forkAtReply, readTreePage } from "../ui/src/relay/branchTree.ts"
+import { createDraftActions } from "../ui/src/relay/drafts.ts"
 import { PI_COPIED_MS, piCopyText } from "../ui/src/components/pi/conversation/clipboard.ts"
 
 const read = (p) => fs.readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
@@ -17,78 +18,74 @@ describe("reply fork helpers & UI wiring", () => {
     { kind: "user", key: "u4-failed", text: "failed msg", images: [], failed: true },
   ]
 
-  test("forkTurnOf ignores awaiting/failed user items and identifies latest vs earlier turns", () => {
-    assert.deepEqual(forkTurnOf(items, "a2"), {
-      fromEnd: 0,
-      isLatest: true,
-      userText: "second question",
+  const sessionId = "weekly"
+  const revision = "e7".repeat(16)
+  const active = () => true
+  const target = { view: "turn", sessionId, revision, entryId: "assistant-1", isLatest: false }
+  for (const [key, latest] of [["a1", false], ["a2", true]]) {
+    test("forking " + (latest ? "the latest" : "a previous") + " reply resolves the exact turn and ties the action to that version", async () => {
+      const calls = []
+      const run = async (name, args) => {
+        calls.push({ name, args })
+        return name === "get_tree" ? { ...target, isLatest: latest } : { sessionId: "new-session" }
+      }
+      assert.equal(await forkAtReply(run, sessionId, items, key, active), true)
+      const { name, args } = calls[0]
+      assert.equal(name, "get_tree")
+      assert.equal(args.view, "turn")
+      assert.equal(args.sessionId, sessionId)
+      assert.equal(args.head[0].kind, "assistant")
+      assert.equal(args.head[0].text, (latest ? "second answer" : "first answer") + "\u0001")
+      assert.equal(args.head.length, latest ? 1 : 3)
+      assert.equal(calls.length, 2)
+      assert.deepEqual(calls[1], latest
+        ? { name: "clone", args: { sessionId, ifRevision: revision } }
+        : { name: "fork", args: { sessionId, ifRevision: revision, entryId: "assistant-1", position: "at" } })
     })
-    assert.deepEqual(forkTurnOf(items, "a1"), {
-      fromEnd: 1,
-      isLatest: false,
-      userText: "first question",
-    })
-    assert.equal(forkTurnOf(items, "missing"), null)
+  }
+
+  test("stale, live and incomplete targets cannot be cloned or replaced by a nearby entry", async () => {
+    for (const item of [undefined, { live: true }, { truncated: true }, { standaloneTool: true }]) {
+      const selected = item ? [{ ...items[1], ...item }] : []
+      await assert.rejects(forkAtReply(async () => assert.fail("no command"), sessionId, selected, "a1", active), { code: "stale_cursor" })
+    }
+    for (const patch of [
+      { view: "page" }, { revision: "truncated" }, { sessionId: "other" }, { isLatest: 1 }, { entryId: "" },
+    ]) {
+      const calls = []
+      await assert.rejects(forkAtReply(async name => {
+        calls.push(name)
+        return { ...target, ...patch }
+      }, sessionId, items, "a1", active), { code: "invalid_response" })
+      assert.deepEqual(calls, ["get_tree"])
+    }
   })
 
-  test("forkEntryIdForTurn resolves earlier turn entry ID via path / onPath / parentId even when history head is truncated", () => {
-    const fullTree = {
-      path: ["s0", "m0", "e-u0", "e-a0", "e-u1", "e-a1", "e-u2", "e-t2", "e-a2"],
-      leafId: "e-a2",
-      tree: [
-        {
-          entry: { id: "s0", parentId: null, type: "session" },
-          children: [
-            {
-              entry: { id: "m0", parentId: "s0", type: "model_change" },
-              children: [
-                {
-                  entry: { id: "e-u0", parentId: "m0", type: "message", role: "user", preview: "old question" },
-                  children: [
-                    {
-                      entry: { id: "e-a0", parentId: "e-u0", type: "message", role: "assistant" },
-                      children: [
-                        {
-                          entry: { id: "e-u1", parentId: "e-a0", type: "message", role: "user", preview: "first question" },
-                          children: [
-                            {
-                              entry: { id: "e-a1", parentId: "e-u1", type: "message", role: "assistant" },
-                              children: [
-                                {
-                                  entry: { id: "e-u2", parentId: "e-a1", type: "message", role: "user", preview: "second question" },
-                                  children: [
-                                    {
-                                      entry: { id: "e-t2", parentId: "e-u2", type: "message", role: "toolResult" },
-                                      children: [{ entry: { id: "e-a2", parentId: "e-t2", type: "message", role: "assistant" }, children: [] }],
-                                    },
-                                  ],
-                                },
-                              ],
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
+  test("leaving and reopening the same session before lookup completion cannot submit a branch action", async () => {
+    const selection = createDraftActions()
+    const owner = selection.capture()
+    const calls = []
+    const run = async name => {
+      calls.push(name)
+      selection.switched()
+      selection.switched()
+      return target
     }
+    assert.equal(await forkAtReply(run, sessionId, items, "a1", owner.active), false)
+    assert.deepEqual(calls, ["get_tree"])
+  })
 
-    const turn1 = forkTurnOf(items, "a1")
-    assert.ok(turn1)
-    assert.equal(forkEntryIdForTurn(fullTree, turn1), "e-a1")
-
-    const turn2 = forkTurnOf(items, "a2")
-    assert.ok(turn2)
-    assert.equal(forkEntryIdForTurn(fullTree, turn2), "e-a2")
-
-    // Falls back cleanly when only leafId + parentId links are provided (no path/onPath)
-    const minimalTree = { leafId: "e-a2", tree: fullTree.tree }
-    assert.equal(forkEntryIdForTurn(minimalTree, turn1), "e-a1")
+  test("a stale or uncertain branch result is never retried", async () => {
+    for (const code of ["stale_cursor", "result_unknown"]) {
+      const calls = []
+      await assert.rejects(forkAtReply(async name => {
+        calls.push(name)
+        if (name === "get_tree") return target
+        if (code === "stale_cursor") throw Object.assign(Error(), { code })
+        return {}
+      }, sessionId, items, "a1", active), { code })
+      assert.deepEqual(calls, ["get_tree", "fork"])
+    }
   })
 
   test("PiTurnParts & TranscriptContainer wire fork button and checkmark copy state", () => {
@@ -101,15 +98,13 @@ describe("reply fork helpers & UI wiring", () => {
 
     const container = code(read("ui/src/pi/containers/TranscriptContainer.tsx"))
     assert.match(container, /forkReply:\s*async\s*\(item\)/)
-    assert.match(container, /runCommand\("clone"\)/)
-    assert.match(container, /runCommand\("get_tree"\)/)
-    assert.match(container, /runCommand\("fork", \{ entryId, position: "at" \}\)/)
+    assert.match(container, /forkAtReply\(runCommand, roomId, pinned\.current \?\? itemsRef\.current, item\.key, selection\.active\)/)
     assert.match(container, /forkingRef\.current/)
     assert.match(container, /sessionIntent\(relay, lazy, \{ entryId, position: "at" \}\)/)
     assert.match(container, /Wait for the current response to finish before branching/)
 
     const dialogs = code(read("ui/src/pi/containers/DialogsContainer.tsx"))
-    assert.match(dialogs, /runCommand\("fork", \{ entryId, position: "before" \}\)/)
+    assert.match(dialogs, /runCommand\("fork", \{ sessionId: originRoom, ifRevision: list\.page\.revision, entryId, position: "before" \}\)/)
     const fileDialog = code(read("ui/src/pi/containers/SessionActionDialog.tsx"))
     assert.match(fileDialog, /forkSessionFile\(ref, point\)/)
     assert.match(fileDialog, /selection\.active\(\)/)
@@ -118,56 +113,6 @@ describe("reply fork helpers & UI wiring", () => {
     const transcript = code(read("ui/src/components/pi/conversation/PiTranscript.tsx"))
     assert.match(transcript, /\(!end\?\.error \|\| turnHasText\)/)
     assert.match(transcript, /\[&_\[data-cw-id=pi-reply-copy\]\]:hidden/)
-  })
-
-  test("forkTurnOf ignores queued/sending items and forkEntryIdForTurn handles image-only turns cleanly", () => {
-    const withQueued = [
-      { kind: "user", key: "u1", text: "  first question  ", images: [] },
-      { kind: "assistant", key: "a1", blocks: [{ kind: "text", text: "first answer" }] },
-      { kind: "user", key: "u-img", text: "", images: [] },
-      { kind: "assistant", key: "a-img", blocks: [{ kind: "text", text: "image answer" }] },
-      { kind: "user", key: "u-sending", text: "sending", images: [], status: "sending" },
-      { kind: "user", key: "u-queued", text: "queued", images: [], queued: true },
-    ]
-    const imgTurn = forkTurnOf(withQueued, "a-img")
-    assert.deepEqual(imgTurn, { fromEnd: 0, isLatest: true, userText: "" })
-
-    const firstTurn = forkTurnOf(withQueued, "a1")
-    assert.deepEqual(firstTurn, { fromEnd: 1, isLatest: false, userText: "first question" })
-
-    // Reordered / drifted tree with empty-preview image turn at slot 0 must not wildcard-match a text turn
-    const tree = {
-      path: ["u-img", "a-img", "u1", "a1", "t1", "x-other"],
-      leafId: "x-other",
-      tree: [
-        {
-          entry: { id: "u-img", parentId: null, type: "message", role: "user", preview: "" },
-          children: [
-            {
-              entry: { id: "a-img", parentId: "u-img", type: "message", role: "assistant" },
-              children: [
-                {
-                  entry: { id: "u1", parentId: "a-img", type: "message", role: "user", preview: "first question truncated" },
-                  children: [
-                    {
-                      entry: { id: "a1", parentId: "u1", type: "message", role: "assistant" },
-                      children: [
-                        {
-                          entry: { id: "t1", parentId: "a1", type: "message", role: "toolResult" },
-                          children: [{ entry: { id: "x-other", parentId: "t1", type: "custom" }, children: [] }],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    }
-    assert.equal(forkEntryIdForTurn(tree, firstTurn), "t1")
-    assert.equal(forkEntryIdForTurn(tree, imgTurn), "a-img")
   })
 })
 
@@ -316,14 +261,73 @@ describe("interactive PTY shell contracts across UI, relay, and extension", () =
   })
 })
 
-test("fork entry selection never guesses a different turn when the transcript shifted", () => {
-  const tree = ["same", "same", "other"].flatMap((preview,index) => [
-    {entry:{id:"u"+index, type:"message", role:"user", preview}, onPath:true},
-    {entry:{id:"a"+index, type:"message", role:"assistant"}, onPath:true},
-  ])
-  const target = {fromEnd:0,isLatest:false,userText:"missing"}
-  assert.equal(forkEntryIdForTurn({tree},target),null)
-  assert.equal(forkEntryIdForTurn({tree},{...target,userText:"same"}),null)
-  assert.equal(forkEntryIdForTurn({tree},{...target,fromEnd:1,userText:"same"}),"a1")
-  assert.equal(forkEntryIdForTurn({tree},{...target,fromEnd:1,userText:"other"}),"a2")
+describe("paginated active session tree", () => {
+  const sessionId = "active-1"
+  const revision = "12".repeat(16)
+  const base = { sessionId, mode: "user-only", query: "", activeOnly: true }
+  const data = {
+    view: "page", sessionId, revision, leafId: "m100", treeSize: 6000, offset: 40, total: 100,
+    rows: Array.from({ length: 60 }, (_, i) => ({
+      id: "m" + (41 + i), parentId: "m" + (40 + i), entryType: "message", role: "user",
+      depth: 0, onPath: true, preview: "Repeated message", label: i % 2 ? "" : "Bookmark",
+    })),
+  }
+
+  test("a narrow page starts near the active leaf and later requests pin its revision", async () => {
+    const requests = []
+    const run = async (command, params) => {
+      requests.push({ command, params })
+      return { ...data, offset: params.offset ?? data.offset }
+    }
+    const page = await readTreePage(run, base)
+    assert.equal(page.total, 100)
+    assert.equal(page.rows.length, 60)
+    assert.equal(page.rows.at(-1).id, page.leafId)
+    assert.equal(page.rows.at(-1).label, "", "an empty bookmark is still a bookmark")
+    const position = { ifRevision: page.revision, offset: 0 }
+    await readTreePage(run, { ...base, position })
+    const params = { view: "page", sessionId, mode: "user-only", query: "", activeOnly: true, limit: 60 }
+    assert.deepEqual(requests, [
+      { command: "get_tree", params },
+      { command: "get_tree", params: { ...params, ...position } },
+    ])
+  })
+
+  test("the confirmation dialog only reads one row to capture the current branch", async () => {
+    const page = await readTreePage(async (command, params) => {
+      assert.equal(params.limit, 1)
+      assert.equal(params.activeOnly, undefined)
+      return { ...data, offset: 99, rows: [data.rows.at(-1)] }
+    }, { sessionId, query: "", mode: "default", summary: true })
+    assert.equal(page.revision, revision)
+  })
+
+  test("only the same session and page can satisfy a request", async () => {
+    const position = { ifRevision: revision, offset: data.offset }
+    for (const change of [
+      { sessionId: "another" }, { offset: 39 }, { revision: "34".repeat(16) }, { revision: "bad" },
+      { rows: data.rows.slice(1) }, { rows: [...data.rows, data.rows[0]] },
+      { rows: [data.rows[1], ...data.rows.slice(1)] }, { total: 1 }, { total: 7000 }, { total: 99 },
+    ]) {
+      await assert.rejects(readTreePage(async () => ({ ...data, ...change }), { ...base, position }),
+        err => ["invalid_response", "stale_cursor"].includes(err.code))
+    }
+  })
+
+  test("the fork picker rejects hidden and unrelated entries before exposing any rows", async () => {
+    for (const change of [
+      { onPath: false }, { role: "assistant" }, { entryType: "usage" }, { id: "../file" },
+      { preview: "a".repeat(121) }, { parentId: "m41" }, { depth: -1 },
+    ]) {
+      const rows = [{ ...data.rows[0], ...change }, ...data.rows.slice(1)]
+      await assert.rejects(readTreePage(async () => ({ ...data, rows }), base), { code: "invalid_response" })
+    }
+  })
+
+  test("query and position validation happens before issuing a second request", async () => {
+    const run = () => assert.fail("no command")
+    for (const change of [
+      { query: "x".repeat(241) }, { sessionId: "" }, { mode: "default" }, { position: { offset: 0 } },
+    ]) await assert.rejects(readTreePage(run, { ...base, ...change }), { code: "stale_cursor" })
+  })
 })

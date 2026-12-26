@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Pi Remote personal data frames",
-  "description": "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for catalog frames. Only the server assigns account scope.",
+  "description": "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for computer operations. Only the server assigns account scope.",
   "oneOf": [
     {
       "type": "object",
@@ -2711,6 +2711,15 @@
       "$ref": "#/$defs/CatalogHint"
     },
     {
+      "$ref": "#/$defs/PreviewRead"
+    },
+    {
+      "$ref": "#/$defs/PreviewCancel"
+    },
+    {
+      "$ref": "#/$defs/PreviewReply"
+    },
+    {
       "$ref": "#/$defs/FileCommand"
     },
     {
@@ -3619,6 +3628,138 @@
             "sessionId",
             "state",
             "session"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "PreviewRead": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "session_preview"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "previewId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "fileRevision": {
+          "$ref": "#/$defs/FileRevision"
+        },
+        "requireSealed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "deviceId",
+        "previewId",
+        "sessionId",
+        "fileRevision",
+        "requireSealed"
+      ],
+      "additionalProperties": false
+    },
+    "PreviewCancel": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "session_preview_cancel"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "previewId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "type",
+        "deviceId",
+        "previewId",
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "PreviewReply": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_archive"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "previewId": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "fileRevision": {
+              "$ref": "#/$defs/FileRevision"
+            },
+            "session": {
+              "$ref": "#/$defs/Archive"
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "previewId",
+            "fileRevision",
+            "session"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_preview_result"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "previewId": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "sessionId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "fileRevision": {
+              "$ref": "#/$defs/FileRevision"
+            },
+            "ok": {
+              "const": false
+            },
+            "code": {
+              "enum": [
+                "not_found",
+                "session_switched",
+                "payload_too_large",
+                "crypto_required",
+                "busy",
+                "timeout",
+                "server_error"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "previewId",
+            "sessionId",
+            "fileRevision",
+            "ok",
+            "code"
           ],
           "additionalProperties": false
         }

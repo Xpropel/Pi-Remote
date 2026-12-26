@@ -104,7 +104,8 @@ test("all protected commands open exactly their bound arguments and return one s
   let calls = 0
   bridge.executeCommand = (command, args) => { calls++; return { command, ...args } }
   for (const command of ext.PROTOCOL.sealedRoomCommands) {
-    const original = { text: marker, nested: ["data", 1, null], image: imageMarker }
+    const original = ["prompt", "steer", "follow_up"].includes(command) ? { message: marker, cid: "test_" + command } :
+      { text: marker, nested: ["data", 1, null], image: imageMarker }
     assert.deepEqual(await execute(request(command, original)), { command, ...original })
   }
   assert.equal(calls, ext.PROTOCOL.sealedRoomCommands.length)
@@ -154,10 +155,10 @@ test("room commands reject plaintext, swapped requests, changed ownership and in
 
 test("image-only prompts, explicit templates and already accepted CIDs use the real injection path", async t => {
   const { request, execute, reject, injected } = fixture(t)
-  const image = { type: "image", data: imageMarker, mimeType: "image/png" }
-  const prompt = request("prompt", { cid: "image1", images: [image], expectedSelection: { model: { provider: "test", modelId: "local" } } })
+  const image = { data: imageMarker, mimeType: "image/png" }
+  const prompt = request("prompt", { cid: "image1", message: "", images: [image], expectedSelection: { model: { provider: "test", modelId: "local" } } })
   assert.equal((await execute(prompt)).disposition, "started")
-  assert.deepEqual(injected[0].content, [image])
+  assert.deepEqual(injected[0].content, [{ type: "image", ...image }])
   await reject({ ...prompt, id: token() }, "result_unknown")
   await reject(request("prompt", { cid: "selected", message: marker, expectedSelection: { model: { provider: "other", modelId: "local" } } }), "not_ready")
   const result = await execute(request("prompt", { message: "/echo " + marker, cid: "template", expandPromptTemplates: true }))
@@ -243,7 +244,7 @@ test("plaintext and ciphertext limits are checked before dispatch, including mul
   const overCt = request("get_messages")
   overCt.args.ct = "A".repeat(ext.PROTOCOL.limits.roomCommandCtMax + 4)
   await reject(overCt, "payload_too_large")
-  await reject(request("prompt", { message: oversized }), "payload_too_large")
+  await reject(request("prompt", { message: oversized, cid: "oversized" }), "payload_too_large")
   assert.equal(calls, 0)
   await reject(request("get_messages"), "payload_too_large")
   assert.equal(calls, 1)
@@ -440,4 +441,32 @@ test("a branch change probes again if any part of its verified registration has 
     assert.ok(claim && !claim.room.enc && !claim.room.rckWrap && !claim.room.ackFp)
     assert.equal(bridge.confirmedRoom, null)
   }
+})
+
+for (const late of [false, true]) {
+  test("only an active source verification can hold a session handoff, and it " +
+      (late ? "expires at the migration deadline" : "survives a slow initial scan"), async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { bridge, activate, replies } = await pendingResult(t)
+    clearTimeout(bridge.syncTimer)
+    bridge.syncTimer = null
+    bridge.keyState.stage = "migrate"
+    t.mock.timers.tick(12000)
+    t.mock.timers.tick((late ? ext.PROTOCOL.limits.migrationIdleMs + 1 : 75001) - 12000)
+    activate()
+    assert.equal(replies().length, late ? 0 : 1)
+  })
+}
+
+test("sealed image or delivery options must pass the same whole-request checks before queueing", async t => {
+  const { bridge, request, reject, sent, injected } = fixture(t)
+  for (const command of ["prompt", "steer", "follow_up"]) {
+    const args = { message: marker, cid: "send" }
+    const image = { data: imageMarker, mimeType: "image/png" }
+    await reject(request(command, { ...args, images: [image, { ...image, data: "incomplete!" }] }), "bad_args")
+    await reject(request(command, { ...args, extra: true }), "bad_args")
+    await reject(request(command, { message: marker }), "crypto_required")
+  }
+  assert.equal(injected.length + bridge.remoteQueue.length + bridge.pendingDeliveries.length, 0)
+  assert.equal(sent.some(frame => frame.type === "event"), false)
 })

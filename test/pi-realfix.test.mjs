@@ -2,7 +2,8 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { isOwnSendAppended, lastKeyOf, newItemsAfter, readingWindow } from "../ui/src/pi/model/transcriptWindow.ts"
+import { isOwnSendAppended, lastKeyOf, newItemsAfter } from "../ui/src/pi/model/transcriptWindow.ts"
+import { earlierPage, positionedPage } from "../ui/src/pi/model/readingPage.ts"
 import { modelMenuListOf, PI_MODEL_MENU_UNCONFIGURED_MAX } from "../ui/src/pi/model/models.ts"
 
 const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
@@ -30,18 +31,22 @@ describe("O-R1 stick-to-bottom: new message count and own sends", () => {
     assert.equal(isOwnSendAppended([], null), false)
   })
   test("an older reading window holds remote arrivals and includes the outgoing message when returning to the latest page", () => {
-    const history = Array.from({ length: 650 }, (_, i) => ({ key: "m" + i }))
-    const older = readingWindow(history, readingWindow(history, null).earlierKey)
+    const history = Array.from({ length: 650 }, (_, i) => ({ key: "m" + i, kind: "user", text: String(i), images: [] }))
+    const older = earlierPage(history, positionedPage(history, null))
     const mark = { key: lastKeyOf(history), at: history.length - 1 }
-    const remote = [...history, { key: "answer", kind: "assistant" }]
+    const remote = [...history, { key: "answer", kind: "assistant", blocks: [] }]
     assert.equal(newItemsAfter(remote, mark.key, mark.at), 1)
     assert.equal(isOwnSendAppended(remote, mark.key), false)
-    assert.deepEqual(readingWindow(remote, older.visible[0].key).visible, older.visible)
+    assert.deepEqual(positionedPage(remote, older).visible, older.visible)
     const sent = [...remote, { key: "echo", kind: "user", from: "local" }]
     assert.equal(isOwnSendAppended(sent, lastKeyOf(remote)), true)
-    const latest = readingWindow(sent, null)
+    const latest = positionedPage(sent, null)
     assert.equal(lastKeyOf(latest.visible), "echo")
     assert.equal(latest.newer, 0)
+    assert.equal(newItemsAfter([{ key: "new" }], mark.key, mark.at, 889), 240)
+    const clipped = positionedPage([{ key: "new", kind: "user", text: "last", images: [] }], older)
+    assert.equal(clipped.remoteAhead, true)
+    assert.equal(clipped.visible, older.visible)
   })
 })
 

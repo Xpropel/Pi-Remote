@@ -24,12 +24,12 @@ class MessageDispatch {
 
   handle(socket, frame, bytes, route) {
     const command = frame.type === "command" && !String(frame.deviceId ?? "").trim();
-    if (!socket._state.authed || !frame.room || !(command || frame.type === "message")) {
+    if (!socket._state.authed || !frame.room || !command) {
       return route(frame);
     }
     const id = String(frame.room);
     const previous = this.active.get(id);
-    const writes = frame.type === "message" ? frame.cid : command && MESSAGE_COMMANDS.has(String(frame.command)) && frame.args?.cid;
+    const writes = MESSAGE_COMMANDS.has(String(frame.command)) && frame.args?.cid;
     if (!previous && !writes) return route(frame);
     const room = this.rooms.peek(id);
     if (!room) return route(frame);
@@ -37,7 +37,7 @@ class MessageDispatch {
       this.reject(socket, frame, "busy", "The relay is waiting for storage. Try again later.");
       return;
     }
-    const wait = Math.min(MAX_STORAGE_WAIT_MS, commandTimeoutMs(command ? frame.command : frame.type, frame.args));
+    const wait = Math.min(MAX_STORAGE_WAIT_MS, commandTimeoutMs(frame.command, frame.args));
     const item = {
       socket, frame, bytes, route, room, local: room.local, instance: room.instance,
       account: room.accountId, device: room.deviceId, epoch: room.epoch, generation: room.generation,

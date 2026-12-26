@@ -75,10 +75,11 @@ export function phoneRouteOf(base: PiPhoneBase, roomId: string, deviceId?: strin
   return deviceId ? { screen: "conversation", sessionId: roomId, deviceId } : { screen: "conversation", sessionId: roomId }
 }
 
-/** Whether two routes represent the same screen (same session counts as same screen; device id is incidental in URL) */
+/** Device-less links may be resolved while connecting. Two explicitly
+ * addressed copies of a session are distinct destinations. */
 export function samePhoneRoute(a: MobileRoute, b: MobileRoute): boolean {
   if (a.screen === "index" || b.screen === "index") return a.screen === b.screen
-  return a.sessionId === b.sessionId
+  return a.sessionId === b.sessionId && (!a.deviceId || !b.deviceId || a.deviceId === b.deviceId)
 }
 
 /** How URL and UI reconcile when entering the mobile shell (first render) */

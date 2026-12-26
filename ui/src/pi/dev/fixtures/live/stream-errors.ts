@@ -11,7 +11,7 @@ const fixture: PiLiveFixture = {
     selectedDeviceId: "d-studio",
     roomId: "r-s6",
     transcript: transcriptOf(CONVO_ERRORS),
-    history: { room: "r-s6", status: "error", error: "No response received", truncated: false, loads: 1, lastAdded: 0 },
+    history: { room: "r-s6", status: "error", error: "No response received", truncated: false, generation: 1 },
     usage: null,
   },
 }

@@ -19,7 +19,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
   // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
-  if ((command === "abort" && (!msg.room || !bridge.roomId)) ||
+  const sending = command === "prompt" || command === "steer" || command === "follow_up";
+  if (sending && (typeof id !== "string" || !id || id.length > 128 || !id.trim())) return;
+  if (((sending || command === "abort") && (!bridge.roomId || msg.room !== bridge.roomId)) ||
       (msg.room && String(msg.room) !== bridge.roomId)) {
     bridge.sendResult(room, id, false, null, "The target session changed before the command could run", "session_switched");
     return;
@@ -234,7 +236,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "new_session": return bridge.runSessionOp("new_session", {});
     case "switch_session": return bridge.runSessionOp("switch_session", args);
     case "fork": return bridge.runSessionOp("fork", args);
-    case "clone": return bridge.runSessionOp("clone", {});
+    case "clone": return bridge.runSessionOp("clone", args);
     case "navigate_tree": return bridge.runSessionOp("navigate_tree", args);
     case "shell_open": return bridge.cmdShellOpen(args);
     case "shell_input": return bridge.cmdShellInput(args);
@@ -337,8 +339,11 @@ export function bridgeCmdGetMessages(bridge: any, args?: any) {
 /** Raw entry stream. Supports since (official cursor) and limit (tail N items); images are degraded as usual
  *  because a single raw base64 image can blow the frame limit. */
 export function bridgeCmdGetEntries(bridge: any, args: any) {
-  if (args?.view === "history") return readBranchHistory(bridge, args);
-  if (args?.view !== undefined || args?.beforeEntryId !== undefined || args?.head !== undefined) throw new RemoteError("bad_args");
+  if (args?.view === "history" || args?.view === "newer") return readBranchHistory(bridge, args);
+  if (args?.view !== undefined || args?.beforeEntryId !== undefined || args?.head !== undefined ||
+      args?.tail !== undefined || args?.afterEntryId !== undefined || args?.branchRevision !== undefined) {
+    throw new RemoteError("bad_args");
+  }
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const leafId = sm && typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
   if (!sm || typeof sm.getEntries !== "function") return { entries: [], leafId };

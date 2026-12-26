@@ -72,12 +72,13 @@ function evalModuleInLang(relPath, lang, extraRequire = {}) {
 describe("C-5: cross-room message & command isolation in lazy send", () => {
   const relay = read("ui/src/relay/useRelay.ts")
 
-  test("runCommand accepts explicit targetRoomId / pinnedCommandRoomRef instead of blindly using roomRef.current", () => {
+  test("runCommand carries its own target across asynchronous preflight", () => {
     const runStart = relay.indexOf("const runCommand = useCallback")
     const runEnd = relay.indexOf("if (switchesRoom) {\n      const res =", runStart)
     const runBody = relay.slice(runStart, runEnd)
     assert.match(runBody, /targetRoomId\?: string/)
-    assert.match(runBody, /const pinnedRoomId = targetRoomId \|\| pinnedCommandRoomRef\.current \|\| undefined/)
+    assert.match(runBody, /const pinnedRoomId = targetRoomId/)
+    assert.doesNotMatch(relay, /pinnedCommandRoomRef/, "no shared next-command target for a concurrent read to consume")
     assert.match(runBody, /const effectiveRoomId = pinnedRoomId \|\| roomRef\.current/)
     assert.match(runBody, /channel\.command\(effectiveRoomId, command, args, lostMessage\)/)
   })
@@ -92,7 +93,7 @@ describe("C-5: cross-room message & command isolation in lazy send", () => {
     assert.match(flush, /const isStillActive = \(\) => lazySendRef\.current\?\.token === token && roomRef\.current === send\.sessionId/)
     assert.match(flush, /prepareInitialPrompt\(\{\s*run: commandSendRef.current, roomId: send.sessionId, active: isStillActive/)
     assert.match(flush, /if \(!expected \|\| !isStillActive\(\)\) return/)
-    assert.match(flush, /pinnedCommandRoomRef\.current = send\.sessionId/)
+    assert.match(flush, /await commandSendRef\.current\(plan\.command, args, send\.sessionId\)/)
     assert.match(ready, /const active = \(\) => selection.active\(\) && roomRef.current === roomId && !lazySendRef.current/)
     assert.match(ready, /run: commandSendRef.current, roomId, active, model: target.model/)
     const initial = read("ui/src/relay/initialPrompt.ts")
@@ -110,7 +111,7 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
     const sendBody = relay.slice(sendStart, relay.indexOf("const replayOutbox = useCallback", sendStart))
     assert.match(sendBody, /if \(lazy\) \{/)
     assert.doesNotMatch(sendBody, /if \(lazy && fromDraft\)/)
-    assert.match(sendBody, /const queued = queueLazySendRef\.current\(lazy, wireText, \{ fromDraft, retryKey, retryImages: initial\?\.retryImages \}\)/)
+    assert.match(sendBody, /queueLazySendRef\.current\(lazy, wireText, \{\s*fromDraft, mode, retryKey, retryImages: initial\?\.retryImages, expected: initial\?\.expected/)
     assert.match(sendBody, /if \(queued && attachedFiles\.length\) clearPendingFiles\(\)/)
   })
 
@@ -118,10 +119,10 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
     const qStart = relay.indexOf("const queueLazySend = useCallback")
     const qEnd = relay.indexOf("const refreshSessions = useCallback", qStart)
     const qBody = relay.slice(qStart, qEnd)
-    assert.match(qBody, /const fromDraft = opts\?\.fromDraft !== false/)
+    assert.match(qBody, /const \{ fromDraft \} = opts/)
     assert.match(qBody, /return false/)
     assert.match(qBody, /if \(fromDraft\) \{ draftRef\.current = ""; setDraft\(""\); clearPendingImages\(\) \}/)
-    assert.match(qBody, /if \(opts\?\.retryKey\) dispatch\(\{ type: "drop", key: opts\.retryKey \}\)/)
+    assert.match(qBody, /if \(opts\.retryKey\) dispatch\(\{ type: "drop", key: opts\.retryKey \}\)/)
     assert.match(qBody, /return true/)
   })
 

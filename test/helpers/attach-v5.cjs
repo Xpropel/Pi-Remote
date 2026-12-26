@@ -65,7 +65,7 @@ function connectCatalog(ctl, frames, policy = {}) {
 }
 
 function preview(ctl, sessionId, previewId = "disk", fileRevision = ctl.publishedSessions.get(sessionId)?.row.fileRevision) {
-  return library.preview(ctl, { type: "session_preview", deviceId: ctl.deviceId, sessionId, previewId, fileRevision });
+  return library.preview(ctl, { type: "session_preview", deviceId: ctl.deviceId, sessionId, previewId, fileRevision, requireSealed: false });
 }
 
 function profileClient(ctl, frames) {

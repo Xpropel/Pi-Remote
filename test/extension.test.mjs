@@ -353,18 +353,20 @@ test("alignTail: identical head/tail segment must not match as synced unless tai
   assert.equal(b.alignTail(L, info), 4)
 })
 
-test("fails oldest pending delivery beyond 50 and fails pending deliveries on stop", () => {
+test("retires the oldest outstanding receipt beyond 50 as unconfirmed and cancels remaining sends on stop", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
   b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
-  for (let i = 0; i < 51; i++) b.watchDelivery("m" + i)
+  for (let i = 0; i < 51; i++) b.watchDelivery("m" + i, "send-" + i)
   assert.equal(b.pendingDeliveries.length, 50)
   assert.equal(b.pendingDeliveries[0].text, "m1")
-  const failed = sent.filter((m) => m.type === "event" && m.event && m.event.type === "remote_message_failed")
-  assert.ok(failed.some((m) => m.event.text === "m0"))
+  const unconfirmed = sent.filter(m => m.event?.type === "remote_message_unknown")
+  assert.deepEqual(unconfirmed.map(m => m.event.cid), ["send-0"])
+  assert.equal(unconfirmed[0].event.text, undefined)
+  assert.equal(sent.some(m => m.event?.type === "remote_message_failed"), false)
   b.watchDelivery("bye")
   b.stop()
   const closed = sent.filter((m) => m.type === "event" && m.event && m.event.type === "remote_message_failed" && m.event.text === "bye")
@@ -381,7 +383,11 @@ test("delivery confirmation avoids false positives; session switch fails pending
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) } }
   b.ctx = { sessionManager: { getEntries() { return [] }, getBranch() { return [] } } }
 
-  b.watchDelivery("ok")
+  b.pi = { sendUserMessage(text) {
+    b.noteQueuedInput({ type: "input", text, source: "extension" })
+    b.trackDelivery({ type: "before_agent_start", prompt: text })
+  } }
+  b.deliverText("ok", "steer", [], "c-ok")
   b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok, I will handle it" } })
   assert.equal(b.pendingDeliveries.length, 1)
   b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok\n\n[Image: original 100x100, displayed at 50x50.]" } })

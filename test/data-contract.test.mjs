@@ -60,6 +60,7 @@ test("v5 schema, relay and browser validators are generated from the checked API
     assert.deepEqual(c.dataSchema(), schema)
     for (const [key, limit] of Object.entries({
       roomCommandBytes: "roomCommandBytes", roomCommandCtMax: "roomCommandCtMax", livePreviewCtMax: "livePreviewCtMax",
+      messageDeliveryCtMax: "messageDeliveryCtMax", messageDeliveryBytes: "messageDeliveryBytes",
       shellInputChars: "shellInputChars", shellPacketCtMax: "shellPacketCtMax",
       page: "sessionPageMax", changes: "sessionChangesMax", search: "sessionMatchesMax",
       searchChars: "sessionSearchChars", usageDays: "usageDaysMax", models: "usageModelsMax",
@@ -117,4 +118,51 @@ test("closed payloads reject ambiguous cursors, unrecognized parameters and mixe
   assert.ok(server.isUpdateFrame({ type: "update", op: "roster", data: { ...roster, kind: "snapshot" } }))
   assert.ok(server.isUpdateFrame({ type: "update", op: "roster", data: { kind: "changes", baseRev: 1, rosterRev: 2 } }))
   assert.equal(server.isUpdateFrame({ type: "update", op: "roster", data: { kind: "changes", rosterRev: 2 } }), false)
+})
+
+test("the personal API guide shows valid frames for every participant", () => {
+  const guide = readFileSync(new URL("../DOC/personal-data-api.md", import.meta.url), "utf8")
+  const examples = Array.from(guide.matchAll(/\x60\x60\x60json\n([\s\S]*?)\n\x60\x60\x60/g),
+    ([, json]) => JSON.parse(json))
+  for (const c of implementations) {
+    const codecs = { query: c.isQueryFrame, result: c.isResultFrame, mutation: c.isMutationFrame, cancel: c.isCancelFrame }
+    for (const [type, validate] of Object.entries(codecs)) {
+      assert.ok(examples.some(frame => frame.type === type), `the guide must include a ${type}`)
+      assert.equal(typeof validate, "function")
+    }
+    for (const frame of examples) {
+      assert.equal(codecs[frame.type]?.(frame), true, `invalid example for ${frame.type} ${frame.op}`)
+      if (frame.type === "result" && !frame.ok) {
+        const expected = protocol.errors[frame.error.code]
+        assert.equal(frame.error.message, expected.message)
+        assert.equal(frame.error.retryable, expected.retryable)
+      }
+    }
+  }
+})
+
+test("preview reader, cancellation and reply frames have one closed shape on every endpoint", () => {
+  const target = { deviceId: "pc", sessionId: "s", previewId: "r_1" }
+  const selected = { ...target, fileRevision: "f-1" }
+  const read = { type: "session_preview", ...selected, requireSealed: true }
+  const cancel = { type: "session_preview_cancel", ...target }
+  const archive = { type: "session_archive", deviceId: "pc", previewId: "r_1", fileRevision: "f-1",
+    session: { id: "s", enc: 1, ct: "sealed", messages: [] } }
+  const rejected = { type: "session_preview_result", ...selected, ok: false, code: "crypto_required" }
+  for (const c of implementations) {
+    for (const [codec, frame] of [[c.previewRead, read], [c.previewCancel, cancel],
+      [c.previewReply, rejected], [c.previewReply, archive]]) {
+      assert.equal(codec.is(frame), true)
+      for (const key of Object.keys(frame)) {
+        const copy = { ...frame }
+        delete copy[key]
+        assert.equal(codec.is(copy), false, key)
+      }
+      for (const extra of [{ path: "local" }, { accountId: "other" }, { previewId: "x x" }, { deviceId: "../other" }]) {
+        assert.equal(codec.is({ ...frame, ...extra }), false)
+      }
+    }
+    assert.equal(c.previewReply.is({ ...rejected, code: "internal_detail" }), false)
+    assert.equal(c.previewReply.is({ ...archive, session: { ...archive.session, name: "public", text: "copy" } }), false)
+  }
 })

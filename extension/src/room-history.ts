@@ -14,6 +14,31 @@ export function historyHash(message: any, rck?: Buffer): string {
   return rck ? contentHashOf(rck, projected) : hashOf(projected);
 }
 
+export type HistoryAnchor = string | ((expected: string) => boolean);
+
+/** A room can contain both full migrated records and subsequent display
+ * projections. Only pay to authenticate a large original when its normal
+ * display hash does not match the server's anchor. */
+export function historyAnchor(message: any, rck?: Buffer): HistoryAnchor {
+  const displayed = historyMessage(message);
+  const digest = (value: any) => rck ? contentHashOf(rck, value) : hashOf(value);
+  const primary = digest(displayed);
+  if (displayed === message || displayed?.truncated !== true) return primary;
+  let original: string | undefined;
+  return expected => {
+    if (primary === expected) return true;
+    if (original === undefined) {
+      const full = historyMessage(message, true);
+      original = full ? digest(full) : "";
+    }
+    return !!original && original === expected;
+  };
+}
+
+export function historyMatches(anchor: HistoryAnchor, expected: string) {
+  return typeof anchor === "string" ? anchor === expected : anchor(expected);
+}
+
 type HistoryPage = { json: string; dropped: number; count: number; lastHash: string };
 
 /** A full snapshot packs the newest items first. An append packs the
@@ -26,7 +51,7 @@ function historyPage(bridge: any, room: string, messages: any[], from: number, s
   let bytes = 0;
   let last: any;
   for (let index = forward ? from : stop - 1; index >= from && index < stop; index += forward ? 1 : -1) {
-    const body = historyMessage(messages[index], !!extra.migration);
+    const body = historyMessage(messages[index], !forward && !allowDrop);
     if (!body || typeof body.role !== "string" || !body.role || body.role === "system") return null;
     const wire = rck ? sealBody(rck, body) : body;
     const json = JSON.stringify(wire);
@@ -43,7 +68,10 @@ function historyPage(bridge: any, room: string, messages: any[], from: number, s
   const lastHash = last ? (rck ? last.h : hashOf(last)) : "";
   const head: any = { type: "snapshot", room, busy: bridge.busy, ...extra };
   if (dropped) { head.truncated = true; head.dropped = dropped; }
-  if (extra.migration) head.migration = { msgCount: parts.length, lastHash };
+  if (extra.migration) {
+    if (!bridge.migrationPending?.sourceDigest) return null;
+    head.migration = { msgCount: parts.length, lastHash, sourceDigest: bridge.migrationPending.sourceDigest };
+  }
   const prefix = JSON.stringify(head).slice(0, -1) + ',"messages":[';
   if (Buffer.byteLength(prefix) + bytes + 2 > FRAME_MAX_BYTES) return null;
   return { json: prefix + parts.join(",") + "]}", dropped, count: parts.length, lastHash };
@@ -65,7 +93,7 @@ type HistoryProgress = {
 const historyUploads = new WeakMap<object, HistoryProgress>();
 const historyNotices = new WeakMap<object, { at: number; reason: string }>();
 
-export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeout" | "incomplete" | "overflow") {
+export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeout" | "incomplete" | "overflow" | "snapshot_cap" | "pending_delivery" | "source") {
   const prior = historyNotices.get(bridge);
   const now = Date.now();
   if (prior?.reason === reason && now - prior.at < 30000) return;
@@ -73,10 +101,14 @@ export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeou
   const explanation = reason === "busy" ? "The relay is still indexing this session." :
     reason === "timeout" ? "The relay did not confirm the last page." :
     reason === "overflow" ? "New messages arrived faster than history could be synchronized." :
-    reason === "incomplete" ? "The full session cannot fit in a single protected migration." :
+    reason === "snapshot_cap" ? "A protected record exceeds the relay's snapshot size limit." :
+    reason === "pending_delivery" ? "An earlier remote message has not been confirmed yet." :
+    reason === "source" ? "The previous transcript could not be verified against this Pi session." :
+    reason === "incomplete" ? "The complete history cannot be transferred within the configured limits." :
     "The local and remote histories no longer line up.";
   const hint = "Pi-Remote: " + explanation + " History sync stopped to preserve existing messages. " +
-    (reason === "incomplete" ? "Keep the original session on this computer." : "Reopen the session to retry.");
+    (reason === "incomplete" || reason === "snapshot_cap" ? "Check storage limits before reopening this session." :
+      "Reopen the session to retry.");
   log(hint);
   bridge.notifySafe?.(bridge.ctx, hint, "warning");
 }
@@ -178,10 +210,10 @@ function matchesHistory(bridge: any, p: HistoryProgress, msg: any): any[] | null
   if (!Array.isArray(tail) || !tail.length || tail.length > Math.min(8, p.count) || tail.at(-1) !== p.last) return null;
   const messages = bridge.mirror();
   if (!messages || messages.length < p.stop) return null;
-  const at = (i: number) => historyHash(messages[i], p.key?.rck);
-  if (at(p.offset) !== p.first || at(p.stop - 1) !== p.endHash) return null;
+  const matches = (i: number, expected: string) => historyMatches(historyAnchor(messages[i], p.key?.rck), expected);
+  if (!matches(p.offset, p.first) || !matches(p.stop - 1, p.endHash)) return null;
   for (let i = 0; i < tail.length; i++) {
-    if (at(p.offset + p.count - tail.length + i) !== tail[i]) return null;
+    if (!matches(p.offset + p.count - tail.length + i, tail[i])) return null;
   }
   return messages;
 }

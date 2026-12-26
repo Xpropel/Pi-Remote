@@ -1,4 +1,4 @@
-// Pure-logic regression for UI/perf medium-3 (bash-delta batching + per-item cap) and medium-4 (prepend cap + incremental byte accounting).
+// Pure-logic regression for UI/perf medium-3 (bash-delta batching + per-item cap) and bounded history and byte accounting.
 // No browser or React; Node >= 22.18 strips TS types natively to import .ts sources directly.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
@@ -11,7 +11,6 @@ import {
   SNAPSHOT_CONTENT_BLOCKS_MAX,
   SNAPSHOT_IMAGES_MAX,
   SNAPSHOT_TASKS_MAX,
-  backfillInfoOf,
   bashOutputTail,
   emptyTranscript,
   estimateItemBytes,
@@ -19,12 +18,12 @@ import {
   imagesOf,
   reduceTranscript,
   textOf,
-  TRANSCRIPT_BACKFILL_MAX_BYTES,
-  TRANSCRIPT_BACKFILL_MAX_ITEMS,
   TRANSCRIPT_MAX_BYTES,
   TRANSCRIPT_MAX_ITEMS,
 } from "../ui/src/relay/transcript.ts"
-import { PI_TRANSCRIPT_WINDOW, readingWindow, TRANSCRIPT_OVERLAP } from "../ui/src/pi/model/transcriptWindow.ts"
+import { PI_TRANSCRIPT_WINDOW, TRANSCRIPT_OVERLAP } from "../ui/src/pi/model/transcriptWindow.ts"
+
+import { earlierPage, newerPage, positionedPage } from "../ui/src/pi/model/readingPage.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
@@ -43,7 +42,6 @@ test("a complete server snapshot can still omit local history before any page wa
   const initial = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: items })
   assert(initial.items.length < items.length)
   assert.equal(historyDroppedOf(initial), items.length - initial.items.length)
-  assert.deepEqual(backfillInfoOf(initial), { head: 0, trimmed: 0 })
   const appended = reduceTranscript(initial, { type: "append", messages: [user(large)] })
   assert.equal(historyDroppedOf(appended), historyDroppedOf(initial) + 1)
   const replaced = reduceTranscript(appended, { type: "snapshot", messages: [user("New branch")] })
@@ -154,60 +152,59 @@ describe("medium-3: per-item bash output cap (keeps tail) + batch action", () =>
     assert.match(src, /type: "bash-delta-batch"; deltas: string\[\]/)
     assert.match(src, /case "bash-delta-batch"/)
     assert.match(src, /bashOutputTail\(item\.output \+ delta\)/)
-    // Per-item cap ensures convergence since trimTranscript protects active bash output
-    assert.match(src, /function trimTranscript\(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytesMax: number = TRANSCRIPT_MAX_BYTES\)/)
+    const full = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: Array.from({ length: TRANSCRIPT_MAX_ITEMS }, () => user()) })
+    const active = reduceTranscript(full, { type: "bash-delta-batch", deltas: ["x".repeat(BASH_OUTPUT_MAX_CHARS), "done"] })
+    assert.equal(active.items.length, TRANSCRIPT_MAX_ITEMS)
+    assert.ok(active.items.at(-1).output.endsWith("done"))
+    assert.equal(historyDroppedOf(active), 1)
   })
 })
 
-describe("medium-4: prepend backfill hard cap + incremental byte accounting", () => {
-  test("backfill limits exceed normal limits by more than one 300-item page", () => {
-    assert.ok(TRANSCRIPT_BACKFILL_MAX_ITEMS > TRANSCRIPT_MAX_ITEMS)
-    assert.ok(TRANSCRIPT_BACKFILL_MAX_ITEMS - TRANSCRIPT_MAX_ITEMS >= 300 * 5)
-    assert.ok(TRANSCRIPT_BACKFILL_MAX_BYTES > TRANSCRIPT_MAX_BYTES)
+describe("a bounded reading page while the hot buffer keeps receiving", () => {
+  test("mixed-size turns can page over body and count boundaries in both directions", () => {
+    const items = Array.from({ length: 1200 }, (_, i) => i % 2
+      ? { kind: "assistant", key: "answer-" + i, blocks: [{ kind: "text", text: "x".repeat(i % 17 === 0 ? 270000 : i % 13 === 0 ? 65000 : 80) }] }
+      : { kind: "user", key: "prompt-" + i, text: "question", images: [] })
+    let view = positionedPage(items, null)
+    const seen = new Set(view.visible)
+    while (view.hidden) {
+      const next = positionedPage(items, earlierPage(items, view))
+      assert.ok(next.hidden < view.hidden && next.visible.includes(view.visible[0]))
+      next.visible.forEach(row => seen.add(row))
+      view = next
+    }
+    assert.equal(seen.size, items.length)
+    const forward = new Set(view.visible)
+    while (view.newer) {
+      const next = positionedPage(items, newerPage(items, view))
+      assert.ok(next.newer < view.newer && next.visible.includes(view.visible.at(-1)))
+      next.visible.forEach(row => forward.add(row))
+      view = next
+    }
+    assert.deepEqual([...forward], items)
   })
 
-  test("prepending within budget does not trim; head increments and trimmed stays 0", () => {
-    const held = [user("Second question"), bashExecution("README.md"), user("Third question")]
-    let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: held })
-    const before = state.items.length
-    state = reduceTranscript(state, { type: "prepend", messages: [user("First question")] })
-    assert.equal(state.items.length, before + 1)
-    assert.equal(state.items[0].kind, "user")
-    assert.deepEqual(backfillInfoOf(state), { head: 1, trimmed: 0 })
-  })
-
-  test("prepending past byte budget evicts from head and records trimmed count", () => {
-    const held = [user("Tail message")]
-    let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: held })
-    // Seven complete messages exceed the combined byte budget. A single
-    // oversized original is projected before applying this combined cap.
-    const large = "X".repeat(1024 * 1024)
-    state = reduceTranscript(state, { type: "prepend", messages: Array.from({ length: 7 }, () => user(large)) })
-    assert.equal(state.items.at(-1).text, "Tail message")
-    assert.ok(state.items.length > 1 && state.items.length < 8)
-    assert.ok(backfillInfoOf(state).trimmed >= 1, "evicted items recorded in trimmed")
-    assert.ok(totalBytes(state) <= TRANSCRIPT_BACKFILL_MAX_BYTES)
-  })
-
-  test("incremental byte total stays accurate: normal trim after prepend returns within global cap", () => {
-    // 9 x 1.2MB items on snapshot -> trimmed within global cap
-    const chunk = "A".repeat(600_000) // ~1.2MB
-    const held = Array.from({ length: 9 }, () => user(chunk))
-    let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: held })
-    assert.ok(state.items.length < 9, "head entries exceeding 8MB are trimmed")
+  test("the active byte estimate evicts old entries without displacing a pinned reader", () => {
+    const chunk = "A".repeat(600_000)
+    const initial = Array.from({ length: 9 }, () => user(chunk))
+    let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: initial })
+    assert.ok(state.items.length < initial.length)
     assert.ok(totalBytes(state) <= TRANSCRIPT_MAX_BYTES)
-    // Prepending beyond backfill budget trims at head
-    let more = state
-    for (let i = 0; i < 6; i += 1) more = reduceTranscript(more, { type: "prepend", messages: [user(chunk)] })
-    assert.ok(totalBytes(more) <= TRANSCRIPT_BACKFILL_MAX_BYTES)
-    assert.ok(backfillInfoOf(more).trimmed > 0)
-    // Normal append triggers global cap trim matching real byte sum
-    const trimmed = reduceTranscript(more, { type: "append", messages: [user("wrap-up")] })
-    assert.ok(totalBytes(trimmed) <= TRANSCRIPT_MAX_BYTES)
+    const page = earlierPage(state.items, positionedPage(state.items, null))
+    const first = page.visible[0]
+    for (let i = 0; i < 16; i++) {
+      state = reduceTranscript(state, { type: "append", messages: [user(chunk)] })
+      assert.ok(totalBytes(state) <= TRANSCRIPT_MAX_BYTES)
+      assert.equal(positionedPage(state.items, page).visible[0], first)
+    }
+    assert.equal(positionedPage(state.items, page).remoteAhead, true)
+    assert.equal(historyDroppedOf(state), initial.length + 16 - state.items.length)
+    assert.ok(page.visible.length < initial.length)
+    const settled = reduceTranscript(state, { type: "settle" })
+    assert.equal(historyDroppedOf(settled), historyDroppedOf(state))
   })
 })
 
-// UI low-risk 18: cap block/image/task counts in snapshot parsers so oversized snapshots cannot expand unboundedly before trimTranscript.
 describe("UI low-risk 18: snapshot parser item caps", () => {
   test("textOf: joins at most SNAPSHOT_CONTENT_BLOCKS_MAX blocks", () => {
     const content = Array.from({ length: SNAPSHOT_CONTENT_BLOCKS_MAX + 5 }, (_, index) => ({ type: "text", text: `t${index}` }))
@@ -264,8 +261,8 @@ describe("UI low-risk 18: snapshot parser item caps", () => {
 describe("reading a long transcript without growing the mounted window", () => {
   for (const count of [0, 1, 300, 301, 336, 337, 600, 880, 10_000]) {
     test(`${count} turns are reachable in either direction`, () => {
-      const items = Array.from({ length: count }, (_, i) => ({ key: "m-" + i }))
-      const latest = readingWindow(items, null)
+      const items = Array.from({ length: count }, (_, i) => ({ key: "m-" + i, kind: "user", text: String(i), images: [] }))
+      const latest = positionedPage(items, null)
       assert.deepEqual(latest.visible, items.slice(-PI_TRANSCRIPT_WINDOW))
       const check = (view) => {
         const { hidden, visible, newer } = view
@@ -277,8 +274,8 @@ describe("reading a long transcript without growing the mounted window", () => {
       check(latest)
       let view = latest
       const backward = new Set(view.visible)
-      while (view.earlierKey) {
-        const next = readingWindow(items, view.earlierKey)
+      while (view.hidden) {
+        const next = positionedPage(items, earlierPage(items, view))
         assert.ok(next.hidden < view.hidden)
         assert.ok(next.visible.includes(view.visible[0]))
         check(next)
@@ -288,8 +285,8 @@ describe("reading a long transcript without growing the mounted window", () => {
       assert.equal(view.hidden, 0)
       assert.equal(backward.size, count)
       const forward = new Set(view.visible)
-      while (view.newerKey) {
-        const next = readingWindow(items, view.newerKey)
+      while (view.newer) {
+        const next = positionedPage(items, newerPage(items, view))
         assert.ok(next.newer < view.newer)
         assert.ok(next.visible.includes(view.visible.at(-1)))
         check(next)
@@ -302,10 +299,10 @@ describe("reading a long transcript without growing the mounted window", () => {
   }
 
   test("a prepend or append does not move an open reading window", () => {
-    const items = Array.from({ length: 850 }, (_, i) => ({ key: "m-" + i }))
-    const key = items[300].key
-    const view = readingWindow(items, key)
-    const next = readingWindow([{ key: "older" }, ...items, { key: "newer" }], key)
+    const items = Array.from({ length: 850 }, (_, i) => ({ key: "m-" + i, kind: "user", text: String(i), images: [] }))
+    const page = { visible: items.slice(300, 580) }
+    const view = positionedPage(items, page)
+    const next = positionedPage([{ key: "older" }, ...items, { key: "newer" }], page)
     assert.deepEqual(next.visible, view.visible)
     assert.equal(next.hidden, view.hidden + 1)
     assert.equal(next.newer, view.newer + 1)

@@ -28,7 +28,7 @@
   <a href="ui/package.json"><img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript"></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/React%2019-Vite%208-0EA5E9?style=flat-square&logo=react&logoColor=white" alt="React 19 + Vite 8"></a>
   <a href="ui/capacitor.config.ts"><img src="https://img.shields.io/badge/Capacitor-7-119EFF?style=flat-square&logo=capacitor&logoColor=white" alt="Capacitor 7"></a>
-  <a href="#工作原理"><img src="https://img.shields.io/badge/Transport-WebSocket%20v4-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v4"></a>
+  <a href="#工作原理"><img src="https://img.shields.io/badge/Transport-WebSocket%20v5-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v5"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
@@ -146,9 +146,11 @@ pi --version
 
 **和熟人共用一个私人团队时**，在登录页选择「团队」，填写团队服务器地址和自己的成员登录密钥。首次加入可凭邀请领取密钥。独立服务的安装、首位管理员、设备登记、项目授权和恢复步骤请看[私人团队模式使用指南](DOC/90-private-team-mode.zh-CN.md)。个人模式仍可独立使用。
 
+本分支的个人服务只接受 [WebSocket 协议 5](protocol/v5.json)，私人团队使用[独立的 HTTP 和 WebSocket API v2](DOC/team-api.md)。升级时请同时更新服务、电脑端扩展和浏览器或移动客户端，并先备份已有数据。旧版本连接会被明确拒绝。团队成员使用各自的密钥，管理员按项目授权。[Docker 部署指南](deploy/docker/README.md)提供两套独立配置。
+
 ### 本机个人使用
 
-1. 在 Pi-Remote 目录运行 `npm run personal`。它会检查 Pi，按锁文件安装依赖，构建网页，生成本机凭据并安装扩展。新安装只监听本机。
+1. 在 Pi-Remote 目录运行 `npm run personal`。它会检查 Pi，安装锁定版本的中继依赖，准备网页，生成本机凭据并安装扩展。设备压缩包自带网页，安装器核对源码、锁文件和网页资源一致后即可直接使用。源码安装和验证未通过的安装会重新构建网页。新安装只监听本机。
 2. 进入自己的项目目录，运行 `pi`。首次使用 Pi 时，先在 Pi 中配置模型服务，发一条消息确认可用。Pi-Remote 使用该会话的模型，不需要把模型密钥复制到网页。
 3. 在这台电脑上打开安装提示中的地址。用 `relay/config.json` 中的 `viewerToken` 登录。请妥善保管令牌，设备令牌和模型密钥不能用于网页登录。
 4. 打开正在运行的会话，发一条短消息，再刷新页面。应当能看到同一条回复，且只出现一次。

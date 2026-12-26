@@ -1,4 +1,50 @@
-# Run a personal relay with Docker Compose
+# Run Pi Remote with Docker Compose
+
+Use Docker Compose v2 with BuildKit from a source checkout or a device archive that contains `ui/`. Keep Pi and the project files on the computer that runs the sessions. The personal and private team services share the web interface. Each runs its own server, credentials and data volume. You can run either service on its own.
+
+| Use | Compose file | Default address on this computer | Sign in with |
+| --- | --- | --- | --- |
+| [Personal](#personal-relay) | `docker-compose.yml` | `http://127.0.0.1:7002` | The viewer token or a registered viewer key |
+| [Private team](#private-team) | `docker-compose.team.yml` | `https://127.0.0.1:8443` | Your own member login key |
+
+## Private team
+
+Use a certificate issued for the hostname or IP your members enter. Every phone and browser must trust its issuer. Keep the certificate and unencrypted PEM key outside this checkout. The commands below run in `deploy/docker`. Replace both file paths with yours.
+
+```bash
+docker compose -f docker-compose.team.yml build
+docker compose -f docker-compose.team.yml run --rm team init --name Studio --admin Owner
+```
+
+Run `init` once on a new volume and save the one-time administrator key in a password manager. The CLI prints it only on an interactive terminal. The service needs no personal viewer token, device token or relay `.env` file.
+
+Install the leaf certificate followed by any intermediates and its matching private key through standard input. The helper checks the key pair and validity dates before replacing the previous TLS file. The private volume holds both the team database and the owner-only TLS bundle.
+
+```bash
+{ cat /secure/fullchain.pem; printf '\n'; cat /secure/server-key.pem; } |
+  docker compose -f docker-compose.team.yml run --rm -T --entrypoint node team deploy/docker/team-tls.cjs --install
+docker compose -f docker-compose.team.yml up -d --wait
+docker compose -f docker-compose.team.yml ps
+```
+
+The host mapping defaults to loopback. For a private LAN, set `PI_REMOTE_TEAM_BIND` to the server's LAN address in the shell before running `up`. Use `PI_REMOTE_TEAM_PUBLISHED_PORT` to change the host port. Keep the container port at 8443. Limit access to the intended private network with your firewall. With an HTTPS reverse proxy, set `PI_REMOTE_TEAM_PUBLIC_ORIGIN` to the exact public HTTPS origin and configure the proxy to verify the upstream certificate and support WebSocket upgrades.
+
+Open the certificate's address, choose **Team** and enter your administrator key. Invite each member separately and [grant access to the intended projects](../../DOC/90-private-team-mode.md). Run the project host on the computer with Pi. The team image serves the API and browser interface.
+
+### Team maintenance
+
+- Repeat the TLS installation command for renewal, then run `docker compose -f docker-compose.team.yml restart team`. The internal probe pins the certificate installed in the private volume.
+- Take a live database backup before changing versions. Give each backup a new name. Store exported copies privately and keep a separate copy of the certificate and key.
+- To update, run `docker compose -f docker-compose.team.yml up -d --build --wait`. Recreating the container preserves its named volume. Avoid `down -v` on real installations, as that deletes the volume.
+- For disaster recovery, [restore into a new private directory and issue a new administrator key](../../DOC/90-private-team-mode.md). Keep the original volume until you have verified the restored database.
+
+```bash
+umask 077
+docker compose -f docker-compose.team.yml exec team node deploy/team.cjs backup --out /home/node/.pi-remote-team/before-upgrade.sqlite
+docker compose -f docker-compose.team.yml cp team:/home/node/.pi-remote-team/before-upgrade.sqlite ./before-upgrade.sqlite
+```
+
+## Personal relay
 
 The image runs the relay and prebuilt web UI as the unprivileged `node` user. Start Pi and the device connection on the computer that owns the projects. For a single computer, [the personal installer](../../README.md) also builds the web app and sets up automatic connections.
 

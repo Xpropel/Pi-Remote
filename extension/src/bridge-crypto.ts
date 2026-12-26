@@ -1,3 +1,6 @@
+import { deferMigration, prepareMigration } from "./room-migration";
+import type { MigrationSource } from "./room-migration";
+import { historyAnchor, historyNotice } from "./room-history";
 import { fitsHistoryBody, historyExcerpt, historyMessage } from "./message-view";
 import * as crypto from "node:crypto";
 import { acceptAccountGrant, answerAccountRequest, observeIdentityFile, refreshAccountSlots } from "./account-keys";
@@ -420,7 +423,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   if (Number(msg.msgCount) > 0 || pending) {
     if (!pending) bridge.roomKeyCache.delete(room);
     bridge.plainHistoryRooms.add(room);
-    return bridge.maybeMigrateRoom(room) || pending;
+    return bridge.maybeMigrateRoom(room, msg) || pending;
   }
   return false;
 }
@@ -428,7 +431,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
 /** Offer the full local mirror as one verified replacement. No branch change
  *  occurs: a new epoch would reset the relay before the snapshot arrived.
  *  Defer during live writes and retry a failed offer on the next idle probe. */
-export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
+export function bridgeMaybeMigrateRoom(bridge: any, room: string, info: any): boolean {
   if (room !== bridge.roomId) {
     // The relay binds one room per local socket, so a non-live room
     // cannot be seeded from this connection. It migrates when its own
@@ -443,25 +446,46 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     return false;
   }
   if (bridge.busy || bridge.pendingDelta || bridge.pendingTools.size || bridge.pendingDeliveries.length) {
+    if (bridge.busy) deferMigration(bridge);
     log("Room", room, "has plaintext history pending migration, but live writes are in flight; skipping this round (idle registration/probe will retry)");
     return false;
   }
-  const L = bridge.mirror();
+  if (info?.migrationBlocked || !info?.migrationSource) {
+    historyNotice(bridge, "source");
+    return true;
+  }
+  const source: MigrationSource = { ids: [] };
+  const L = bridge.mirror(source);
   if (!L?.length) {
     log("Room", room, "migration deferred: no local history available");
     return true; // Never replace a nonempty generation with an empty mirror.
+  }
+  // Prove the source is represented in the active branch before
+  // proposing any replacement. Matching counts alone are insufficient.
+  if (!info || info.room !== room || info.historyIncomplete || info.enc ||
+      typeof info.rev !== "string" || !/^[0-9a-f]{12}$/.test(info.rev) ||
+      !Number.isSafeInteger(info.msgCount) || info.msgCount < 1 || info.msgCount > L.length ||
+      typeof info.lastHash !== "string" || typeof info.firstHash !== "string" ||
+      !Array.isArray(info.tailHashes) || !info.tailHashes.length ||
+      info.tailHashes.length > Math.min(8, info.msgCount) || info.tailHashes.at(-1) !== info.lastHash ||
+      info.tailHashes.some((h: unknown) => typeof h !== "string" || !h)) {
+    historyNotice(bridge, "conflict");
+    return true;
+  }
+  const anchor = bridge.alignTail(L, info, (m: any) => historyAnchor(m));
+  if (anchor < 0) {
+    historyNotice(bridge, "conflict");
+    return true;
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
     log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
-  bridge.migrationPending = { roomId: room };
-  bridge.migrationTrailerSent = false;
   if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  bridge.pushSnapshot("migration", L);
+  prepareMigration(bridge, entry, L, source, info, anchor + 1 - info.msgCount);
   return true;
 }
 
@@ -498,20 +522,18 @@ export function bridgeMaybeContentBecameReady(bridge: any) {
   }
   if (!bridge.roomId || bridge.confirmedRoom !== bridge.roomId || !bridge.contentReady()) return;
   if (bridge.plainHistoryRooms.has(bridge.roomId)) {
-    bridge.maybeMigrateRoom(bridge.roomId);
+    bridge.requestSync("recheck original history");
     return;
   }
   if (!bridge.roomKeyCache.has(bridge.roomId)) bridge.requestSync("content-ready", true);
 }
 
-/** FIFO-match a superseding user message against echoes sent for this
- *  room and return the echo's h (for the envelope's echoH), consuming the
- *  echo entry. Mirrors the relay's plaintext rule exactly: earliest
- *  unmatched echo whose text remoteEchoMatches the user text. */
-export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any): string | null {
+/** Never let a coincidentally identical terminal input retire another
+ * viewer's echo. Only uncorrelated echoes allow a text fallback. */
+export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any, cid?: string): string | null {
   if (!bridge.pendingRemoteEchoes.length) return null;
-  const userText = msgText(userMessage);
-  const i = bridge.pendingRemoteEchoes.findIndex((p) => remoteEchoMatchesText(p.text, userText));
+  const userText = cid ? "" : msgText(userMessage);
+  const i = bridge.pendingRemoteEchoes.findIndex((p) => cid ? p.cid === cid : !p.cid && remoteEchoMatchesText(p.text, userText));
   if (i < 0) return null;
   const hit = bridge.pendingRemoteEchoes.splice(i, 1)[0];
   return hit && typeof hit.h === "string" ? hit.h : null;
@@ -615,8 +637,19 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       if (!ev.message || typeof ev.message !== "object") return null;
       const env = sealBody(rck, historyMessage(ev.message));
       if (ev.type === "message_end" && ev.message.role === "user") {
-        const echoH = bridge.consumeRemoteEcho(ev.message);
+        const cid = validCid(ev.cid);
+        const echoH = bridge.consumeRemoteEcho(ev.message, cid);
         if (echoH) env.echoH = echoH;
+        if (cid) {
+          // Bind the receipt to the exact live ciphertext, separately
+          // from the durable Pi body and its stable alignment hash.
+          const bodyHash = crypto.createHash("sha256").update(env.ct, "ascii").digest("hex");
+          const payload = JSON.stringify({ type: "message.delivery", room: bridge.roomId, cid, bodyHash });
+          if (Buffer.byteLength(payload) > PROTOCOL.limits.messageDeliveryBytes) return null;
+          const ct = encryptTextCt(rck, payload);
+          if (ct.length > PROTOCOL.limits.messageDeliveryCtMax) return null;
+          return { type: ev.type, message: env, cid, delivery: { enc: 1, ct } };
+        }
       }
       return { type: ev.type, message: env };
     }

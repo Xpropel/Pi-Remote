@@ -386,15 +386,15 @@ test("D: evictIdle checks only lastActivity (new createdAt cannot save idle; old
 
 /* ---------------- E1: per-room delivery finals ---------------- */
 
-test("E1: recordFinalFrame records, replaces, and ignores invalid entries", () => {
+test("delivery records allow one unknown-to-confirmed transition and ignore duplicates and invalid entries", () => {
   const rooms = makeRooms();
   const room = rooms.get("fin-1");
   assert.deepEqual(finalFramesOf(room), []);
   const base = Date.now();
-  recordFinalFrame(room, "cid-a", "delivered", base + 1000);
+  recordFinalFrame(room, "cid-a", "unknown", base + 1000);
   recordFinalFrame(room, "cid-b", "failed", base + 2000);
   assert.deepEqual(finalFramesOf(room, base + 3000), [
-    { cid: "cid-a", disposition: "delivered", at: base + 1000 },
+    { cid: "cid-a", disposition: "unknown", at: base + 1000 },
     { cid: "cid-b", disposition: "failed", at: base + 2000 },
   ]);
   recordFinalFrame(room, "cid-a", "failed", base + 2500); // same cid updated moves to newest
@@ -403,7 +403,11 @@ test("E1: recordFinalFrame records, replaces, and ignores invalid entries", () =
     { cid: "cid-a", disposition: "failed", at: base + 2500 },
   ]);
   recordFinalFrame(room, "", "delivered", base + 2600);
-  recordFinalFrame(room, "cid-c", "unknown", base + 2600);
+  recordFinalFrame(room, "cid-c", "wrong", base + 2600);
+  for (const outcome of ["unknown", "failed", "delivered", "canceled"]) {
+    assert.equal(recordFinalFrame(room, "cid-a", outcome, base + 2800), false);
+    assert.deepEqual(room.finalFrames.get("cid-a"), { disposition: "failed", at: base + 2500 });
+  }
   recordFinalFrame(null, "cid-d", "delivered", base + 2600);
   assert.equal(finalFramesOf(room, base + 3000).length, 2, "empty cid / invalid disposition ignored");
 });
@@ -467,6 +471,13 @@ test("E1: final outcomes produced while away are replayed in snapshot finalFrame
   local.send({ type: "snapshot", room: "e1-room", messages: [] });
   const snap1 = await viewer.type("snapshot", (f) => f.room === "e1-room");
   assert.ok(!("finalFrames" in snap1), "snapshot keeps original shape when no finals exist");
+
+  // Disk recovery targets every protocol 5 subscriber without an
+  // additional capability declaration, and only the current table.
+  const restored = [{ cid: "missed", disposition: "delivered", at: Date.now() }];
+  relay.rooms.recoveredReceipts("e1-room", new Map(), [{ ...restored[0], cid: "obsolete" }]);
+  relay.rooms.recoveredReceipts("e1-room", relay.rooms.peek("e1-room").finalFrames, restored);
+  assert.deepEqual((await viewer.type("delivery_receipts")).finalFrames, restored);
 
   // Away: local settles delivered (event) and failed (dedicated frame)
   viewer.send({ type: "unsubscribe", room: "e1-room" });
@@ -1034,3 +1045,111 @@ test("sync and async fsync failures leave no un-fsynced send record on disk so r
   // No leftover temp files.
   assert.deepEqual(fs.readdirSync(path.dirname(ledger)).filter(name => name.endsWith(".tmp")), []);
 });
+
+test("restarting after durable receipts but before transcript flush retires only confirmed echoes", async t => {
+  const { spawnSync } = require("node:child_process");
+  const dataDir = tmpDir();
+  const room = { id: "interrupted", deviceId: "desk", cwd: "/work", platform: "linux", epoch: 1 };
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const child = spawnSync(process.execPath,
+    [require.resolve("./helpers/receipt-exit.cjs"), dataDir, JSON.stringify(room)],
+    { encoding: "utf8", timeout: 15000 });
+  assert.equal(child.status, 76, child.stderr || child.error?.message || child.stdout);
+  for (const asyncIndex of [true, false]) {
+    const relay = await boot({ dataDir, persistTranscripts: true });
+    try {
+      relay.store.syncScanMaxBytes = asyncIndex ? 0 : 1024 * 1024;
+      const host = await authedLocal(relay);
+      host.send({ type: "room_register", room });
+      await host.type("room_registered");
+      await relay.store.whenIndexed(room.id);
+      const active = relay.rooms.peek(room.id);
+      assert.deepEqual(finalFramesOf(active).map(frame => frame.disposition).sort(), ["canceled", "delivered", "failed", "unknown"]);
+      const viewer = client(relay.viewerPort);
+      await viewer.opened;
+      viewer.send({ type: "auth", proto: 5, role: "viewer", token: "vt" });
+      assert.ok((await viewer.type("auth_result")).ok);
+      viewer.send({ type: "subscribe", room: room.id });
+      const snapshot = await viewer.type("snapshot");
+      assert.equal(snapshot.seq, 5);
+      assert.deepEqual(snapshot.messages.map(row => row.cid), ["unknown", "waiting"]);
+      assert.deepEqual(snapshot.finalFrames.map(frame => frame.cid).sort(), ["canceled", "delivered", "failed", "unknown"]);
+      viewer.close();
+      host.close();
+    } finally { await relay.close(); }
+  }
+});
+
+test("late receipt recovery repairs an active transcript and skips a re-bound device during indexing", async t => {
+  const { RoomStore } = require("../relay/store.js");
+  const { DeliveryReceipts } = require("../relay/receipts.js");
+  const base = tmpDir();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const library = path.join(base, "library");
+  const journal = path.join(base, "journal");
+  const original = new DeliveryReceipts(journal, { deferSweep: true });
+  const create = opts => new RoomStore(library, { persist: true, prewarm: false, ...opts });
+  const from = create();
+  const target = { id: "same_id", accountId: "admin", deviceId: "desktop" };
+  original.attach(target);
+  for (const cid of ["verified", "open"]) from.record(target.id, { type: "remote_message", text: "same", cid });
+  from.flushAll();
+  recordFinalFrame(target, "verified", "failed");
+  original.save(target);
+  const file = original._file(target.accountId, target.deviceId, target.id);
+  const raw = fs.readFileSync(file);
+  const current = store => store.snapshot(target.id, { limit: 4, maxBytes: 8192 }).items.map(row => JSON.parse(row).cid);
+
+  const store = create({ syncScanMaxBytes: 0 });
+  const rooms = makeRooms({ store });
+  const room = shell(rooms, target.id, target);
+  rooms.receipts = new DeliveryReceipts(journal, { deferSweep: true });
+  rooms.attachReceipts(room);
+  assert.ok(store.indexing(room.id));
+  room.deviceId = "laptop";
+  rooms.attachReceipts(room);
+  await store.whenIndexed(room.id);
+  assert.deepEqual(current(store), ["verified", "open"], "old installation has no authority on the new target");
+
+  fs.writeFileSync(file, "{");
+  rooms.receipts = new DeliveryReceipts(journal, { deferSweep: true });
+  room.deviceId = target.deviceId;
+  rooms.attachReceipts(room);
+  assert.ok(rooms.receipts.unavailable(room));
+  assert.deepEqual(current(store), ["verified", "open"]);
+  fs.writeFileSync(file, raw);
+  rooms.receipts.retry((id, table, frames) => rooms.recoveredReceipts(id, table, frames));
+  assert.ok(!rooms.receipts.unavailable(room));
+  assert.deepEqual(current(store), ["open"]);
+  store.flushAll();
+  assert.deepEqual(current(create()), ["open"]);
+});
+
+for (const [saved, live] of [["delivered", "unknown"], ["unknown", "delivered"]]) {
+  test(`restoring ${saved} over ${live} keeps and publishes the stronger receipt only`, t => {
+    const { DeliveryReceipts } = require("../relay/receipts.js");
+    const dir = tmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const room = { id: "recovered", deviceId: "desk", accountId: "admin" };
+    const make = () => new DeliveryReceipts(dir, { deferSweep: true });
+    const first = make();
+    first.attach(room);
+    recordFinalFrame(room, "item", saved);
+    first.save(room);
+    const file = first._file(room.accountId, room.deviceId, room.id);
+    const raw = fs.readFileSync(file);
+    fs.writeFileSync(file, "{");
+    const second = make();
+    second.attach(room);
+    assert.ok(second.unavailable(room));
+    recordFinalFrame(room, "item", live);
+    second.save(room);
+    fs.writeFileSync(file, raw);
+    const recovered = [];
+    second.retry((_id, _table, entries) => recovered.push(...entries));
+    assert.deepEqual(recovered.map(entry => entry.disposition), live === "unknown" ? ["delivered"] : []);
+    assert.ok(!second.unavailable(room));
+    assert.equal(room.finalFrames.get("item").disposition, "delivered");
+    assert.equal(JSON.parse(fs.readFileSync(file)).entries[0].disposition, "delivered");
+  });
+}

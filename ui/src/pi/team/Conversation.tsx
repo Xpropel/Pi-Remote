@@ -1,14 +1,16 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
-import { ArrowDownToLine, ArrowUp, Clock3, Trash2 } from "lucide-react"
+import { ArrowDownToLine, ArrowUp, Clock3, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
 import { t } from "@/i18n/index"
-import { hasTeamCredential, historyStates, prompt } from "./generated/models"
+import { hasTeamCredential, historyStates, prompt, type MessageMatch } from "./generated/models"
 import { localScheduleTimes, utcOffset } from "@/relay/schedule"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
 import { taskNames } from "./labels"
+import { MessageSearchDialog } from "./MessageSearchDialog"
+import { sourceWindow } from "./messageSearch"
 import { addEarlierPage, fillInterval, holdPage, visibleRows, type ReadingWindow } from "./reading"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
@@ -18,6 +20,7 @@ type Props = {
 }
 export function Conversation({ client, project, channel, session, tasks, work, close }: Props) {
   const path = session.id
+  const identityId = useId()
   const submit = useViewAction(client)
   const deletion = useRef<string | undefined>(undefined)
   const { data, error } = useTeamData(client, channel.threadReady ? client.transcript(session.id, project.id) : undefined,
@@ -46,12 +49,20 @@ export function Conversation({ client, project, channel, session, tasks, work, c
       close()
     } catch (err) { setFailure(problemOf(err)); setProof(""); setBusy(false) }
   }
-  const header = (jump?: ReactNode) => (
+  const identity = (
+    <span id={identityId} className="pt-identity">
+      <strong title={session.title}>{session.title}</strong>
+      <small>{project.device} · {project.name}</small>
+    </span>
+  )
+  const header = (jump?: ReactNode, find?: () => void) => (
     <div className="pt-row pt-chat-title">
-      <div className="pt-identity">
-        <strong title={session.title}>{session.title}</strong>
-        <small>{project.device} · {project.name}</small>
-      </div>
+      {find ? (
+        <button type="button" className="pt-title-search" onClick={find} aria-label={t("Search messages")}
+          aria-haspopup="dialog" aria-describedby={identityId} title={t("Search messages")}>
+          {identity}<Search size={17} aria-hidden />
+        </button>
+      ) : identity}
       {jump}
       {work}
       {has(project.bits, "delete") && (
@@ -61,7 +72,8 @@ export function Conversation({ client, project, channel, session, tasks, work, c
   )
   return (
     <section className="pt-conversation">
-      {data ? <Transcript client={client} path={path} data={data} channel={channel} readError={error} header={header} />
+      {data ? <Transcript key={project.revision} client={client} path={path} projectRevision={project.revision}
+        data={data} channel={channel} readError={error} header={header} />
         : <>{header()}{error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button> : <div />}</>}
       {has(project.bits, "prompt") ? (
         <Composer client={client} channel={channel} project={project} path={path} tasks={tasks}
@@ -85,6 +97,19 @@ export function Conversation({ client, project, channel, session, tasks, work, c
 type Msg = History["messages"][number]
 const nearEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 56
 const messageNode = (root: HTMLElement, seq: number) => root.querySelector<HTMLElement>('article[data-team-message="' + seq + '"]')
+
+function visibleMatch(root: HTMLElement, literal: string) {
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  while (nodes.nextNode()) {
+    const node = nodes.currentNode as Text
+    const offset = node.data.indexOf(literal)
+    if (offset < 0 || node.parentElement?.closest("small,button")) continue
+    const range = document.createRange()
+    range.setStart(node, offset)
+    range.setEnd(node, offset + literal.length)
+    return range
+  }
+}
 
 const UserMessage = memo(function UserMessage({ item }: { item: Msg }) {
   return (
@@ -127,12 +152,16 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick }
   )
 })
 
-function Transcript({ client, path, data, channel, readError, header }: {
-  client: TeamClient; path: string; data: History; channel: Channel; readError?: string
-  header: (jump?: ReactNode) => ReactNode
+function Transcript({ client, path, data, channel, readError, header, projectRevision }: {
+  client: TeamClient; path: string; data: History; channel: Channel; readError?: string; projectRevision: number
+  header: (jump?: ReactNode, find?: () => void) => ReactNode
 }) {
   const [held, hold] = useState<ReadingWindow>()
   const gapLabel = useId()
+  const [searching, search] = useState(false)
+  const [focus, highlight] = useState<{ seq: number; start: number; end: number; expanded?: boolean }>()
+  const mark = useRef<HTMLElement>(null)
+  const formatted = useRef<{ seq: number; literal: string }>(null)
   const [away, setAway] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<TeamProblem>()
@@ -142,7 +171,7 @@ function Transcript({ client, path, data, channel, readError, header }: {
   const follow = useRef(true)
   const followedAt = useRef(0)
   const last = useRef(data)
-  const anchor = useRef<{ node: HTMLElement; top: number } | null>(null)
+  const anchor = useRef<{ node: HTMLElement; edge: "top" | "bottom"; offset: number; scroll?: number; literal?: string } | null>(null)
   const { preview } = channel
   const pause = useCallback(() => {
     if (!follow.current) return
@@ -151,16 +180,29 @@ function Transcript({ client, path, data, channel, readError, header }: {
     const current = last.current
     hold(previous => previous ?? holdPage(current))
   }, [])
-  useLayoutEffect(() => {
+  // A page can change height again after the first layout when deferred
+  // Markdown becomes visible. Keep the boundary still until the reader moves.
+  const align = useCallback(() => {
     const saved = anchor.current
     const root = list.current
     if (!saved || !root) return
-    anchor.current = null
-    if (root.contains(saved.node)) {
-      root.scrollTop += saved.node.getBoundingClientRect().top - saved.top
-      followedAt.current = root.scrollTop
+    if (!root.contains(saved.node)) {
+      anchor.current = null
+      return
     }
-  }, [held])
+    const target = saved.literal ? visibleMatch(saved.node, saved.literal) ?? saved.node : saved.node
+    const shift = target.getBoundingClientRect()[saved.edge] - root.getBoundingClientRect().top - saved.offset
+    // A lazy reply above the boundary may already have compensated part
+    // of a layout change. Only release for a scroll with no such change.
+    const movement = root.scrollTop - (saved.scroll ?? root.scrollTop)
+    if (Math.abs(movement) > 2 && Math.abs(movement + shift) <= 2) {
+      anchor.current = null
+      return
+    }
+    if (Math.abs(shift) > 1) root.scrollTop += shift
+    saved.scroll = followedAt.current = root.scrollTop
+  }, [])
+  useLayoutEffect(align, [held, align])
   const stick = useCallback(() => {
     const el = list.current
     if (!el) return
@@ -194,6 +236,7 @@ function Transcript({ client, path, data, channel, readError, header }: {
       frame = undefined
       hit = undefined
     }
+    const interact = () => { anchor.current = null; release() }
     const reveal = () => {
       if (!hit || hit.collapsed || !hit.startContainer.isConnected || !document.getSelection()?.rangeCount) return
       const rect = hit.getBoundingClientRect()
@@ -210,35 +253,56 @@ function Transcript({ client, path, data, channel, readError, header }: {
       if (!selection?.rangeCount || selection.isCollapsed || selection.anchorNode !== selection.focusNode ||
         !viewport.contains(selection.anchorNode) || !selection.anchorNode?.parentElement?.closest(".pi-reply-source")) return
       hit = selection.getRangeAt(0)
+      anchor.current = null
       pause()
       frame = requestAnimationFrame(reveal)
     }
     const observer = new ResizeObserver(() => {
       if (hit) reveal()
       else if (follow.current) stick()
+      else align()
     })
     observer.observe(body)
     observer.observe(viewport)
     document.addEventListener("selectionchange", selected)
-    document.addEventListener("keydown", release)
+    document.addEventListener("keydown", interact)
     const gestures = ["wheel", "touchstart", "pointerdown"]
-    for (const event of gestures) viewport.addEventListener(event, release, { passive: true })
+    for (const event of gestures) viewport.addEventListener(event, interact, { passive: true })
     return () => {
       release()
       observer.disconnect()
       document.removeEventListener("selectionchange", selected)
-      document.removeEventListener("keydown", release)
-      for (const event of gestures) viewport.removeEventListener(event, release)
+      document.removeEventListener("keydown", interact)
+      for (const event of gestures) viewport.removeEventListener(event, interact)
     }
-  }, [pause, stick])
+  }, [align, pause, stick])
 
   const rows = visibleRows(held, data)
-  const remember = (node: HTMLElement | null | undefined) => {
-    if (node) anchor.current = { node, top: node.getBoundingClientRect().top }
+  if (focus && !rows.first.some(row => row.seq === focus.seq) && !rows.recent.some(row => row.seq === focus.seq)) {
+    highlight(undefined)
   }
-  const jumpToLatest = () => {
-    const el = list.current
-    if (!el) return
+  useLayoutEffect(() => {
+    const root = list.current
+    if (!root) return
+    const restore = formatted.current
+    const node = focus ? mark.current : restore ? messageNode(root, restore.seq) : null
+    formatted.current = null
+    if (!node) return
+    // Switch back to the same paragraph if its literal text survives
+    // formatting. A Markdown-only token can instead return to the message.
+    const range = restore && visibleMatch(node, restore.literal)
+    const section = range?.startContainer.parentElement?.closest<HTMLElement>(".pi-reply-section")
+    anchor.current = {
+      node: section ?? node, edge: "top", offset: focus || range ? root.clientHeight * .42 : 24,
+      literal: range ? restore.literal : undefined,
+    }
+    align()
+  }, [focus, align])
+  const remember = (node: HTMLElement | null, edge: "top" | "bottom" = "top") => {
+    const root = list.current
+    if (node && root) anchor.current = { node, edge, offset: node.getBoundingClientRect()[edge] - root.getBoundingClientRect().top }
+  }
+  const leavePage = (el: HTMLElement) => {
     const selection = document.getSelection()
     if (selection && el.contains(selection.anchorNode)) selection.removeAllRanges()
     request.current?.abort()
@@ -246,11 +310,32 @@ function Transcript({ client, path, data, channel, readError, header }: {
     anchor.current = null
     setLoading(false)
     setError(undefined)
+  }
+  const jumpToLatest = () => {
+    const el = list.current
+    if (!el) return
+    leavePage(el)
+    highlight(undefined)
     follow.current = true
     setAway(false)
     hold(undefined)
     el.scrollTop = el.scrollHeight
     followedAt.current = el.scrollTop
+  }
+  const openMatch = (hit: MessageMatch, page: History) => {
+    const el = list.current
+    if (!el) return
+    leavePage(el)
+    follow.current = false
+    setAway(true)
+    hold({
+      messages: page.messages, more: page.more,
+      boundary: hit.newer ? { older: hit.seq, newer: hit.newer } : undefined,
+    })
+    // Keep only the location. Render the match from the verified history
+    // page so Markdown punctuation and link targets remain discoverable.
+    highlight({ seq: hit.seq, start: hit.offset, end: hit.offset + hit.match.length })
+    search(false)
   }
   const load = async (direction: "earlier" | "gap") => {
     const base = held ?? holdPage(data)
@@ -277,6 +362,7 @@ function Transcript({ client, path, data, channel, readError, header }: {
         if (root && live) {
           const node = messageNode(root, live.seq)
           if (node && node.getBoundingClientRect().top < root.getBoundingClientRect().top) remember(node)
+          else remember(messageNode(root, after), "bottom")
         }
       }
       hold(next)
@@ -288,16 +374,44 @@ function Transcript({ client, path, data, channel, readError, header }: {
       if (!controller.signal.aborted) setLoading(false)
     }
   }
-  const renderRow = (item: Msg) => item.role === "user" ? <UserMessage key={item.seq} item={item} />
-    : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick} />
+  const renderRow = (item: Msg) => {
+    if (item.seq === focus?.seq) {
+      const { left, right, expandable } = sourceWindow(item.body, focus.start, focus.end, focus.expanded)
+      const label = focus.expanded ? t("Collapse") : t("Expand")
+      const literal = item.body.slice(focus.start, focus.end)
+      return (
+        <article key={item.seq} className="pt-found" data-sender={item.role} data-team-message={item.seq}>
+          <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}
+            {expandable && !focus.expanded && <> · {t("Preview")}</>}</small>
+          <div className="pt-row pt-found-actions">
+            <button type="button" className="pt-link" onClick={() => {
+              formatted.current = { seq: item.seq, literal }
+              highlight(undefined)
+            }}>{t("Show formatted message")}</button>
+            {expandable && (
+              <button type="button" className="pt-icon" aria-label={label} title={label} aria-expanded={!!focus.expanded}
+                onClick={() => highlight({ ...focus, expanded: !focus.expanded })}>
+                {focus.expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+              </button>
+            )}
+          </div>
+          <pre dir="auto" data-earlier={left > 0 || undefined} data-later={right < item.body.length || undefined}>
+            {item.body.slice(left, focus.start)}<mark ref={mark}>{literal}</mark>{item.body.slice(focus.end, right)}
+          </pre>
+        </article>
+      )
+    }
+    return item.role === "user" ? <UserMessage key={item.seq} item={item} />
+      : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick} />
+  }
   // A single keyed list keeps mounted Markdown, code folding and native
   // selection intact when a gap opens or closes between the two regions.
   const timeline = rows.first.map(renderRow)
   if (rows.gap) timeline.push(
     <div key="gap" className="pt-gap" role="status">
-      <small id={gapLabel}>{t("Earlier messages haven't loaded yet")}</small>
+      <small id={gapLabel}>{t("More messages in between")}</small>
       <button type="button" className="pt-link" aria-describedby={gapLabel} onClick={() => void load("gap")} disabled={loading}>
-        {loading ? t("Loading earlier messages…") : t("Load")}
+        {loading ? t("Loading…") : t("Load")}
       </button>
     </div>,
   )
@@ -312,11 +426,19 @@ function Transcript({ client, path, data, channel, readError, header }: {
           aria-label={t("Jump to latest")} title={t("Jump to latest")}>
           <ArrowDownToLine size={19} /><span>{t("Jump to latest")}</span>
         </button>
-      ))}
+      ), () => search(true))}
       <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
         const el = event.currentTarget
+        const pin = anchor.current
+        if (pin?.scroll !== undefined && Math.abs(el.scrollTop - pin.scroll) > 2) align()
         if (nearEnd(el)) {
-          if (held && !request.current) hold(undefined)
+          anchor.current = null
+          if (request.current) {
+            request.current.abort()
+            request.current = null
+            setLoading(false)
+          }
+          if (held) hold(undefined)
           if (!follow.current) setAway(false)
           follow.current = true
           followedAt.current = el.scrollTop
@@ -341,6 +463,10 @@ function Transcript({ client, path, data, channel, readError, header }: {
           {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
         </div>
       </div>
+      {searching && (
+        <MessageSearchDialog client={client} projectId={data.thread.projectId} threadId={path}
+          projectRevision={projectRevision} select={openMatch} close={() => search(false)} refresh={channel.refresh} />
+      )}
     </>
   )
 }

@@ -161,12 +161,14 @@ describe("overlays and push pages", () => {
 })
 
 describe("route <-> UI mapping", () => {
-  test("phoneRouteOf / samePhoneRoute: chat maps to active session; equality ignores deviceId", () => {
+  test("phoneRouteOf / samePhoneRoute: resolved copies on different devices are separate conversations", () => {
     assert.deepEqual(phoneRouteOf("chat", "r-s1", "d-mbp"), conv("r-s1", "d-mbp"))
     assert.deepEqual(phoneRouteOf("chat", "r-s1", null), conv("r-s1"))
     assert.deepEqual(phoneRouteOf("chat", "", "d-mbp"), INDEX)
     assert.deepEqual(phoneRouteOf("list", "r-s1", "d-mbp"), INDEX)
     assert.ok(samePhoneRoute(conv("r-s1", "d-mbp"), conv("r-s1")))
+    assert.equal(samePhoneRoute(conv("r-s1", "d-mbp"), conv("r-s1", "office")), false)
+    assert.deepEqual(phoneHistoryStep(conv("r-s1", "d-mbp"), conv("r-s1", "office")), { kind: "push", sessionId: "r-s1", deviceId: "office" })
     assert.ok(samePhoneRoute(INDEX, { screen: "index", deviceId: "d-mbp" }))
     assert.ok(!samePhoneRoute(conv("r-s1"), conv("r-s2")))
     assert.ok(!samePhoneRoute(conv("r-s1"), INDEX))

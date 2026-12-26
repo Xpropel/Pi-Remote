@@ -2,10 +2,11 @@
 // as well as the request and result types consumed by the web application.
 import { array, bool, choice, dictionary, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
 import {
-  BASE, VERSION, auditEntry, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
+  BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
-  hasTeamCredential, initialGrants, retrySource, sharedFiles, snapshotInventory, snapshotPublication, usageReport, usageScope,
+  hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
+  snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mts"
 
 const noQuery = object({})
@@ -16,6 +17,15 @@ const directoryQuery = object(directoryFields)
 const projectQuery = object({ ...directoryFields, reviews: optional(literal("pending")) })
 const deviceQuery = object({ ...directoryFields, enrolled: optional(literal("true")) })
 const grantQuery = object({ ...directoryFields, access: optional(literal("granted")) })
+const labels = array(choice(...auditLabels), auditLabels.length, 1)
+const labelCharacters = auditLabels.join(",").length
+const auditQuery = object({ ...directoryFields, labels: optional({
+  json: {
+    ...labels.json, uniqueItems: true,
+    description: "Include rows matching any label or the text in q. system matches an absent actor and denied matches deny_* actions. Omit labels for exact request and target ID searches.",
+  },
+  is: (value: unknown): value is Infer<typeof labels> => labels.is(value) && new Set(value).size === value.length,
+}) })
 const sequence = string({ pattern: /^[1-9][0-9]{0,15}$/ })
 const messageQuery = object({
   before: optional(sequence), after: optional(sequence), since: optional(string({ pattern: /^(0|[1-9][0-9]{0,15})$/ })),
@@ -70,6 +80,10 @@ export const operations = {
   deleteThread: action("DELETE", "threads/{threadId}", "member", object({ ...write, proof: optional(credential) }),
     object({ id }), true),
   messages: read("threads/{threadId}/messages", "member", messages, messageQuery),
+  searchMessages: {
+    ...action("POST", "threads/{threadId}/messages/search", "member", messageSearch, messageMatches),
+    readOnly: true as const,
+  },
 
   summary: read("projects/{projectId}/tasks/summary", "member", taskSummary),
   usage: read("projects/{projectId}/usage", "member", usageReport, object({
@@ -108,7 +122,7 @@ export const operations = {
   assignOwner: action("PATCH", "admin/projects/{projectId}", "admin", object({
     ...projectGuard, ownerId: nullable(id),
   }), object({ projectId: id, owner })),
-  audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), directoryQuery),
+  audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), auditQuery),
   invite: action("POST", "admin/invitations", "admin", object({
     ...guard, name, initialGrants: optional(initialGrants),
   }), invitation),
@@ -141,27 +155,42 @@ export type Operation = keyof typeof operations
 type Route<K extends Operation> = typeof operations[K]
 export type MemberOperation = { [K in Operation]: Route<K>["surface"] extends "member" | "admin" ? K : never }[Operation]
 export type ReadOperation = { [K in Operation]: Route<K>["method"] extends "GET" ? K : never }[Operation]
-export type Mutation = Exclude<Operation, ReadOperation>
+export type BodyRead = { [K in Operation]: Route<K> extends { readOnly: true } ? K : never }[Operation]
+export type Mutation = Exclude<Operation, ReadOperation | BodyRead>
 export type Result<K extends Operation> = Infer<Route<K>["data"]>
 export type Body<K extends Operation> = Infer<Route<K>["body"]>
 export type Query<K extends Operation> = Infer<Route<K>["query"]>
 type Parameter<P extends string> = P extends `${string}{${infer Key}}${infer Tail}` ? Key | Parameter<Tail> : never
 export type Params<K extends Operation> = Record<Parameter<Route<K>["path"]>, string>
 export type ReadInput<K extends ReadOperation> = { params: Params<K>; query?: Query<K> }
+export type BodyReadInput<K extends BodyRead> = { params: Params<K>; body: Body<K> }
 export type WriteInput<K extends Mutation> = { params: Params<K>; body: Body<K> }
 
 export const directions = ["after", "before", "since"] as const
-export function validQuery(route: Operation, query: Record<string, string>) {
-  const { q } = query
+export type QueryValues = Record<string, string | string[]>
+export function validQuery(route: Operation, query: QueryValues) {
+  const { q, labels } = query
   if (!operations[route].query.is(query)) return false
   if (directions.filter(key => Object.hasOwn(query, key)).length > 1) return false
   if ((route === "messages" || route === "taskPrompt") &&
     Object.values(query).some(value => !Number.isSafeInteger(Number(value)))) return false
-  return q === undefined || (q.trim().length > 0 && !hasTeamCredential(q))
+  if (q === undefined) return true
+  if (typeof q !== "string" || !q.trim() || hasTeamCredential(q)) return false
+  return !(route === "audit" && labels && id.is(q.trim().toLowerCase()))
+}
+
+export function parseQuery(route: Operation, params: URLSearchParams) {
+  const query: QueryValues = Object.fromEntries(params)
+  if (Object.keys(query).length !== params.size) return
+  if (route === "audit" && typeof query.labels === "string") {
+    if (query.labels.length > labelCharacters) return
+    query.labels = query.labels.split(",")
+  }
+  return validQuery(route, query) ? query : undefined
 }
 
 export function routePath<K extends Operation>(
-  operation: K, params: Params<K>, query: Record<string, string> = {},
+  operation: K, params: Params<K>, query: QueryValues = {},
 ) {
   const pattern = operations[operation].path
   let count = 0
@@ -172,6 +201,10 @@ export function routePath<K extends Operation>(
     return value
   })
   if (count !== Object.keys(params).length || !validQuery(operation, query)) throw new TypeError("Invalid request path")
-  const suffix = new URLSearchParams(query).toString()
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) search.set(key, Array.isArray(value) ? value.join(",") : value)
+  }
+  const suffix = search.toString()
   return BASE + path + (suffix ? "?" + suffix : "")
 }

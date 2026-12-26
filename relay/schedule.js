@@ -295,6 +295,24 @@ class ScheduleEngine {
     return true;
   }
 
+  // An extension can finish processing its queue without evidence
+  // linking a Pi user event to this request. Hold future runs immediately.
+  // The only valid correction is a later verdict for the same firing.
+  noteRemoteUnknown(cid, now = this._now(), sourceRoom = null) {
+    const parsed = parseScheduleCid(cid);
+    if (!parsed) return false;
+    const entry = this.store.findById(parsed.scheduleId);
+    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    const pending = entry._interrupted ? entry.firedCount + 1 :
+      entry._firing?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
+    if (!pending || pending !== parsed.fireNo || entry._confirmedFire === pending ||
+        entry._canceledFire === pending || entry._unconfirmedFire === pending) return false;
+    delete entry._interrupted;
+    this._fail(entry, now, UNCONFIRMED, pending);
+    this._changed();
+    return true;
+  }
+
   /** Canceling an individual queued run is distinct from stopping a timer.
    * Future intervals stay armed. Never turn a past confirmed run into a cancellation. */
   noteRemoteCanceled(cid, now = this._now(), sourceRoom = null) {
@@ -375,6 +393,10 @@ class ScheduleEngine {
       return;
     }
     if (!receipt || receipt.at < entry.createdAt) return;
+    if (receipt.disposition === "unknown") {
+      this.noteRemoteUnknown(cid, now);
+      return;
+    }
     if (entry._interrupted) {
       // As with live late confirmations, settle the interrupted run
       // without silently restarting a recurring timer.

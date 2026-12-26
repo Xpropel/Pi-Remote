@@ -78,7 +78,7 @@ export const PI_UI_IDS = {
 export { piLayoutOf } from "@/components/pi/shared/viewport"
 
 /** Open a dialog-class overlay: desktop dialog slot, phone sheet slot. */
-const sessionDialogs = new Set<string>([PI_UI_IDS.rename, PI_UI_IDS.delete, PI_UI_IDS.fork, PI_UI_IDS.export])
+const sessionDialogs = new Set<string>([PI_UI_IDS.rename, PI_UI_IDS.delete, PI_UI_IDS.fork, PI_UI_IDS.export, PI_UI_IDS.tree, PI_UI_IDS.clone])
 export function openPiDialog(p: Pick<PiContainerProps, "act" | "variant"> & Partial<Pick<PiContainerProps, "relay">>, overlay: PiUiOverlay): void {
   if (!overlay.session && sessionDialogs.has(overlay.id)) {
     if (!p.relay) return

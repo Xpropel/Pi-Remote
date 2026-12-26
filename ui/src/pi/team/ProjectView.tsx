@@ -140,7 +140,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
     finally { setBusy(false) }
   }
   const work = (
-    <button type="button" className="pt-link" onClick={() => show("work")}>
+    <button type="button" className="pt-link pt-work" onClick={() => show("work")}>
       <Clock3 size={16} />{t("Tasks")} <span className="pt-count">{count ?? "…"}</span>
     </button>
   )

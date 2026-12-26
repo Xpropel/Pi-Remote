@@ -311,7 +311,9 @@ test("H-10: a raw message cannot bypass target binding in a key-authenticated ro
   const { bridge, sent, roomId } = readyEncBridge("room-h10")
   const entry = bridge.ensureRoomKey(roomId)
   const injected = []
-  bridge.inject = async (text, cid) => { injected.push({ text, cid }) }
+  bridge.executeCommand = async (...values) => { injected.push(values) }
+  bridge.pi = { sendUserMessage: content => { injected.push(content) } }
+  bridge.ctx = { isIdle: () => true, model: { id: "local" } }
   const plain = "private viewer marker"
   const ct = refGcmSeal(entry.rck, plain)
   const h = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
@@ -319,9 +321,9 @@ test("H-10: a raw message cannot bypass target binding in a key-authenticated ro
   for (const [i, value] of inputs.entries()) {
     bridge.handle({ type: "message", room: roomId, cid: "cid-" + i, ...value })
   }
-  const failures = sent.filter(f => f.event?.type === "remote_message_failed")
-  assert.equal(failures.length, inputs.length)
-  assert.ok(failures.every(f => f.event.code === "crypto_required" && !f.event.text))
+  assert.equal(sent.length, 0, "a raw message cannot emit an echo, failure or a delivery receipt")
+  assert.equal(bridge.remoteQueue.length, 0)
+  assert.equal(bridge.pendingDeliveries.length, 0)
   assert.equal(JSON.stringify(sent).includes(plain), false)
   assert.equal(injected.length, 0)
   bridge.clearTimers()
@@ -710,21 +712,32 @@ test("H-4 & L-6: renaming legacy flat session keeps all messages; ISO-8601 times
 
 /* ==================== 9. H-11: .dockerignore & Dockerfile ==================== */
 
-test("H-11: .dockerignore excludes nested .env & config.json while allowing ui/; Dockerfile is 2-stage and never copies deploy/docker/.env", () => {
+test("H-11: Docker targets share a restricted source context without nested secrets, databases or local signing files", () => {
   const ignore = fs.readFileSync(path.join(REPO, ".dockerignore"), "utf8")
   const lines = ignore.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
   assert.ok(lines.includes("**/.env"))
   assert.ok(lines.includes("**/.env.*"))
-  assert.ok(lines.includes("!**/.env.example"))
+  assert.equal(lines[0], "**")
+  assert.ok(lines.includes("!ui/src/**/*.ts"))
+  assert.ok(lines.includes("team/config.json"))
+  assert.ok(lines.includes("team/data"))
+  assert.ok(lines.includes("**/keystore.properties"))
+  assert.ok(lines.includes("**/*.pem"))
+  assert.ok(!lines.includes("!**/.env.example"))
   assert.ok(lines.includes("relay/config.json"))
   assert.ok(lines.includes("ui/node_modules"))
   assert.ok(!lines.includes("ui"), "ui/ must not be excluded from Docker build context")
 
   const dockerfile = fs.readFileSync(path.join(REPO, "deploy", "docker", "Dockerfile"), "utf8")
   assert.match(dockerfile, /FROM node:22-bookworm-slim AS web-builder/)
-  assert.match(dockerfile, /COPY --from=web-builder --chown=node:node \/build\/web \.\/web\//)
-  assert.match(dockerfile, /COPY --chown=node:node deploy\/docker\/pre-upgrade-check\.cjs \.\/deploy\/docker\/pre-upgrade-check\.cjs/)
-  assert.doesNotMatch(dockerfile, /COPY[^\n]*deploy\/docker\/\s/)
+  assert.match(dockerfile, /FROM server-base AS team\b[\s\S]+USER node[\s\S]+FROM server-base AS relay\b[\s\S]+USER node/)
+  assert.match(dockerfile, /ENTRYPOINT \["node", "deploy\/team\.cjs"\]/)
+  assert.match(dockerfile, /type=bind,from=web-builder,source=\/build\/web,target=\/compiled/)
+  assert.match(dockerfile, /cp -R \/compiled \.\/web/)
+  assert.match(dockerfile, /cp \/kit\/deploy\/docker\/pre-upgrade-check\.cjs \.\/deploy\/docker\//)
+  assert.doesNotMatch(dockerfile, /(?:COPY|cp -R)[^\n]*deploy\/docker\/?\s/)
+  assert.doesNotMatch(dockerfile, /(?:COPY|cp -R)\s+(?:\.|\/kit)\s/)
+  assert.match(dockerfile, /type=bind,source=ui,target=\/build\/ui,rw/)
 })
 
 /* ==================== 10. H-12, M-12, M-19, L-5: attach.cjs ==================== */

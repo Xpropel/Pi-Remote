@@ -4,7 +4,8 @@ import { releasePath } from "../scripts/package-release.mjs"
 
 test("release inputs include the host contract, protocol sources and nested UI data modules", () => {
   for (const name of [
-    ".env.example", "deploy/docker/.env.example", "deploy/relay-files.txt", "deploy/lib/contract.generated.mjs",
+    ".env.example", ".dockerignore", "deploy/docker/docker-compose.team.yml", "deploy/docker/team-tls.cjs",
+    "deploy/docker/.env.example", "deploy/relay-files.txt", "deploy/lib/contract.generated.mjs",
     "protocol/v5.json", "protocol/personal.mts", "protocol/personal-v5.schema.json", "relay/protocol.json",
     "relay/webEncoding.js", "relay/config.example.json", "team/config.example.json", "team/protocol/models.mts",
     "team/protocol/contract.mjs", "team/protocol/openapi.cjs", "extension/pi-remote-sync.ts",

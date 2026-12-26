@@ -1,0 +1,35 @@
+# A standalone project with its own private volume. See README.md before use.
+name: pi-remote-team
+services:
+  team:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: team
+    image: pi-remote-team
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PI_REMOTE_TEAM_HOST: "0.0.0.0"
+      PI_REMOTE_TEAM_PORT: "8443"
+      PI_REMOTE_TEAM_TLS_CERT: /home/node/.pi-remote-team/tls.pem
+      PI_REMOTE_TEAM_TLS_KEY: /home/node/.pi-remote-team/tls.pem
+      PI_REMOTE_TEAM_PUBLIC_ORIGIN: ${PI_REMOTE_TEAM_PUBLIC_ORIGIN:-}
+    ports:
+      - "${PI_REMOTE_TEAM_BIND:-127.0.0.1}:${PI_REMOTE_TEAM_PUBLISHED_PORT:-8443}:8443"
+    volumes:
+      - team-state:/home/node/.pi-remote-team
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=32m
+    healthcheck:
+      test: ["CMD", "node", "deploy/docker/team-tls.cjs", "--check"]
+      interval: 20s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  team-state:

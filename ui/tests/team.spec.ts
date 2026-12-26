@@ -478,12 +478,12 @@ test("pagination preserves a burst of over 40 messages and the 32 KB prompt budg
   await addBatch(41, 45)
   await context.setOffline(false)
   await expect(page.getByText("msg-085")).toBeVisible()
-  await expect(page.getByText("Earlier messages haven't loaded yet")).toBeVisible()
+  await expect(page.getByText("More messages in between")).toBeVisible()
   await expect(page.getByText("msg-042")).toHaveCount(0)
   await button(page, "Load").click()
   await expect(page.getByText("msg-042")).toBeVisible()
   await expect(page.getByText("msg-045")).toBeVisible()
-  await expect(page.getByText("Earlier messages haven't loaded yet")).toHaveCount(0)
+  await expect(page.getByText("More messages in between")).toHaveCount(0)
 
   // Whitespace can change code and Markdown. Count and preserve it.
   const sent: string[] = []
@@ -3024,6 +3024,15 @@ test("a team credential pasted into shared fields never leaves the phone or over
   await expect(field(page, "Invited name")).toHaveValue("")
   await button(page, "Back to sign in").click()
   await login(page, f.owner.key)
+  const search = field(page, "Search projects")
+  await search.fill("Workspace")
+  await search.press("Enter")
+  await paste("Search projects")
+  await expect(search).toHaveValue("Workspace")
+  await search.fill(synthetic)
+  await expect(search).toHaveValue("Workspace")
+  await button(page, "Clear search").click()
+  await expect(page.getByRole("alert")).toHaveCount(0)
   await button(page, "Manage members").click()
   await button(page, "Invite member").click()
   await field(page, "Invited name").fill("A safe name")
@@ -3295,7 +3304,7 @@ test("a phone reading older messages retains its place, bounds live arrivals and
   await expect(row("Result 15")).toHaveCount(1)
   for (let i = 0; i < 4 && await gap.count(); i++) {
     await button(phone, "Load").click()
-    await expect(list.getByText("Loading earlier messages…")).toHaveCount(0)
+    await expect(list.getByText("Loading…")).toHaveCount(0)
   }
   await expect(gap).toHaveCount(0)
   const order = () => list.locator("article").evaluateAll(articles => articles.map(el => {
@@ -3348,4 +3357,451 @@ test("a phone reading older messages retains its place, bounds live arrivals and
   expect(await list.locator("article").count()).toBeLessThanOrEqual(41)
   await expect(field(phone, "Message")).toHaveValue("My unsent draft")
   expect(errors).toEqual([])
+})
+
+test("a Chinese administrator can search visible activity labels, matching names and exact request IDs on a phone", async ({ browser }) => {
+  const f = await setup()
+  const member = await f.member("已登录")
+  const refused = await member.exchange("admin/audit", null, 403)
+  await f.member("Éléonore")
+  const phone = await browser.newPage({ viewport: { width: 320, height: 700 }, locale: "zh-CN",
+    isMobile: true, hasTouch: true, serviceWorkers: "block" })
+  after.push(() => phone.close())
+  await phone.goto(f.base)
+  await field(phone, "成员登录密钥").fill(f.owner.key)
+  await button(phone, "登录团队空间").tap()
+  await phone.getByRole("button", { name: /管理成员/ }).tap()
+  await button(phone, "活动").tap()
+  const search = field(phone, "搜索活动记录")
+  const entries = phone.locator(".pt-admin .pt-card .pt-item")
+  async function find(term: string, label: string | null) {
+    const finished = phone.waitForResponse(response => response.url().startsWith(f.api + "admin/audit?") &&
+      new URL(response.url()).searchParams.get("q") === term)
+    await search.fill(term)
+    await search.press("Enter")
+    const response = await finished
+    expect(response.status()).toBe(200)
+    expect(new URL(response.url()).searchParams.get("labels")).toBe(label)
+    const rows = (await response.json()).data.items as { seq: number; actor: string | null; action: string }[]
+    expect(rows.length).toBeGreaterThan(0)
+    expect(new Set(rows.map(row => row.seq)).size).toEqual(rows.length)
+    await expect(entries).toHaveCount(rows.length)
+    return rows
+  }
+  const joined = await find("已登录", "login")
+  expect(joined.some(item => item.actor === "Owner" && item.action === "login")).toBeTruthy()
+  expect(joined.some(item => item.action === "invite")).toBeTruthy()
+  await expect(entries.filter({ hasText: "Owner · 已登录" })).toHaveCount(2)
+  expect((await find("系统", "system")).every(item => !item.actor)).toBeTruthy()
+  await expect(entries.first()).toContainText("系统")
+  await find("e\u0301le\u0301", null)
+  await expect(entries.first()).toContainText("Éléonore")
+  expect((await find("拒绝访问", "denied")).map(item => item.action)).toEqual(["deny_forbidden"])
+  await expect(entries).toContainText("已登录 · 拒绝访问")
+  await find(refused.requestId.toUpperCase(), null)
+  await expect(entries).toHaveCount(1)
+  await expect(entries.locator("code")).toHaveText(refused.requestId)
+  expect(await phone.evaluate(() => document.body.scrollWidth - innerWidth)).toBeLessThanOrEqual(0)
+  await noCredentials(phone)
+})
+
+test("reading the audit trail cancels a late refresh, holds the visible event and clears it on loss of authority", async ({ browser }) => {
+  const f = await setup()
+  const p = await f.project("Archive")
+  const invited = await f.member("Auditor")
+  await f.owner.edit(invited.member.id, {}, { role: "admin" })
+  const add = (i: number) => f.owner.exchange("projects/" + p.id + "/threads", {
+    title: "Action " + i, projectRevision: p.revision, operationId: crypto.randomUUID(),
+  })
+  for (let i = 1; i <= 46; i++) await add(i)
+  const phone = await browser.newPage({ viewport: { width: 320, height: 700 }, isMobile: true,
+    hasTouch: true, serviceWorkers: "block" })
+  after.push(() => phone.close())
+  const path = f.api + "admin/audit"
+  let requests = 0
+  phone.on("request", req => { if (req.url() === path) requests++ })
+  await phone.goto(f.base)
+  await login(phone, invited.key)
+  await phone.getByRole("button", { name: /Manage members/ }).tap()
+  await button(phone, "Activity").tap()
+  const rows = phone.locator(".pt-admin .pt-card .pt-item")
+  await expect(rows).toHaveCount(40)
+  const pending = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const finished = Promise.withResolvers<void>()
+  const cancelled = phone.waitForEvent("requestfailed", req => req.url() === path)
+  await phone.route(path, async route => {
+    const response = await route.fetch()
+    pending.resolve()
+    await release.promise
+    try { await route.fulfill({ response }) } catch { /* Reader held the earlier page. */ }
+    finally { finished.resolve() }
+  }, { times: 1 })
+  const frames = () => phone.evaluate(async () => {
+    for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame)
+  })
+  const holdRow = async () => {
+    const code = rows.nth(14).locator("code")
+    await code.evaluate(el => el.scrollIntoView({ block: "center" }))
+    await frames()
+    return phone.getByText((await code.textContent())!, { exact: true })
+  }
+  const jump = button(phone, "Jump to latest")
+  try {
+    await add(47)
+    await pending.promise
+    const anchor = await holdRow()
+    await cancelled
+    const before = (await anchor.boundingBox())!.y
+    const priorReads = requests
+    for (let i = 48; i <= 92; i++) await add(i)
+    await expect(jump).toBeInViewport()
+    release.resolve()
+    await finished.promise
+    await frames()
+    await expect(anchor).toBeInViewport()
+    expect(Math.abs((await anchor.boundingBox())!.y - before)).toBeLessThan(3)
+    expect(requests).toBe(priorReads)
+    const latest = await add(93)
+    await jump.tap()
+    await expect(rows.first().locator("code")).toHaveText(latest.requestId)
+    await expect(jump).toHaveCount(0)
+    await expect(anchor).toHaveCount(0)
+  } finally { release.resolve() }
+  const search = field(phone, "Search activity")
+  const labels = phone.waitForResponse(response => response.url().startsWith(path + "?") &&
+    new URL(response.url()).searchParams.get("labels") === "create_session")
+  await search.fill("Session created")
+  await search.press("Enter")
+  await labels
+  await button(phone, "Older").tap()
+  await expect(button(phone, "Newer")).toBeVisible()
+  const older = await holdRow()
+  const latest = await add(94)
+  await expect(jump).toBeInViewport()
+  await expect(older).toBeInViewport()
+  await jump.tap()
+  await expect(rows.first().locator("code")).toHaveText(latest.requestId)
+  await expect(button(phone, "Newer")).toHaveCount(0)
+  await expect(search).toHaveValue("Session created")
+  const old = await holdRow()
+  await add(95)
+  await expect(jump).toBeInViewport()
+  await f.owner.edit(invited.member.id, {}, { role: "member" })
+  await expect(field(phone, "Member login key")).toBeVisible()
+  await expect(old).toHaveCount(0)
+  await expect(rows).toHaveCount(0)
+  await login(phone, invited.key)
+  await expect(phone.getByRole("button", { name: /Manage members/ })).toHaveCount(0)
+  await expect(old).toHaveCount(0)
+  await noCredentials(phone)
+})
+
+async function longTeamArchive(f: Awaited<ReturnType<typeof setup>>, turns: number) {
+  const project = await f.project("Archives")
+  const session = await f.owner.start(project.id, { title: "Delivery notes" })
+  const adjacent = await f.owner.start(project.id, { title: "Other work" })
+  const worker = await f.connect(project.key, true)
+  const add = async (id: string, message: string, text: string) => {
+    const task = await f.owner.submit(id, { message })
+    await worker.wait("offer")
+    worker.send({ type: "claim", taskId: task.id })
+    await worker.wait("run")
+    worker.send({ type: "result", taskId: task.id, state: "done", text })
+    await worker.wait("settled")
+  }
+  const target = "Cobalt calendar for the finance review."
+  const paragraph = "**Project updates** The release plan includes mobile validation, a budget review and all delivery dates. " +
+    "Check the revised estimates with the team.\n\n"
+  for (let i = 1; i <= turns; i++) {
+    const intro = "### Report " + i + "\n\n"
+    const end = "\n\n" + (i === 2 ? target : "Reviewed.") + "\n\nTurn " + i + " finished."
+    const text = intro + paragraph.repeat(Math.floor((65536 - intro.length - end.length) / paragraph.length))
+    await add(session.id, "Question " + i, text.padEnd(65536 - end.length, " ") + end)
+    if (i % 3 === 0) await add(adjacent.id, "Unrelated", "Cobalt in another session.")
+  }
+  return { project, session, target, add }
+}
+
+test("manual phone paging caps long Markdown in both directions and keeps each boundary in place", async ({ browser }) => {
+  const f = await setup()
+  const { session } = await longTeamArchive(f, 42)
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true,
+    hasTouch: true, serviceWorkers: "block" })
+  after.push(() => phone.close())
+  await phone.goto(f.base)
+  await login(phone, f.owner.key)
+  await phone.getByRole("button", { name: /Workspace/ }).tap()
+  await button(phone, session.title).tap()
+  const list = phone.locator(".pt-transcript")
+  const gap = list.locator(".pt-gap")
+  const earlier = button(phone, "Earlier messages")
+  const settle = () => phone.evaluate(async () => {
+    for (let i = 0; i < 9; i++) await new Promise(requestAnimationFrame)
+  })
+  const seen = new Set<number>()
+  async function checkPage() {
+    const seqs = await list.locator("article").evaluateAll(articles => articles.map(item => Number(item.getAttribute("data-team-message"))))
+    expect(seqs).toEqual([...new Set(seqs)].sort((a, b) => a - b))
+    expect(seqs.length).toBeLessThanOrEqual(46)
+    seqs.forEach(seq => seen.add(seq))
+  }
+  const marker = (id: string) => list.locator('article[data-team-message="' + id + '"]')
+  await expect(earlier).toHaveCount(1)
+  await field(phone, "Message").fill("Check my notes")
+  await checkPage()
+  for (let i = 0; i < 7 && await earlier.count(); i++) {
+    await list.evaluate(el => { el.scrollTop = 0 })
+    await settle()
+    const first = list.locator("article").first()
+    const id = (await first.getAttribute("data-team-message"))!
+    const y = (await first.boundingBox())!.y
+    await earlier.tap()
+    await expect(first).not.toHaveAttribute("data-team-message", id)
+    await settle()
+    expect(Math.abs((await marker(id).boundingBox())!.y - y)).toBeLessThan(3)
+    await checkPage()
+  }
+  expect(seen.size).toBe(84)
+  await expect(earlier).toHaveCount(0)
+  await expect(gap).toHaveCount(1)
+  const previous = () => gap.evaluate(node => ({
+    id: node.previousElementSibling!.getAttribute("data-team-message")!,
+    bottom: node.previousElementSibling!.getBoundingClientRect().bottom,
+  }))
+  for (let i = 0; i < 6 && await gap.count(); i++) {
+    await gap.evaluate(el => el.scrollIntoView({ block: "center" }))
+    await settle()
+    const prior = await previous()
+    await gap.getByRole("button").tap()
+    await phone.waitForFunction(id =>
+      document.querySelector(".pt-gap")?.previousElementSibling?.getAttribute("data-team-message") !== id, prior.id)
+    await settle()
+    const after = await marker(prior.id).evaluate(el => el.getBoundingClientRect().bottom)
+    expect(Math.abs(after - prior.bottom)).toBeLessThan(3)
+    await checkPage()
+  }
+  await expect(gap).toHaveCount(0)
+  await expect(earlier).toHaveCount(1)
+  await button(phone, "Jump to latest").tap()
+  await settle()
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const cancelled = phone.waitForEvent("requestfailed", request => request.url().includes("/messages?before="))
+  await phone.route("**/threads/" + session.id + "/messages?before=*", async route => {
+    const response = await route.fetch()
+    started.resolve()
+    await resume.promise
+    try { await route.fulfill({ response }) } catch { /* The viewer returned to live output. */ }
+  }, { times: 1 })
+  try {
+    await list.evaluate(el => { el.scrollTop = 0 })
+    await earlier.tap()
+    await started.promise
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await cancelled
+  } finally { resume.resolve() }
+  await expect(button(phone, "Jump to latest")).toHaveCount(0)
+  await expect(list.locator("article")).toHaveCount(14)
+  await expect(field(phone, "Message")).toHaveValue("Check my notes")
+})
+
+async function holdTeamLookup(page: Page, url: string) {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const finished = Promise.withResolvers<void>()
+  const cancelled = page.waitForEvent("requestfailed", request => request.url().startsWith(url))
+  await page.route(request => request.href.startsWith(url), async route => {
+    const response = await route.fetch()
+    started.resolve()
+    await release.promise
+    try { await route.fulfill({ response }) } catch { /* The search or session has closed. */ }
+    finally { finished.resolve() }
+  }, { times: 1 })
+  return { started: started.promise, cancelled, resume: () => { release.resolve(); return finished.promise } }
+}
+
+test("a phone searches only on request, opens the exact earlier source and returns to the live draft", async ({ browser }) => {
+  const f = await setup()
+  const { session, target, add } = await longTeamArchive(f, 42)
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true,
+    hasTouch: true, serviceWorkers: "block" })
+  after.push(() => phone.close())
+  const url = f.api + "threads/" + session.id + "/messages"
+  const search = url + "/search"
+  const requests: string[] = []
+  const errors: string[] = []
+  let inAddress = false
+  phone.on("pageerror", error => errors.push(error.name))
+  phone.on("request", request => {
+    if (/cobalt/i.test(request.url()) || /cobalt/i.test(request.headers().referer ?? "")) inAddress = true
+    if (request.url() === search) requests.push(request.method())
+  })
+  await phone.goto(f.base)
+  await login(phone, f.owner.key)
+  await phone.getByRole("button", { name: /Workspace/ }).tap()
+  await button(phone, session.title).tap()
+  const list = phone.locator(".pt-transcript")
+  await expect(button(phone, "Earlier messages")).toHaveCount(1)
+  await expect(list).not.toContainText(target)
+  await field(phone, "Message").fill("Draft for Friday")
+  await button(phone, "Search messages").tap()
+  const pane = dialog(phone)
+  const input = pane.getByRole("searchbox")
+  await input.fill("cObAlT calendar")
+  await input.evaluate(element => {
+    element.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))
+    element.closest("form")!.requestSubmit()
+    element.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))
+  })
+  await phone.evaluate(async () => { for (let i = 0; i < 12; i++) await new Promise(requestAnimationFrame) })
+  expect(requests).toEqual([])
+  await confirm(phone, "Search")
+  const results = pane.locator(".pt-search-hit")
+  await expect(results).toHaveCount(1)
+  await expect(results.locator("mark")).toHaveText("Cobalt calendar")
+  expect(requests.length).toBeGreaterThanOrEqual(3)
+  expect(requests.length).toBeLessThanOrEqual(12)
+  expect(requests.every(method => method === "POST")).toBeTruthy()
+  await add(session.id, "Later question", "Cobalt calendar for a different topic")
+  const reads = requests.length
+  const opened = phone.waitForResponse(response => response.url().startsWith(url + "?before="))
+  await results.tap()
+  expect((await opened).status()).toBe(200)
+  await expect(pane).toHaveCount(0)
+  const selected = list.locator(".pt-found")
+  await expect(selected.locator("mark")).toBeInViewport()
+  await expect(selected.locator("mark")).toHaveText("Cobalt calendar")
+  await expect(selected).toContainText(target)
+  const sourceLength = () => selected.locator("pre").evaluate(el => el.textContent!.length)
+  expect(await sourceLength()).toBeLessThanOrEqual(4200)
+  await selected.getByRole("button", { name: "Expand", exact: true }).tap()
+  expect(await sourceLength()).toBe(65536)
+  await expect(selected.locator("mark")).toBeInViewport()
+  await selected.getByRole("button", { name: "Collapse", exact: true }).tap()
+  expect(await sourceLength()).toBeLessThanOrEqual(4200)
+  await expect(selected.locator("mark")).toBeInViewport()
+  await expect(list.locator(".pt-gap")).toHaveCount(1)
+  await expect(field(phone, "Message")).toHaveValue("Draft for Friday")
+  await button(phone, "Show formatted message").tap()
+  await expect(selected).toHaveCount(0)
+  await expect(list.getByText(target, { exact: true })).toBeInViewport()
+  await button(phone, "Jump to latest").tap()
+  await expect(list.getByText("Cobalt calendar for a different topic")).toBeInViewport()
+  expect(requests.length).toBe(reads)
+  await button(phone, "Search messages").tap()
+  await expect(input).toHaveValue("")
+  await input.fill("Project updates")
+  await input.press("Enter")
+  await expect(results.first()).toBeVisible()
+  await expect(button(phone, "Search earlier messages")).toBeEnabled()
+  const earlier = phone.waitForRequest(request => request.url() === search && !!request.postDataJSON().cursor)
+  await button(phone, "Search earlier messages").tap()
+  await earlier
+  await expect(button(phone, "Newer")).toBeEnabled()
+  const count = requests.length
+  await button(phone, "Newer").tap()
+  await expect(button(phone, "Newer")).toHaveCount(0)
+  await confirm(phone, "Close")
+  expect(requests).toHaveLength(count)
+  expect(inAddress).toBe(false)
+  expect(await phone.evaluate(() => /cobalt/i.test(JSON.stringify([localStorage, sessionStorage, location.href])))).toBe(false)
+  await expect(field(phone, "Message")).toHaveValue("Draft for Friday")
+  expect(errors).toEqual([])
+})
+
+test("editing, cancelling and losing read access each invalidate pending message lookups", async ({ browser }) => {
+  const f = await setup()
+  const { project, session } = await longTeamArchive(f, 3)
+  const invited = await f.member("Read only")
+  await f.owner.edit(invited.member.id, { [project.id]: 1 })
+  const phone = await browser.newPage({ viewport: { width: 320, height: 700 }, isMobile: true,
+    hasTouch: true, serviceWorkers: "block" })
+  after.push(() => phone.close())
+  await phone.goto(f.base)
+  await login(phone, invited.key)
+  await phone.getByRole("button", { name: /Workspace/ }).tap()
+  await button(phone, session.title).tap()
+  await expect(field(phone, "Message")).toHaveCount(0)
+  await button(phone, "Search messages").tap()
+  const pane = dialog(phone)
+  const input = pane.getByRole("searchbox")
+  const path = f.api + "threads/" + session.id + "/messages"
+  const results = pane.locator(".pt-search-hit")
+  let reads = 0
+  phone.on("request", req => { if (req.url() === path + "/search") reads++ })
+  for (const action of ["edit", "cancel"]) {
+    const before = reads
+    await input.fill("Cobalt")
+    const gate = await holdTeamLookup(phone, path + "/search")
+    try {
+      await confirm(phone, "Search")
+      await gate.started
+      if (action === "edit") await input.fill("Quarterly")
+      else await confirm(phone, "Cancel search")
+      await gate.cancelled
+    } finally { await gate.resume() }
+    await expect(results, action).toHaveCount(0)
+    expect(reads, action).toBe(before + 1)
+    await expect(input).toHaveValue(action === "edit" ? "Quarterly" : "Cobalt")
+  }
+  await confirm(phone, "Search")
+  await expect(results).toHaveCount(1)
+  const opening = await holdTeamLookup(phone, path + "?before=")
+  const beforeOpen = reads
+  try {
+    await results.tap()
+    await opening.started
+    await confirm(phone, "Cancel search")
+    await opening.cancelled
+  } finally { await opening.resume() }
+  await expect(results).toHaveCount(1)
+  expect(reads).toBe(beforeOpen)
+  await expect(phone.locator(".pt-found")).toHaveCount(0)
+  const gate = await holdTeamLookup(phone, path + "?before=")
+  try {
+    await results.tap()
+    await gate.started
+    await f.owner.edit(invited.member.id, { [project.id]: 0 })
+    await expect(field(phone, "Member login key")).toBeVisible()
+    await gate.cancelled
+  } finally { await gate.resume() }
+  await expect(pane).toHaveCount(0)
+  await expect(phone.locator("body")).not.toContainText("Cobalt")
+  await login(phone, invited.key)
+  await expect(phone.getByRole("button", { name: /Workspace/ })).toHaveCount(0)
+  await expect(button(phone, "Search messages")).toHaveCount(0)
+  await noCredentials(phone)
+})
+
+test("re-enrollment never lets an old message lookup open under the new device revision", async ({ page }) => {
+  const f = await setup()
+  const { project, session } = await longTeamArchive(f, 3)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  await button(page, "Search messages").click()
+  await dialog(page).getByRole("searchbox").fill("Cobalt")
+  await confirm(page, "Search")
+  const hit = dialog(page).locator(".pt-search-hit")
+  await expect(hit).toHaveCount(1)
+  const gate = await holdTeamLookup(page, f.api + "threads/" + session.id + "/messages?before=")
+  try {
+    await hit.click()
+    await gate.started
+    const replacement = await f.owner.call("admin/projects/" + project.id + "/replacements", {
+      ...await f.owner.guard(), projectRevision: project.revision,
+    })
+    await f.enroll({ code: replacement.code, projectId: project.id, approval: false, grantOwner: true })
+    await expect(dialog(page)).toHaveCount(0)
+    await gate.cancelled
+  } finally { await gate.resume() }
+  await expect(page.locator(".pt-found")).toHaveCount(0)
+  await expect(page.locator(".pt-search-hit")).toHaveCount(0)
+  await expect(page.getByRole("heading", { name: "Shared projects" })).toBeVisible()
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  await button(page, "Search messages").click()
+  await expect(dialog(page).getByRole("searchbox")).toHaveValue("")
 })

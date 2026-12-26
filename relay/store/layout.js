@@ -6,7 +6,8 @@
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
 const { replacementTarget, verifyTarget } = require("./active-file");
-const { stamp, sameVersion } = require("./pressure");
+const { stamp, sameVersion, fileStamp } = require("./pressure");
+const { reserved } = require("./migration");
 const { boundManifest, MAX_MANIFEST_READ } = require("./recovery");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -15,6 +16,7 @@ const { StringDecoder } = require("node:string_decoder");
 const {
   UNCLASSIFIED_SEG,
   FIRST_BATCH_FILE,
+  MIGRATION_PAGE_FILE,
   MIGRATION_ARTIFACT,
   MANIFEST_VERSION,
   CKPT_TMP_RE,
@@ -45,6 +47,14 @@ function roomFiles(dir, { strict = false, roomId } = {}) {
   const artifacts = [];
   for (const name of names) {
     if (name.startsWith(prefix)) artifacts.push(name);
+    if (name.startsWith(".incoming!")) {
+      const id = MIGRATION_PAGE_FILE.exec(name)?.[1];
+      const file = path.join(dir, name);
+      if (id && (!roomId || id === roomId) && !reserved(file)) {
+        try { if (fileStamp(file)) fs.unlinkSync(file); } catch {}
+      }
+      continue;
+    }
     if (!name.startsWith(".append!")) continue;
     const id = FIRST_BATCH_FILE.exec(name)?.[1];
     if (id && (!roomId || roomId === id)) {
@@ -74,6 +84,24 @@ function roomFiles(dir, { strict = false, roomId } = {}) {
     if (MIGRATION_ARTIFACT.exec(name)?.[3] === "new") fs.unlinkSync(path.join(dir, name));
   }
   return fs.readdirSync(dir);
+}
+
+// An external restore may introduce a segment even when every previously
+// known inode is unchanged. Never retire such a file as part of a branch
+// swap. Check once before staging and once at the commit boundary.
+function checkSegments(names, sidecar, target, retired = false) {
+  if (!target) return;
+  const expected = new Set(retired ? [] : target.parts.map(part => path.basename(part.file)));
+  const changed = () => {
+    const error = new Error("The set of transcript segments changed.");
+    error.code = "TRANSCRIPT_CHANGED";
+    throw error;
+  };
+  for (const name of names) {
+    if (!name.endsWith(".jsonl") || !sidecar.test(name)) continue;
+    if (!expected.delete(name)) changed();
+  }
+  if (expected.size) changed();
 }
 
 const layoutMethods = {
@@ -276,7 +304,7 @@ const layoutMethods = {
   /** Publish a complete replacement in one atomic rename. A migration is
    *  one batch, so even an oversized segment seals on the next append.
    *  Reuse the same rollback procedure after I/O failure and on cold open. */
-  _publishMigration(room, data) {
+  _publishMigration(room, data, candidate = null) {
     const { id, rev, dir, file } = room;
     const prefix = path.join(dir, `.migrate!${id}!${rev}!`);
     const staged = prefix + "new.tmp";
@@ -286,23 +314,39 @@ const layoutMethods = {
     previous._rollbackPending = false;
     room._replaceTarget = replacementTarget(previous, this._indexJobs.get(id)?.layout);
     verifyTarget(room._replaceTarget, true);
+    checkSegments(names, sidecar, room._replaceTarget);
     if (names.includes(path.basename(file))) fs.accessSync(file, fs.constants.W_OK);
-    const fd = fs.openSync(staged, "wx", 0o600);
+    // A prepared page stream already has the complete JSONL framing.
+    // Transfer ownership to the existing rollback protocol without copying
+    // the full history into memory a second time.
+    if (candidate) {
+      if (candidate.next !== room || !sameVersion(candidate.stamp, fileStamp(candidate.file)) ||
+          candidate.stamp.size !== candidate.bytes || fs.existsSync(staged)) {
+        throw new Error("The staged migration changed.");
+      }
+      fs.renameSync(candidate.file, staged);
+    } else fs.closeSync(fs.openSync(staged, "wx", 0o600));
     try {
-      fs.closeSync(fd);
-      if (data.length) {
+      if (candidate) {
+        const current = fileStamp(staged);
+        if (!current || current.dev !== candidate.stamp.dev || current.ino !== candidate.stamp.ino ||
+            current.size !== candidate.bytes) throw new Error("The staged migration changed.");
+      } else if (data.length) {
         const result = this._appendBatch({ ...room, file: staged, _fileStamp: null }, data, room.buf.length);
         if (!result.ok) throw result.error || new Error("Failed to stage transcript");
       }
       if (!this._fsyncFile(staged)) throw new Error("failed to sync staged transcript");
       this._fsyncDir(dir, { strict: true });
       verifyTarget(room._replaceTarget, true);
-      for (const name of names) {
+      const beforeCommit = room._replaceTarget ? fs.readdirSync(dir) : names;
+      checkSegments(beforeCommit, sidecar, room._replaceTarget);
+      for (const name of beforeCommit) {
         const match = sidecar.exec(name);
         if (match) fs.renameSync(path.join(dir, name), prefix + match[1] + ".tmp");
       }
       this._fsyncDir(dir, { strict: true });
       verifyTarget(room._replaceTarget);
+      if (room._replaceTarget) checkSegments(fs.readdirSync(dir), sidecar, room._replaceTarget, true);
       fs.renameSync(staged, file);
       room._replaceTarget = null;
     } catch (error) {
@@ -593,8 +637,10 @@ const layoutMethods = {
         continue;
       }
       for (const name of names) {
-        if (!CKPT_TMP_RE.test(name)) continue;
+        const page = MIGRATION_PAGE_FILE.test(name);
+        if (!page && !CKPT_TMP_RE.test(name)) continue;
         const file = path.join(dir, name);
+        if (page && reserved(file)) continue;
         try {
           const st = fs.statSync(file);
           if (!st.isFile() || st.mtimeMs > cutoff) continue;

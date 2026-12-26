@@ -31,7 +31,7 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
           logins++
           current = ws
           send(ws, { ...viewerHello, boot: "relay" + logins,
-            caps: ["err.v5", "sync.v3", "device.token", "msg.cid"], devices, rooms })
+            caps: ["err.v5", "sync.v3", "device.token"], devices, rooms })
         } else if (msg.type === "query") {
           send(ws, emptyData(msg))
         } else if (msg.type === "subscribe") {
@@ -165,7 +165,7 @@ async function openLibrary(page: Page) {
       if (frame.type === "auth") {
         current = ws
         send({ ...viewerHello, boot: ws.url(),
-          caps: ["err.v5", "sync.v3", "device.token", "msg.cid"], devices, rooms })
+          caps: ["err.v5", "sync.v3", "device.token"], devices, rooms })
       } else if (frame.type === "query") {
         if (frame.op !== "sessions.list") return send(emptyData(frame))
         const reply = (body: object) => send({ type: "result", op: frame.op, id, ok: true, data: {

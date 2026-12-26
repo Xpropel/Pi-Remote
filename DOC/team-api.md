@@ -117,7 +117,17 @@ Paged collections return `items` with at most 40 rows and `page` containing null
 
 Project lists sort by device and name. Threads sort by descending update time and ID. Member lists sort by descending creation time and ID. Task and audit pages sort by descending sequence. Changes can move or remove rows between requests. If a page empties, return to the prior page or restart at the beginning. Keep the selected conversation and its draft independent of the visible list page.
 
-A nonempty `q` up to 120 UTF-16 units filters projects, threads, administrative members, grants, project members and activity. Search uses literal substrings with ASCII case folding. A 32-digit hexadecimal audit query finds exact request or target IDs. Other audit queries search action identifiers, actor and related names. Avoid sending secrets in search queries.
+A nonempty `q` up to 120 UTF-16 units filters projects, threads, administrative members, grants, project members and activity. Search trims the query, normalizes it to NFC and compares literal substrings. Letter case is ignored for ASCII and for terms containing accented or other cased Unicode letters. Accents remain significant. A percent sign is literal. Avoid sending secrets in search queries.
+
+Administrators can search `GET admin/audit` by action identifier, actor, target name or related member name. A 32-digit hexadecimal `q` finds exact request and target IDs, ignoring letter case. Omit `labels` for an ID lookup.
+
+Use `labels` to match visible names for actions in the client's language. The served OpenAPI parameter contains the complete list of accepted labels. Send one comma-separated list of distinct values, using form serialization with `explode: false`. Most labels are exact action identifiers. Two labels cover groups. `system` selects rows with no actor and `denied` selects actions beginning with `deny_`.
+
+- `GET admin/audit?labels=login,revoke_login` finds sign-ins and members signing out another device.
+- `GET admin/audit?q=Signed+in&labels=login` finds sign-ins **or** the same words in names or identifiers. Each event appears only once, even when both predicates match.
+- Keep both `q` and `labels` in the same order across pages. Changing a label, supplying an unknown or duplicate label, or combining labels with an exact ID returns HTTP 400. Results are ordered by event sequence.
+
+The web client combines automatic activity refreshes during a burst. Scrolling down or selecting a request ID holds the visible page and cancels any pending refresh. Returning to the top resumes updates. The jump button requests the newest page for the current filter. Search, page navigation and manual refresh remain interactive. A change of account or loss of administrator access discards the page.
 
 ### Read a conversation
 
@@ -128,9 +138,41 @@ Use `GET threads/{threadId}/messages?since=0` to open the latest window. Message
 - `?after=<previous>` returns the nearest newer window from an older page. Message cursors are decimal sequence strings. `before`, `after` and `since` are mutually exclusive.
 - A reply with `stopReason` equal to `length` was cut off. A continuation requires a deliberate new task. Treat only committed rows as the shared record.
 
-The web client retains one recent window and one overlap row while following the latest messages. The upper bound is 704 KiB of committed message bodies. Scrolling back holds the page being read separately, with the same per-window bound. New arrivals keep updating the recent window. They cannot silently extend the reading page or move the reader to the end.
+The web client retains one recent window and one overlap row while following the latest messages. The upper bound is 704 KiB of committed message bodies. Scrolling back holds the page being read separately. Loading additional pages extends that reading window up to 160 rows or 1 MiB. At the limit the rows farthest from the newly loaded page leave the viewport and can be requested again. New arrivals update the recent window independently.
 
-When the windows lose contact, show a gap and request `?after=<last-held-seq>` to load the next part in reading order. Keep deliberate page loads until the reader moves into the newer window or returns to the latest messages. Rows can arrive in another thread between two consecutive local messages. Use known overlaps and observed successors across updates to distinguish a missing interval from a normal jump in sequence numbers. Jumping to the latest view can cancel an in-flight historical read. Older messages remain available on the server.
+When the windows lose contact, show a gap and request `?after=<last-held-seq>` to load the next part in reading order. To go back, use `?before=<first-held-seq>`. Retain a common boundary row across each page load and keep it in place while deferred content settles. Rows can arrive in another thread between two consecutive local messages. Use known overlaps and observed neighbors to distinguish a missing interval from a normal jump in sequence numbers. Returning to the latest view cancels any pending historical read.
+
+### Search committed messages
+
+Only begin a search after the person asks for it. Send `POST threads/{threadId}/messages/search` with a JSON body. The OpenAPI operation is `searchMessages` and has `x-read-only` set to true. It does not submit work, call Pi or create a write receipt. Keep search terms and excerpts out of URLs, referrers, analytics and application logs.
+
+~~~json
+{
+  "projectRevision": 3,
+  "term": "Delivery estimate"
+}
+~~~
+
+Each request checks the current login, project revision and view grant. An administrator also needs a grant. The search covers only committed user and assistant messages in the selected conversation. It skips drafts, pending requests, review feedback, streaming previews and historical rows containing a team credential marker. No separate index or copy of message text is maintained.
+
+The term must contain a non-whitespace character and fit within 120 UTF-16 units. It is a literal, case-insensitive Unicode match against the original source. Spaces, punctuation and Markdown syntax matter. The client and service both reject a team credential marker. The service returns the first match per message, starting with the newest message.
+
+| Response field | Meaning |
+| --- | --- |
+| `threadId`, `projectId`, `projectRevision` | Check against the active view before displaying anything. |
+| `upper` | Highest message sequence at the start of this search. New commits are visible after a fresh search. |
+| `scan.first`, `scan.last` | Newest and oldest sequence examined on this page, both inclusive. These and `upper` are null for an empty conversation. |
+| `scan.count`, `scan.bytes` | Number of messages checked and UTF-8 bytes of message bodies examined. |
+| `items` | Descending `seq`, with `newer` giving the adjacent newer sequence or null, plus task ID, role, author, creation time and an excerpt. |
+| `page.next` | Opaque continuation or null when finished. `page.previous` is always null. |
+
+An empty `items` list can have a continuation. Resend the same body with `cursor` set to `page.next`. Verify the same `upper` and a strictly lower `scan.first` than the preceding `scan.last`. The cursor is bound to the service instance, login, authority revision, project, thread, term and scan boundary. Restart the search after a service restart or a new login. If the project changes, refresh access before searching again.
+
+One request examines at most 256 rows or 1 MiB of message bodies and returns at most 12 matches. The service also checks an 8 ms processing budget between messages after the first. Scheduling, I/O and the current message can take longer. The web client stops on the first matching page, after 12 requests, at a cumulative 8 MiB budget or after two seconds. Further scanning requires another explicit action. Cancel pending requests and clear results when the term, login, thread or worker revision changes.
+
+Excerpt fields `prefix` and `suffix` contain at most 96 UTF-16 units each. `offset` is the zero-based UTF-16 offset of `match` in the original message of length `units`. Render all excerpt fields as text. To open a result, request `GET threads/{threadId}/messages?before=<seq+1>`. Verify that the last message has the selected sequence, task ID, role, author, time and length, and verify the original excerpt at the returned offset. Keep the live tail separate, as with ordinary history paging.
+
+The web client initially renders up to 4,096 UTF-16 units of nearby source plus the match. Longer messages can be expanded without another request. Switching back to the formatted message tries to keep the match in view. Some Markdown syntax and link destinations are visible only in the source.
 
 ## Durable writes and tasks
 
@@ -337,9 +379,12 @@ Developers edit [the route table](../team/protocol/contract.mts), [models](../te
 node team/protocol/sync.mjs --check
 node --test test/team-*.test.*
 node test/labs/team-scale.mjs --rounds 3
+node test/labs/team-audit.mjs --records 55000 --rounds 6
 ~~~
 
 The scale lab creates a disposable database with synthetic members, grants, 55,000 tasks and 12 simultaneous loopback viewers. It validates exact streamed bytes and reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
+
+The audit lab runs sparse activity searches while another member opens the project list. It measures both HTTP requests. Add `--browser` to check that an event stays in place as new activity arrives.
 
 Run browser measurements from a disposable checkout after building the matching production `ui/`. Provide Playwright Chromium or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to a local Chromium binary. The browser lab uses a 390 × 844 viewport with optional emulated CPU and network limits. Try `markdown`, `code`, `plain` and `unicode` replies. Input and frame observations include automation overhead. Compressed asset sizes are local gzip estimates.
 
@@ -347,8 +392,11 @@ Run browser measurements from a disposable checkout after building the matching 
 node test/labs/team-browser.mjs --rounds 2 --cpu 4 --latency 35 --kib 160 --shape markdown
 node test/labs/team-workload.mjs --rounds 3 --cpu 4
 node test/labs/team-history.mjs --mode reader --turns 120 --kib 64 --cpu 4
+node test/labs/team-history.mjs --mode paging --turns 120 --kib 64 --cpu 4
+node test/labs/team-history.mjs --mode search --turns 120 --kib 64 --cpu 4
+node test/labs/team-audit.mjs --browser --cpu 4 --writes 48
 ~~~
 
 The workload lab runs six independent synthetic workers and members while a foreground phone types and reads. It checks accepted reply counts and reports latency percentiles. Use `--usage-reads` to include repeated project report requests. These are measurements on the current machine, with no external models or profiles.
 
-The history lab measures a phone kept on an earlier question as new replies arrive. It checks reading position, visible gaps, bounded message counts and draft retention. Reports include browser heap after garbage collection, long tasks, submission through rendering and text input through two animation frames. Use `--mode following` for a phone that stays at the end.
+The history lab measures a phone kept on an earlier question as new replies arrive. It checks reading position, visible gaps, bounded message counts and draft retention. Reports include browser heap after garbage collection, long tasks, submission through rendering and text input through two animation frames. Use `--mode following` for a phone that stays at the end. Use `--mode paging` to navigate from the newest page to the oldest and back, checking every boundary and every message sequence. Use `--mode search` to locate a sentence in the second reply and verify the highlighted source, request count and transferred bytes.

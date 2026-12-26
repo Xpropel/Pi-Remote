@@ -278,3 +278,144 @@ test("read failures, non-regular transcript paths and pending migrations cannot 
   assert.equal(data.skippedFiles, 2)
   assert.equal(data.truncated, true)
 })
+
+const previewOp = "sessions.preview"
+const exportOp = "sessions.export"
+const selected = row => ({ deviceId, sessionId: row.id })
+const forExport = row => ({ ...selected(row), fileRevision: row.fileRevision, clearedAt: row.clearedAt ?? 0 })
+const reading = frame => frame.type === "session_preview" || frame.type === "session_file"
+const previewBody = (read, text) => ({
+  type: "session_archive", deviceId, previewId: read.previewId, fileRevision: read.fileRevision,
+  session: { id: read.sessionId, messages: [{ id: "user", role: "user", text }] },
+})
+const exportBody = (row, read, text) => ({
+  type: "session_file_result", deviceId, requestId: read.requestId, ok: true,
+  data: { ...selected(row), fileRevision: row.fileRevision, text, format: "text",
+    bytes: Buffer.byteLength(text), chars: text.length },
+})
+
+async function watchPreview(peer, row, id) {
+  const first = await peer.call(previewOp, selected(row), id)
+  if (first.state !== "loading") return first
+  return (await peer.next(m => m.type === "update" && m.id === id && m.data?.state !== "loading")).data
+}
+
+test("a cold history sealed during preview and export cannot expose either response", async t => {
+  const { a, b, pc, path, rows, relay } = await fixture(t)
+  const item = rows[0]
+  fs.writeFileSync(path(0), header + " ".repeat(seal.length))
+  const preview = watchPreview(a, item, "watch")
+  const exporting = b.request(exportOp, forExport(item))
+  const first = await pc.next(m => m.type === "session_preview")
+  const second = await pc.next(m => m.type === "session_file")
+  const marker = "closed after the computer started reading"
+  fs.writeFileSync(path(0), header + seal)
+  pc.send(previewBody(first, marker))
+  pc.send(exportBody(item, second, marker))
+  const results = await Promise.all([preview, exporting])
+  assert.deepEqual([results[0].code, results[1].error?.code], ["crypto_required", "crypto_required"])
+  assert.equal(JSON.stringify(results).includes(marker), false)
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+})
+
+test("a previously cached preview is private when encryption appears in a separate checkpoint", async t => {
+  const { a, b, pc, path, rows, relay } = await fixture(t)
+  const item = rows[1]
+  const marker = "only for the first read"
+  const readingBody = watchPreview(a, item, "watch")
+  pc.send(previewBody(await pc.next(m => m.type === "session_preview"), marker))
+  assert.ok(JSON.stringify(await readingBody).includes(marker))
+  assert.ok(relay.rooms.archiveCache.bytes > 0)
+  fs.writeFileSync(path(1, "ckpt.json"), JSON.stringify({ metaExtra: JSON.parse(seal) }))
+  const blocked = await watchPreview(b, item, "lock")
+  assert.equal(blocked.code, "crypto_required")
+  assert.equal(JSON.stringify(blocked).includes(marker), false)
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+  await barrier(pc)
+  assert.ok(!pc.messages.some(reading))
+})
+
+test("a pending migration never authorizes a plaintext computer request", async t => {
+  const { a, b, pc, directory, rows } = await fixture(t)
+  const item = rows[2]
+  fs.writeFileSync(join(directory, ".migrate!" + item.id + "!rev!old.tmp"), header)
+  const send = a.request(exportOp, forExport(item))
+  const readingPreview = watchPreview(b, item, "underway")
+  const [exported, viewed] = await Promise.all([send, readingPreview])
+  assert.deepEqual([exported.error?.code, viewed.code], ["crypto_required", "crypto_required"])
+  await barrier(pc)
+  assert.ok(!pc.messages.some(reading))
+})
+
+for (const remaining of ["preview", "export", "neither"]) {
+  test("overlapping preview and export share one disk scan and keep only " + remaining, async t => {
+    const { a, b, rows, pc, path, directory, relay } = await fixture(t)
+    fs.writeFileSync(path(0), header)
+    const row = rows[0]
+    const gate = stallDirectory(t, directory)
+    const read = await a.call(previewOp, selected(row), "pick")
+    assert.equal(read.state, "loading")
+    await gate.started
+    b.send({ type: "query", op: exportOp, id: "save", params: b.scoped(exportOp, forExport(row)) })
+    await barrier(b)
+    if (remaining !== "preview") a.send({ type: "cancel", op: previewOp, id: "pick" })
+    if (remaining !== "export") b.send({ type: "cancel", op: exportOp, id: "save" })
+    await Promise.all([barrier(a), barrier(b)])
+    assert.equal((await a.call("sessions.list", { deviceId })).total, rows.length)
+    assert.ok(!pc.messages.some(reading))
+    gate.release()
+    if (remaining === "preview") {
+      const handoff = await pc.next(reading)
+      assert.equal(handoff.type, "session_preview")
+      assert.equal(handoff.requireSealed, false)
+      pc.send(previewBody(handoff, "for a only"))
+      const ready = await a.next(m => m.id === "pick" && m.type === "update")
+      assert.equal(ready.data.session.messages[0].text, "for a only")
+    } else if (remaining === "export") {
+      const handoff = await pc.next(reading)
+      assert.equal(handoff.type, "session_file")
+      pc.send(exportBody(row, handoff, "for b only"))
+      assert.equal((await b.next(m => m.id === "save")).data.text, "for b only")
+    } else {
+      // A new read is independent, even if the old fs operation is
+      // still resolving. No fake cancellation goes out to the computer.
+      const scan = a.call(op, params)
+      const task = await pc.next(m => offered(m) || reading(m))
+      assert.ok(offered(task))
+      pc.send({ type: "content_result", deviceId, requestId: task.requestId, ok: true, data: {
+        results: [], partialFiles: 0, skippedFiles: 0, scannedFiles: task.files.length,
+      } })
+      await scan
+    }
+    assert.equal(gate.count(), remaining === "neither" ? 2 : 1)
+    assert.equal(relay.devices.get(deviceId).conn._previewRequests.size, 0)
+    await Promise.all([barrier(a), barrier(b), barrier(pc)])
+    assert.equal(pc.messages.some(m => reading(m) || /^(session_preview|session_file)_cancel$/.test(m.type)), false)
+    assert.ok(!a.messages.some(m => m.id === "pick"))
+    assert.ok(!b.messages.some(m => m.id === "save"))
+  })
+}
+
+test("a changed path cannot claim a preview or export on an unchanged revision string", async t => {
+  const { a, b, rows, pc, path, catalog } = await fixture(t)
+  fs.writeFileSync(path(0), header)
+  const row = rows[0]
+  const initial = await a.call(previewOp, selected(row), "pick")
+  assert.equal(initial.state, "loading")
+  const first = await pc.next(f => f.type === "session_preview")
+  const exportRead = b.request(exportOp, forExport(row))
+  const file = await pc.next(f => f.type === "session_file")
+  const changed = { ...row, cwd: "/different", path: "/sessions/renamed.jsonl" }
+  await catalog.publish([changed])
+  const canceled = await pc.next(m => m.type === "session_preview_cancel")
+  assert.equal(canceled.previewId, first.previewId)
+  const second = await pc.next(f => f.type === "session_preview")
+  assert.notEqual(first.previewId, second.previewId)
+  pc.send(exportBody(row, file, "obsolete"))
+  assert.equal((await exportRead).error.code, "revision_conflict")
+  pc.send(previewBody(first, "obsolete"))
+  pc.send(previewBody(second, "current"))
+  const latest = await a.next(m => m.id === "pick" && m.data?.state === "ready")
+  assert.equal(latest.data.session.messages[0].text, "current")
+  assert.equal(JSON.stringify(a.messages).includes("obsolete"), false)
+})

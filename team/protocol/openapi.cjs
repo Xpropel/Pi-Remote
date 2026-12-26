@@ -15,7 +15,8 @@ for (const [operationId, route] of Object.entries(operations)) {
     in: "path", name, required: true, schema: id.json,
   }))
   for (const [name, schema] of Object.entries(route.query.json.properties)) {
-    parameters.push({ in: "query", name, required: route.query.json.required.includes(name), schema })
+    parameters.push({ in: "query", name, required: route.query.json.required.includes(name), schema,
+      ...(schema.type === "array" ? { style: "form", explode: false } : {}) })
   }
   const path = BASE + route.path
   const exclusive = directions.filter(name => Object.hasOwn(route.query.json.properties, name))
@@ -36,6 +37,10 @@ for (const [operationId, route] of Object.entries(operations)) {
       },
     },
     "x-replayable": route.durable,
+    ...(route.readOnly ? {
+      "x-read-only": true,
+      description: "Search committed messages in one authorized thread. Submit text in the body. Continue with the same term and project revision, even when a page contains no matches. The cursor binds the original upper sequence and last scanned row.",
+    } : {}),
     ...(route.method === "PUT" ? { "x-idempotent": true } : {}),
     ...(exclusive.length > 1 ? { "x-exclusive-query": exclusive } : {}),
     ...(route.surface === "admin" && route.method !== "GET" || ["deleteThread", "revokeLogin"].includes(operationId)

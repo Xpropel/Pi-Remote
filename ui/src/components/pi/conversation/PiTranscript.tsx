@@ -18,9 +18,11 @@ import { AgentProse, ChatColumn, InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { piAgoEn, piDuration, piThinkSeconds, piTokens } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
+import { earlierPage, newerPage, pageSettled, positionedPage, rejoinLoadedTail, type ReadingPage } from "@/pi/model/readingPage"
+import { useBranchRead, type BranchSource } from "@/pi/hooks/useBranchRead"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { usePiStickToBottom } from "@/pi/hooks/usePiStickToBottom"
-import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, readingWindow, showEarlierText, showNewerText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
+import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, showEarlierText, showNewerText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
 import { FileRefOriginContext, PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
@@ -75,7 +77,7 @@ export interface PiTranscriptProps {
   /** Stream top notice line (PiStreamTopLine: backfill error, offline read-only, unloaded hint...). */
   topLine?: ReactNode
   /** Only offer a network read after all locally available items are visible. */
-  history?: { line: PiStreamTopLineItem; loads: number }
+  history?: BranchSource
   /**
    * Turn in progress: hides elapsed duration and action row; shows "Working 42s" at stream tail.
    * line: false = turn still active without rendering running row (while awaiting user reply, state lives on the approval card only, §5).
@@ -114,6 +116,8 @@ export interface PiTranscriptProps {
   static?: boolean
   /** Session identifier: changing switches session (resets render window to 300, scrolls to bottom, fades in). */
   sessionKey?: string
+  evicted?: number
+  onDetached?: (rows: readonly PiItem[] | null) => void
   /** Interactive: called when stick-to-bottom state changes (fires once on mount). Container forwards scrollDown / newCount to tray. */
   onStickChange?: (state: PiStickChange) => void
   /** Interactive: clicked an image inside a user card or read result (opens lightbox). */
@@ -202,38 +206,40 @@ function desktopColumn(layout: "centered" | "pane") {
 function PiTranscriptLive(props: PiTranscriptProps) {
   const { items, variant, scroll = "bottom", layout = "centered", autoScroll = true, className, sessionKey, onStickChange, ref } = props
   const phone = variant === "phone"
-  const [first, setFirst] = useState<string | null>(null)
-  const win = useMemo(() => readingWindow(items, first), [items, first])
-  const follow = autoScroll && !win.newer
+  const [page, setPage] = useState<ReadingPage | null>(null)
+  const win = useMemo(() => positionedPage(items, page), [items, page])
+  const { onDetached, evicted = 0 } = props
+  useLayoutEffect(() => { onDetached?.(win.detached ? win.visible : null) }, [onDetached, win.detached, win.visible])
+  const { earlier, newer, cancel, read } = useBranchRead(sessionKey, props.history, page, win, setPage)
+  const follow = autoScroll && !win.ahead
   const stick = usePiStickToBottom(follow)
-  const atBottom = !win.newer && stick.atBottom
+  const atBottom = !win.ahead && stick.atBottom
   const { pageTransitionMs } = usePiMotion()
-  const loads = props.history?.loads ?? 0
-  const [shownLoads, setShownLoads] = useState(loads)
   const [mark, setMark] = useState<{ key: string; at: number } | null>(null)
   const [shownKey, setShownKey] = useState(sessionKey)
   const switched = sessionKey !== shownKey
+  const joined = rejoinLoadedTail(page, items)
   if (switched) {
     setShownKey(sessionKey)
-    setFirst(null)
+    setPage(null)
     setMark(null)
-  }
-  if (loads !== shownLoads) {
-    setShownLoads(loads)
-    if (!switched && loads > shownLoads) setFirst(items[0]?.key ?? null)
+  } else if (joined !== page) {
+    setPage(joined)
+  } else if (page && pageSettled(page, win.visible)) {
+    setPage({ ...page, visible: win.visible })
   }
   // Leaving the tail freezes the start of the visible range, even if new
   // messages arrive. Only a real return to the latest page releases it.
   const lastKey = lastKeyOf(items)
   if (!switched && !atBottom && mark == null && lastKey != null) {
-    setMark({ key: lastKey, at: items.length - 1 })
-    if (first == null) setFirst(win.visible[0]?.key ?? null)
+    setMark({ key: lastKey, at: evicted + items.length - 1 })
+    if (!page) setPage({ visible: win.visible, root: !win.hidden && !props.history?.history.truncated })
   }
   if (atBottom && mark != null) {
     setMark(null)
-    setFirst(null)
+    setPage(null)
   }
-  const newCount = atBottom ? 0 : newItemsAfter(items, mark?.key ?? null, mark?.at)
+  const newCount = atBottom ? 0 : newItemsAfter(items, mark?.key ?? null, mark?.at, evicted)
 
   /** Phone = root node; desktop = empty tail anchor (ChatColumn does not expose scroll ref, so search upward from anchor). */
   const anchorRef = useRef<HTMLDivElement>(null)
@@ -279,15 +285,16 @@ function PiTranscriptLive(props: PiTranscriptProps) {
 
   const jumping = useRef(false)
   const jumpToLatest = useCallback(() => {
-    if (!win.newer) return scrollToBottom()
+    cancel()
+    if (!win.ahead) return scrollToBottom()
     jumping.current = true
-    setFirst(null)
-  }, [win.newer, scrollToBottom])
+    setPage(null)
+  }, [win.ahead, scrollToBottom, cancel])
   useLayoutEffect(() => {
-    if (!jumping.current || first != null) return
+    if (!jumping.current || page != null) return
     jumping.current = false
     scrollToBottom(true)
-  }, [first, scrollToBottom])
+  }, [page, scrollToBottom])
   const sentLast = useRef(lastKey)
   useLayoutEffect(() => {
     const prev = sentLast.current
@@ -306,25 +313,37 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     restore.current = { node, y: node?.getBoundingClientRect().top ?? 0, top: el.scrollTop, distance: el.scrollHeight - el.scrollTop, session: sessionKey, remote: direction === "remote" }
   }, [sessionKey])
   const showEarlier = useCallback(() => {
+    cancel()
     remember("earlier")
-    setFirst(win.earlierKey)
-  }, [remember, win.earlierKey])
-  const showNewer = useCallback(() => {
+    setPage(earlierPage(items, win))
+  }, [cancel, remember, items, win])
+  const stayedAtEdge = () => {
+    const prior = restore.current
+    const root = scrollerRef.current
+    return !!root && !!prior && Math.abs(root.scrollTop - prior.top) < 64
+  }
+  const showNewer = () => {
+    if (win.remoteAhead && (page?.leaf || !props.history)) return jumpToLatest()
     remember("newer")
-    setFirst(win.newerKey)
-  }, [remember, win.newerKey])
-  const loadHistory = props.history?.line.onAction
-  const requestEarlier = loadHistory ? () => {
+    if (win.remoteAhead) void read("newer", stayedAtEdge)
+    else {
+      cancel()
+      setPage(newerPage(items, win))
+    }
+  }
+  const requestEarlier = () => {
     remember("remote")
-    loadHistory()
-  } : undefined
+    void read("history", stayedAtEdge)
+  }
+  const firstKey = page?.visible[0]?.key
+  const finalKey = page?.visible.at(-1)?.key
   useLayoutEffect(() => {
     const s = scrollerRef.current
     const old = restore.current
     restore.current = null
     if (!old || !s || old.session !== sessionKey || (old.remote && Math.abs(old.top - s.scrollTop) > 2)) return
     s.scrollTop = old.node?.isConnected ? s.scrollTop + old.node.getBoundingClientRect().top - old.y : s.scrollHeight - old.distance
-  }, [first, loads, sessionKey])
+  }, [firstKey, finalKey, sessionKey])
 
   // Store callback in a ref so inline functions from containers do not re-trigger reporting every render.
   const onStick = useRef(onStickChange)
@@ -344,7 +363,10 @@ function PiTranscriptLive(props: PiTranscriptProps) {
       hidden={win.hidden}
       nextPage={win.nextPage}
       onShowEarlier={showEarlier}
-      newer={win.newer}
+      newer={win.remoteAhead ? 1 : win.nextNewer}
+      newerLabel={win.remoteAhead ? (page?.leaf || !props.history ? t("Scroll to bottom") : t("Load newer messages")) : undefined}
+      newerStatus={newer ?? undefined}
+      earlierStatus={earlier ?? undefined}
       onShowNewer={showNewer}
       onRequestEarlier={requestEarlier}
       onOpenImage={props.onOpenImage}
@@ -378,6 +400,9 @@ interface TranscriptContentProps {
   /** Interactive: click handler for "Show earlier N". */
   onShowEarlier?: () => void
   newer?: number
+  newerLabel?: string
+  earlierStatus?: PiStreamTopLineItem
+  newerStatus?: PiStreamTopLineItem
   onShowNewer?: () => void
   onRequestEarlier?: () => void
   /** Interactive: click handler for images (omitted in static mode). */
@@ -395,7 +420,7 @@ const TurnTextContext = createContext<boolean | null>(null)
 const Question = memo(PiUserTurn)
 
 /** Stream content (shared by static and interactive): top line -> "Show earlier N" -> turns -> running row. */
-function TranscriptContent({ src, items, hidden, nextPage, newer = 0, onShowNewer, onShowEarlier, onRequestEarlier, onOpenImage: openImage }: TranscriptContentProps) {
+function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel, earlierStatus, newerStatus, onShowNewer, onShowEarlier, onRequestEarlier, onOpenImage: openImage }: TranscriptContentProps) {
   const {
     variant,
     density = "balanced",
@@ -439,7 +464,7 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, onShowNewe
   return (
     <>
       {topLine}
-      {!hidden && src.history && <PiStreamTopLine lines={[{ ...src.history.line, onAction: onRequestEarlier }]} />}
+      {!hidden && earlierStatus && <PiStreamTopLine lines={[{ ...earlierStatus, onAction: onRequestEarlier }]} />}
       {hidden > 0 && (
         <div data-pi-part="show-earlier" data-hidden={hidden} className="pb-(--cw-space-2)">
           <PiReceipt>
@@ -493,11 +518,11 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, onShowNewe
           </div>
         )
       })}
-      {newer > 0 ? (
+      {newerStatus ? <PiStreamTopLine lines={[{ ...newerStatus, onAction: onShowNewer }]} /> : newer > 0 ? (
         <div data-pi-part="show-newer" data-newer={newer} className="pt-(--cw-space-2)">
           <PiReceipt>
             <InlineLink className={cn("whitespace-nowrap", TOUCH_44_TEXT)} onClick={onShowNewer}>
-              {showNewerText(newer)}
+              {newerLabel ?? showNewerText(newer)}
             </InlineLink>
           </PiReceipt>
         </div>

@@ -11,6 +11,7 @@
 
 import { isMessage, keyUnavailable, protectRoomCommand, protectsArguments, sealedFrameBytes,
   type RoomCommandKeyOf, type RoomTarget } from "./data/roomCommands.ts"
+import { validPromptArgs } from "./promptArgs.generated.ts"
 import { expectedSession } from "./sessionTarget.ts"
 import type { WithdrawHistory } from "./data/sessionAccess.ts"
 import type { Authorize } from "./adminAccess.ts"
@@ -155,10 +156,16 @@ export class CommandChannel {
   /** Check before clearing a draft, starting a session or persisting a queued message. */
   acceptsMessage(room: string, command: string, message: string, cid: string, images?: readonly unknown[], key?: string,
     options?: { expectedSelection?: unknown; target?: RoomTarget }): boolean {
-    const id = "c" + (this.seq + 1) + "_000000"
-    const args = { message, ...(cid && { cid }), ...(images && { images }),
+    const args = { message, cid, ...(images && { images }),
       ...(options?.expectedSelection === undefined ? {} : { expectedSelection: options.expectedSelection }) }
-    const target = options?.target ?? this.roomTarget?.(room)
+    return this.acceptsPrompt(room, command, args, key, options?.target)
+  }
+
+  /** Check the same arguments that will be submitted, including template flags. */
+  acceptsPrompt(room: string, command: string, args: Record<string, unknown>, key?: string, owner?: RoomTarget): boolean {
+    if (!validPromptArgs(command, args)) return false
+    const id = "c" + (this.seq + 1) + "_000000"
+    const target = owner ?? this.roomTarget?.(room)
     if (target && target.enc !== false) {
       const bytes = sealedFrameBytes({ room, command, args, dedupeKey: key || id, target },
         sealed => roomFrame(id, room, command, sealed, key, target))
@@ -198,6 +205,9 @@ export class CommandChannel {
       if (target?.enc === true) return this.sealedCommand(id, room, command, args ?? {}, dedupeKey || id, target, lostMessage)
       if (target?.enc !== false) return Promise.reject(keyUnavailable())
     }
+    if (isMessage(command) && !validPromptArgs(command, args)) {
+      return Promise.reject(coded("bad_args", t("Message not sent. Review the draft and settings before sending."), false))
+    }
     const address = { room, deviceId: target?.deviceId, authority: target ?? undefined }
     const frame = () => roomFrame(id, room, command, args, dedupeKey, target)
     if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
@@ -214,6 +224,7 @@ export class CommandChannel {
    * so frontend will not time out earlier than relay if harnessStartTimeoutMs changes.
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
+    if (isMessage(command)) return Promise.reject(coded("bad_args", t("Request failed"), false))
     const id = this.nextId("c")
     const accessRevision = this.deviceAccess?.(deviceId)
     const address = { deviceId, accessRevision }
@@ -228,6 +239,7 @@ export class CommandChannel {
 
   /** Non-command frame (relay acks directly without dedupe): send once, never resend */
   raw(frame: Record<string, unknown>, lostMessage = t("No response received")): Promise<unknown> {
+    if (frame.type === "message" || frame.type === "command") return Promise.reject(coded("bad_args", t("Request failed"), false))
     const id = this.nextId("r")
     return this.start(id, String(frame.type || ""), {}, () => JSON.stringify({ ...frame, id }), false, lostMessage, null)
   }

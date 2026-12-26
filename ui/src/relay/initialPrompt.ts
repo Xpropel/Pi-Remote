@@ -17,7 +17,13 @@ export function expectedChoice(choice?: PromptSelection | null): PromptSelection
   }
 }
 
+/** A retry of an explicit slash action must preserve its original meaning.
+ * Resource prompts expand on the workstation. Ordinary prose never does. */
+export type PromptIntent = "resource" | "follow"
+export type SendContext = InitialPrompt | { intent: PromptIntent; onAccepted?: (dispatched: boolean) => void }
+
 export type InitialPrompt = {
+  intent?: "follow"
   roomId: string
   deviceId: string
   expected: PromptSelection

@@ -1,6 +1,7 @@
-import { operations, type Operation, type Result } from "./generated/contract.ts"
+import { operations, type Operation, type QueryValues, type Result } from "./generated/contract.ts"
 import {
-  activeStates, credentialKinds, has, historyStates, limits, receipt, rights, type Granted, type Member, type Page,
+  activeStates, credentialKinds, has, hasTeamCredential, historyStates, id, limits, messageLiteral, receipt, rights, searchKey,
+  type Granted, type Member, type Page,
   type Right, type TaskItem,
 } from "./generated/models.ts"
 import { objectValue, utf8Length } from "./generated/schema.ts"
@@ -9,7 +10,7 @@ type Context = {
   team?: string
   account?: Member
   params: Record<string, string>
-  query: Record<string, string>
+  query: QueryValues
   body?: Record<string, unknown> | null
 }
 type Validate<K extends Operation> = (data: Result<K>, context: Context) => boolean
@@ -110,6 +111,30 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
     }
     return true
   },
+  searchMessages: (data, c) => {
+    const { upper, scan, items, page } = data
+    const { first, last, count, bytes } = scan
+    const { term, cursor, projectRevision } = c.body ?? {}
+    if (typeof term !== "string" || data.threadId !== c.params.threadId || data.projectRevision !== projectRevision) return false
+    if (count === 0) return !cursor && !upper && !first && !last && !bytes && !items.length && !page.next
+    // A page with no hits may still advance through committed messages.
+    if (!upper || !first || !last || upper >= Number.MAX_SAFE_INTEGER || (cursor ? first >= upper : first !== upper) ||
+      first < last || count > first - last + 1 || (count === 1) !== (first === last) ||
+      items.length > count || !descending(items) || bytes < count || page.next === cursor) return false
+    const pattern = messageLiteral(term)
+    let units = 0
+    return items.every(hit => {
+      const end = hit.offset + hit.match.length
+      const left = Math.min(hit.offset, limits.searchContext) - hit.prefix.length
+      const right = Math.min(hit.units - end, limits.searchContext) - hit.suffix.length
+      units += hit.units
+      return hit.seq <= first && hit.seq >= last && units <= bytes &&
+        (hit.newer === null ? hit.seq === upper : hit.newer > hit.seq && hit.newer <= upper) &&
+        (hit.role !== "user" || hit.units <= limits.promptBytes) &&
+        left >= 0 && left <= 1 && right >= 0 && right <= 1 &&
+        pattern.exec(hit.match)?.[0] === hit.match && !hasTeamCredential(hit.prefix + hit.match + hit.suffix)
+    })
+  },
   summary: (data, c) => data.projectId === c.params.projectId && unique(data.pending) &&
     data.total === data.pending.length + data.reviews + data.history,
   usage: (data, c) => {
@@ -161,7 +186,17 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   projectMembers: (data, c) => data.projectId === c.params.projectId &&
     pageValid(data, c) && unique(data.items) && data.items.every(row => grant(row)),
   assignOwner: (data, c) => data.projectId === c.params.projectId && (data.owner?.id ?? null) === c.body?.ownerId,
-  audit: (data, c) => pageValid(data, c) && descending(data.items),
+  audit: (data, c) => {
+    if (!pageValid(data, c) || !descending(data.items)) return false
+    const term = typeof c.query.q === "string" ? searchKey(c.query.q) : ""
+    const labels = Array.isArray(c.query.labels) ? c.query.labels : []
+    if (!term && !labels.length) return true
+    if (id.is(term)) return data.items.every(row => row.requestId === term || row.target === term)
+    return data.items.every(row =>
+      (labels.includes("system") && row.actor === null) ||
+      (labels.includes("denied") && row.action.startsWith("deny_")) || labels.includes(row.action) ||
+      (term && [row.actor, row.action, row.targetName, row.relatedMember].some(value => value && searchKey(value).includes(term))))
+  },
   invite: (data, c) => credential(data.code, credentialKinds.invite, c.team) &&
     data.grantCount === Object.keys(c.body?.initialGrants ?? {}).length &&
     typeof c.body?.name === "string" && data.name === c.body.name.trim().normalize("NFC"),

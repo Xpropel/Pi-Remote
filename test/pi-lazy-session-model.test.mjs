@@ -329,7 +329,13 @@ test("useRelay.ts: supports model/thinking queries & staging on lazySession and 
 
   const flushSection = src.slice(src.indexOf("const flushLazySend = useCallback"), src.indexOf("const flushLazySend = useCallback") + 2800);
   assert.match(flushSection, /await prepareInitialPrompt\(/);
-  assert.match(flushSection, /model: pendingModel\.model, thinkingLevel: pendingModel\.thinkingLevel/);
+  // Capture the approved model and thinking level when the user sends.
+  // A later model picker interaction must not change this queued intent.
+  assert.match(src, /const staged = lazyPendingModelRef\.current\s+const expectedSelection = expectedChoice\(opts\.expected \?\? \(staged\?\.sessionId === selection\.id \? staged : null\)\)/);
+  assert.match(src, /text, images, cid: localCid, expectedSelection, mode: opts\.mode/);
+  assert.match(flushSection, /const \{ cid, images, expectedSelection \} = send/);
+  assert.match(flushSection, /message: send\.text, cid/);
+  assert.match(flushSection, /roomId: send\.sessionId, active: isStillActive, \.\.\.expectedSelection/);
   assert.match(flushSection, /args\.expectedSelection = expected/);
   assert.match(flushSection, /if \(!expected \|\| !isStillActive\(\)\) return/);
 

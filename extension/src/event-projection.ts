@@ -127,11 +127,12 @@ function entryTime(t: any): number {
  *  message as-is; custom_message -> role:"custom"; branch_summary -> branchSummary; compaction -> compactionSummary.
  *  Taking only type:"message" drops custom messages (remote bash output) and summaries that still arrive live via message_end,
  *  causing relay count mismatches and full resets on reconnect. system messages are excluded. */
-export function mirrorMessages(branch: any[]): any[] {
+export function mirrorMessages(branch: any[], ids?: string[]): any[] {
   if (!Array.isArray(branch)) return [];
   const out: any[] = [];
   for (const e of branch) {
     if (!e || typeof e !== "object") continue;
+    const before = out.length;
     if (e.type === "message") {
       const m = e.message;
       if (m && typeof m.role === "string" && m.role !== "system") out.push(addressMirroredMessage(m, e));
@@ -145,6 +146,7 @@ export function mirrorMessages(branch: any[]): any[] {
     } else if (!e.type && typeof e.role === "string" && e.role !== "system") {
       out.push(addressMirroredMessage(e, e));
     }
+    if (ids && out.length > before) ids.push(e.id);
   }
   return out;
 }
@@ -838,16 +840,6 @@ export const BASH_COMMAND_MAX_CHARS = 16000;
 export const BASH_RESULT_MAX_CHARS = 1024 * 1024;
 
 export const BASH_CONTEXT_MAX_CHARS = 100 * 1024;
-
-export function normalizeImages(list: any): any[] {
-  if (!Array.isArray(list)) return [];
-  const out: any[] = [];
-  for (const x of list) {
-    if (!x || typeof x !== "object" || typeof x.data !== "string" || !x.data) continue;
-    out.push({ type: "image", data: x.data, mimeType: typeof x.mimeType === "string" && x.mimeType ? x.mimeType : "image/png" });
-  }
-  return out;
-}
 
 /** Extract plain text from a message (string content or text blocks). */
 export function msgText(m: any): string {

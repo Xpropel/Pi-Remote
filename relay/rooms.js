@@ -771,10 +771,12 @@ function observeRoomTurnEvent(room, event, now = Date.now()) {
     if (reason) room._inboxRef.store.amendTombReason(room._inboxRef.accountId, `dialog:${room.id}:${event.dialogId}`, reason);
   }
   // A prompt can be acknowledged while it is still in the extension's queue.
-  if ((type === "remote_message_failed" || type === "remote_message_delivered" || type === "remote_message_canceled") && typeof event.cid === "string" && room._scheduleRef) {
+  if ((type === "remote_message_failed" || type === "remote_message_delivered" || type === "remote_message_canceled" ||
+       type === "remote_message_unknown") && typeof event.cid === "string" && room._scheduleRef) {
     try {
       if (type === "remote_message_delivered") room._scheduleRef.engine.noteRemoteDelivered(event.cid, now, room);
       else if (type === "remote_message_canceled") room._scheduleRef.engine.noteRemoteCanceled(event.cid, now, room);
+      else if (type === "remote_message_unknown") room._scheduleRef.engine.noteRemoteUnknown(event.cid, now, room);
       else room._scheduleRef.engine.noteRemoteFailed(event.cid, typeof event.error === "string" ? event.error : "", now, room);
     } catch {}
   }
@@ -1464,7 +1466,7 @@ class Rooms {
       return;
     }
     const commandArgs = {
-      text: entry.text,
+      message: entry.text,
       streamingBehavior: entry.segment === "follow_up" ? "followUp" : "steer",
       cid: scheduleCid(entry, fireNo),
     };
@@ -1938,19 +1940,36 @@ class Rooms {
     }
   }
 
+  attachReceipts(room) {
+    if (!this.receipts?.attach(room)) return;
+    this.invalidate(room.id);
+    this._settleRestored(room, room.finalFrames, finalFramesOf(room));
+  }
+
+  _settleRestored(room, table, frames) {
+    if (!frames.length) return;
+    const { id, accountId, deviceId } = room;
+    const current = () => this.peek(id) === room && room.accountId === accountId && room.deviceId === deviceId &&
+      room.finalFrames === table && this.receipts?.isCurrent(room, table) && !this.cleanup?.holdsRoom(id);
+    const settled = frames.filter(frame => frame.disposition !== "unknown");
+    if (settled.length) room.store?.settleRestored(id, new Set(settled.map(frame => frame.cid)), current);
+  }
+
   recoveredReceipts(roomId, table, finalFrames) {
     const room = this.peek(roomId);
     if (!room || room.finalFrames !== table) return;
     this.invalidate(roomId);
     if (!finalFrames.length) return;
-    const viewers = [...room.viewers].filter(socket => hasCap(socket, "msg.cid"));
-    if (viewers.length) broadcast(viewers, { type: "delivery_receipts", room: roomId, finalFrames }, this.config);
+    this._settleRestored(room, table, finalFrames);
+    // Every protocol 5 viewer tracks message IDs, including a tab
+    // that joined while the transcript volume was temporarily offline.
+    if (room.viewers.size) broadcast(room.viewers, { type: "delivery_receipts", room: roomId, finalFrames }, this.config);
   }
 
   /** Persist before fan-out so a viewer can miss the live event and
    * still reconcile its local outbox even across a relay restart. */
   rememberFinal(room, cid, disposition, at) {
-    recordFinalFrame(room, cid, disposition, at);
+    if (!recordFinalFrame(room, cid, disposition, at)) return;
     this.invalidate(room.id);
     this.receipts?.save(room, cid);
   }

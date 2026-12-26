@@ -1,5 +1,5 @@
-import { memo, useCallback, useState, type FormEvent } from "react"
-import { ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
 import { t, tpl } from "@/i18n/index"
 import {
   adjust, describe, has, problemOf, rights, TeamError, type Device, type Entry, type Granted, type Right,
@@ -13,7 +13,7 @@ import { Invitation } from "./Invitation"
 import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 import { usePager } from "./Pager"
-import { limits } from "./generated/models"
+import { auditLabels, id, limits, searchKey, type Audit, type AuditLabel } from "./generated/models"
 import type { Result } from "./generated/contract"
 
 type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "register" }
@@ -30,6 +30,7 @@ function projectStatus(project: Device) {
 
 export function Administration({ client, self, channel }: { client: TeamClient; self: Self; channel: Channel }) {
   const [tab, setTab] = useState(0)
+  const frame = useRef<HTMLElement>(null)
   const [draft, setDraft] = useState<Draft>()
   const [inviting, invite] = useState<{ version: number; scope?: Device }>()
   const [ticket, setTicket] = useState<Ticket>()
@@ -52,7 +53,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
     channel.changed("", "directory")
   }
   return (
-    <main className="pt-scroll">
+    <main className="pt-scroll" ref={frame}>
       <div className="pt-body pt-admin">
         <div className="pt-row">
           <h1>{t("Manage members")}</h1>
@@ -122,7 +123,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
           </>
         )}
         {tab < 2 && !version && !error && <p>{t("Loading…")}</p>}
-        {tab === 2 && <Activity client={client} channel={channel} />}
+        {tab === 2 && <Activity client={client} channel={channel} frame={frame} />}
       </div>
       {draft && <Editor client={client} draft={draft} self={self} version={version} entries={members.data?.items}
         channel={channel} completed={completed} close={() => { setDraft(undefined); channel.changed("", "directory") }} />}
@@ -417,7 +418,8 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   )
 }
 
-const auditLabels: Record<string, string> = {
+const activityText: Record<AuditLabel, string> = {
+  denied: t("Access denied"), system: t("System"),
   prepare_join: t("Member key prepared"), revoke_login: t("Device signed out"),
   initialize: t("Team created"), login: t("Signed in"), logout: t("Signed out"), join: t("Key claimed"),
   invite_grant: t("Project access included in invitation"),
@@ -435,33 +437,98 @@ const auditLabels: Record<string, string> = {
   done: t("Completed"), approve: t("Approved"), reject: t("Rejected"), dismiss: t("Dismissed"), cancel: t("Canceled"),
 }
 
-function Activity({ client, channel }: { client: TeamClient; channel: Channel }) {
+// All fields are scalar. Reuse the same entry and its native selection
+// when new activity shifts the page or a search returns unchanged rows.
+const ActivityItem = memo(function ActivityItem(row: Audit) {
+  return (
+    <div className="pt-item">
+      <span>
+        <strong><bdi>{row.actor || activityText.system}</bdi> · {row.action.startsWith("deny_") ? activityText.denied
+          : Object.hasOwn(activityText, row.action) ? activityText[row.action as AuditLabel] : row.action}</strong>
+        {row.action.startsWith("deny_") && <small className="pt-denial">{describe(new TeamError(row.action.slice(5)))}</small>}
+        <small>{new Date(row.created).toLocaleString()} · v{row.version}
+          {row.target && <> · <bdi>{row.targetName || row.target.slice(0, 10)}</bdi></>}
+          {row.relatedMember && <> · <bdi>{row.relatedMember}</bdi></>}</small>
+        {row.requestId && <small className="pt-request-id">{t("Request ID")} · <code>{row.requestId}</code></small>}
+      </span>
+    </div>
+  )
+})
+
+// An audit event can accompany every task transition. Bound repeated reads
+// during a burst independently of interactive search and navigation.
+function useActivityRevision(revision: number) {
+  const [current, setCurrent] = useState(revision)
+  const next = useRef(0)
+  useEffect(() => {
+    if (revision === current) return
+    const timer = window.setTimeout(() => {
+      next.current = performance.now() + 400
+      setCurrent(revision)
+    }, Math.max(0, next.current - performance.now()))
+    return () => window.clearTimeout(timer)
+  }, [revision, current])
+  return current
+}
+
+function Activity({ client, channel, frame }: {
+  client: TeamClient; channel: Channel; frame: RefObject<HTMLElement | null>
+}) {
   const pager = usePager()
-  const { data, error } = useTeamData(client, channel.projectReady ?
-    client.resource("audit", {}, pager.query) : undefined, channel.audit, { onData: pager.received })
+  const needle = searchKey(pager.filter)
+  // A display label may also be someone's actual name. Preserve the text
+  // query and ask for their union in one consistently paged request.
+  const labels = needle && !id.is(needle)
+    ? auditLabels.filter(key => searchKey(activityText[key]).includes(needle)) : []
+  const resource = channel.projectReady
+    ? client.resource("audit", {}, labels.length ? { ...pager.query, labels } : pager.query) : undefined
+  const key = resource?.key
+  const [held, hold] = useState<string>()
+  const [refresh, reload] = useState(0)
+  const paused = !!key && held === key
+  if (held && held !== key) hold(undefined)
+  const revision = useActivityRevision(channel.audit)
+  const { data, error, generation } = useTeamData(client, resource, revision, {
+    // A read already in flight must not replace the page after it is held.
+    onData: pager.received, paused, restart: paused ? -1 : refresh,
+  })
+  const ready = !!data
+  const newer = paused && generation !== channel.audit
+  useLayoutEffect(() => {
+    const root = frame.current
+    if (!root || !key || !ready) return
+    const scroll = () => {
+      if (root.scrollTop > 12) hold(key)
+      else if (root.scrollTop <= 0) hold(undefined)
+    }
+    root.addEventListener("scroll", scroll, { passive: true })
+    return () => root.removeEventListener("scroll", scroll)
+  }, [frame, key, ready])
+  const update = () => {
+    if (newer) {
+      pager.first()
+      frame.current?.scrollTo({ top: 0 })
+    }
+    hold(undefined)
+    reload(value => value + 1)
+  }
   return (
     <>
       {pager.search(t("Search activity"))}
-      <div className="pt-row">
-        <button className="pt-link" onClick={channel.refresh}>{t("Refresh")}</button>
+      <div className="pt-row pt-activity-head">
+        {newer ? (
+          <button type="button" className="pt-link pt-latest" onClick={update} aria-label={t("Jump to latest")} title={t("Jump to latest")}>
+            <ArrowUpToLine size={19} /><span>{t("Jump to latest")}</span>
+          </button>
+        ) : <button type="button" className="pt-link" onClick={update}>{t("Refresh")}</button>}
         {pager.controls(data?.page)}
       </div>
       {error && <p className="pt-error" role="alert">{error}</p>}
       {data && !data.items.length && <p>{t("No matching results")}</p>}
-      <div className="pt-card">
-        {data?.items.map(row => (
-          <div className="pt-item" key={row.seq}>
-            <span>
-              <strong>{row.actor || t("System")} · {row.action.startsWith("deny_") ? t("Access denied")
-                : Object.hasOwn(auditLabels, row.action) ? auditLabels[row.action] : row.action}</strong>
-              {row.action.startsWith("deny_") && <small className="pt-denial">{describe(new TeamError(row.action.slice(5)))}</small>}
-              <small>{new Date(row.created).toLocaleString()} · v{row.version}
-                {row.target && <> · <bdi>{row.targetName || row.target.slice(0, 10)}</bdi></>}
-                {row.relatedMember && <> · <bdi>{row.relatedMember}</bdi></>}</small>
-              {row.requestId && <small className="pt-request-id">{t("Request ID")} · <code>{row.requestId}</code></small>}
-            </span>
-          </div>
-        ))}
+      <div className="pt-card pt-activity" onPointerDown={event => {
+        if (event.target instanceof Element && event.target.closest("code")) hold(key)
+      }}>
+        {data?.items.map(row => <ActivityItem key={row.seq} {...row} />)}
       </div>
     </>
   )

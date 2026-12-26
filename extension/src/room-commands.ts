@@ -74,7 +74,7 @@ export function roomCommandContext(bridge: any, msg: any, room: string, command:
   if (!roomCommandObject(outer) || outer.enc !== 1 ||
       typeof outer.binding !== "string" || !ROOM_COMMAND_BINDING.test(outer.binding) ||
       Object.keys(outer).some(k => k !== "enc" && k !== "ct" && k !== "binding" && k !== "cid") ||
-      (Object.hasOwn(outer, "cid") && (!ROOM_MESSAGE_COMMANDS.has(command) || !validCid(outer.cid)))) {
+      (ROOM_MESSAGE_COMMANDS.has(command) ? !validCid(outer.cid) : Object.hasOwn(outer, "cid"))) {
     throw new RemoteError("crypto_required");
   }
   checkCommandCiphertext(outer.ct);
@@ -163,8 +163,19 @@ export function waitForRoomActivation(bridge: any, frame: any, wire: string): bo
       device: bridge.deviceKey.deviceId, account: state.accountId, ack: bridge.ackReportedFp,
       frames: [], bytes: 0,
     };
-    saved.timer = setTimeout(() => {
+    const expire = () => {
       if (pendingRoomReplies.get(bridge) === saved) discardRoomReplies(bridge);
+    };
+    const current = saved;
+    saved.timer = setTimeout(() => {
+      if (pendingRoomReplies.get(bridge) !== current) return;
+      // Only a still-running source check or migration extends the
+      // normal handoff window. Do not keep an unrelated reply alive.
+      if (sameRoomTransition(bridge, current) && !bridge.shareBlocked &&
+          (state.stage === "probe" || state.stage === "migrate")) {
+        current.timer = setTimeout(expire, PROTOCOL.limits.migrationIdleMs - 12000);
+        current.timer.unref?.();
+      } else expire();
     }, 12000);
     saved.timer.unref?.();
     pendingRoomReplies.set(bridge, saved);

@@ -15,6 +15,13 @@ const jiti = createJiti(import.meta.url, { interopDefault: false });
 const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.meta.url).pathname);
 const proto = (await import("../protocol/v5.json", { with: { type: "json" } })).default;
 
+function acceptedInput(bridge, content) {
+  const text = typeof content === "string" ? content : content.filter(item => item.type === "text").map(item => item.text).join("\n");
+  const images = Array.isArray(content) ? content.filter(item => item.type === "image") : [];
+  bridge.noteQueuedInput({ type: "input", source: "extension", text, images });
+  bridge.trackDelivery({ type: "before_agent_start", prompt: text, images });
+}
+
 function wired() {
   const sent = [];
   const bridge = new ext.Bridge();
@@ -23,7 +30,10 @@ function wired() {
   bridge.roomId = "r1";
   bridge.ws = { bufferedAmount: 0, send: (s) => sent.push(JSON.parse(s)), close() {} };
   const delivered = [];
-  bridge.pi = { sendUserMessage: (content, opts) => delivered.push({ content, opts }) };
+  bridge.pi = { sendUserMessage(content, opts) {
+    delivered.push({ content, opts });
+    acceptedInput(bridge, content);
+  } };
   bridge.ctx = { isIdle: () => true, model: { id: "m" } };
   return { bridge, sent, delivered };
 }
@@ -166,17 +176,18 @@ test("resource command injection: passes expandPromptTemplates only for explicit
     assert.deepEqual(data, { disposition: "started", expanded: true });
     assert.deepEqual(delivered[0].opts, { deliverAs: "steer", expandPromptTemplates: true }, "template/skill expansion delegated to pi");
     assert.equal(events(sent, "remote_message").length, 0, "command injection does not echo raw command text to avoid ghost bubbles");
-    assert.equal(bridge.pendingDeliveries.length, 0, "expanded text differs so cannot match raw delivery");
+    assert.equal(bridge.pendingDeliveries.length, 1, "an expansion needs a real user message to prove delivery");
+    assert.equal(bridge.pendingDeliveries[0].text, "", "no raw template arguments are retained in the watch");
 
     // Plain message starting with / does not enable expansion: normal echo + delivery tracking.
     await bridge.executeCommand("prompt", { message: "/not a command just plain text", cid: "plain-1" });
     assert.deepEqual(delivered[1].opts, { deliverAs: "steer" }, "plain message omits expandPromptTemplates");
     assert.deepEqual(events(sent, "remote_message").map((e) => e.cid), ["plain-1"]);
-    assert.equal(bridge.pendingDeliveries.length, 1);
+    assert.equal(bridge.pendingDeliveries.length, 2);
 
     // Explicitly requested command missing from registry: reject instead of sending raw text.
     await assert.rejects(
-      bridge.executeCommand("prompt", { message: "/gone", expandPromptTemplates: true }),
+      bridge.executeCommand("prompt", { message: "/gone", cid: "absent", expandPromptTemplates: true }),
       (e) => e.code === "not_found" && /No executable command/.test(e.message),
     );
     assert.equal(delivered.length, 2, "unknown command was not injected");
@@ -193,10 +204,12 @@ test("resource command injection: extension commands bypass model check; prompt 
   ];
   bridge.ctx.model = null;
   try {
-    await bridge.executeCommand("prompt", { message: "/deploy", expandPromptTemplates: true });
+    const sent = await bridge.executeCommand("prompt", { message: "/deploy", cid: "deploy", expandPromptTemplates: true });
+    assert.deepEqual(sent, { disposition: "dispatched", expanded: true });
+    assert.equal(bridge.pendingDeliveries.length, 0);
     assert.equal(delivered.length, 1, "extension command runs before model check");
     await assert.rejects(
-      bridge.executeCommand("prompt", { message: "/review changes", expandPromptTemplates: true }),
+      bridge.executeCommand("prompt", { message: "/review changes", cid: "review", expandPromptTemplates: true }),
       (e) => e.code === "no_model",
     );
     assert.equal(delivered.length, 1, "template is not injected without a model");
@@ -205,14 +218,19 @@ test("resource command injection: extension commands bypass model check; prompt 
   }
 });
 
-test("invalid cid is ignored: neither echoed nor confirmed on delivery", async () => {
-  const { bridge, sent } = wired();
-  await bridge.executeCommand("prompt", { message: "hi", cid: "has space" });
-  await bridge.executeCommand("prompt", { message: "hi2", cid: "x".repeat(65) });
-  assert.deepEqual(events(sent, "remote_message").map((e) => "cid" in e), [false, false]);
-  bridge.trackDelivery({ type: "message_start", message: { role: "user", content: "hi" } });
-  assert.equal(events(sent, "remote_message_delivered").length, 0);
-  quiet(bridge);
+test("every message command needs a valid cid before it can be echoed, queued or delivered", async () => {
+  for (const { bridge, sent, delivered } of [wired(), wiredBusy()]) {
+    try {
+      for (const kind of ["prompt", "steer", "follow_up"]) {
+        for (const cid of [undefined, null, "has space", "x".repeat(65)]) {
+          await assert.rejects(bridge.executeCommand(kind, { message: "hi", cid }), { code: "bad_args" });
+        }
+      }
+      assert.equal(delivered.length, 0);
+      assert.equal(bridge.remoteQueue.length, 0);
+      assert.equal(sent.length, 0);
+    } finally { quiet(bridge); }
+  }
 });
 
 test("injection failure: reports failure once with cid and error code; command_result carries the code", async () => {
@@ -220,7 +238,7 @@ test("injection failure: reports failure once with cid and error code; command_r
   bridge.pi.sendUserMessage = () => {
     throw new Error("stale extension context");
   };
-  bridge.runCommand({ id: "p1", command: "prompt", args: { message: "do this", cid: "f1" } });
+  bridge.handle({ type: "command", id: "p1", room: "r1", command: "prompt", args: { message: "do this", cid: "f1" } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const failed = events(sent, "remote_message_failed");
   assert.equal(failed.length, 1);
@@ -230,33 +248,45 @@ test("injection failure: reports failure once with cid and error code; command_r
   assert.equal(result.ok, false);
   assert.equal(result.code, "session_switched");
 
-  bridge.handle({ type: "message", room: "r1", text: "quick frame", cid: "q1" });
+  bridge.handle({ type: "command", room: "r1", id: "p2", command: "steer", args: { message: "another", cid: "q1" } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const again = events(sent, "remote_message_failed");
-  assert.equal(again.length, 2, "quick frame injection failure also reports once");
+  assert.equal(again.length, 2, "steer injection failure also reports once");
   assert.equal(again[1].cid, "q1");
+  assert.equal(sent.find(f => f.type === "command_result" && f.id === "p2").code, "session_switched");
   quiet(bridge);
 });
 
 test("compacting or no model: blocked before injection with compacting / no_model codes", async () => {
   const { bridge, sent } = wired();
   bridge.compacting = true;
-  await assert.rejects(bridge.executeCommand("prompt", { message: "a" }), (e) => e.code === "compacting");
+  await assert.rejects(bridge.executeCommand("prompt", { message: "a", cid: "blocked" }), (e) => e.code === "compacting");
   bridge.compacting = false;
   bridge.ctx.model = null;
-  await assert.rejects(bridge.executeCommand("prompt", { message: "a" }), (e) => e.code === "no_model");
+  await assert.rejects(bridge.executeCommand("prompt", { message: "a", cid: "blocked" }), (e) => e.code === "no_model");
   assert.equal(events(sent, "remote_message").length, 0, "blocked message is not echoed");
   quiet(bridge);
 });
 
-test("quick injection sent to old room after session switch emits top-level remote_message_failed with cid and code", () => {
-  const { bridge, sent } = wired();
-  bridge.handle({ type: "message", room: "old-room", text: "too late", cid: "s1" });
-  const top = sent.find((f) => f.type === "remote_message_failed");
-  assert.equal(top.room, "old-room");
-  assert.equal(top.cid, "s1");
-  assert.equal(top.code, "session_switched");
-  quiet(bridge);
+test("misdirected and uncorrelated message commands never reach another session", async () => {
+  const { bridge, sent, delivered } = wired();
+  try {
+    for (const command of ["prompt", "steer", "follow_up"]) {
+      const args = { message: "late input", cid: "s1" };
+      for (const room of ["old-room", undefined, "", ["r1"]]) {
+        const id = "stale-" + sent.length;
+        bridge.handle({ type: "command", command, room, id, args });
+        assert.equal(sent.at(-1)?.type, "command_result");
+        assert.equal(sent.at(-1).id, id);
+        assert.equal(sent.at(-1).code, "session_switched");
+      }
+      bridge.handle({ type: "command", command, room: "r1", args });
+    }
+    await bridge.cmdQueue;
+    assert.equal(delivered.length, 0);
+    assert.equal(bridge.pendingDeliveries.length, 0);
+    assert.equal(sent.some(f => f.type === "event"), false);
+  } finally { quiet(bridge); }
 });
 
 /** Records editor text before abort; abort updates pending flag and editor text to post-abort state. */
@@ -407,6 +437,7 @@ function wiredBusy() {
   bridge.pi = {
     sendUserMessage: (content, opts) => {
       delivered.push({ content, opts });
+      acceptedInput(bridge, content);
       return Promise.resolve();
     },
   };
@@ -435,7 +466,7 @@ test("message retries with the same cid survive socket replacement without dupli
     bridge.connected = bridge.authed = true;
     const retry = await bridge.cmdSendLike("follow_up", args);
     assert.equal(retry.queueId, first.queueId);
-    await bridge.inject(args.message, args.cid);
+    assert.equal((await bridge.cmdSendLike("prompt", args)).queueId, first.queueId);
     assert.equal(bridge.remoteQueue.length, 1);
     assert.equal(bridge.remoteQueueRev, 1);
     bridge.flushRemoteQueue("turn_end");
@@ -444,7 +475,7 @@ test("message retries with the same cid survive socket replacement without dupli
     setIdle(true);
     await assert.rejects(bridge.cmdSendLike("prompt", args), { code: "result_unknown" });
     await bridge.cmdSendLike("prompt", { ...args, cid: "two" });
-    await bridge.inject(args.message, "two");
+    await assert.rejects(bridge.cmdSendLike("steer", { ...args, cid: "two" }), { code: "result_unknown" });
     assert.equal(delivered.length, 2, "identical text with a distinct cid still injects");
     bridge.resetRemoteQueueForSession("switch", "session_switched");
     bridge.roomId = "r2";
@@ -497,7 +528,7 @@ test("remote queue: enqueues in order when busy with stable id/segment/source/st
 
     // Idle with no pending: immediate injection without creating a queue entry.
     bridge.ctx.isIdle = () => true;
-    const direct = await bridge.cmdSendLike("steer", { message: "direct send" });
+    const direct = await bridge.cmdSendLike("steer", { message: "direct send", cid: "direct" });
     assert.equal(direct.disposition, "started");
     // When idle, the 3 buffered items drain in order first, then the direct message; no 4th entry added.
     assert.deepEqual(delivered.map((item) => item.content), ["one", "two", "three", "direct send"]);
@@ -650,17 +681,25 @@ test("remote queue: queue_get/edit/cancel work over command surface with protoco
   }
 });
 
-test("remote queue: legacy message frames also enter queue while busy", async () => {
-  const { bridge, delivered } = wiredBusy();
-  try {
-    bridge.handle({ type: "message", room: "r1", text: "legacy client", cid: "legacy1" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(delivered.length, 0);
-    assert.equal(bridge.remoteQueue.length, 1);
-    assert.equal(bridge.remoteQueue[0].text, "legacy client");
-    assert.equal(bridge.remoteQueue[0].segment, "steer");
-  } finally {
-    quiet(bridge);
+test("an unprotected room ignores raw messages even during a turn, then accepts the bound command once", async () => {
+  for (const { bridge, sent, delivered } of [wired(), wiredBusy()]) {
+    try {
+      const args = { message: "use the command", cid: "permitted" };
+      for (const payload of [{ text: args.message }, { enc: 1, ct: "ignored" }, { command: "prompt", args }]) {
+        bridge.handle({ type: "message", room: "r1", id: "raw", cid: args.cid, ...payload });
+      }
+      await bridge.cmdQueue;
+      assert.equal(sent.length, 0);
+      assert.equal(delivered.length, 0);
+      assert.equal(bridge.remoteQueue.length, 0);
+      assert.equal(bridge.pendingDeliveries.length, 0);
+      bridge.handle({ type: "command", id: "real", command: "steer", room: "r1", args });
+      await bridge.cmdQueue;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(delivered.length + bridge.remoteQueue.length, 1);
+      assert.equal(events(sent, "remote_message").length, delivered.length, "queued messages echo only after injection");
+      assert.equal(sent.find(f => f.type === "command_result" && f.id === "real")?.ok, true);
+    } finally { quiet(bridge); }
   }
 });
 
@@ -703,9 +742,9 @@ test("remote queue: state frame caps text at 4000 chars and pending limit at 20 
     assert.equal(item.text.length, 4000);
     assert.equal(lastQueue(sent).items[0].text.length, 4000);
     assert.equal(bridge.remoteQueue.find((entry) => entry.id === queueId).text.length, 5001, "extension memory keeps full text");
-    for (let i = 0; i < 19; i += 1) await bridge.cmdSendLike("steer", { message: "item " + i });
+    for (let i = 0; i < 19; i += 1) await bridge.cmdSendLike("steer", { message: "item " + i, cid: "item_" + i });
     await assert.rejects(
-      () => bridge.cmdSendLike("steer", { message: "item 21" }),
+      () => bridge.cmdSendLike("steer", { message: "item 21", cid: "overflow" }),
       (e) => e.code === "busy",
     );
     assert.equal(bridge.cmdQueueGet().items.length, 20);
@@ -878,14 +917,18 @@ function guardBridge(executed, injected) {
   const bridge = new ext.Bridge();
   bridge.closing = false;
   bridge.gateOpen = () => true;
-  bridge.roomId = "";
-  bridge.executeCommand = async (command) => { executed.push(command); return { ok: true }; };
-  bridge.inject = async (text) => { injected.push(text); };
+  bridge.roomId = "r1";
+  bridge.executeCommand = async (command, args) => {
+    if (command === "prompt") injected.push(args.message);
+    else executed.push(command);
+    return { ok: true };
+  };
   return bridge;
 }
 
 const lateCommand = JSON.stringify({ type: "command", id: "late-1", command: "get_image", args: { entryId: "e", blockIndex: 0 } });
-const lateMessage = JSON.stringify({ type: "message", text: "arrived after window closed" });
+const lateMessage = JSON.stringify({ type: "command", id: "late-2", room: "r1", command: "prompt",
+  args: { message: "arrived after window closed", cid: "late-send" } });
 
 test("B-1 connection window closed: suspendConnection detaches handlers and ignores in-flight command/message", async (t) => {
   const sockets = installFakeWebSocket(t);
@@ -1535,7 +1578,7 @@ test("conditional prompts require confirmed model, provider, reasoning and tools
       { model: { ...choice.model, modelId: "something-else" } },
       { thinkingLevel: "off" },
     ]) {
-      await assert.rejects(bridge.cmdSendLike("prompt", { message: "not approved", expectedSelection: other }), { code: "not_ready" });
+      await assert.rejects(bridge.cmdSendLike("prompt", { message: "not approved", cid: "not-approved", expectedSelection: other }), { code: "not_ready" });
     }
     bridge.ctx.isIdle = () => false;
     const queued = await bridge.cmdSendLike("follow_up", { message: "waiting", expectedSelection: choice, cid: "expected" });
@@ -1552,7 +1595,7 @@ test("conditional prompts require confirmed model, provider, reasoning and tools
     assert.equal(bridge.remoteQueue[0].status, "failed");
     assert.deepEqual(events(sent, "remote_message_failed").map(e => e.cid), ["expected"]);
     bridge.pi.getActiveTools = () => ["read"];
-    await bridge.cmdSendLike("prompt", { message: "approved", expectedSelection: choice });
+    await bridge.cmdSendLike("prompt", { message: "approved", cid: "approved", expectedSelection: choice });
     assert.equal(delivered.length, 1);
   } finally { quiet(bridge); }
 });
@@ -1712,7 +1755,8 @@ test("a standalone restricted extension refuses to register a hidden session or 
   assert.equal(bridge.shareBlocked, true);
   assert.equal(bridge.authed, false);
   assert.equal(bridge.connected, false);
-  await bridge.handle({ type: "message", room: "other", text: "do not deliver" });
+  await bridge.handle({ type: "command", id: "not-shared", command: "prompt", room: "other",
+    args: { message: "do not deliver", cid: "blocked" } });
   await bridge.handle({ type: "command", id: "denied", room: "other", command: "get_state" });
   assert.equal(delivered.length, 0);
   assert.equal(sent.some(frame => frame.type === "room_register" || frame.type === "command_result"), false);
@@ -1961,3 +2005,387 @@ test("missing and stale branch selections cannot stop an active reply or create 
   assert.deepEqual(calls, [])
   bridge.clearTimers()
 })
+
+/* Current session tree and selection lifetime. */
+const treeEntry = (id, parentId, role, text, timestamp = 1) => ({
+  id, parentId, timestamp, type: "message", message: { role, timestamp, content: [{ type: "text", text }] },
+});
+
+function treeSession(t, entries = [], initial = entries.at(-1)?.id) {
+  const { bridge, sent } = wired();
+  const byId = new Map(entries.map(e => [e.id, e]));
+  const state = { leaf: initial, counts: 0, nodes: 0, writes: [], labels: new Map() };
+  const sm = {
+    getSessionId: () => "r1",
+    getSessionFile: () => path.join(os.tmpdir(), "room.jsonl"),
+    getLeafEntry: () => byId.get(state.leaf),
+    getLeafId: () => state.leaf,
+    getEntryCount: () => byId.size,
+    getEntry(id) { state.nodes++; return byId.get(id) },
+    getEntries() { state.counts++; return [...byId.values()] },
+    getLabel: id => state.labels.get(id),
+    getTree: () => { throw Error("must not allocate the nested Pi tree") },
+    branch: id => state.writes.push(["navigate_tree", id]),
+    branchWithSummary: id => state.writes.push(["summary", id]),
+    createBranchedSession: id => state.writes.push(["fork", id]),
+    newSession: () => state.writes.push(["empty"]),
+  };
+  bridge.ctx.sessionManager = sm;
+  bridge.ctx.cwd = os.tmpdir();
+  bridge.cwd = os.tmpdir();
+  bridge.ctx.model = { id: "fixture", provider: "local" };
+  const query = opts => bridge.cmdGetTree({ view: "page", sessionId: "r1", ...opts });
+  const turn = head => bridge.cmdGetTree({ view: "turn", sessionId: "r1", head });
+  const check = (page, max = 60) => {
+    assert.match(page.revision, /^[0-9a-f]{32}$/);
+    assert.equal(page.sessionId, "r1");
+    assert.equal(page.view, "page");
+    assert.equal(page.rows.length, Math.min(max, page.total - page.offset));
+    assert.ok(page.total <= page.treeSize);
+    assert.equal(new Set(page.rows.map(n => n.id)).size, page.rows.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < 300 * 1024);
+  };
+  t.after(() => bridge.clearTimers());
+  return { bridge, sent, byId, sm, state, query, turn, check };
+}
+
+test("get_tree returns a bounded flat page at the active leaf, including on deep histories without recursion", t => {
+  const entries = Array.from({ length: 24000 }, (_, n) => treeEntry("r" + n, n ? "r" + (n - 1) : null,
+    n % 2 ? "assistant" : "user", "Answer " + n, n));
+  const { query, check, state } = treeSession(t, entries, "r1234");
+  const page = query();
+  check(page);
+  assert.equal(page.total, 24000);
+  assert.equal(page.leafId, "r1234");
+  assert.ok(page.rows.some(n => n.id === page.leafId && n.onPath));
+  assert.ok(page.rows.every(n => n.depth === 0));
+  assert.ok(page.rows.some(n => !n.onPath));
+  assert.equal(state.counts, 1);
+  const top = query({ offset: 0, ifRevision: page.revision, limit: 50 });
+  check(top, 50);
+  assert.equal(top.rows[0].id, "r0");
+  assert.equal(top.rows.at(-1).id, "r49");
+  assert.equal(state.counts, 1);
+  assert.ok(state.nodes < 120, "only project visible rows for an unfiltered page");
+  const search = query({ mode: "user-only", activeOnly: true, query: "ANSWER 1200" });
+  assert.deepEqual(search.rows.map(x => x.id), ["r1200"]);
+  assert.equal(search.revision, page.revision);
+});
+
+test("tree rows keep timestamp ordering at fork points and never disclose hidden content", t => {
+  const hidden = "private-implementation-detail";
+  const data = [
+    treeEntry("root", null, "user", "Start"),
+    treeEntry("right", "root", "assistant", "Right", 9),
+    treeEntry("left", "root", "assistant", "Left", 5),
+    treeEntry("tool", "left", "toolResult", "Done", 6),
+    { type: "usage", id: "cost", parentId: "tool", note: hidden },
+    { type: "custom_message", id: "private", parentId: "cost", display: false, content: hidden },
+    { type: "custom", id: "data", parentId: "private", data: hidden },
+    treeEntry("next", "data", "user", "🙂".repeat(200), 10),
+    treeEntry("side", "right", "user", "Another branch", 12),
+    treeEntry("picture", "next", "user", "   ", 12),
+  ];
+  const { query, check, state } = treeSession(t, data, "picture");
+  state.labels.set("tool", "Keep");
+  state.labels.set("left", "");
+  const first = query();
+  check(first);
+  assert.deepEqual(first.rows.map(n => n.id), ["root", "left", "tool", "next", "picture", "right", "side"]);
+  assert.deepEqual(first.rows.map(n => n.depth), [0, 1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(first.rows.filter(n => n.onPath).map(n => n.id), ["root", "left", "tool", "next", "picture"]);
+  assert.ok(first.rows.find(n => n.id === "next").preview.isWellFormed());
+  assert.ok(first.rows.find(n => n.id === "next").preview.length <= 120);
+  assert.deepEqual(query({ mode: "labeled-only" }).rows.map(n => n.label), ["", "Keep"]);
+  assert.deepEqual(query({ mode: "user-only" }).rows.map(n => n.id), ["root", "next", "picture", "side"]);
+  assert.deepEqual(query({ mode: "user-only", activeOnly: true }).rows.map(n => n.id), ["root", "next"]);
+  assert.equal(query({ mode: "no-tools" }).rows.some(n => n.id === "tool"), false);
+  assert.equal(query({ query: "keep DONE" }).rows[0].id, "tool");
+  const all = query({ mode: "all" });
+  assert.equal(all.total, 8);
+  assert.ok(!JSON.stringify(all).includes(hidden));
+  assert.deepEqual(query({ query: "no matches" }).rows, []);
+  assert.equal(state.counts, 1);
+});
+
+test("empty, invalid, ambiguous and stale tree selections never turn into operations on newer data", async t => {
+  const empty = treeSession(t);
+  const page = empty.query();
+  empty.check(page);
+  assert.equal(page.leafId, null);
+  assert.deepEqual(page.rows, []);
+  const { query, turn, bridge, state, byId } = treeSession(t, [
+    treeEntry("one", null, "user", "repeat", 1), treeEntry("two", "one", "user", "repeat", 2),
+  ]);
+  const bad = e => e.code === "bad_args";
+  const stale = e => e.code === "stale_cursor";
+  for (const fields of [{ mode: "raw" }, { activeOnly: true }, { query: "a".repeat(241) }, { offset: 1 },
+    { offset: -1 }, { offset: 8, ifRevision: 1 }, { limit: 0 }, { limit: 101 }, { full: true }, { view: "unknown" }]) {
+    assert.throws(() => query(fields), bad);
+  }
+  assert.throws(() => query({ sessionId: "other" }), e => e.code === "session_switched");
+  assert.throws(() => turn([]), bad);
+  assert.throws(() => turn([{ kind: "user", text: "repeat" }]), stale);
+  const initial = turn([{ kind: "user", text: "repeat", timestamp: 1 }]);
+  assert.equal(initial.entryId, "one");
+  assert.equal(initial.isLatest, false);
+  const ref = { sessionId: "r1", ifRevision: initial.revision };
+  let aborted = false;
+  bridge.cmdAbort = () => { aborted = true };
+  bridge.ctx.isIdle = () => false;
+  await assert.rejects(bridge.executeCommand("fork", { ...ref, entryId: "one" }), e => e.code === "busy");
+  assert.equal(aborted, false);
+  bridge.ctx.isIdle = () => true;
+  byId.set("more", treeEntry("more", "two", "assistant", "new", 3));
+  state.leaf = "more";
+  assert.throws(() => query({ offset: 0, ifRevision: ref.ifRevision }), stale);
+  await assert.rejects(bridge.executeCommand("fork", { ...ref, entryId: "one" }), stale);
+  await assert.rejects(bridge.executeCommand("clone", ref), stale);
+  await assert.rejects(bridge.executeCommand("navigate_tree", { ...ref, targetId: "one" }), stale);
+  assert.deepEqual(state.writes, []);
+});
+
+test("reply selection resolves the end of its real turn including later tool results and the final response", async t => {
+  const { query, turn, bridge, state } = treeSession(t, [
+    treeEntry("u", null, "user", "question", 1),
+    treeEntry("a", "u", "assistant", "response", 2),
+    treeEntry("r", "a", "toolResult", "result", 3),
+    treeEntry("b", "r", "assistant", "final", 4),
+    treeEntry("u2", "b", "user", "question", 5),
+    treeEntry("a2", "u2", "assistant", "response", 6),
+    treeEntry("r2", "a2", "toolResult", "result", 7),
+  ]);
+  const revision = query().revision;
+  const first = turn([{ kind: "assistant", timestamp: 2, text: "response\u0001" }]);
+  assert.equal(first.entryId, "b");
+  assert.equal(first.isLatest, false);
+  assert.equal(first.revision, revision);
+  const last = turn([{ kind: "assistant", timestamp: 6, text: "response\u0001" }]);
+  assert.equal(last.entryId, "r2");
+  assert.equal(last.isLatest, true);
+  await bridge.executeCommand("fork", { entryId: first.entryId, position: "at", sessionId: "r1", ifRevision: revision });
+  assert.deepEqual(state.writes, [["fork", "b"]]);
+});
+
+test("selecting a user preview restores the entire original text verbatim, including whitespace", async t => {
+  const original = "   a complete draft\n" + "z".repeat(4000) + "  \n";
+  const { query, bridge, state } = treeSession(t, [treeEntry("u", null, "user", original)]);
+  const list = query({ mode: "user-only", activeOnly: true });
+  assert.ok(list.rows[0].preview.length <= 120 && list.rows[0].preview !== original);
+  const answer = await bridge.executeCommand("fork", {
+    entryId: "u", position: "before", sessionId: "r1", ifRevision: list.revision,
+  });
+  assert.ok(answer.text === original);
+  assert.deepEqual(state.writes, [["empty"]]);
+});
+
+test("selecting the current assistant leaf is a no-op and does not reset the stored history", async t => {
+  const { query, bridge, state } = treeSession(t, [treeEntry("a", null, "assistant", "last")]);
+  const prior = bridge.gen;
+  const result = await bridge.executeCommand("navigate_tree", { targetId: "a", sessionId: "r1", ifRevision: query().revision });
+  assert.equal(result.noop, true);
+  assert.equal(bridge.gen, prior);
+  assert.deepEqual(state.writes, []);
+});
+
+test("a pending summary rechecks the selected branch and uses only successfully resolved request settings", async t => {
+  const { bridge, query, state, byId } = treeSession(t, [
+    treeEntry("a", null, "assistant", "first"), treeEntry("b", "a", "assistant", "last"),
+  ]);
+  const action = () => bridge.executeCommand("navigate_tree", {
+    targetId: "a", sessionId: "r1", ifRevision: query().revision, summarize: true,
+  });
+  let generated = 0;
+  let resolvedUrl;
+  const baseUrl = "http://127.0.0.1:10001";
+  bridge.loadPiPackage = async () => ({
+    collectEntriesForBranchSummary: () => ({ entries: [byId.get("b")] }),
+    generateBranchSummary: async (_, options) => {
+      generated++;
+      resolvedUrl = options.model.baseUrl;
+      state.leaf = "a";
+      return { summary: "summary for an outdated branch" };
+    },
+  });
+  bridge.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: false }) };
+  await assert.rejects(action(), e => e.code === "no_model");
+  assert.equal(generated, 0);
+  bridge.ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, baseUrl });
+  await assert.rejects(action(), e => e.code === "stale_cursor");
+  assert.equal(generated, 1);
+  assert.equal(resolvedUrl, baseUrl);
+  assert.deepEqual(state.writes, []);
+});
+
+test("the viewer, relay and extension validate one complete message including every attachment", async () => {
+  const relay = createRequire(import.meta.url)("../relay/promptArgs.js");
+  const viewer = await jiti.import(new URL("../ui/src/relay/promptArgs.generated.ts", import.meta.url).pathname);
+  const send = { message: "hello", cid: "c_ok-1" };
+  const image = { data: "YQ==", mimeType: "image/jpeg" };
+  const max = { data: "A".repeat(131072), mimeType: "image/webp" };
+  const maxPair = [max, { data: "A".repeat(65536), mimeType: "image/gif" }];
+  const check = (kind, args, expected) => {
+    for (const { validPromptArgs } of [viewer, relay, ext]) assert.equal(validPromptArgs(kind, args), expected, kind);
+  };
+  for (const kind of ["prompt", "steer", "follow_up"]) {
+    for (const args of [
+      send, { ...send, cid: "Z".repeat(proto.limits.cidMax) }, { ...send, expectedSelection: {} },
+      { ...send, message: "", images: [image] }, { ...send, images: maxPair },
+      { ...send, images: Array(5).fill(image) },
+      { ...send, expectedSelection: { askOnly: true, thinkingLevel: "max", model: { provider: "local", modelId: "a/b" } } },
+    ]) check(kind, args, true);
+    for (const args of [
+      undefined, null, "", [], {}, Object.create(send), { ...send, extra: 1 }, { ...send, cid: "" },
+      { ...send, cid: "x".repeat(proto.limits.cidMax + 1) }, { ...send, cid: "not a cid" }, { ...send, cid: 1 },
+      { text: "ignored", cid: "c" }, { ...send, message: 42 }, { ...send, message: "    " }, { ...send, message: "" },
+      { ...send, images: null }, { ...send, images: [] }, { ...send, images: Array(6).fill(image) },
+      { ...send, images: [image, null] }, { ...send, images: [image, { ...image, type: "image" }] },
+      { ...send, images: [image, { ...image, mimeType: "image/svg+xml" }] },
+      { ...send, images: [image, { ...image, mimeType: "image/jpg" }] },
+      { ...send, images: [image, { ...image, data: "A".repeat(131076) }] },
+      { ...send, images: [...maxPair, image] },
+      ...["", "a", "AA=A", "AB==", "AAA===", "BBB=", "A##A", "A A=", "data:image/png;base64,AAAA"].map(data =>
+        ({ ...send, images: [image, { ...image, data }] })),
+      { ...send, expectedSelection: null }, { ...send, expectedSelection: { id: "x" } },
+      { ...send, expectedSelection: { askOnly: 1 } }, { ...send, expectedSelection: { thinkingLevel: "other" } },
+      ...[{}, { provider: "", modelId: "a" }, { provider: "p", modelId: "a\nb" }, { provider: "a", modelId: "b", key: "x" }]
+        .map(model => ({ ...send, expectedSelection: { model } })),
+    ]) check(kind, args, false);
+    check(kind, { ...send, streamingBehavior: "steer" }, kind === "prompt");
+    check(kind, { ...send, streamingBehavior: "followUp" }, kind === "prompt");
+    check(kind, { ...send, message: "/command", expandPromptTemplates: true }, kind === "prompt");
+  }
+  for (const fields of [
+    { streamingBehavior: "follow_up" }, { expandPromptTemplates: "yes" }, { expandPromptTemplates: true },
+    { expandPromptTemplates: true, message: "/command", images: [image] },
+  ]) check("prompt", { ...send, ...fields }, false);
+  check("message", send, false);
+});
+
+test("mixed valid and invalid images fail before echo or queueing and leave the cid reusable", async () => {
+  const image = { data: "AAAA", mimeType: "image/png" };
+  for (const { bridge, sent, delivered } of [wired(), wiredBusy()]) {
+    try {
+      const args = { message: "with attachments", cid: "safe-retry" };
+      bridge.handle({ type: "command", id: "bad", room: "r1", command: "steer",
+        args: { ...args, images: [image, { ...image, data: "not base64" }] } });
+      await bridge.cmdQueue;
+      await new Promise(resolve => setImmediate(resolve));
+      const failure = sent.find(f => f.type === "command_result" && f.id === "bad");
+      assert.equal(failure?.code, "bad_args");
+      assert.equal(bridge.pendingDeliveries.length + delivered.length + bridge.remoteQueue.length, 0);
+      assert.equal(sent.filter(f => f.type === "event").length, 0);
+      await bridge.cmdSendLike("steer", { ...args, images: [image] });
+      assert.equal(delivered.length + bridge.remoteQueue.length, 1);
+    } finally { quiet(bridge); }
+  }
+});
+
+test("a local command and later remote steer with the same text deliver the cid only on the second user entry", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { bridge, sent } = wiredBusy();
+  try {
+    const text = "same content";
+    const user = timestamp => ({ timestamp, role: "user", content: text });
+    const local = user(Date.now());
+    bridge.noteQueuedInput({ type: "input", source: "rpc", text, streamingBehavior: "steer" });
+    t.mock.timers.tick(20);
+    bridge.pi.sendUserMessage = (text, opts) => bridge.noteQueuedInput({
+      type: "input", source: "extension", text, streamingBehavior: opts.deliverAs,
+    });
+    const cid = "second";
+    await bridge.executeCommand("steer", { message: text, cid });
+    bridge.flushRemoteQueue("turn_end");
+    for (const type of ["message_start", "message_end"]) {
+      bridge.forward({ type, message: local, cid: "untrusted", delivery: { enc: 1, ct: "untrusted" } });
+    }
+    assert.equal(bridge.pendingDeliveries.length, 1);
+    assert.equal(events(sent, "remote_message_delivered").length, 0);
+    const remote = user(Date.now());
+    for (const type of ["message_start", "message_end"]) bridge.forward({ type, message: remote });
+    assert.deepEqual(events(sent, "message_end").map(event => event.cid), [undefined, cid]);
+    assert.deepEqual(events(sent, "remote_message_delivered").map(event => event.cid), [cid]);
+    assert.ok([...events(sent, "message_start"), ...events(sent, "message_end")].every(e => e.delivery === undefined));
+    assert.equal(bridge.pendingDeliveries.length, 0);
+    assert.equal(remote.cid, undefined, "Pi's stored message remains unchanged");
+  } finally { quiet(bridge); }
+});
+
+test("direct image-only sends use the actual attachment identity, not an empty text match", async () => {
+  const { bridge, sent } = wired();
+  try {
+    const image = data => ({ data, mimeType: "image/png" });
+    const first = image("QQ=="), second = image("Qg==");
+    await bridge.executeCommand("prompt", { message: "", images: [first], cid: "first" });
+    await bridge.executeCommand("prompt", { message: "", images: [second], cid: "second" });
+    const accept = (image, timestamp) => {
+      const message = { role: "user", timestamp, content: [{ type: "image", ...image }] };
+      bridge.trackDelivery({ type: "message_start", message });
+      return bridge.trackDelivery({ type: "message_end", message });
+    };
+    assert.equal(accept(image("Qw=="), 20), undefined);
+    assert.equal(accept(second, 21), "second");
+    assert.equal(accept(first, 22), "first");
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["second", "first"]);
+    assert.equal(bridge.pendingDeliveries.length, 0);
+  } finally { quiet(bridge); }
+});
+
+test("a busy template uses the prepared Pi queue timestamp and payload, never the next unrelated terminal input", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const intercepted of [false, true]) {
+    const { bridge, sent } = wiredBusy();
+    try {
+      bridge.pi.getCommands = () => [{ name: "derive", source: "prompt" }];
+      bridge.pi.sendUserMessage = (text, options) => {
+        bridge.noteQueuedInput({ type: "input", source: "extension", text, streamingBehavior: options.deliverAs });
+      };
+      const args = { message: "/derive private-arguments", expandPromptTemplates: true, cid: "template", streamingBehavior: "steer" };
+      const status = await bridge.executeCommand("prompt", args);
+      assert.deepEqual(status, { disposition: "queued", expanded: true });
+      assert.equal(events(sent, "remote_message").length, 0);
+      assert.ok(!JSON.stringify(sent).includes("private-arguments"));
+      t.mock.timers.tick(20);
+      const message = { role: "user", timestamp: Date.now(), content: "Expanded actual user text" };
+      if (intercepted) bridge.noteQueuedInput({ type: "input", source: "rpc", text: message.content, streamingBehavior: "steer" });
+      bridge.trackDelivery({ type: "turn_end", context: { pendingMessages: [message] } });
+      bridge.trackDelivery({ type: "message_start", message });
+      const claimed = bridge.trackDelivery({ type: "message_end", message });
+      bridge.trackDelivery({ type: "agent_settled" });
+      bridge.trackDelivery({ type: "agent_settled" });
+      assert.equal(claimed, intercepted ? undefined : "template");
+      assert.equal(events(sent, "remote_message_delivered").length, intercepted ? 0 : 1);
+      assert.equal(events(sent, "remote_message_unknown").length, intercepted ? 1 : 0);
+      assert.equal(events(sent, "remote_message_failed").length, 0);
+      assert.equal(bridge.pendingDeliveries.length, 0);
+      await assert.rejects(bridge.executeCommand("prompt", args), { code: "result_unknown" });
+    } finally { quiet(bridge); }
+  }
+});
+
+test("an unconfirmed receipt keeps no body, replays once and cannot downgrade a definitive result", () => {
+  const { bridge, sent } = wired();
+  try {
+    bridge.authed = false;
+    const partial = { type: "remote_message_unknown", cid: "pending", text: "untrusted", error: "untrusted" };
+    bridge.sendEvent(partial, true);
+    assert.equal(sent.length, 0);
+    bridge.authed = true;
+    bridge.syncSnapshot = () => {};
+    const resume = { type: "room_registered", room: "r1" };
+    bridge.handle(resume);
+    const [first] = events(sent, "remote_message_unknown");
+    assert.deepEqual(Object.keys(first).sort(), ["at", "cid", "type"]);
+    assert.equal(first.cid, "pending");
+    const done = { type: "remote_message_delivered", cid: first.cid, at: Date.now() };
+    bridge.sendEvent(done, true);
+    bridge.sendEvent(partial, true);
+    assert.equal(events(sent, "remote_message_unknown").length, 1);
+    const ack = { type: "message_receipt", room: "r1", cid: first.cid };
+    bridge.handle({ ...ack, eventType: first.type });
+    assert.equal(bridge.pendingMessageReceipts.get(first.cid)?.type, done.type);
+    bridge.handle({ ...ack, eventType: done.type });
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+    assert.ok(!JSON.stringify(sent).includes("untrusted"));
+  } finally { quiet(bridge); }
+});

@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync, backup } = require("node:sqlite");
 const { check, text, identity, issue, digest, opaqueId } = require("./access");
-const { limits, required, taskIssues } = require("./protocol/models.mjs");
+const { limits, required, searchKey, taskIssues } = require("./protocol/models.mjs");
 
 const schema = `
   CREATE TABLE team(
@@ -214,6 +214,8 @@ function databaseFile(dir) {
 class TeamDatabase {
   constructor(filename) {
     this.db = new DatabaseSync(filename, { allowExtension: false });
+    this.db.function("team_lower", { deterministic: true, directOnly: true },
+      value => typeof value === "string" ? searchKey(value) : null);
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
     this.statements = new Map();
   }

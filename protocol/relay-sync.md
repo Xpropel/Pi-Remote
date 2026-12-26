@@ -1,25 +1,14 @@
-# relay sync and deduplication contract (v4)
+# Personal relay synchronization and delivery in protocol 5
 
-> This document fills in the executable details for two contracts that only have a one-line summary in `protocol/v4.json`:
-> **reconnect sync (`sync.v3`)** and **command idempotency/deduplication (`msg.cid` / `dedupeKey`)**, along with handshake versioning and
-> preference sync (`prefs.sync`) conflict boundaries. Frame names and fields remain authoritative in `v4.json` / `relay/protocol.json`;
-> this document only defines how both ends align when the same frame is duplicated, out of order, or late, without adding frame types.
->
-> After changing the protocol, run `node protocol/sync.cjs` (to sync `v4.json` to the relay and extension copies),
-> then run `test/protocol.test.js`, `test/relay-runtime-hardening.test.js`, `test/prefs-sync.test.mjs`,
-> and `test/relay-low-fixes.test.js`.
+Use [v5.json](v5.json) for limits and supported names, [personal.mts](personal.mts) for data codecs, and [the data API guide](../DOC/personal-data-api.md) for queries, mutations and examples. The private team service has its [own API](../DOC/team-api.md). After editing personal contracts, run `npm run sync:protocol` and `npm run check:protocol`.
 
-## 1. Versions and Handshake
+## 1. Versions and handshake
 
-- `v4.json.proto` is the protocol version currently implemented by the relay; `minProto` is the lowest version it can still understand (currently 3).
-- Missing `auth.proto`: treated as a legacy client during the compatibility period; the relay responds with its supported protocol version and filters `caps` by known names.
-  This is existing compatibility behavior, **not** silently bumping the protocol version.
-- Explicit `auth.proto` that cannot be parsed as an integer, or is `< minProto`: **reject the handshake**; do not accept it as `minProto`. The relay sends
-  `{type:"auth_result", ok:false, code:"unsupported", error:"Protocol version is too low...", proto, minProto}`,
-  and then closes the connection with `4003`. Both the viewer and local channels follow the same rule.
-- `auth.proto > proto`: speak the relay's `proto` (forward compatibility); the client degrades according to `auth_result.proto`
-  and `caps` without assuming the relay recognizes future frames.
-- `caps` only accepts names registered in `v4.json.caps`; unregistered capability names are excluded from the connection's caps set.
+The personal contract sets `minProto` and `proto` to 5. Both sockets expect the number `5` in `proto`. A missing, string, fractional, older or future value gets `unsupported_protocol` in the corresponding `auth_result`, `pair_result` or `pair_request_result` followed by close code 4003. This happens before processing a token, signature challenge or pairing code. Update attach, the Pi extension, relay and viewers as a unit.
+
+Use one credential per connection. A viewer presents a viewer token or a registered viewer key. A computer uses its registered device key, a device token, or the shared local token if the operator allows it. A key client responds to a challenge before it becomes an authenticated peer. Authorization for management operations is separate. After authentication, registered capability names describe available features within protocol 5. The older names of individual features, such as `sync.v3`, do not select an earlier wire version.
+
+A browser receives the initial rooms, devices, inbox and `rosterRev` in `auth_result`. Apply `update` frames with `op:"roster"` to their exact baseline. Use `roster.get` after a gap. On a changed relay `boot`, discard volatile request correlations and revalidate any saved state.
 
 ## 2. Reconnect Sync (`sync.v3`)
 
@@ -31,22 +20,24 @@ Sync operates per **room**, anchored by `{rev, seq}`:
 | `seq` | Monotonic sequence number for messages/events in a room. Guaranteed to increase only within the same `rev`. |
 | `epoch` | Extension-side branch/instance generation counter (`navigate_tree`, terminal `/tree`, extension instance replacement). An `epoch` change only decides whether to reset storage and does **not** equal `rev`. |
 
-### 2.1 local -> relay
+### 2.1 Computer to relay
 
-1. After connecting, send `room_register`; the relay replies with `room_registered{room, epoch, rev, seq, msgCount, firstHash,
-   lastHash, tailHashes}`. This is the extension-side sync anchor.
-2. The extension may send `sync` as a lightweight probe; the relay only resends `room_registered` without modifying registration info.
-3. The extension submits content with `snapshot{mode}`:
-   - `mode:"append"`: uploads only the tail; `base` must match the stored anchor. On mismatch, the relay sends
-     `snapshot_request{room, reason}`, and the extension must resend a full `snapshot` (without `mode:"append"`).
-   - Without `mode:"append"`: full snapshot; the relay merges/seeds using head and tail hashes. An empty full snapshot is also authoritative
-     (meaning "this session genuinely has no messages yet") and completes waiting viewers with an empty snapshot.
-   - To migrate plaintext history, send a complete snapshot with `enc:1`, `ackFp`, `rckWrap` and `migration:{msgCount,lastHash}` on the same frame.
-     Keep the branch epoch unchanged. The relay keeps the old generation readable until validation and storage succeed.
-     On a negative `migration_result`, retry from a fresh idle anchor. A reconnect that already sees the committed encrypted
-     generation resumes ordinary sync. For older extensions that signal migration by incrementing the epoch and declaring
-     encryption during registration, the relay requests the migration snapshot first and holds the declaration on that socket.
-4. After reconnecting, the extension must first inspect `rev/seq/tailHashes` from `room_registered` to decide whether to resume; it must not unconditionally push a full snapshot.
+Each `room_register` claims a single room. The response `room_registered` includes the room, epoch, storage revision, sequence, message count, first and last hashes and recent tail hashes. A `sync` probe reads these anchors without changing writer ownership. An optional request ID is 32 lowercase hexadecimal characters. A page sender waits for that ID on its own connection before advancing. A busy indexing response is not a commit.
+
+- A new empty mirror accepts an initial snapshot. A nonempty tail may carry `truncated:true` and a positive `dropped` count. A whole empty snapshot confirms only an already-empty history.
+- A continuation uses `snapshot` with `mode:"append"`, `base:{rev,count,hash}` and the new messages. The relay checks the revision, the exact boundary and any intervening live records. A stale revision gets `history_conflict`. A boundary mismatch may trigger `snapshot_request`. Re-read the active branch before a replacement. Never downgrade an uncertain page transfer to a destructive partial replacement.
+- A truncated snapshot can extend a verified overlap. Missing ranges, an empty partial response, a partial append or an unflagged positive drop count cannot reset the original. Only a complete replacement can select another branch. An explicit epoch change within the same process represents a branch switch. On Pi process replacement, account for a new instance before interpreting its epoch.
+- For records too large for the reading window, the computer prepares the same bounded display projection before sending the live message or building a snapshot. `message.truncated` describes that one display record. `snapshot.truncated` describes the outer history window. Retain the distinction when rendering and offering copy or retry actions.
+
+#### Migrating a plaintext history
+
+A key-authenticated writer reports its account key fingerprint and registers without a proposed room pointer. While `keyPending:true`, a reservation does not permit regular commands or body writes. An encrypted room must confirm the existing wrap. An empty room may install a new room key. Only a verified migration can convert an existing plaintext mirror.
+
+1. The relay checks the original record count, sequence and storage state. For a complete source it returns `migrationSource:{rev,seq,count,nonce,hints}`. If it returns `migrationBlocked:true`, keep the old history. Resolve missing or damaged files and pending deliveries before retrying. Never treat the absence of readable messages as an empty source.
+2. Independently compute SHA-256 over UTF-8 lines. Start with `pi-remote-migration-source-v1`, the room ID, revision and nonce, each followed by LF. Then append each existing message as canonical JSON followed by LF. Recursively sort object keys and preserve array order. Match the old mirror's range in the active branch. Sparse hints identify earlier display truncation, omitted images, missing image addresses and legacy summary timestamps. The expected digest stays on the relay.
+3. A small complete candidate carries `enc:1`, `ackFp`, `rckWrap` and `migration:{msgCount,lastHash,sourceDigest}`. Larger candidates carry `migration:{id,baseRev,index,from,total,lastHash,final,sourceDigest}`. Use one nonempty page in flight. Start at index and offset zero, verify each `migration_progress` ID, index, landed count and hash, and set `final` only on the last page. Keep the proposed wrap fixed throughout. No conversion accepts a clipped substitute for a complete original.
+4. An explicit `migration_cancel` uses the room and transfer ID. Revocation, source drift, changed keys, an expired reservation or invalid page also cancels unpublished work. The source check allows 75 seconds including queue time. An unfinished page transfer expires after 90 seconds without activity. Page limits are 12 MiB, 4,096 pages, 200,000 messages and 256 MiB in total. A smaller storage or display limit can reject migration. Memory-only service also requires the complete candidate to fit its retained window.
+5. Check the successful `migration_result` against the last sent count and hash. A progress receipt cannot activate a room. With persistence on, activation follows a synced candidate and one atomic file replacement. A new `room_registered` advertises the committed encrypted revision. Reconnect to inspect actual state after an uncertain outcome. A negative result keeps the old generation available and never authorizes a plaintext retry.
 
 ### 2.2 viewer -> relay
 
@@ -119,8 +110,7 @@ instead of initialized as a new account. Schedule and preference writes return
 A relay advertising `command.lookup` accepts `lookupOnly: true` on retries. The relay
 may return the prior response or attach to the original request. A cache miss returns
 `result_unknown` without starting a command. The current web client uses this mode
-for automated write retries on the same relay. With an older relay it reports an
-unknown outcome instead of repeating a write. Reads can still run again. Repeating
+for automated write retries on the same relay. Reads can still run again. Repeating
 the same ID on one socket does not start a second timer or deliver two final replies.
 
 On a reconnect to the same process, a viewer can add `checkUnsent: true` to a
@@ -137,7 +127,7 @@ cannot send a message.
 
 A new attempt for the same message invalidates the record. A real command
 result or in-flight request takes precedence. An expired or absent record,
-a relay restart or an older peer cannot establish that a message was never
+a relay restart cannot establish that a message was never
 sent. The viewer keeps the ordinary unknown-outcome protection in those cases.
 
 The following table describes an ordinary request without the lookup flag.
@@ -162,20 +152,23 @@ The following table describes an ordinary request without the lookup flag.
   (such as cleaning up server copies after session deletion), and updates the dedupe table so a retry carrying the key within the window retrieves that result.
   Entries are only cleaned up once the window closes.
 
-### 3.4 Division of Responsibility: `cid` vs `dedupeKey`
+### 3.4 Message identity and command retries
 
-- `cid` identifies one message in a room across `prompt`, `steer`, `follow_up`, and legacy `message` frames.
+- `cid` identifies one message in a room across `prompt`, `steer` and `follow_up`. A bare `message` frame is rejected.
   The extension tracks pending sends and remembers up to 256 recent acceptances per bridge for 10 minutes across socket reconnects.
   A repeated command for a pending message returns the existing queue item. Other known repeats return `result_unknown`
-  because acceptance alone does not confirm delivery. Duplicate legacy frames are ignored.
+  because acceptance alone does not confirm delivery.
   A deliberate new send uses a fresh `cid`, even for identical text. Preflight failures do not consume a `cid`.
+- Every protocol 5 viewer receives terminal receipts for its subscriptions, including `delivery_receipts` when the relay recovers a previously unavailable report. A viewer does not need to negotiate an extra flag for message IDs.
+- A computer can identify the exact remote command behind a user `message_end`. In this case it adds `event.cid`. In an encrypted room it also attaches `event.delivery` with `enc:1` and a ciphertext of up to 2,048 base64 characters. The sealed object is at most 1,024 bytes and contains `type:"message.delivery"`, `room`, `cid` and `bodyHash`. The last field is the lowercase hexadecimal SHA-256 digest of the ASCII string `event.message.ct`. Verify every field before using the association.
+- A local user entry carries neither field. Equal text or an equal message hash does not prove that a pending remote request was delivered. The relay stores its replacement decision as an internal sequence reference. The user message on disk and in snapshots contains neither the delivery proof nor the ID. A definitive receipt independently resolves its own echo, including after a reconnect.
 - Before handing a viewer message to the host, the relay appends a timestamp and scoped ID digest to a private
   `.sends` journal. The account, device and room select the file. The same ten-minute window protects up to
   4,096 handoffs across restarts. Full journals refuse a new ID with `busy`. An exact command retry may still
   share the original result. A known ID without that result, even in a different delivery mode, returns
   `result_unknown`. A definitive negative reply or failure to hand off releases the reservation. A timeout
   or lost connection keeps it. A crash between the write and the socket send can leave an undelivered ID
-  reserved. Only a terminal receipt can establish the outcome. A legacy frame with no ID has no such protection.
+  reserved. Only a definitive receipt establishes the outcome. All three send commands require a valid `cid`.
 - Short-lived final receipts survive a relay restart. Metadata is scoped by account, device and
   room. The relay restores up to 200 recent receipts per room for ten minutes. A message using
   a settled `cid` without a matching cached command result receives `result_unknown` without a
@@ -183,8 +176,7 @@ The following table describes an ordinary request without the lookup flag.
 - A room-addressed command or `schedule_create` may include `expectedDeviceId` and `expectedAccountId`
   from the roster. The relay checks these before forwarding or saving and fails with `session_switched`
   if a different target now owns the room. The web outbox stores the relay endpoint (without credentials
-  or URL parameters), account and device alongside the room ID. A previously unbound v1 item acquires
-  its target on first claim. Older senders can omit these optional fields.
+  or URL parameters), account and device alongside the room ID. Review any incomplete local draft before resending it.
 - With `msg.receipts`, the host keeps at most 200 unacknowledged final events for ten minutes in
   memory. The relay responds with `message_receipt{room,cid,eventType}` after processing the event.
   A reconnect can resend the verdict for the same account, device, room and branch epoch after
@@ -202,8 +194,9 @@ The following table describes an ordinary request without the lookup flag.
 - The schedule form uses an independent `creationKey` for each new request. When `schedule.createKey`
   is advertised, reusing the key and all settings (including the original absolute expiry) returns
   the original schedule for as long as it is retained, including after cancellation. A changed target
-  or changed settings cannot reuse a key. A new form starts a separate request. On a legacy server,
-  check the schedule list before submitting a new form after a lost response.
+  or changed settings cannot reuse a key. A new form starts a separate request.
+- If Pi finishes its queue but the computer cannot identify a particular injection, it sends `remote_message_unknown` with its `cid` and timestamp. The relay keeps the existing echo, records `disposition:"unknown"`, and halts any affected timer with `deliveryUnknown`. A viewer asks the user to check the session and never retries on that signal alone. A later definitive receipt can resolve the same ID. A duplicate or contradictory report cannot reverse a definitive verdict, trigger another alert or refresh its expiration time.
+- When the computer hands a command to an extension handler that has no completion callback, `expanded:true` and `disposition:"dispatched"` indicate handoff only. The viewer should not create a waiting chat bubble for that command.
 - A successful host queue cancellation sends a content-free `remote_message_canceled` event with the original
   `cid`. The relay includes `disposition: "canceled"` in snapshot `finalFrames`. Clients remove that pending
   bubble and outbox entry. Canceling a queued run does not stop future occurrences of an interval.
@@ -235,22 +228,14 @@ The following table describes an ordinary request without the lookup flag.
 - `auth_result.prefs` is the current snapshot (`null` when no record exists). Connections that do not declare `prefs.sync` never receive
   `prefs_changed`, and `auth_result` omits `prefs`.
 
-## 5. Request IDs for `usage` Refreshes
+## 5. Usage and storage
 
-- The viewer generates `requestId` for `usage_get{deviceId, requestId, force?}`; the relay echoes it verbatim in
-  `usage_snapshot`, so multiple concurrent viewers each receive their own `requestId`.
-- The relay sends `usage_refresh{requestId: relayRequestId}` to the device. The device's `usage_snapshot` reply
-  must echo the same `relayRequestId` to settle the refresh; snapshots with a missing or mismatched id are treated as late/unsolicited pushes
-  and **neither settle the request nor update the cache** (otherwise a stale snapshot could overwrite a freshly triggered forced refresh).
-- When no refresh is pending, ignore replies carrying a request ID. An unsolicited push without an ID may warm
-  the cache only if its `generatedAt` is newer than the cached snapshot.
-- On wait timeout (`usageRequestTimeoutMs`, default 8 seconds) -> return `available:true, stale:true` if cached,
-  or `available:false, reason:"timeout"` if not.
+`usage.get` uses a viewer query ID. The relay assigns a separate `requestId` to each computer scan. The relay can share a single computer scan across viewers. The last cancellation withdraws the underlying read, and an obsolete response cannot populate the current cache. See [the activity contract](usage-activity.md).
 
 ## 5.1 Transcript storage status
 
 A viewer with `room.storage` receives `writePending: true` on affected entries of
-`auth_result.rooms` and `room_list.rooms`. It clears when the relay has retried
+`auth_result.rooms` and subsequent roster updates. It clears when the relay has retried
 the append and file sync. A command acknowledgement confirms the command result
 independently of this flag. A positive `dropped` count can outlast the pending
 state. It means some records could not be retained in this process. The original
@@ -263,11 +248,20 @@ seconds. A failed batch retains at most 5,000 lines and 64 MiB per room, with
 outage the oldest buffered records are removed first. Closing the relay makes
 a final attempt and reports an error if unsaved writes remain.
 
-## 6. Compatibility Checklist
+## 6. Terminal input and sealed commands
 
-- [ ] Send new frames/fields only when the peer declares the corresponding cap; do not strip existing fields from legacy clients.
-- [ ] When changing `commandTimeoutMs` tiers, update §3.1 of this document and the timeout table in `DOC/50-protocol-delta.md`.
-- [ ] When changing dedupe key composition, update §3.2 of this document, `relay/commands.js`, and
-      the "low-10" test case in `test/relay-runtime-hardening.test.js`.
-- [ ] When changing incremental vs full snapshot rules for `sync.v3`, update §2 of this document and `test/integration-v4.test.mjs`.
-- [ ] When changing preference merge semantics, update §4 of this document and `test/prefs-sync.test.mjs`.
+The command names under `sealedRoomCommands` in [v5.json](v5.json) carry protected request and result envelopes in encrypted rooms. A binding ties the operation to the target, command, deduplication key and expected session identity. A replay must preserve the original envelope. A failed protected command returns a protocol code without private host diagnostics.
+
+Every `shell_open` creates a new input stream even when reattaching to a running shell. Use the returned `shellId` and `inputId`, then send a positive sequence starting at 1. A successful input receipt must match all three values. The first character is sent immediately. Pending keystrokes can share the next packet only while the same stream remains active. Discard unsent keys on a missing, ambiguous or mismatched receipt. Never blindly replay keystrokes or paste a delayed clipboard value into a replacement terminal.
+
+## 7. Verification
+
+Run these suites after changing generation, command, migration or terminal handling.
+
+```bash
+node --test test/integration-v5.test.mjs test/relay-runtime-hardening.test.js test/prefs-sync.test.mjs
+node --test test/store-migration.test.cjs test/room-content.test.cjs test/e2ee-shell-wire-parity.test.mjs
+node test/labs/room-migration.mjs 32 2048 32
+```
+
+The migration workload runs a temporary relay and a separate observer, decrypts every record after publication and reports the observer's response latency. The optional fourth argument adds simulated acknowledgement latency in milliseconds.

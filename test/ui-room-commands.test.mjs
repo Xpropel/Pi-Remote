@@ -43,14 +43,14 @@ test("every content-bearing room command requires an explicit room mode and a ve
   const { channel, link, sent, attach } = await harness(t)
   link.owner = { ...target, enc: undefined }
   for (const command of SEALED_ROOM_COMMANDS) {
-    await assert.rejects(channel.command(room, command, { message: marker }), { code: "crypto_required" })
+    await assert.rejects(channel.command(room, command, { cid: "test-46", message: marker }), { code: "crypto_required" })
   }
   link.owner = target
   attach(async () => null)
-  await assert.rejects(channel.command(room, "prompt", { message: marker }), { code: "crypto_required" })
+  await assert.rejects(channel.command(room, "prompt", { cid: "test-50", message: marker }), { code: "crypto_required" })
   assert.equal(sent.length, 0)
   link.owner = { ...target, enc: false }
-  const plain = channel.command(room, "prompt", { message: marker })
+  const plain = channel.command(room, "prompt", { cid: "test-53", message: marker })
   assert.equal(sent[0].args.message, marker)
   channel.ack({ id: sent[0].id, ok: true, data: true })
   assert.equal(await plain, true)
@@ -66,7 +66,7 @@ test("the sealed command and successful reply are fully bound, including image-o
   for (const command of SEALED_ROOM_COMMANDS) {
     const args = isMessage(command)
       ? { cid: "cid_" + index, message: command === "prompt" ? "" : marker,
-        images: [{ mimeType: "image/png", data: "private-pixels" }], expectedSelection: { modelId: "private-model" } }
+        images: [{ mimeType: "image/png", data: "dGVzdA==" }], expectedSelection: { model: { provider: "local", modelId: "private-model" } } }
       : { id: "item", text: marker, baseHash: "private-version" }
     const expected = structuredClone(args)
     const dedupeKey = "stable-" + index
@@ -94,7 +94,7 @@ test("negotiated payload preflight counts the complete sealed UTF-8 frame includ
   const { channel, next, response } = await harness(t)
   const message = (marker + "\n\"\\").repeat(9)
   const images = [{ mimeType: "image/png", data: "0123".repeat(70) }]
-  const expectedSelection = { provider: "local", modelId: "beta" }
+  const expectedSelection = { model: { provider: "local", modelId: "beta" } }
   const call = channel.command(room, "prompt", { message, cid: "once", images, expectedSelection }, "lost", "stable")
   const actual = await next()
   channel.ack({ id: actual.id, ok: true, data: await response(actual, null) })
@@ -113,7 +113,7 @@ test("a successful wire status never admits plaintext, wrong bindings, wrong com
   let index = 0
   for (const command of ["prompt", "get_messages"]) {
     for (const change of ["plain", "other outer", "binding", "room", "command", "type", "missing", "extra", "oversized"]) {
-      const result = channel.command(room, command, { message: marker })
+      const result = channel.command(room, command, { cid: "test-116", message: marker })
       const frame = await next(index++)
       let reply = await response(frame, { ok: true }, { [change]: change === "missing" ? undefined : "other" })
       if (change === "plain") reply = { data: marker }
@@ -158,7 +158,7 @@ test("navigation preserves a valid original receipt, while changed identity, sec
   const pending = new Promise(resolve => { release = resolve })
   attach(async () => pending)
   link.active = true
-  const late = channel.command(room, "prompt", { message: marker })
+  const late = channel.command(room, "prompt", { cid: "test-161", message: marker })
   link.owner = { ...target, deviceId: "other" }
   release({ key, current: () => true })
   await assert.rejects(late, { code: "access_changed" })
@@ -183,7 +183,7 @@ test("same-boot receipt lookup reuses the original envelope and never resends af
   link.owner = { ...target, enc: false }
   attach()
   await assert.rejects(old, { code: "result_unknown" })
-  const plain = channel.command(room, "prompt", { message: marker })
+  const plain = channel.command(room, "prompt", { cid: "test-186", message: marker })
   await next(3)
   channel.disconnected()
   link.owner = target
@@ -201,4 +201,46 @@ test("a persisted encrypted outbox item stays protected if the same account late
   assert.equal(outboxOf(restored, room, plain)[0].status, "failed")
   assert.equal(outboxReducer(restored, { type: "retry", roomId: room, target: plain, cid: "m1", nextCid: "m2", nextDedupeKey: "twice", reviewed: true }), restored)
   assert.equal(nextReplay(restored, room, owner).text, marker)
+})
+
+test("a prompt always has one receipt id and one validated payload, with or without encryption", async t => {
+  const { link, sent, channel, next, response } = await harness(t)
+  const image = { data: "dGVzdA==", mimeType: "image/png" }
+  const valid = { cid: "ours", message: marker }
+  for (const enc of [false, true]) {
+    link.owner = { ...target, enc }
+    for (const command of ["prompt", "steer", "follow_up"]) {
+      for (const args of [
+        {}, { cid: "ours" }, { message: marker }, { message: " ", cid: "ours" }, { ...valid, cid: "bad id" },
+        { ...valid, images: [image, { ...image, data: "broken" }] },
+        { ...valid, images: [image, { ...image, type: "image" }] },
+        { ...valid, images: Array(6).fill(image) }, { ...valid, expectedSelection: { model: { provider: "x" } } },
+        { ...valid, message: "/review", expandPromptTemplates: true, images: [image] },
+        { ...valid, text: marker },
+      ]) {
+        const before = sent.length
+        await assert.rejects(channel.command(room, command, args), { code: "bad_args" })
+        assert.equal(channel.size, 0)
+        assert.equal(sent.length, before)
+      }
+      assert.equal(channel.acceptsMessage(room, command, marker, ""), false)
+      assert.equal(channel.acceptsMessage(room, command, marker, valid.cid, [image, { data: "bad" }]), false)
+      const index = sent.length
+      const cid = "image-" + index
+      const task = channel.command(room, command, { message: "", images: [image], cid })
+      const frame = await next(index)
+      assert.match(frame.id, /^[a-zA-Z0-9_-]{1,64}$/)
+      assert.equal(frame.args.cid, cid)
+      if (enc) assert.equal(frame.args.message, undefined)
+      else assert.equal(frame.args.message, "")
+      const data = { disposition: "started" }
+      channel.ack({ id: frame.id, room, ok: true, data: enc ? await response(frame, data) : data })
+      assert.deepEqual(await task, data)
+    }
+  }
+  const count = sent.length
+  await assert.rejects(channel.deviceCommand("pc", "prompt", valid, 500, "lost"), { code: "bad_args" })
+  await assert.rejects(channel.raw({ type: "message", room, text: marker }), { code: "bad_args" })
+  await assert.rejects(channel.raw({ type: "command", room, command: "prompt", args: valid }), { code: "bad_args" })
+  assert.equal(sent.length, count)
 })

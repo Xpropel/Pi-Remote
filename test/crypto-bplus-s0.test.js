@@ -23,8 +23,8 @@ const VIEWER_TOKEN = "bplus-s0-viewer-token";
 const ROOM = "room-bplus-1";
 const ROOM2 = "room-bplus-2";
 
-const FULL_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"];
-const NOCAP_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox"];
+const FULL_CAPS = ["err.v5", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"];
+const NOCAP_CAPS = ["err.v5", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox"];
 const READONLY_CAPS = ["err.v5", "room.dialogs", "room.inbox", "crypto.dialog"];
 
 const TEXT_ENC = { enc: 1, ct: "BPLUS-TEXT-CT-0001" };

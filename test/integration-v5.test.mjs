@@ -75,16 +75,31 @@ function viewer() {
 }
 
 const sentToPi = [];
+const committed = [];
 const bridge = new ext.Bridge();
 bridge.pi = {
-  sendUserMessage: (content, opts) => sentToPi.push({ content, opts }),
+  // Preserve Pi's input scope across an asynchronous turn. A user entry
+  // only appears after preflight accepts the submission. No test directly
+  // changes a delivery watch, assigns a cid to a Pi event or sends a receipt.
+  sendUserMessage(content, opts) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    sentToPi.push({ content, opts, accept: resolve, reject });
+    bridge.noteQueuedInput({ type: "input", source: "extension", text: content });
+    return promise.then(() => {
+      bridge.forward({ type: "before_agent_start", prompt: content });
+      const message = { role: "user", content, timestamp: Date.now() };
+      bridge.forward({ type: "message_start", message });
+      bridge.forward({ type: "message_end", message });
+      committed.push({ type: "message", id: "e" + committed.length, parentId: committed.at(-1)?.id ?? null, message });
+    });
+  },
   getThinkingLevel: () => "off",
 };
 const ctx = {
   cwd: tmp,
   isIdle: () => true,
   model: { id: "m", provider: "p" },
-  sessionManager: { sessionId: ROOM, cwd: tmp, getBranch: () => [], getSessionName: () => null, getSessionId: () => ROOM },
+  sessionManager: { sessionId: ROOM, cwd: tmp, getBranch: () => committed.slice(), getSessionName: () => null, getSessionId: () => ROOM },
 };
 
 test.after(async () => {
@@ -107,7 +122,7 @@ test("handshake: extension reads relay caps from auth_result; viewer receives pr
 
   const v = viewer();
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid"], client: { kind: "viewer", version: "test" } });
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"], client: { kind: "viewer", version: "test" } });
   const auth = await v.take((f) => f.type === "auth_result", "viewer auth");
   assert.equal(auth.ok, true);
   assert.equal(auth.proto, 5);
@@ -133,7 +148,7 @@ test("command failure codes propagate verbatim from extension to viewer: bad_arg
 test("message cid: viewer -> pi -> echo with cid -> remote_message_delivered once pi starts", async () => {
   const v = viewer();
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid"] });
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"] });
   await v.take((f) => f.type === "auth_result" && f.ok, "auth");
   v.send({ type: "subscribe", room: ROOM });
   await v.take((f) => f.type === "subscribed", "subscribed");
@@ -145,19 +160,24 @@ test("message cid: viewer -> pi -> echo with cid -> remote_message_delivered onc
   const echo = await v.take((f) => f.type === "room_event" && f.event.type === "remote_message", "echo");
   assert.equal(echo.event.cid, "k1");
 
-  // pi begins processing this user message
-  bridge.forward({ type: "message_start", message: { role: "user", content: "Continue", timestamp: Date.now() } });
+  assert.equal(v.frames.some(f => f.event?.type === "remote_message_delivered"), false);
+  sentToPi.at(-1).accept();
   const delivered = await v.take((f) => f.type === "room_event" && f.event.type === "remote_message_delivered", "delivered");
   assert.equal(delivered.event.cid, "k1");
+  const end = await v.take(f => f.event?.type === "message_end", "confirmed user message");
+  assert.equal(end.event.cid, "k1");
+  assert.equal(end.event.message.cid, undefined);
+  assert.equal(end.event.delivery, undefined);
+  assert.equal(v.frames.filter(f => f.event?.type === "remote_message_delivered").length, 1);
   v.ws.close();
 });
 
 test("two identical texts: one fails by cid, the other is replaced by pi user message; resubscribe shows only real message", async () => {
   const v = viewer();
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid"] });
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"] });
   const auth = await v.take((f) => f.type === "auth_result" && f.ok, "auth");
-  assert.ok(auth.caps.includes("msg.cid"), "relay advertises msg.cid");
+  assert.equal(auth.caps.includes("msg.cid"), false, "message IDs are intrinsic to protocol 5");
   v.send({ type: "subscribe", room: ROOM });
   await v.take((f) => f.type === "subscribed", "subscribed");
 
@@ -170,23 +190,22 @@ test("two identical texts: one fails by cid, the other is replaced by pi user me
   await v.take((f) => f.type === "ack" && f.id === "x2", "second ack");
   await v.take((f) => f.type === "room_event" && f.event.type === "remote_message" && f.event.cid === "x2", "second echo");
 
-  // First message never reached pi (e.g. blocked by another extension): fail by cid
-  const pending = bridge.pendingDeliveries.find((p) => p.cid === "x1");
-  bridge.dropDeliveryEntry(pending);
-  bridge.failRemote("OK", "blocked", null, "x1", "busy");
+  const [first, second] = sentToPi.slice(-2);
+  assert.deepEqual([first.content, second.content], ["OK", "OK"]);
+  first.reject(new ext.RemoteError("busy", "Pi declined this prompt"));
   const failed = await v.take((f) => f.type === "room_event" && f.event.type === "remote_message_failed", "failed event");
   assert.deepEqual([failed.event.cid, failed.event.code], ["x1", "busy"]);
 
-  // Second message entered pi
-  bridge.forward({ type: "message_start", message: { role: "user", content: "OK", timestamp: Date.now() } });
-  bridge.forward({ type: "message_end", message: { role: "user", content: "OK", timestamp: Date.now() } });
-  await v.take((f) => f.type === "room_event" && f.event.type === "remote_message_delivered" && f.event.cid === "x2", "second delivered");
-  await v.take((f) => f.type === "room_event" && f.event.type === "message_end", "user message_end");
+  second.accept();
+  await v.take(f => f.event?.type === "remote_message_delivered" && f.event.cid === "x2", "second delivered");
+  const end = await v.take(f => f.event?.type === "message_end", "user message_end");
+  assert.equal(end.event.cid, "x2");
+  assert.deepEqual(v.frames.filter(f => f.event?.type === "remote_message_delivered").map(f => f.event.cid), ["x2"]);
   v.ws.close();
 
   const fresh = viewer();
   await fresh.opened;
-  fresh.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid"] });
+  fresh.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"] });
   await fresh.take((f) => f.type === "auth_result" && f.ok, "auth");
   fresh.send({ type: "subscribe", room: ROOM });
   const snap = await fresh.take((f) => f.type === "snapshot", "snapshot");
@@ -200,7 +219,7 @@ test("pairing flow: a real computer enrolls once, verifies its device binding an
   const attach = require("../deploy/attach.cjs");
   const v = viewer();
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid", "device.token"] });
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "device.token"] });
   const auth = await v.take((f) => f.type === "auth_result" && f.ok, "auth");
   assert.ok(auth.caps.includes("device.token"));
 

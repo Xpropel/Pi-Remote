@@ -87,7 +87,7 @@ try {
   const answer = page.getByText("Team reply confirmed", { exact: true })
   await answer.first().waitFor()
   await until(() => !live()?.busy && relay.index.getSession("admin", device, room)?.messageCount >= 2, "session manifest update")
-  const viewer = await service.connect(["room.delta", "msg.cid"])
+  const viewer = await service.connect(["room.delta"])
   const target = { deviceId: device }
   assert.ok(viewer.grants.get(device))
   const first = await viewer.call("sessions.list", target)

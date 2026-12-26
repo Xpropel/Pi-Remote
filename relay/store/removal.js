@@ -5,7 +5,7 @@
 // which would make a deletion report success with files still on disk.
 const fs = require("node:fs");
 const path = require("node:path");
-const { deviceSegment, safeRoomId, UNCLASSIFIED_SEG, FIRST_BATCH_FILE, MIGRATION_ARTIFACT } = require("./codec");
+const { deviceSegment, safeRoomId, UNCLASSIFIED_SEG, FIRST_BATCH_FILE, MIGRATION_ARTIFACT, MIGRATION_PAGE_FILE } = require("./codec");
 
 function list(dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }); }
@@ -16,6 +16,7 @@ function list(dir) {
 }
 
 function fileOwner(name) {
+  if (name.startsWith(".incoming!")) return MIGRATION_PAGE_FILE.exec(name)?.[1];
   if (name.startsWith(".append!")) return FIRST_BATCH_FILE.exec(name)?.[1];
   if (name.startsWith(".migrate!")) return MIGRATION_ARTIFACT.exec(name)?.[1];
   return /^(.+?)\.(?:\d{4}\.jsonl|jsonl|(?:ckpt|index)\.json(?:\.\d+\.[0-9a-f]+\.tmp)?)$/.exec(name)?.[1];
@@ -60,6 +61,8 @@ function discover(store, ids, deviceId, recovering) {
 function release(store, id, deviceId) {
   const room = store.rooms.get(id);
   if (!inScope(store.dir, room?.dir || store._roomDirs.get(id), deviceId)) return;
+  store.migrations?.cancel(id);
+  store.sources?.cancel(id);
   if (room) {
     store._clearRetry(room);
     store.rooms.delete(id);

@@ -182,7 +182,11 @@ test("preview retry reads the file without sending a prompt or starting Pi", asy
     const read = await nextRead()
     const line = page.locator('[data-pi-part="stream-top"]')
     await expect(line).toContainText("Loading session preview")
-    host.source.send({ ...read, type: "session_preview_result", ok: false, code: "not_found" })
+    // The minimum protection mode belongs only to the read. Echo the
+    // selection fields exactly as the computer does on a missing file.
+    expect(read.requireSealed).toBe(false)
+    host.source.send({ type: "session_preview_result", deviceId: read.deviceId, sessionId: read.sessionId,
+      previewId: read.previewId, fileRevision: read.fileRevision, ok: false, code: "not_found" })
     await expect(line).toContainText("The device could not find this session file.")
     await line.getByRole("link", { name: "Retry preview" }).click()
     const retry = await nextRead()

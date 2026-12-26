@@ -25,7 +25,7 @@ const { safeKey } = require("../relay/index.js")
 const LOCAL_TOKEN = ["local", "token", "prefs", "sync", "test", "fixture", "alpha"].join("-")
 const VIEWER_TOKEN = ["viewer", "token", "prefs", "sync", "test", "fixture", "beta"].join("-")
 const ADMIN_TOKEN = ["admin", "token", "prefs", "sync", "test", "fixture", "gamma"].join("-")
-const CAPS = ["err.v5", "msg.cid", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
+const CAPS = ["err.v5", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
 const SUBSET_A = { theme: "sea", chrome: "codex", font: "inter", size: 14, mono: "system" }
 const SUBSET_B = { theme: "rose", chrome: "claude", font: "noto", size: 16, mono: "jetbrains" }
 

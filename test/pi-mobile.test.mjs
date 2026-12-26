@@ -256,7 +256,7 @@ test("S6 r4: search page enters history stack below overlays and waits for senti
   assert.equal(nav.includes('const layers: NavLayer[] = ui.search != null ? ["search", ...overlays] : overlays'), true)
   assert.equal(nav.includes('} else if (top === "search") act.setSearch(null)'), true)
   assert.equal(nav.includes("useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })"), true)
-  assert.equal(nav.includes("if (layerClosed && layers.length === 0 && historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))"), true)
+  assert.equal(nav.includes("if (historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))"), true, "wait for a pop even across separate commits")
   assert.equal(nav.includes("if (historyState()?.__piMobileLayer) pushAfterSentinel(to)"), true, "pushed page forward waits on sentinel")
   // Both modes mutate only ui.search and close via actions.closeSearch
   const phone = await read("ui/src/pi/containers/PhoneApp.tsx")

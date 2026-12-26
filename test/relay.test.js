@@ -105,6 +105,10 @@ function client(port, options) {
   return api;
 }
 
+function promptCommand(id, room, message, cid = id) {
+  return { type: "command", command: "prompt", id, room, args: { message, cid }, dedupeKey: id };
+}
+
 async function local(relay, opts = {}) {
   const c = client(relay.localPort);
   await c.opened;
@@ -218,7 +222,7 @@ test("room_registered includes tailHashes of recent messages", async (t) => {
   const { c } = await local(relay);
   t.after(() => c.close());
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: user("a", 1) } });
-  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "echo" } });
+  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "echo", cid: "echo" } });
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: asst("b", 2) } });
   c.send({ type: "sync", room: ROOM });
   const reg = await c.type("room_registered", (f) => f.msgCount === 2);
@@ -1172,7 +1176,7 @@ test("v5 handshake: auth_result returns relay proto and implemented capabilities
   const c = client(relay.localPort);
   t.after(() => c.close());
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5", "msg.cid", "no.such.cap"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5", "no.such.cap"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
   const la = await c.type("auth_result");
   assert.equal(la.ok, true);
   assert.equal(la.proto, PROTOCOL.proto);
@@ -1599,7 +1603,9 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   assert.ok(created.data.expiresAt > Date.now());
 
   // Normal viewer messages are unaffected by admin token checks.
-  v.send({ type: "message", id: "msg-ok", room: ROOM, text: "Normal message" });
+  v.send(promptCommand("msg-ok", ROOM, "Normal message"));
+  const normal = await c.type("command", f => f.command === "prompt");
+  c.send({ type: "command_result", room: ROOM, id: normal.id, ok: true });
   assert.equal((await v.type("ack", (f) => f.id === "msg-ok")).ok, true);
 
   // Register a device: failed revokes keep it online in roster; valid token actually revokes.
@@ -1650,16 +1656,16 @@ test("err.v5: viewer-channel failures carry table codes and matching retryable f
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  v.send({ type: "message", id: "m-none", room: "no-such-room", text: "hi" });
+  v.send(promptCommand("m-none", "no-such-room", "hi"));
   assertCoded(await v.type("ack", (f) => f.id === "m-none"), "no_room");
-  v.send({ type: "message", id: "m-empty", room: ROOM, text: "  " });
+  v.send(promptCommand("m-empty", ROOM, "  "));
   assertCoded(await v.type("ack", (f) => f.id === "m-empty"), "bad_args");
   v.send({ type: "command", id: "c-none", room: "no-such-room", command: "get_state", args: {} });
   assertCoded(await v.type("ack", (f) => f.id === "c-none"), "no_room");
   v.send({ type: "command", command: "abort", id: "a-none", room: "no-such-room" });
   assertCoded(await v.type("ack", (f) => f.id === "a-none"), "no_room");
   v.send({ type: "history", id: "h1", room: ROOM });
-  assertCoded(await v.type("ack", (f) => f.id === "h1"), "unsupported");
+  assertCoded(await v.type("error", (f) => f.id === "h1"), "unknown_type");
   v.send({ type: "subscribe", room: "no-such-room" });
   assertCoded(await v.type("error", (f) => f.room === "no-such-room"), "no_room");
   v.send({ type: "no_such_frame", id: "u1" });
@@ -1672,7 +1678,7 @@ test("err.v5: viewer-channel failures carry table codes and matching retryable f
   // After host disconnects, room remains viewable: message/command/abort return retryable room_offline.
   c.close();
   await v.type("roster", (f) => f.rooms.some((r) => r.id === ROOM && !r.online));
-  v.send({ type: "message", id: "m-off", room: ROOM, text: "hi" });
+  v.send(promptCommand("m-off", ROOM, "hi"));
   assertCoded(await v.type("ack", (f) => f.id === "m-off"), "room_offline");
   v.send({ type: "command", id: "c-off", room: ROOM, command: "get_state", args: {} });
   assertCoded(await v.type("ack", (f) => f.id === "c-off"), "room_offline");
@@ -1702,13 +1708,13 @@ test("message/abort: host send() failure returns retryable error ack instead of 
     // wire.send terminates and returns false when buffer exceeds hard cap: message must not ack ok.
     const capped = fakeLocal({ bufferedAmount: DEFAULT_CONFIG.viewerMaxBufferBytes + 1 });
     room.local = capped;
-    v.send({ type: "message", id: "m-drop", room: ROOM, text: "first" });
+    v.send(promptCommand("m-drop", ROOM, "first"));
     const mack = await v.type("ack", (f) => f.id === "m-drop");
     assert.equal(mack.ok, false, "send failure must not ack ok");
     assertCoded(mack, "busy");
     assert.match(mack.error, /congested/);
     assert.equal(capped.terminated, true, "socket over hard buffer cap should terminate");
-    assert.equal(c.frames.some((f) => f.type === "message" && f.text === "first"), false, "failed frame must not reach host");
+    assert.equal(c.frames.some((f) => f.type === "command" && f.args?.message === "first"), false, "failed frame must not reach host");
 
     // Underlying send throws (wire.send returns false while readyState is still 1): abort must not fake ok.
     const throwing = fakeLocal({ send() { throw new Error("send failed"); } });
@@ -1723,14 +1729,16 @@ test("message/abort: host send() failure returns retryable error ack instead of 
 
     // Peer already closed: reliably returns room_offline.
     room.local = fakeLocal({ readyState: 3 });
-    v.send({ type: "message", id: "m-gone", room: ROOM, text: "gone" });
+    v.send(promptCommand("m-gone", ROOM, "gone"));
     assertCoded(await v.type("ack", (f) => f.id === "m-gone"), "room_offline");
   } finally {
     room.local = realLocal;
   }
 
-  v.send({ type: "message", id: "m-ok", room: ROOM, text: "second" });
-  const forwarded = await c.type("message", (f) => f.text === "second");
+  v.send(promptCommand("m-ok", ROOM, "second"));
+  const forwarded = await c.type("command", f => f.command === "prompt" && f.args?.message === "second");
+  assert.equal(v.frames.some(f => f.type === "ack" && f.id === "m-ok"), false, "forwarding alone is not confirmation");
+  c.send({ type: "command_result", room: ROOM, id: forwarded.id, ok: true });
   assert.equal(forwarded.room, ROOM);
   const ok = await v.type("ack", (f) => f.id === "m-ok");
   assert.equal(ok.ok, true, "succeeds after recovery");
@@ -1757,7 +1765,7 @@ test("err.v5: host failure without code (old extension) fills internal keeping m
   assertCoded(old, "internal");
   assert.equal(old.error, "Unknown command: get_state", "preserves verbatim message so frontend can recognize old extensions");
 
-  v.send({ type: "command", id: "q-busy", room: ROOM, command: "prompt", args: { message: "x" } });
+  v.send({ type: "command", id: "q-busy", room: ROOM, command: "prompt", args: { message: "x", cid: "q-busy" } });
   const f2 = await c.type("command", (f) => f.command === "prompt");
   c.send({ type: "command_result", room: ROOM, id: f2.id, ok: false, error: "Still replying", code: "busy" });
   assertCoded(await v.type("ack", (f) => f.id === "q-busy"), "busy");
@@ -1792,52 +1800,40 @@ test("remote_message_failed: fills internal when code missing, passes code throu
   await v.type("snapshot");
 
   const failed = (text) => v.type("room_event", (f) => f.event.type === "remote_message_failed" && f.event.text === text);
-  c.send({ type: "remote_message_failed", room: ROOM, text: "a", error: "Not delivered" });
+  c.send({ type: "remote_message_failed", room: ROOM, cid: "a", text: "a", error: "Not delivered" });
   assert.equal((await failed("a")).event.code, "internal");
-  c.send({ type: "remote_message_failed", room: ROOM, text: "b", error: "Session switched", code: "session_switched" });
+  c.send({ type: "remote_message_failed", room: ROOM, cid: "b", text: "b", error: "Session switched", code: "session_switched" });
   assert.equal((await failed("b")).event.code, "session_switched");
-  c.send({ type: "event", room: ROOM, event: { type: "remote_message_failed", text: "c", error: "x" } });
+  c.send({ type: "event", room: ROOM, event: { type: "remote_message_failed", cid: "c", text: "c", error: "x" } });
   assert.equal((await failed("c")).event.code, "internal");
 });
 
-test("msg.cid: message cid forwards only to extensions declaring msg.cid; invalid cid returns bad_args", async (t) => {
+test("all v5 prompts use correlated commands and require a valid cid", async t => {
   const relay = await boot();
   t.after(() => relay.close());
   const { v } = await viewer(relay);
   t.after(() => v.close());
-
-  // Old extension without msg.cid still receives messages without cid.
-  const { c: old } = await local(relay);
-  v.send({ type: "message", id: "m1", room: ROOM, text: "hi", cid: "c-1" });
-  assert.equal((await v.type("ack", (f) => f.id === "m1")).ok, true);
-  const plain = await old.type("message");
-  assert.equal(plain.text, "hi");
-  assert.equal("cid" in plain, false);
-  old.close();
-
-  const c = client(relay.localPort);
+  const { c } = await local(relay);
   t.after(() => c.close());
-  await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid"] });
-  await c.type("auth_result");
-  c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });
-  await c.type("room_registered");
-  v.send({ type: "message", id: "m2", room: ROOM, text: "hi", cid: "c-2" });
-  assert.equal((await v.type("ack", (f) => f.id === "m2")).ok, true);
-  assert.equal((await c.type("message")).cid, "c-2");
-
-  v.send({ type: "message", id: "m3", room: ROOM, text: "hi", cid: "bad cid!" });
-  assertCoded(await v.type("ack", (f) => f.id === "m3"), "bad_args");
-  v.send({ type: "command", id: "p1", room: ROOM, command: "prompt", args: { message: "hi", cid: "x".repeat(PROTOCOL.limits.cidMax + 1) } });
-  assertCoded(await v.type("ack", (f) => f.id === "p1"), "bad_args");
-  v.send({ type: "command", id: "p2", room: ROOM, command: "steer", args: { message: "hi", cid: "c-3" } });
-  const fwd = await c.type("command", (f) => f.command === "steer");
-  assert.equal(fwd.args.cid, "c-3", "command args forwarded verbatim");
-  assert.equal(c.frames.filter((f) => f.type === "message").length, 1, "message with invalid cid is not forwarded");
-  assert.equal(c.frames.some((f) => f.type === "command" && f.command === "prompt"), false, "command with invalid cid is not forwarded");
+  v.send({ type: "message", room: ROOM, id: "retired", cid: "preserved", text: "do not dispatch" });
+  assertCoded(await v.type("error", f => f.id === "retired"), "unknown_type");
+  for (const command of ["prompt", "steer", "follow_up"]) {
+    for (const cid of [undefined, null, "", "bad cid!", "x".repeat(PROTOCOL.limits.cidMax + 1)]) {
+      v.send({ type: "command", id: "bad", room: ROOM, command, args: { message: "hi", cid } });
+      assertCoded(await v.type("ack", f => f.id === "bad"), "bad_args");
+    }
+    const cid = command === "prompt" ? "preserved" : "c_" + command;
+    v.send({ type: "command", id: command, room: ROOM, command, args: { message: "hi", cid } });
+    const fwd = await c.type("command", f => f.command === command);
+    assert.equal(fwd.args.cid, cid);
+    c.send({ type: "command_result", room: ROOM, id: fwd.id, ok: true });
+    assert.equal((await v.type("ack", f => f.id === command)).ok, true);
+  }
+  assert.equal(c.frames.some(f => f.type === "message"), false);
+  assert.equal(c.frames.filter(f => f.type === "command").length, 3);
 });
 
-test("msg.cid: echo, delivered, and failed correlate by cid; failed removes matching echo and snapshot keeps cid", async (t) => {
+test("a delivered or failed receipt retires only its own echo and an invalid cid is rejected", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1860,8 +1856,22 @@ test("msg.cid: echo, delivered, and failed correlate by cid; failed removes matc
   const failed = await v.type("room_event", (f) => f.event.type === "remote_message_failed");
   assert.equal(failed.event.cid, "c-1");
   assert.equal(failed.event.code, "session_switched");
-  const bad = await v.type("room_event", (f) => f.event.type === "remote_message" && f.event.text === "x");
-  assert.equal("cid" in bad.event, false, "invalid cid treated as absent");
+  assert.equal((await c.type("error")).code, "bad_args");
+  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "Continue", at: 5, cid: "c-3" } });
+  await v.type("room_event", f => f.event.cid === "c-3");
+  for (const event of [
+    { type: "remote_message_failed", text: "Continue" },
+    { type: "remote_message_delivered", cid: "bad id" },
+    { type: "remote_message_canceled", cid: null },
+    { type: "message_end", message: asst("Continue", 5), cid: "c-3" },
+    { type: "message_end", message: user("Continue", 6), cid: "c-3", delivery: {} },
+    { type: "message_start", message: user("Continue", 7), cid: "c-3" },
+  ]) {
+    c.send({ type: "event", room: ROOM, event });
+    assert.equal((await c.type("error")).code, "bad_args");
+  }
+  c.send({ type: "remote_message_failed", room: ROOM, text: "Continue" });
+  assert.equal((await c.type("error")).code, "bad_args");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
@@ -1869,8 +1879,8 @@ test("msg.cid: echo, delivered, and failed correlate by cid; failed removes matc
   const snap = await late.type("snapshot");
   assert.deepEqual(
     snap.messages.filter((m) => m.remote).map((m) => [m.content[0].text, m.cid]),
-    [["Continue", "c-2"], ["x", undefined]],
-    "failed c-1 removed while same-text c-2 remains",
+    [["Continue", "c-3"]],
+    "only the open third request survives in the transcript",
   );
 });
 
@@ -3632,4 +3642,37 @@ test("a partial snapshot cannot confirm empty, replace history, or mix into an a
   const snap = await v.type("snapshot");
   assert.deepEqual(snap.messages.map(m => m.content[0].text), ["one", "two", "three"]);
   assert.equal(c.frames.filter(f => f.type === "snapshot_request").length, 0);
+});
+
+test("the v5 prompt boundary refuses partial sends before reserving an ID and preserves image-only input", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const { c } = await local(relay);
+  t.after(() => c.close());
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+  const normal = promptCommand("send", ROOM, "body", "single_use");
+  const pic = { data: "YWJj", mimeType: "image/png" };
+  const big = { ...pic, data: "Y".repeat(100 * 1024) };
+  for (const changes of [
+    { message: {} }, { message: undefined, text: "fallback" }, { text: "unrecognized" }, { cid: undefined },
+    { streamingBehavior: "follow_up" }, { expectedSelection: { model: { provider: "", modelId: "x" } } },
+    { images: [pic, { ...pic, data: "x" }] }, { images: [pic, { ...pic, mimeType: "image/svg+xml" }] },
+    { images: [pic, pic, pic, pic, pic, pic] }, { images: [big, big] }, { images: [] },
+    { expandPromptTemplates: true }, { message: "/status", expandPromptTemplates: true, images: [pic] },
+  ]) {
+    v.send({ ...normal, args: { ...normal.args, ...changes } });
+    assertCoded(await v.type("ack", f => f.id === "send"), "bad_args");
+  }
+  assert.equal(c.frames.some(f => f.type === "command"), false);
+  assert.equal(relay.rooms.commandWaiters.size, 0);
+  v.send({ ...normal, args: { message: "", images: [pic], cid: normal.args.cid } });
+  const accepted = await c.type("command");
+  assert.equal(accepted.args.message, "");
+  assert.deepEqual(accepted.args.images, [pic]);
+  c.send({ type: "command_result", room: ROOM, id: accepted.id, ok: true, data: { disposition: "queued" } });
+  assert.equal((await v.type("ack", f => f.id === "send")).data.disposition, "queued");
+  v.send({ ...normal, id: "retry", dedupeKey: "different" });
+  assertCoded(await v.type("ack", f => f.id === "retry"), "result_unknown");
+  assert.equal(c.frames.filter(f => f.type === "command").length, 1);
 });

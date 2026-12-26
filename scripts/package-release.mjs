@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util"
 const here = fileURLToPath(import.meta.url)
 const root = path.dirname(path.dirname(here))
 const common = new Set([
-  ".env.example", "LICENSE", "README.md", "README.zh-CN.md", "SECURITY.md", "package.json", "package-lock.json",
+  ".env.example", ".dockerignore", "LICENSE", "README.md", "README.zh-CN.md", "SECURITY.md", "package.json", "package-lock.json",
   "team/config.example.json", "relay/config.example.json", "relay/protocol.json",
   "deploy/docker/.env.example", "deploy/docker/Dockerfile", "deploy/pi-remote.service", "deploy/relay-files.txt",
 ])
@@ -33,7 +33,7 @@ export function releasePath(name) {
   return /^(?:relay|team)\/.+\.(?:[cm]?js|mts)$/.test(name) ||
     /^protocol\/(?:.+\.(?:md|mts|cjs)|personal-v5\.schema\.json|v5\.json)$/.test(name) ||
     /^DOC\/.+\.md$/.test(name) ||
-    /^deploy\/(?:.+\.(?:[cm]?js|sh|cmd|html|ps1|md)|docker\/docker-compose(?:\.tailscale)?\.yml)$/.test(name)
+    /^deploy\/(?:.+\.(?:[cm]?js|sh|cmd|html|ps1|md)|docker\/docker-compose(?:\.(?:team|tailscale))?\.yml)$/.test(name)
 }
 
 function run(binary, args, cwd, { input, env } = {}) {

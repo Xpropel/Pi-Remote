@@ -1367,14 +1367,14 @@ test("room commands and schedules reject a stale device or account before dispat
   const viewer = client(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["room.schedule", "msg.cid"] });
+  viewer.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["room.schedule"] });
   await viewer.type("auth_result");
   const ok = { expectedDeviceId: DEV, expectedAccountId: "admin" };
   let n = 0;
   for (const target of [{ ...ok, expectedDeviceId: "prior-device" }, { ...ok, expectedAccountId: "prior-account" }]) {
     for (const frame of [
       {type: "command", command: "abort", room: ROOM},
-      {type: "message", room: ROOM, cid: "prior", text:"for prior device"},
+      {type: "command", room: ROOM, command: "steer", args: { cid: "prior", message: "for prior device" }},
       {type: "command", room: ROOM, command: "prompt", args: { message: "for prior device", cid: "pending" }},
       {type: "schedule_create", roomId: ROOM, text: "for prior device", kind: "once", at: Date.now() + 60000, segment: "steer"},
     ]) {
@@ -1725,7 +1725,7 @@ test("cross-account viewer isolation: blocks actions, switches, broadcasts, inbo
   assert.equal(subErr.code, "no_room");
 
   for (const [id, frame] of [
-    ["m-bob", { type: "message", id: "m-bob", room: "room-bob", text: "hi" }],
+    ["m-bob", { type: "command", command: "prompt", id: "m-bob", room: "room-bob", args: { message: "hi", cid: "m-bob" } }],
     ["c-bob", { type: "command", id: "c-bob", room: "room-bob", command: "get_state" }],
     ["d-bob", { type: "dialog_answer", id: "d-bob", room: "room-bob", dialogId: "dlg-1", action: "allow" }],
     ["a-bob", { type: "command", command: "abort", id: "a-bob", room: "room-bob" }],

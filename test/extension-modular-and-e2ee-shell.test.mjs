@@ -354,7 +354,8 @@ test("E2EE shell: plaintext room migrating to encrypted still closes pre-existin
       flush() {},
     };
     bridge.migrationPending = { roomId, msgCount: 1, lastHash: "ab" };
-    bridge.handle({ type: "migration_result", room: roomId, ok: true });
+    bridge.migrationTrailerSent = true;
+    bridge.handle({ type: "migration_result", room: roomId, ok: true, msgCount: 1, lastHash: "ab" });
     assert.equal(bridge.activeShell, null, "migration_result ok must close pre-existing plaintext shell");
     assert.equal(killed, true);
   } finally {

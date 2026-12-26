@@ -11,8 +11,10 @@ const { allows } = require("./sessionAccess");
 const { bindWriter } = require("./transcriptTarget");
 const { protectedFile, fileReply } = require("./fileProtection");
 const { cleanCid } = require("./store");
+const { acceptsReceipt } = require("./receipts");
 const { sameEncMeta } = require("./store/codec");
 const roomProtection = require("./roomProtection");
+const roomMigration = require("./roomMigration");
 const { validBinding } = require("./protectedPayload");
 const { commandReply } = require("./commandProtection");
 const PROTOCOL = require("./protocol.json");
@@ -1094,7 +1096,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     send(socket, { type: "pair_request_result", proto: PROTOCOL.proto, ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
   };
 
+  const discardMigration = (room, socket) => {
+    store.migrations.cancel(room, socket);
+    store.sources.cancel(room, socket);
+    if (socket?._preparingHistory?.room === room) socket._preparingHistory = null;
+  };
   const requireCrypto = (socket, room) => {
+    discardMigration(room, socket);
     send(socket, { ...errorFrame("crypto_required", undefined, { room }), retryable: false }, config);
   };
   const registered = (socket, room, requestId) => {
@@ -1117,7 +1125,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       return;
     }
     const meta = info.enc && hasCap(socket, "crypto.content") ? store.encInfo(room.id) : null;
-    send(socket, {
+    const anchor = {
       type: "room_registered", room: room.id, epoch: room.pendingEpoch ?? room.epoch,
       ...(requestId && { requestId }),
       rev: info.rev, seq: info.seq, msgCount: info.msgCount, firstHash: info.firstHash,
@@ -1125,7 +1133,28 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       ...(meta && { keyInfo: { ackFp: meta.ackFp || null, rckWrap: meta.rckWrap || null } }),
       ...(room.sealing && { keyPending: true }),
       ...((info.historyIncomplete || info.indexFailed) && { historyIncomplete: true }),
-    }, config);
+    };
+    if (room.sealing && room.contentKeyHost && !info.enc && info.msgCount) {
+      if (socket._preparingHistory || store.migrations.jobs.has(room.id)) {
+        if (requestId) send(socket, errorFrame("busy", null, { room: room.id, id: requestId }), config);
+        return;
+      }
+      const token = socket._preparingHistory = { room: room.id };
+      store.sources.prepare(room.id, socket).then(result => {
+        if (socket._preparingHistory !== token) return;
+        socket._preparingHistory = null;
+        if (result === undefined || socket.readyState !== 1 || socket._room !== room || room.local !== socket ||
+            !room.sealing || !relayContext.contentKeys.current(socket)) return;
+        if (result) anchor.migrationSource = result;
+        else anchor.migrationBlocked = true;
+        send(socket, anchor, config);
+      }).catch(() => {
+        discardMigration(room.id, socket);
+        if (room.local === socket) send(socket, errorFrame("server_error", null, { room: room.id }), config);
+      });
+      return;
+    }
+    send(socket, anchor, config);
   };
 
   // Do not publish a writer, send switches or route viewer work while
@@ -1269,7 +1298,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       }
     }
     if (assignedSeq || type === "remote_message_delivered" || type === "message_start") room.confirmedEmpty = false;
-    if (assignedSeq || type === "remote_message_failed") rooms.invalidate(room.id);
+    if (assignedSeq || terminal) rooms.invalidate(room.id);
     // E1: remember delivery finals per room (see recordFinalFrame
     // in rooms.js). The live broadcast below only reaches the
     // viewers subscribed right now; the recorded final rides the
@@ -1279,8 +1308,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     // store-recorded, so the invalidate above does not cover them.
     if (terminal && !replay) {
       try {
-        const disposition = type === "remote_message_delivered" ? "delivered" :
-          type === "remote_message_canceled" ? "canceled" : "failed";
+        const disposition = type.slice("remote_message_".length);
         rooms.rememberFinal(room, event.cid, disposition, Date.now());
       } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
     }
@@ -1312,7 +1340,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   // and never release an acknowledgement until the write has succeeded.
   function queueReplay(socket, room, event) {
     const { cid, type } = event;
-    const known = rooms.hasFinal(room, cid);
+    const known = !acceptsReceipt(room, cid, type.slice("remote_message_".length));
     if (!room.replays && known) {
       acknowledgeReceipt(socket, room, event);
       return;
@@ -1339,8 +1367,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           const prior = new Map();
           const fresh = [];
           for (const replay of requests) {
-            if (rooms.hasFinal(room, replay.cid)) prior.set(replay, savedReceipt(socket, room, replay, { defer: false }));
-            else if (events.get(replay.cid) === replay) fresh.push(replay);
+            if (!acceptsReceipt(room, replay.cid, replay.type.slice("remote_message_".length))) {
+              prior.set(replay, savedReceipt(socket, room, replay, { defer: false }));
+            } else if (events.get(replay.cid) === replay) fresh.push(replay);
           }
           if (fresh.length) rooms.rememberReplays(room, fresh);
           for (const replay of requests) {
@@ -1364,7 +1393,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
     const replay = { type, cid, at: Date.now() };
     const batch = room.replays;
-    if (!known && !batch.events.has(cid)) batch.events.set(cid, replay);
+    const previous = batch.events.get(cid);
+    if (!known && (!previous || (previous.type === "remote_message_unknown" && type !== previous.type))) {
+      batch.events.set(cid, replay);
+    }
     batch.requests.push(replay);
     if (batch.requests.length >= 64) batch.flush();
   }
@@ -1507,7 +1539,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         const owner = socket._room;
         if (owner?.local === socket && owner.sealing &&
             !["room_register", "room_closed", "ack_report", "key_update", "content_key_request",
-              "content_key_grant", "sync"].includes(frame.type) &&
+              "content_key_grant", "sync", "migration_cancel"].includes(frame.type) &&
             !(frame.type === "snapshot" && frame.migration)) {
           return requireCrypto(socket, owner.id);
         }
@@ -1699,7 +1731,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const previousOwner = !room.online && !room.local
               ? { deviceId: room.deviceId, accountId: room.accountId }
               : null;
+            if (socket._room) discardMigration(socket._room.id, socket);
             if (room.local && room.local !== socket) {
+              discardMigration(room.id, room.local);
               room.replays?.flush();
               try {
                 room.local.close(4009, "replaced by new local connection");
@@ -1752,7 +1786,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             room.deviceId = (frame.room && typeof frame.room.deviceId === "string" && frame.room.deviceId.trim()) ? frame.room.deviceId.trim() : null;
             // Bind room account server-side via device lookup; ignore room.accountId
             room.accountId = state.accountId || boundAccount(index, devices, room.deviceId, config.accountId);
-            if (rooms.receipts?.attach(room)) rooms.invalidate(room.id);
+            rooms.attachReceipts(room);
             if (frame.room && frame.room.deviceName) room.deviceName = String(frame.room.deviceName).slice(0, MAX_DEVICE_NAME);
             if (frame.room && frame.room.platform) room.platform = normalizePlatform(String(frame.room.platform)) || room.platform;
             // Extension-reported pi version (null for older extensions): accept only short printable ASCII
@@ -1807,6 +1841,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // Only the relay can synthesize a preview for an explicit
             // set of subscribers. A broadcast cannot substitute for it.
             if (type === "live_preview") return;
+            if (REMOTE_MESSAGE_EVENTS.has(type) && !cleanCid(frame.event.cid)) {
+              return send(socket, errorFrame("bad_args", undefined, { room: room.id }), config);
+            }
             // Phase 3 gates (design sections 5/7):
             // - An enc room only accepts traffic from crypto.content connections;
             //   anything else is rejected per write with a crypto_required
@@ -1835,6 +1872,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 send(socket, { type: "error", code: "unsupported", retryable: false, room: room.id, message: "plaintext room writes are disabled by the cryptoPlaintextRooms policy" }, config);
                 return;
               }
+              if ((type === "message_start" || type === "message_end") && !roomProtection.validDelivery(frame.event, false)) {
+                return send(socket, errorFrame("bad_args", undefined, { room: room.id }), config);
+              }
               shrinkImagesDeep(frame.event);
             }
             if (type === "remote_message_failed") frame.event.code = failureCode(frame.event.code);
@@ -1847,22 +1887,21 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 ...(type === "remote_message_failed" && { code, error: PROTOCOL.errors[code].message }),
               };
             }
-            if (REMOTE_MESSAGE_EVENTS.has(type) && "cid" in frame.event) {
-              const cid = cleanCid(frame.event.cid);
-              if (cid) frame.event.cid = cid;
-              else delete frame.event.cid;
-            }
-            if (type === "remote_message_canceled") {
-              if (!frame.event.cid) return;
+            if (type === "remote_message_canceled" || type === "remote_message_unknown") {
               frame.event = { type, cid: frame.event.cid, at: Date.now() };
             }
             // Retried finals contain metadata only. A lost acknowledgement must
             // never cause an extra failure alert, delivery event or TTL extension.
-            const terminal = type !== "remote_message" && REMOTE_MESSAGE_EVENTS.has(type) && !!frame.event.cid;
+            const terminal = type !== "remote_message" && REMOTE_MESSAGE_EVENTS.has(type);
             if (replay) {
               queueReplay(socket, room, frame.event);
               break;
             }
+            if (terminal && !acceptsReceipt(room, frame.event.cid, type.slice("remote_message_".length))) {
+              acknowledgeReceipt(socket, room, frame.event);
+              return;
+            }
+            if (type === "remote_message" && rooms.hasFinal(room, frame.event.cid)) return;
             if (type === "queue_update") {
               try { rememberQueue(room, frame.event); } catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
             }
@@ -1964,9 +2003,27 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             publishEvent(socket, room, frame.event, { terminal });
             break;
           }
+          case "migration_cancel": {
+            const room = ownRoom(socket, frame);
+            if (room && validBinding(frame.id)) store.migrations.cancel(room.id, socket, frame.id);
+            return;
+          }
           case "snapshot": {
             const room = ownRoom(socket, frame);
             if (!room) return;
+            if (frame.migration !== undefined) {
+              const response = roomMigration.migrate(store, socket, room, frame, relayContext.contentKeys, config, frameBytes);
+              send(socket, response, config);
+              if (response.type === "migration_progress" || !response.ok) return;
+              discardMigration(room.id, socket);
+              // Never publish a new pointer without the complete generation.
+              if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
+              evictIncapableViewers(room);
+              cancelResend(room);
+              activate(socket, room);
+              publishSnapshot(room, { reset: true });
+              return;
+            }
             const messages = frame.messages;
             const snapEncMeta = store.encInfo(room.id);
             const meta = roomProtection.declaration(frame);
@@ -1991,38 +2048,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return reject("bad_args");
             }
             const partial = frame.truncated === true || frame.dropped > 0;
-            if (partial && frame.migration) {
-              return send(socket, { type: "migration_result", room: room.id, ok: false, reason: "history_incomplete" }, config);
-            }
             if (partial && (!frame.truncated || frame.mode === "append" || !messages.length ||
                 store.indexing(room.id))) return reject("history_conflict");
-            if (frame.mode === "append" && (frame.migration || !frame.base?.rev ||
+            if (frame.mode === "append" && (!frame.base?.rev ||
                 frame.base.rev !== store.info(room.id).rev)) return reject("history_conflict");
-            // Install migration metadata and records together, only
-            // after verifying the trailer. Never reinterpret a retry as
-            // a declaration, even when the previous write failed.
-            if (frame.migration) {
-              if (!meta || (room.contentKeyHost && !/^[A-Za-z0-9+/]{80}$/.test(meta.rckWrap)) || (room.contentKeyHost &&
-                  (!relayContext.contentKeys.current(socket) || state.ackFp !== meta.ackFp))) {
-                return requireCrypto(socket, room.id);
-              }
-              const hasLiveWriter = !!(room.busy || (room.local && room.local !== socket));
-              const migration = store.migrateRoom(room.id, messages, frame.migration, meta, { hasLiveWriter });
-              send(socket, { type: "migration_result", room: room.id, ok: migration.ok,
-                ...(migration.ok ? { msgCount: migration.msgCount, lastHash: migration.lastHash } : { reason: migration.reason }) }, config);
-              if (migration.ok) {
-                log("room migration to encrypted generation completed:", room.id, migration.msgCount, "messages");
-                // No plaintext cache may survive the generation change.
-                if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
-                evictIncapableViewers(room);
-                cancelResend(room);
-                activate(socket, room);
-                publishSnapshot(room, { reset: true });
-              } else {
-                log("room migration verification failed:", room.id, migration.reason);
-              }
-              return;
-            }
             if (meta && snapEncMeta && !sameEncMeta(snapEncMeta, meta)) return requireCrypto(socket, room.id);
             if (meta && !snapEncMeta) {
               if (room.contentKeyHost) return requireCrypto(socket, room.id);
@@ -2258,26 +2287,27 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               ...(hasEncH ? { enc: 1, h: frame.h } : !sealed && { text: String(frame.text || "") }),
             };
             const cid = cleanCid(frame.cid);
-            if (cid) event.cid = cid;
-            try { if (store.markRemoteFailed(room.id, hasEncH ? null : event.text, cid, hasEncH ? frame.h : null)) rooms.invalidate(room.id); } catch {}
+            if (!cid) return send(socket, errorFrame("bad_args", undefined, { room: room.id }), config);
+            if (!acceptsReceipt(room, cid, "failed")) return;
+            event.cid = cid;
+            try { if (store.settleRemote(room.id, cid)) rooms.invalidate(room.id); } catch {}
             // M-5: notify schedule engine on top-level remote_message_failed just
             // like the event path does, so schedules stop when delivery fails during switch.
-            if (cid && room._scheduleRef && room._scheduleRef.engine) {
+            if (room._scheduleRef && room._scheduleRef.engine) {
               try { room._scheduleRef.engine.noteRemoteFailed(cid, event.error, event.at, room); } catch {}
             }
             // E1: same per-room finals table as the event path, so a
             // re-subscribing viewer settles this cid from its snapshot.
-            if (cid) {
-              try {
-                rooms.rememberFinal(room, cid, "failed", event.at);
-              } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
-            }
+            try {
+              rooms.rememberFinal(room, cid, "failed", event.at);
+            } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
             broadcast(snapViewers(room), { type: "room_event", room: room.id, event }, config);
             break;
           }
           case "room_closed": {
             const room = ownRoom(socket, frame);
             if (!room) return;
+            discardMigration(room.id, socket);
             // Session ended: clear pending queues/tasks/dialogs/drafts first (not written to store, no seq/rev).
             broadcastClearedSessionState(room, { settled: true });
             room.online = false;
@@ -2298,9 +2328,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           }
           case "content_key_request":
           case "content_key_grant":
-          case "ack_report":
+          case "ack_report": {
+            const previous = state.ackFp;
             relayContext.contentKeys.handle(socket, frame);
+            if (previous !== state.ackFp && socket._room) discardMigration(socket._room.id, socket);
             break;
+          }
           case "key_update": {
             // Device key rotation (section 3.5): old DIK signs new public keys (pi-remote-keyupdate-v1).
             // Old fingerprint moves to prevKeyFps and other sockets for this device are disconnected.
@@ -2362,6 +2395,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     });
 
     socket.on("close", () => {
+      if (socket._room) discardMigration(socket._room.id, socket);
       if (socket._room?.local === socket) socket._room.replays?.flush();
       catalog.discard();
       dropPreviewHost(socket, rooms, config, devices.get(socket._deviceId));

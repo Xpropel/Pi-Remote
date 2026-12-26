@@ -368,7 +368,7 @@ test("two computers keep separate copies in the palette, editor, previews and se
   try {
     await copy("Studio")
     const mobile = await copy("Laptop")
-    const room = await host.connect(["msg.cid"], "local")
+    const room = await host.connect([], "local")
     room.send({ type: "room_register", room: {
       id: "copy", deviceId: "Studio", name: "Studio notebook", cwd: shared, platform: "linux", epoch: 1, instance: "studio",
     } })

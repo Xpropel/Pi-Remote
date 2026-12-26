@@ -1,58 +1,57 @@
-# Pi-Remote relay image (2-stage build).
-#
-# Stage 1 builds the static web UI from ui/ into /build/web.
-# Stage 2 ships relay/, the built web/ bundle, production dependencies
-# (ws, pure JS), deploy/docker/pre-upgrade-check.cjs, and LICENSE.
-# Base image tracks the engines field in package.json (node >= 22.18).
-# The build cache contains package downloads only. Keep the registry URL
-# credential-free. Package integrity is still checked against the lockfiles.
+# BuildKit builds the UI once for the personal and team targets.
+# Writable source mounts are temporary. No layer retains the UI compiler,
+# native build tools or development dependencies. Only npm downloads are
+# cached. Use a credential-free registry and the checked-in lockfiles.
 ARG NPM_REGISTRY=https://registry.npmjs.org
 ARG NPM_CONFIG_OFFLINE=false
 FROM node:22-bookworm-slim AS web-builder
 ARG NPM_REGISTRY
 ARG NPM_CONFIG_OFFLINE
+RUN --mount=type=bind,source=ui,target=/build/ui,rw \
+    --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
+    cd /build/ui \
+ && npm ci --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always \
+ && npm run build
 
-WORKDIR /build/ui
-COPY ui/package.json ui/package-lock.json ./
-RUN --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
-    npm ci --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always
-COPY ui/ ./
-RUN npm run build
-
-FROM node:22-bookworm-slim
+FROM node:22-bookworm-slim AS server-base
 ARG NPM_REGISTRY
 ARG NPM_CONFIG_OFFLINE
-
 ENV NODE_ENV=production
 WORKDIR /app
+# These files are static. Keep them root-owned and readable by the service.
+RUN --mount=type=bind,target=/kit \
+    --mount=type=bind,from=web-builder,source=/build/web,target=/compiled \
+    --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
+    cp /kit/package.json /kit/package-lock.json /kit/LICENSE ./ \
+ && npm ci --omit=dev --ignore-scripts --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always \
+ && cp -R /kit/relay ./relay \
+ && cp -R /compiled ./web \
+ && mkdir -p ./deploy/docker ./deploy/lib \
+ && chmod -R a+rX /app
 
-# Production dependencies first, so this layer stays cached across
-# code-only rebuilds. Installed as root; the runtime never writes here.
-COPY package.json package-lock.json ./
-RUN --mount=type=cache,id=pi-remote-npm-v1,target=/root/.npm,sharing=locked \
-    npm ci --omit=dev --prefer-offline --no-fund --no-audit --registry="$NPM_REGISTRY" --replace-registry-host=always
-
-# Relay code, built static web UI, local QR helper (optional for LAN/temporary-domain
-# local deployments), the pre-upgrade check helper, and the license. Never copy
-# deploy/docker/.env or local config into the image.
-COPY --chown=node:node relay/ ./relay/
-COPY --from=web-builder --chown=node:node /build/web ./web/
-COPY --chown=node:node deploy/qrcode.js ./deploy/qrcode.js
-COPY --chown=node:node deploy/qr.cjs ./deploy/qr.cjs
-COPY --chown=node:node deploy/lib/local-qr.cjs ./deploy/lib/local-qr.cjs
-COPY --chown=node:node deploy/docker/pre-upgrade-check.cjs ./deploy/docker/pre-upgrade-check.cjs
-COPY --chown=node:node LICENSE ./
-
-# /app/data is the compose volume mount point (accounts index under
-# data/accounts, room transcripts under data/rooms). /app/logs only
-# needs to exist and be creatable by the runtime user.
-RUN mkdir -p /app/data/rooms /app/data/accounts /app/logs \
- && chown -R node:node /app/data /app/logs /app/deploy
-
-# Run unprivileged. The relay writes only to data/ and logs/.
+FROM server-base AS team
+RUN --mount=type=bind,target=/kit \
+    cp -R /kit/team ./team \
+ && cp /kit/deploy/team.cjs ./deploy/ \
+ && cp /kit/deploy/docker/team-tls.cjs ./deploy/docker/ \
+ && chmod -R a+rX ./team ./deploy \
+ && install -d -m 0700 -o node -g node /home/node/.pi-remote-team
+ENV HOME=/home/node
 USER node
+EXPOSE 8443
+ENTRYPOINT ["node", "deploy/team.cjs"]
+CMD ["serve"]
 
-# 7001 = local (extension) channel, 7002 = viewer channel + /healthz.
+# Personal service remains the default target. Team commands and storage
+# are absent. LAN and temporary-domain QR tools stay local to this image.
+FROM server-base AS relay
+RUN --mount=type=bind,target=/kit \
+    cp /kit/deploy/qrcode.js /kit/deploy/qr.cjs ./deploy/ \
+ && cp /kit/deploy/lib/local-qr.cjs ./deploy/lib/ \
+ && cp /kit/deploy/docker/pre-upgrade-check.cjs ./deploy/docker/ \
+ && chmod -R a+rX ./deploy \
+ && mkdir -p /app/data/rooms /app/data/accounts /app/logs \
+ && chown -R node:node /app/data /app/logs
+USER node
 EXPOSE 7001 7002
-
 CMD ["node", "relay/server.js"]

@@ -276,7 +276,7 @@ test("pending signatures and reconnect command lookups never carry an old grant 
   channel.attach(socket, current, () => version)
   channel.connected("boot", true, undefined, async frame => { await held; return frame })
   const signed = channel.deviceCommand(desk.id, "set_prevent_sleep", {}, 2000, "late")
-  const send = channel.command("shared", "prompt", { message: "first" })
+  const send = channel.command("shared", "prompt", { cid: "test-279", message: "first" })
   assert.equal(sent.length, 1)
   assert.equal(sent[0].expectedAccessRevision, A)
   channel.disconnected()
@@ -288,7 +288,7 @@ test("pending signatures and reconnect command lookups never carry an old grant 
   await Promise.all([unknown, assert.rejects(signed)])
   assert.equal(sent.length, 1)
   version = undefined
-  const liveOnly = channel.command("shared", "prompt", { message: "only while online" })
+  const liveOnly = channel.command("shared", "prompt", { cid: "test-291", message: "only while online" })
   assert.equal(sent.length, 2)
   assert.equal(Object.hasOwn(sent[1], "expectedAccessRevision"), false)
   channel.disconnected()
@@ -309,7 +309,7 @@ test("an address moving to another computer retires in-flight commands even outs
   assert.deepEqual([...changed], ["copy", "gone", "restored"])
   const { channel, socket, sent } = transport(t)
   channel.attach(socket, () => ({ deviceId: "studio", accountId: "home", enc: false }))
-  const prompt = channel.command("copy", "prompt", { message: "Only Studio" })
+  const prompt = channel.command("copy", "prompt", { cid: "test-312", message: "Only Studio" })
   const lookup = channel.command("gone", "get_state")
   const same = channel.command("same", "get_state")
   const [first, second, third] = sent

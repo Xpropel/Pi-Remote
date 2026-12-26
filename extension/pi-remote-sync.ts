@@ -8,6 +8,7 @@ import * as os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 // ================ [source: extension/src/constants.ts] ================
 /**
@@ -86,11 +87,11 @@ export const FORWARD_RAW = process.env.PI_REMOTE_FORWARD_RAW === "1";
 const PROTOCOL = {
   "proto": 5,
   "minProto": 5,
+  "messageDelivery": "All new prompt, steer and follow_up commands require a string request id and a cid (1 to 64 ASCII letters, digits, _ or -). Plain frames use args.message and args.cid. Encrypted frames bind the same cid inside and outside the envelope. A missing identifier, unknown field or invalid image rejects the entire send. Bare message, history and abort frames are not recognized. All remote message echoes and final events require a cid. A correlated user message_end has the same cid at event level. In an encrypted room the event also includes delivery {enc:1,ct} sealing {type:message.delivery,room,cid,bodyHash}, where bodyHash is the lowercase hex SHA-256 digest of message.ct in ASCII. A local message_end has neither field. Snapshot finalFrames carry one of delivered, failed, canceled or unknown. Unknown means that the computer could not verify the injection. Keep the echo for manual review, stop any affected timer and never retry automatically. A later definite receipt can replace unknown once. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to all subscribed viewers. While previous outcomes cannot be read, a message with no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
   "caps": {
     "err.v5": "All failures carry a code: ack.code / error.code / command_result.code are required",
     "command.lookup": "An authenticated viewer may set lookupOnly:true on command retries. Return a cached result or join a matching pending command, fail with result_unknown on a miss and never forward a new command to the host.",
-    "msg.receipts": "Local channel. For a terminal remote_message_delivered, remote_message_failed or remote_message_canceled event with a valid cid, the relay replies message_receipt{room,cid,eventType} after saving the terminal receipt. A temporary write failure postpones acknowledgement. Until acknowledged, the extension retains only terminal metadata (up to 200 for 10 minutes). After authentication and same-room registration it can resend these metadata-only events with receiptReplay:true. Known finals are acknowledged without another live event. Prompts and commands are never replayed by this mechanism.",
-    "msg.cid": "Remote messages carry a client id (cid): echo, delivery, failure and explicit queue cancellation (remote_message_canceled) correlate by cid. Snapshot finalFrames also accept disposition canceled. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to subscribed msg.cid viewers. While previous outcomes cannot be read, a message with cid and no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
+    "msg.receipts": "Local channel. For a remote_message_delivered, remote_message_failed, remote_message_unknown or remote_message_canceled event with a valid cid, the relay replies message_receipt{room,cid,eventType} after saving the terminal receipt. A temporary write failure postpones acknowledgement. Until acknowledged, the extension retains only terminal metadata (up to 200 for 10 minutes). After authentication and same-room registration it can resend these metadata-only events with receiptReplay:true. Known finals are acknowledged without another live event. Prompts and commands are never replayed by this mechanism.",
     "device.token": "Device token: pairing code exchanges for a deviceToken; local channel authenticates per device",
     "device.pair-status": "For viewers declaring this capability pair_create returns a random pairRef independent of the secret code. Regenerating with replacePairRef retires the matching unused manual code only. The device roster includes pairRef for an active pairing so dialogs can correlate their own request across reconnects. paired includes unrevoked device keys and device tokens. An online key connection has auth=key.",
     "device.qr-link": "QR device linking (device-initiated, phone-approved): pre-auth frame pair_request{device:{id?,name,platform},deviceToken?} on the local channel generates a pairing code in the same table and TTL as pair_create and binds the entry to the requesting connection (entry extended with pending{ws,device,deviceToken?}; disconnecting deletes the code), replying pair_request_result{ok,code,expiresAt,checkDigits} (failure codes: bad_args/rate_limited); pair_lookup{code} on the viewer channel returns pair_lookup_result{name,platform,expiresAt,checkDigits,keyFp?,boxPub?} only for pending entries, returning error{code:pair_invalid|pair_expired} for missing/expired/non-pending codes while counting failures toward source-based pairing rate limits; pair_approve{code,adminToken} passes the admin gate first (same gate as pair_create) and issues via the exact same path as the pair frame (stores token hash only, upsertDevice, deletes code, kicks old token connections, broadcasts roster), sending pair_result{ok,accountId,deviceId,deviceToken} along the pending connection and closing it, and replying ack{ok,data:{deviceId,name}} to the approver; if issuance is rejected (e.g., re-pairing with a pending legacy deviceToken failing checkDeviceToken), replies device_mismatch, sends pair_result{ok:false} to the waiting connection, and deletes the code; if the waiting connection is already closed, replies ack failure code:offline and deletes the code. checkDigits is a 2-digit string deterministically derived by the relay via sha256 over the bare code (pairing.pairCheckDigits) and shown on both terminal and confirmation page for human verification against mis-approval (display clients only render, never compute); on successful pair_lookup, the relay sends pair_claimed along the pending connection to notify the waiting end that it is being processed (sent once per entry; the waiting end does not rely on it for the main flow)",
@@ -112,7 +113,7 @@ const PROTOCOL = {
     "schedule.stop": "Viewers declaring schedule.stop can stop future intervals during dispatch. A repeated schedule_cancel for a retained canceled timer returns its stored status. The current run can remain deliveryPending and must be canceled separately in the host queue. A dispatched one-shot cannot be withdrawn with schedule_cancel. Schedule entries expose dispatching while the host has not acknowledged, and lastDelivery delivered or canceled after a terminal receipt.",
     "schedule.createKey": "The relay accepts an optional creationKey (1-64 ASCII letters, digits, _ or -) on schedule_create. While the schedule is retained, an identical retry on the same account, device and room returns its current status, even after relay restart or cancellation. Different targets or settings for the same account and key are rejected. The key is persisted with the schedule and omitted from all viewer responses.",
     "room.storage": "Viewers requesting this capability receive writePending:true on room list entries when a transcript append or file sync needs a retry. A writePending entry may also carry writeConflict:true when an active transcript was removed or replaced. Never send a local path as the reason. Successful recovery clears both flags. A room with unreadable history has historyIncomplete:true in the roster and snapshot. Existing transcript files are preserved, new content is kept only in memory, and incremental history requests receive a truncated full view. Existing dropped and fileCapped fields still describe lost records and capacity limits. The optional receiptState is pending while delivery receipts need a write retry and unavailable while stored receipts cannot be verified. It clears after recovery and is independent of transcript storage.",
-    "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,creationKey?,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,textPreview,hasText,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed|confirmed_late,createdAt,stateAt,lastFiredAt?,lastError?,deliveryPending?:true,deliveryUnknown?:true}. A failed create or cancel write returns server_error. A failed cancellation pauses dispatch locally while the relay retries persistence. A queued or started prompt may set deliveryPending until injection is confirmed. While armed, no additional copies are dispatched. If a tick was missed while pending, the interval restarts one interval after confirmation or explicit cancellation of the queued run. A retired timer never restarts. Stopping the timer does not withdraw a prompt already in the host queue. A matching remote_message_delivered clears the flag and a matching remote_message_failed marks the entry failed. A prompt still awaiting a receipt after 10 minutes stops the timer and reports deliveryUnknown. A later matching confirmation corrects its count and clears the alert without restarting stopped intervals. A firing interrupted before its outcome is saved is not automatically repeated. Firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / explicit session end or branch reset (a temporary disconnect, idle sweep or relay restart does not end a device-bound schedule) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (API default createdAt+24h. The UI sets an explicit one-time deadline one millisecond past the grace interval. The earlier of the missed window or explicit expiry determines the result after a long outage); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
+    "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,creationKey?,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,textPreview,hasText,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed|confirmed_late,createdAt,stateAt,lastFiredAt?,lastError?,deliveryPending?:true,deliveryUnknown?:true}. A failed create or cancel write returns server_error. A failed cancellation pauses dispatch locally while the relay retries persistence. A queued or started prompt may set deliveryPending until injection is confirmed. While armed, no additional copies are dispatched. If a tick was missed while pending, the interval restarts one interval after confirmation or explicit cancellation of the queued run. A retired timer never restarts. Stopping the timer does not withdraw a prompt already in the host queue. A matching remote_message_delivered clears the flag and a matching remote_message_failed marks the entry failed. A prompt still awaiting a receipt after 10 minutes stops the timer and reports deliveryUnknown. A later matching confirmation corrects its count and clears the alert without restarting stopped intervals. A firing interrupted before its outcome is saved is not automatically repeated. Firing dispatches a normal prompt{message,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / explicit session end or branch reset (a temporary disconnect, idle sweep or relay restart does not end a device-bound schedule) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (API default createdAt+24h. The UI sets an explicit one-time deadline one millisecond past the grace interval. The earlier of the missed window or explicit expiry determines the result after a long outage); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
     "mcp.settings": "Read one global or registered project scope with mcp.servers and a current accessRevision. Write one entry with mcp.update using ifRevision and an idempotency key. Commands, addresses, arguments and credentials are write-only in a bound content-key envelope. Reports describe configuration, never inferred connection state. Runtime tool namespaces are available on request from live rooms.",
     "profile.settings": "Read device defaults or one registered project with profile.read. Save one scope with profile.update, ifRevision and a fresh idempotencyKey. Settings never depend on selecting a Pi room. A profile update invalidates other open settings pages.",
     "session.content": "sessions.searchContent explicitly requests a bounded page of user and assistant text matches from an attached computer. Both directions use sealed content when required. The relay stores neither queries nor results.",
@@ -123,7 +124,7 @@ const PROTOCOL = {
     "session.resync": "An attach rescan asks the sole catalog writer to re-observe current files. The sender waits for every commit receipt before changing its observation baseline.",
     "session.launch": "On a new directory launch the device may return a temporary launchId with the start result. A matching Pi extension echoes it on its first session registration and reconnects. Online room entries carry this ID in memory only. Match device, directory, launchId and any reported room ID before sending a first message. A start result can also include tmuxSession for the user to inspect a prompt on the host. Validate the name before showing a local attach command. The name alone never confirms readiness.",
     "session.preview-status": "sessions.preview sends an initial result followed by correlated updates for the selected session. The states are loading, unavailable and ready. Cancel by request ID and operation.",
-    "session.preview": "A single selected file preview is read on demand without launching Pi. The host echoes the requested fileRevision and previewId. Viewers share a host read until the final cancellation.",
+    "session.preview": "A single selected file preview is read on demand without launching Pi. The host echoes the selected fileRevision and previewId. The relay sets requireSealed on every request. Both endpoints check their permission to read before exposing any content. Viewers share a host read until the final cancellation.",
     "session.cleanup": "sessions.check queries up to 200 owned session IDs and always completes with removed, restored and pending arrays or a typed error. Absence is not confirmation of deletion.",
     "session.purge": "Post-delete server copy purge (P9 B): once the device confirms deletion succeeded, the relay removes all copies of that session (offline room in roster, in-memory and on-disk transcripts, session store content, leaving only a minimal tombstone in the index) and broadcasts session_removed{deviceId,ids} to all online viewers declaring this cap",
     "session.files": "Device-level session file commands (P9 B, declared by attach): attach can execute delete_session by sessionId across the device's entire session root directory, returning data{status:deleted|already_deleted,method:trash|unlink|null} on success",
@@ -136,7 +137,7 @@ const PROTOCOL = {
     "viewer.live-replay": "After skipped streaming updates, repair the current visible reply without fetching history. In an encrypted room, the relay also requests one bounded preview on an active subscription, including delta subscriptions. The host responds to live_preview_request{room,requestId} with live_preview_result{room,requestId,ok,message?,partial?}. A successful reply contains a sealed pending assistant message at the last published character. Only still-subscribed waiters receive room_event.live_preview{resume:true,message,partial?}. A final event, generation change or disconnect invalidates pending previews. No ciphertext stream is concatenated or persisted.",
     "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
     "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\" and viewerId to auth_result; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; signer is named by adminBy (defaults to the connection's bound viewerId; viewer_revoke's viewerId is the revocation target, not the signer), and a key-bound connection may only sign as itself; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
-    "crypto.content": "All authenticated v5 rosters indicate enc:0|1. A key-authenticated host first reports its account key fingerprint. A room_register without key metadata reserves a writer and returns a room_registered anchor with keyPending:true, msgCount, enc and existing keyInfo{ackFp,rckWrap} when encrypted. No viewer writes or host events are allowed until activation. Confirm exactly the stored key pointer after opening the room key, or declare a fresh pointer on a verified empty room. Existing plaintext history changes only by verified snapshot migration. Echoing an incorrect wrap is refused even with the same account fingerprint. An incomplete history is never a fresh room. Only crypto.content peers may send or receive sealed content. In an encrypted room, message bodies use {enc:1, role, h, ct} with h the HMAC-SHA256 of the canonical message and ct the base64 nonce, AES-256-GCM ciphertext and tag under the room key. Commands listed in sealedRoomCommands use {enc:1,binding,ct,cid?} to protect all arguments and successful results with the room key, including images and queue edits. Request payloads bind type=room.command, command, room, dedupeKey, binding, expected session fields and args. Result payloads bind type=room.result, command, room, binding and data. Only a protocol error code crosses on failure. The relay stores no content keys.",
+    "crypto.content": "All authenticated v5 rosters indicate enc:0|1. A key-authenticated host first reports its account key fingerprint. A room_register without key metadata reserves a writer and returns a room_registered anchor with keyPending:true, msgCount, enc and existing keyInfo{ackFp,rckWrap} when encrypted. No viewer writes or host events are allowed until activation. Confirm exactly the stored key pointer after opening the room key, or declare a fresh pointer on a verified empty room. Existing plaintext history changes only by verified snapshot migration. Echoing an incorrect wrap is refused even with the same account fingerprint. An incomplete history is never a fresh room. Only crypto.content peers may send or receive sealed content. In an encrypted room, message bodies use {enc:1, role, h, ct} with h the HMAC-SHA256 of the canonical message and ct the base64 nonce, AES-256-GCM ciphertext and tag under the room key. Commands listed in sealedRoomCommands use {enc:1,binding,ct,cid?} to protect all arguments and successful results with the room key, including images and queue edits. Request payloads bind type=room.command, command, room, dedupeKey, binding, expected session fields and args. Result payloads bind type=room.result, command, room, binding and data. Only a protocol error code crosses on failure. The relay stores no content keys. A keyed writer migrating an existing plaintext history receives room_registered.migrationSource {rev,seq,count,nonce,hints} or migrationBlocked:true. Both ends independently hash the UTF-8 string pi-remote-migration-source-v1 followed by LF, room, LF, rev, LF, nonce, LF, and then canonical JSON plus LF for each original message in order. The writer supplies the lowercase SHA-256 hex sourceDigest in the migration trailer. A single frame uses {msgCount,lastHash,sourceDigest}. A paged writer sends snapshot.migration {id,baseRev,index,from,total,lastHash,final,sourceDigest} with a fixed key declaration and one nonempty page of sealed messages. Pages start at index and from zero and advance only on migration_progress {room,id,index,landed,lastHash}. No page replaces history until the final migration_result {room,id,ok,msgCount?,lastHash?,reason?}. A cancellation via migration_cancel {room,id}, ownership change, stale source, invalid sequence, idle expiry or storage limit discards uncommitted changes.",
     "crypto.dialog": "Interactive text encryption ((b+); depends on crypto.content): in enc rooms, devices declaring this cap seal dialog_open text fields (title/options/message/placeholder/prefill) into textEnc (RCK envelope {enc:1,ct}) and title separately into titleEnc (ACK envelope {enc:1,ct}), seal ui_prompt_start and ui_prompt_end titles into titleEnc (ACK envelope; both frames carry title symmetrically), and seal ext_notify message into messageEnc (RCK envelope {enc:1,ct}); structural fields (dialogId/kind/startedAt/timeout/minSelect/maxSelect/optionsTotal/answerable) remain plaintext on the frame; relay checks only envelope shape and length (limits dialogTextEncMax/dialogTitleEncMax/extNotifyEncMax), storing/forwarding/replaying verbatim while dropping any co-occurring plaintext text fields on sealed frames (without rejecting the dialog itself); waiting summaries (room_waiting and room_list waiting/waitingPrompt) and inbox ledger entries carry only titleEnc's ct string (limit inboxTitleEncMax) with no plaintext title, and inbox ask subkind entries (entry point ready, no producer yet) reserve titleEnc the same way; answer text self-negotiates with the prompt form: dialog_answer for sealed slots accepts only valueEnc/valuesEnc/noteEnc (ct strings decrypted by the bridge under the room's RCK before normal resolution), while any *Enc field on a plaintext slot or any plaintext value/values/note on a sealed slot returns bad_args without forwarding; dialog_close noteEnc is passed through verbatim from the answer noteEnc with relay checking only shape and length (replacing plaintext sanitization); viewers without this cap receive a degraded read-only card for sealed dialogs (textEnc/titleEnc and answerable stripped, structural fields only), with titleEnc and sealed answerable stripped from waiting summaries and inbox entries; plaintext rooms, legacy devices, and legacy relays behave identically byte-for-byte; ext_status text is outside this cap ((b++) candidate)",
     "shell.input": "An interactive session issues a fresh inputId per shell_open, including reuse. Each shell_input and its acknowledgement carry the same shellId, inputId and positive seq starting at 1. Only the next sequence may reach stdin. An encrypted session carries a room-key AES-GCM ct of {type:'shell.input',room,shellId,inputId,seq,data}. An initial bufferEnc wraps {type:'shell.buffer',room,shellId,inputId,seq,data}, including the empty buffer. Encrypted shell_output ct wraps {type:'shell.output',room,shellId,seq,data}. The output sequence and the input sequence are independent."
   },
@@ -521,6 +522,15 @@ const PROTOCOL = {
     "roomCommandCtMax": 11534336,
     "sealedQueueCtMax": 262144,
     "livePreviewCtMax": 262144,
+    "messageDeliveryCtMax": 2048,
+    "messageDeliveryBytes": 1024,
+    "migrationHintBytes": 262144,
+    "migrationMaxPages": 4096,
+    "migrationMaxMessages": 200000,
+    "migrationMaxBytes": 268435456,
+    "migrationPageBytes": 12582912,
+    "migrationIdleMs": 90000,
+    "migrationSourceMs": 75000,
     "shellInputChars": 65536,
     "shellPacketCtMax": 1048576
   },
@@ -641,13 +651,11 @@ export const EXT_VERSION = "5.0.0";
 /** Capabilities declared by this extension (keys of protocol/v5.json caps).
  *  dialog.observe: declared only because O1 observation frames (dialog_open/close, ext_status, ext_notify) are live;
  *  dialog.respond: declared only because O2 takeover (beginDialog/noteDialogAnswer) is implemented. */
-export const CLIENT_CAPS = ["err.v5", "msg.cid", "msg.receipts", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "crypto.content", "crypto.dialog", "shell.input"];
+export const CLIENT_CAPS = ["err.v5", "msg.receipts", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "crypto.content", "crypto.dialog", "shell.input"];
 
 /** Failure of a remote command or injection: code comes from PROTOCOL.errors (unknown codes become internal). */
 export class RemoteError extends Error {
   code: string;
-  /** Already reported to viewers via remote_message_failed; callers must not report again. */
-  reported = false;
   constructor(code: string, message?: string) {
     const known = Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code);
     super(message || (known ? (PROTOCOL.errors as any)[code].message : code));
@@ -660,7 +668,7 @@ export function remoteErrorCode(e: any): string {
   return code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code) ? code : "internal";
 }
 
-/** Client-generated message id: treat invalid IDs as absent and fall back to text matching. */
+/** A valid client-generated id is mandatory on every incoming message command. */
 export function validCid(v: any): string | undefined {
   return typeof v === "string" && v.length <= PROTOCOL.limits.cidMax && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined;
 }
@@ -3304,11 +3312,12 @@ function entryTime(t: any): number {
  *  message as-is; custom_message -> role:"custom"; branch_summary -> branchSummary; compaction -> compactionSummary.
  *  Taking only type:"message" drops custom messages (remote bash output) and summaries that still arrive live via message_end,
  *  causing relay count mismatches and full resets on reconnect. system messages are excluded. */
-export function mirrorMessages(branch: any[]): any[] {
+export function mirrorMessages(branch: any[], ids?: string[]): any[] {
   if (!Array.isArray(branch)) return [];
   const out: any[] = [];
   for (const e of branch) {
     if (!e || typeof e !== "object") continue;
+    const before = out.length;
     if (e.type === "message") {
       const m = e.message;
       if (m && typeof m.role === "string" && m.role !== "system") out.push(addressMirroredMessage(m, e));
@@ -3322,6 +3331,7 @@ export function mirrorMessages(branch: any[]): any[] {
     } else if (!e.type && typeof e.role === "string" && e.role !== "system") {
       out.push(addressMirroredMessage(e, e));
     }
+    if (ids && out.length > before) ids.push(e.id);
   }
   return out;
 }
@@ -4015,16 +4025,6 @@ export const BASH_COMMAND_MAX_CHARS = 16000;
 export const BASH_RESULT_MAX_CHARS = 1024 * 1024;
 
 export const BASH_CONTEXT_MAX_CHARS = 100 * 1024;
-
-export function normalizeImages(list: any): any[] {
-  if (!Array.isArray(list)) return [];
-  const out: any[] = [];
-  for (const x of list) {
-    if (!x || typeof x !== "object" || typeof x.data !== "string" || !x.data) continue;
-    out.push({ type: "image", data: x.data, mimeType: typeof x.mimeType === "string" && x.mimeType ? x.mimeType : "image/png" });
-  }
-  return out;
-}
 
 /** Extract plain text from a message (string content or text blocks). */
 export function msgText(m: any): string {
@@ -5043,7 +5043,6 @@ export function canShareSession(bridge: any, verdict?: any): boolean {
     bridge.closeActiveShell("session_switched");
     bridge.abandonDeliveries("The session is no longer shared.");
     bridge.resetRemoteQueueForSession("The session is no longer shared.", "session_switched", bridge.roomId);
-    bridge.startedUserMessages.length = 0;
     bridge.pendingMessageReceipts.clear();
     bridge.pendingRemoteEchoes = [];
   }
@@ -7870,7 +7869,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   if (Number(msg.msgCount) > 0 || pending) {
     if (!pending) bridge.roomKeyCache.delete(room);
     bridge.plainHistoryRooms.add(room);
-    return bridge.maybeMigrateRoom(room) || pending;
+    return bridge.maybeMigrateRoom(room, msg) || pending;
   }
   return false;
 }
@@ -7878,7 +7877,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
 /** Offer the full local mirror as one verified replacement. No branch change
  *  occurs: a new epoch would reset the relay before the snapshot arrived.
  *  Defer during live writes and retry a failed offer on the next idle probe. */
-export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
+export function bridgeMaybeMigrateRoom(bridge: any, room: string, info: any): boolean {
   if (room !== bridge.roomId) {
     // The relay binds one room per local socket, so a non-live room
     // cannot be seeded from this connection. It migrates when its own
@@ -7893,25 +7892,46 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     return false;
   }
   if (bridge.busy || bridge.pendingDelta || bridge.pendingTools.size || bridge.pendingDeliveries.length) {
+    if (bridge.busy) deferMigration(bridge);
     log("Room", room, "has plaintext history pending migration, but live writes are in flight; skipping this round (idle registration/probe will retry)");
     return false;
   }
-  const L = bridge.mirror();
+  if (info?.migrationBlocked || !info?.migrationSource) {
+    historyNotice(bridge, "source");
+    return true;
+  }
+  const source: MigrationSource = { ids: [] };
+  const L = bridge.mirror(source);
   if (!L?.length) {
     log("Room", room, "migration deferred: no local history available");
     return true; // Never replace a nonempty generation with an empty mirror.
+  }
+  // Prove the source is represented in the active branch before
+  // proposing any replacement. Matching counts alone are insufficient.
+  if (!info || info.room !== room || info.historyIncomplete || info.enc ||
+      typeof info.rev !== "string" || !/^[0-9a-f]{12}$/.test(info.rev) ||
+      !Number.isSafeInteger(info.msgCount) || info.msgCount < 1 || info.msgCount > L.length ||
+      typeof info.lastHash !== "string" || typeof info.firstHash !== "string" ||
+      !Array.isArray(info.tailHashes) || !info.tailHashes.length ||
+      info.tailHashes.length > Math.min(8, info.msgCount) || info.tailHashes.at(-1) !== info.lastHash ||
+      info.tailHashes.some((h: unknown) => typeof h !== "string" || !h)) {
+    historyNotice(bridge, "conflict");
+    return true;
+  }
+  const anchor = bridge.alignTail(L, info, (m: any) => historyAnchor(m));
+  if (anchor < 0) {
+    historyNotice(bridge, "conflict");
+    return true;
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
     log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
-  bridge.migrationPending = { roomId: room };
-  bridge.migrationTrailerSent = false;
   if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
   }
-  bridge.pushSnapshot("migration", L);
+  prepareMigration(bridge, entry, L, source, info, anchor + 1 - info.msgCount);
   return true;
 }
 
@@ -7948,20 +7968,18 @@ export function bridgeMaybeContentBecameReady(bridge: any) {
   }
   if (!bridge.roomId || bridge.confirmedRoom !== bridge.roomId || !bridge.contentReady()) return;
   if (bridge.plainHistoryRooms.has(bridge.roomId)) {
-    bridge.maybeMigrateRoom(bridge.roomId);
+    bridge.requestSync("recheck original history");
     return;
   }
   if (!bridge.roomKeyCache.has(bridge.roomId)) bridge.requestSync("content-ready", true);
 }
 
-/** FIFO-match a superseding user message against echoes sent for this
- *  room and return the echo's h (for the envelope's echoH), consuming the
- *  echo entry. Mirrors the relay's plaintext rule exactly: earliest
- *  unmatched echo whose text remoteEchoMatches the user text. */
-export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any): string | null {
+/** Never let a coincidentally identical terminal input retire another
+ * viewer's echo. Only uncorrelated echoes allow a text fallback. */
+export function bridgeConsumeRemoteEcho(bridge: any, userMessage: any, cid?: string): string | null {
   if (!bridge.pendingRemoteEchoes.length) return null;
-  const userText = msgText(userMessage);
-  const i = bridge.pendingRemoteEchoes.findIndex((p) => remoteEchoMatchesText(p.text, userText));
+  const userText = cid ? "" : msgText(userMessage);
+  const i = bridge.pendingRemoteEchoes.findIndex((p) => cid ? p.cid === cid : !p.cid && remoteEchoMatchesText(p.text, userText));
   if (i < 0) return null;
   const hit = bridge.pendingRemoteEchoes.splice(i, 1)[0];
   return hit && typeof hit.h === "string" ? hit.h : null;
@@ -8065,8 +8083,19 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       if (!ev.message || typeof ev.message !== "object") return null;
       const env = sealBody(rck, historyMessage(ev.message));
       if (ev.type === "message_end" && ev.message.role === "user") {
-        const echoH = bridge.consumeRemoteEcho(ev.message);
+        const cid = validCid(ev.cid);
+        const echoH = bridge.consumeRemoteEcho(ev.message, cid);
         if (echoH) env.echoH = echoH;
+        if (cid) {
+          // Bind the receipt to the exact live ciphertext, separately
+          // from the durable Pi body and its stable alignment hash.
+          const bodyHash = crypto.createHash("sha256").update(env.ct, "ascii").digest("hex");
+          const payload = JSON.stringify({ type: "message.delivery", room: bridge.roomId, cid, bodyHash });
+          if (Buffer.byteLength(payload) > PROTOCOL.limits.messageDeliveryBytes) return null;
+          const ct = encryptTextCt(rck, payload);
+          if (ct.length > PROTOCOL.limits.messageDeliveryCtMax) return null;
+          return { type: ev.type, message: env, cid, delivery: { enc: 1, ct } };
+        }
       }
       return { type: ev.type, message: env };
     }
@@ -8418,9 +8447,14 @@ export function previewHistoryMessage(raw: any, filterImages?: (value: any) => a
 }
 
 // ================ [source: extension/src/message-view.ts] ================
+// A stored record is independent of the browser's display budget. Leave
+// space for a complete GCM envelope, base64 expansion and frame metadata.
+const COMPLETE_HISTORY_BYTES = Math.floor((FRAME_MAX_BYTES - 128 * 1024) * 3 / 4) - 28;
+
 export function historyMessage(raw: any, complete = false): any {
-  const displayed = previewHistoryMessage(raw, shrinkImagesWithBudget);
-  return complete && displayed !== raw ? null : displayed;
+  if (!complete) return previewHistoryMessage(raw, shrinkImagesWithBudget);
+  const body = shrinkImagesWithBudget(raw);
+  return fitsHistoryBody(body, COMPLETE_HISTORY_BYTES) ? body : null;
 }
 
 // ================ [source: extension/src/room-history.ts] ================
@@ -8430,6 +8464,31 @@ const HISTORY_FRAME_BYTES = FRAME_MAX_BYTES - 64 * 1024;
 export function historyHash(message: any, rck?: Buffer): string {
   const projected = historyMessage(message);
   return rck ? contentHashOf(rck, projected) : hashOf(projected);
+}
+
+export type HistoryAnchor = string | ((expected: string) => boolean);
+
+/** A room can contain both full migrated records and subsequent display
+ * projections. Only pay to authenticate a large original when its normal
+ * display hash does not match the server's anchor. */
+export function historyAnchor(message: any, rck?: Buffer): HistoryAnchor {
+  const displayed = historyMessage(message);
+  const digest = (value: any) => rck ? contentHashOf(rck, value) : hashOf(value);
+  const primary = digest(displayed);
+  if (displayed === message || displayed?.truncated !== true) return primary;
+  let original: string | undefined;
+  return expected => {
+    if (primary === expected) return true;
+    if (original === undefined) {
+      const full = historyMessage(message, true);
+      original = full ? digest(full) : "";
+    }
+    return !!original && original === expected;
+  };
+}
+
+export function historyMatches(anchor: HistoryAnchor, expected: string) {
+  return typeof anchor === "string" ? anchor === expected : anchor(expected);
 }
 
 type HistoryPage = { json: string; dropped: number; count: number; lastHash: string };
@@ -8444,7 +8503,7 @@ function historyPage(bridge: any, room: string, messages: any[], from: number, s
   let bytes = 0;
   let last: any;
   for (let index = forward ? from : stop - 1; index >= from && index < stop; index += forward ? 1 : -1) {
-    const body = historyMessage(messages[index], !!extra.migration);
+    const body = historyMessage(messages[index], !forward && !allowDrop);
     if (!body || typeof body.role !== "string" || !body.role || body.role === "system") return null;
     const wire = rck ? sealBody(rck, body) : body;
     const json = JSON.stringify(wire);
@@ -8461,7 +8520,10 @@ function historyPage(bridge: any, room: string, messages: any[], from: number, s
   const lastHash = last ? (rck ? last.h : hashOf(last)) : "";
   const head: any = { type: "snapshot", room, busy: bridge.busy, ...extra };
   if (dropped) { head.truncated = true; head.dropped = dropped; }
-  if (extra.migration) head.migration = { msgCount: parts.length, lastHash };
+  if (extra.migration) {
+    if (!bridge.migrationPending?.sourceDigest) return null;
+    head.migration = { msgCount: parts.length, lastHash, sourceDigest: bridge.migrationPending.sourceDigest };
+  }
   const prefix = JSON.stringify(head).slice(0, -1) + ',"messages":[';
   if (Buffer.byteLength(prefix) + bytes + 2 > FRAME_MAX_BYTES) return null;
   return { json: prefix + parts.join(",") + "]}", dropped, count: parts.length, lastHash };
@@ -8483,7 +8545,7 @@ type HistoryProgress = {
 const historyUploads = new WeakMap<object, HistoryProgress>();
 const historyNotices = new WeakMap<object, { at: number; reason: string }>();
 
-export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeout" | "incomplete" | "overflow") {
+export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeout" | "incomplete" | "overflow" | "snapshot_cap" | "pending_delivery" | "source") {
   const prior = historyNotices.get(bridge);
   const now = Date.now();
   if (prior?.reason === reason && now - prior.at < 30000) return;
@@ -8491,10 +8553,14 @@ export function historyNotice(bridge: any, reason: "busy" | "conflict" | "timeou
   const explanation = reason === "busy" ? "The relay is still indexing this session." :
     reason === "timeout" ? "The relay did not confirm the last page." :
     reason === "overflow" ? "New messages arrived faster than history could be synchronized." :
-    reason === "incomplete" ? "The full session cannot fit in a single protected migration." :
+    reason === "snapshot_cap" ? "A protected record exceeds the relay's snapshot size limit." :
+    reason === "pending_delivery" ? "An earlier remote message has not been confirmed yet." :
+    reason === "source" ? "The previous transcript could not be verified against this Pi session." :
+    reason === "incomplete" ? "The complete history cannot be transferred within the configured limits." :
     "The local and remote histories no longer line up.";
   const hint = "Pi-Remote: " + explanation + " History sync stopped to preserve existing messages. " +
-    (reason === "incomplete" ? "Keep the original session on this computer." : "Reopen the session to retry.");
+    (reason === "incomplete" || reason === "snapshot_cap" ? "Check storage limits before reopening this session." :
+      "Reopen the session to retry.");
   log(hint);
   bridge.notifySafe?.(bridge.ctx, hint, "warning");
 }
@@ -8596,10 +8662,10 @@ function matchesHistory(bridge: any, p: HistoryProgress, msg: any): any[] | null
   if (!Array.isArray(tail) || !tail.length || tail.length > Math.min(8, p.count) || tail.at(-1) !== p.last) return null;
   const messages = bridge.mirror();
   if (!messages || messages.length < p.stop) return null;
-  const at = (i: number) => historyHash(messages[i], p.key?.rck);
-  if (at(p.offset) !== p.first || at(p.stop - 1) !== p.endHash) return null;
+  const matches = (i: number, expected: string) => historyMatches(historyAnchor(messages[i], p.key?.rck), expected);
+  if (!matches(p.offset, p.first) || !matches(p.stop - 1, p.endHash)) return null;
   for (let i = 0; i < tail.length; i++) {
-    if (at(p.offset + p.count - tail.length + i) !== tail[i]) return null;
+    if (!matches(p.offset + p.count - tail.length + i, tail[i])) return null;
   }
   return messages;
 }
@@ -8640,6 +8706,446 @@ export function historyResponse(bridge: any, msg: any): boolean {
   return false;
 }
 
+// ================ [source: extension/src/migration-source.ts] ================
+type SourceHint = {
+  index: number; timestamp?: number | null; truncated?: true;
+  omitted?: number[]; unaddressed?: number[];
+};
+
+export type SourceProof = {
+  hash: ReturnType<typeof crypto.createHash>;
+  nonce: string; from: number; length: number; index: number;
+  hints: SourceHint[]; hint: number; bytes: number;
+};
+
+const sourceNonces = new WeakMap<object, Set<string>>();
+const hintFields = new Set(["index", "timestamp", "truncated", "omitted", "unaddressed"]);
+
+function imageOrdinals(indices: any): boolean {
+  return indices === undefined || Array.isArray(indices) && indices.length > 0 &&
+    indices.every((n, i) => Number.isSafeInteger(n) && n >= 0 && (!i || n > indices[i - 1]));
+}
+
+/** Only a new registration can authorize a plaintext source. The nonce
+ * binds one comparison to this room and generation. No fingerprints for
+ * other branches, or for new messages after the old tail, are sent. */
+export function migrationSourceProof(bridge: any, info: any, from: number): SourceProof | null {
+  const source = info?.migrationSource;
+  if (!bridge.ws || info?.migrationBlocked || !source || typeof source !== "object" ||
+      Object.keys(source).length !== 5 || source.rev !== info.rev || source.seq !== info.seq ||
+      !Number.isSafeInteger(source.seq) || source.seq < 0 || source.count !== info.msgCount ||
+      !Number.isSafeInteger(source.count) || source.count < 1 || source.count > PROTOCOL.limits.migrationMaxMessages ||
+      !Number.isSafeInteger(from) || from < 0 || typeof source.nonce !== "string" || !/^[0-9a-f]{32}$/.test(source.nonce) ||
+      !Array.isArray(source.hints) || source.hints.length > source.count ||
+      Buffer.byteLength(JSON.stringify(source.hints)) > PROTOCOL.limits.migrationHintBytes) return null;
+  let prior = -1;
+  for (const hint of source.hints) {
+    if (!hint || typeof hint !== "object" || !Number.isSafeInteger(hint.index) || hint.index <= prior ||
+        hint.index >= source.count || Object.keys(hint).some(k => !hintFields.has(k)) ||
+        (hint.timestamp != null && (!Number.isSafeInteger(hint.timestamp) || hint.timestamp < 0)) ||
+        (hint.truncated !== undefined && hint.truncated !== true) ||
+        !imageOrdinals(hint.omitted) || !imageOrdinals(hint.unaddressed)) return null;
+    prior = hint.index;
+  }
+  let seen = sourceNonces.get(bridge.ws);
+  if (!seen) sourceNonces.set(bridge.ws, seen = new Set());
+  if (seen.has(source.nonce)) return null;
+  seen.add(source.nonce);
+  const hash = crypto.createHash("sha256").update("pi-remote-migration-source-v1\n" +
+    info.room + "\n" + source.rev + "\n" + source.nonce + "\n");
+  return { hash, nonce: source.nonce, from, length: source.count, index: 0, hints: source.hints, hint: 0, bytes: 0 };
+}
+
+/** Restore the *old comparison view* without changing an image or the
+ * address sealed for the new room. A snapshot could have omitted more
+ * images than a single event, and an event sent before Pi persisted its
+ * entry could lack a location. Never drop a supplied old address, assume
+ * an image size or trust a remotely supplied image/address. */
+function sourceImages(message: any, hint: SourceHint, entryId?: string): any {
+  const omitted = hint.omitted || [], unaddressed = hint.unaddressed || [];
+  if (!omitted.length && !unaddressed.length) return message;
+  const copy = structuredClone(message);
+  const top = new Set(Array.isArray(copy.content) ? copy.content : []);
+  const stack = [copy];
+  let image = 0, skip = 0, remove = 0;
+  while (stack.length) {
+    const item = stack.pop();
+    if (!item || typeof item !== "object") continue;
+    if (Array.isArray(item)) {
+      for (let i = item.length - 1; i >= 0; i--) stack.push(item[i]);
+    } else if (item.type === "image" && typeof item.data === "string") {
+      if (image === omitted[skip]) {
+        skip++;
+        if (item.data.length) {
+          item.omittedBytes = Math.floor(item.data.length * 3 / 4);
+          item.data = "";
+          item.omitted = true;
+        }
+      }
+      if (image === unaddressed[remove]) {
+        remove++;
+        if (entryId && item.entryId === entryId && Number.isSafeInteger(item.blockIndex) &&
+            item.blockIndex >= 0 && top.has(item)) {
+          delete item.entryId;
+          delete item.blockIndex;
+        }
+      }
+      image++;
+    } else {
+      const keys = Object.keys(item).sort();
+      for (let i = keys.length - 1; i >= 0; i--) stack.push(item[keys[i]]);
+    }
+  }
+  return skip === omitted.length && remove === unaddressed.length ? copy : null;
+}
+
+/** The digest covers the exact old records, including non-text fields.
+ * Hints select established Pi transport projections. They do not modify
+ * the source or provide substitute material for the encrypted candidate. */
+export function addMigrationSource(proof: SourceProof, raw: any, entryId?: string): boolean {
+  const index = proof.index, hint = proof.hints[proof.hint]?.index === index ? proof.hints[proof.hint++] : null;
+  const complete = historyMessage(raw, true);
+  if (!complete || index >= proof.length) return false;
+  let message = complete;
+  if (hint) {
+    if (hint.truncated) message = historyMessage(raw);
+    if (hint.timestamp !== undefined) {
+      if (!["custom", "branchSummary", "compactionSummary"].includes(message.role)) return false;
+      message = { ...message };
+      if (hint.timestamp === null) delete message.timestamp;
+      else message.timestamp = hint.timestamp;
+    }
+    message = sourceImages(message, hint, entryId);
+    if (!message) return false;
+  }
+  const json = canonicalJsonOf(message);
+  proof.hash.update(json).update("\n");
+  proof.bytes += Buffer.byteLength(json);
+  proof.index++;
+  return true;
+}
+
+// ================ [source: extension/src/room-migration.ts] ================
+export type MigrationSource = { branch?: any[]; ids: string[] };
+type PendingRecord = { source: WeakRef<object>; json: string; hash: string };
+type MigrationTransfer = {
+  room: string; socket: any; gen: number; access: number; account: string; device: string;
+  id: string; baseRev: string; key: WeakRef<object>; manager: WeakRef<object>;
+  leaf: WeakRef<object>; count: number; ids: string[];
+  index: number; landed: number; bytes: number; lastHash: string; ready: boolean;
+  proof?: SourceProof; next?: PendingRecord; timer?: ReturnType<typeof setTimeout>;
+};
+const migrationTransfers = new WeakMap<object, MigrationTransfer>();
+const deferredMigrations = new WeakMap<object, { socket: any; room: string; gen: number }>();
+const migrationTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
+const MIGRATION_CHUNK_BYTES = 2 * 1024 * 1024;
+const MIGRATION_CHUNK_ROWS = 2048;
+
+function releaseMigration(bridge: any, job: MigrationTransfer) {
+  if (job.timer) clearTimeout(job.timer);
+  migrationTransfers.delete(bridge);
+  job.next = undefined;
+}
+
+/** Staged pages have no authority outside this exact registration. No
+ * transfer or queued ciphertext is carried over to a new connection. */
+export function discardMigration(bridge: any, notify = false) {
+  clearTimeout(migrationTimers.get(bridge));
+  migrationTimers.delete(bridge);
+  deferredMigrations.delete(bridge);
+  if (bridge.migrationPending && bridge.keyState) bridge.keyState.active = undefined;
+  const job = migrationTransfers.get(bridge);
+  if (job) {
+    releaseMigration(bridge, job);
+    if (notify && job.landed && bridge.ws === job.socket && bridge.connected && bridge.authed) {
+      bridge.send({ type: "migration_cancel", room: job.room, id: job.id }, { essential: true });
+    }
+  }
+  bridge.migrationPending = null;
+  bridge.migrationTrailerSent = false;
+}
+
+function stopMigration(bridge: any, reason: "incomplete" | "conflict" | "timeout" | "source") {
+  discardMigration(bridge, true);
+  historyNotice(bridge, reason);
+}
+
+function migrationContext(bridge: any, job: MigrationTransfer) {
+  const state = bridge.keyState, key = job.key.deref() as any;
+  if (bridge.roomId !== job.room || bridge.confirmedRoom !== job.room || bridge.ws !== job.socket ||
+      !bridge.authed || !bridge.connected || bridge.encWriteRejected || bridge.gen !== job.gen ||
+      state?.stage !== "migrate" || state.roomId !== job.room || state.gen !== job.gen ||
+      bridge.deviceKey?.deviceId !== job.device || state.accountId !== job.account ||
+      !key || bridge.roomKeyCache.get(job.room) !== key || bridge.ackReportedFp !== key.ackFp ||
+      !bridge.contentReady() || !bridge.plainHistoryRooms.has(job.room) ||
+      (bridge.shareGeneration || 0) !== job.access || bridge.shareBlocked || !canShareSession(bridge)) return null;
+  const sm: any = job.manager.deref(), leaf: any = job.leaf.deref();
+  if (!sm || !leaf || bridge.ctx?.sessionManager !== sm || sm.getSessionId() !== job.room) return null;
+  const current = sm.getLeafEntry(), count = sm.getEntryCount();
+  if (!current || !Number.isSafeInteger(count) || count < job.count) return null;
+  // Pi's log is append-only. The selected source remains valid as long
+  // as newly appended turns descend from its original leaf. New messages
+  // are synchronized separately after the whole migration commits.
+  let cursor = current, delta = count - job.count;
+  while (cursor && cursor !== leaf && delta-- > 0 && validBranchId(cursor.parentId)) cursor = sm.getEntry(cursor.parentId);
+  if (cursor !== leaf) return null;
+  if (current !== leaf) {
+    job.leaf = new WeakRef(current);
+    bridge.migrationPending.needsSync = true;
+  }
+  job.count = count;
+  return { sm, key };
+}
+
+/** Keep just one sealed lookahead record for a page boundary, never
+ * plaintext or an array of uncommitted Pi messages between receipts. */
+function migrationRecord(sm: any, key: any, job: MigrationTransfer, index: number): PendingRecord | null {
+  const entry = sm.getEntry(job.ids[index]);
+  if (!entry || entry.id !== job.ids[index]) return null;
+  if (job.next) {
+    const saved = job.next;
+    job.next = undefined;
+    return saved.source.deref() === entry ? saved : null;
+  }
+  const [raw] = mirrorMessages([entry]);
+  if (!raw) return null;
+  const complete = historyMessage(raw, true);
+  if (!complete) return null;
+  const envelope = sealBody(key.rck, complete);
+  return { source: new WeakRef(entry), json: JSON.stringify(envelope), hash: envelope.h };
+}
+
+function sendMigrationPage(bridge: any, job: MigrationTransfer) {
+  if (migrationTransfers.get(bridge) !== job || !job.ready || bridge.busy) return;
+  job.ready = false;
+  try {
+    const context = migrationContext(bridge, job);
+    if (!context) return stopMigration(bridge, "conflict");
+    const { sm, key } = context;
+    if (job.proof && !continueSourceProof(bridge, job, sm)) return;
+    if (!bridge.migrationPending?.sourceDigest) return stopMigration(bridge, "source");
+    const index = job.index + 1, from = job.landed, total = job.ids.length;
+    if (index >= PROTOCOL.limits.migrationMaxPages || from >= total) return stopMigration(bridge, "incomplete");
+    const parts: string[] = [];
+    let bytes = 0, lastHash = "";
+    for (let i = from; i < total && parts.length < MIGRATION_CHUNK_ROWS; i++) {
+      const record = migrationRecord(sm, key, job, i);
+      if (!record) return stopMigration(bridge, "incomplete");
+      const size = Buffer.byteLength(record.json) + 1;
+      if (parts.length && bytes + size > MIGRATION_CHUNK_BYTES) { job.next = record; break; }
+      parts.push(record.json);
+      lastHash = record.hash;
+      bytes += size;
+      if (bytes >= MIGRATION_CHUNK_BYTES) break;
+    }
+    const final = from + parts.length === total;
+    const header = {
+      type: "snapshot", room: job.room, busy: false, enc: 1, ackFp: key.ackFp, rckWrap: key.rckWrap,
+      migration: { id: job.id, baseRev: job.baseRev, index, from, total, lastHash, final,
+        sourceDigest: bridge.migrationPending.sourceDigest },
+    };
+    const prefix = JSON.stringify(header).slice(0, -1) + ',"messages":[';
+    bytes += Buffer.byteLength(prefix) + 2;
+    if (!parts.length || bytes > PROTOCOL.limits.migrationPageBytes ||
+        job.bytes + bytes > PROTOCOL.limits.migrationMaxBytes) return stopMigration(bridge, "incomplete");
+    job.index = index;
+    job.landed = from + parts.length;
+    job.bytes += bytes;
+    job.lastHash = lastHash;
+    Object.assign(bridge.migrationPending, { id: job.id, msgCount: total, lastHash });
+    bridge.migrationTrailerSent = true;
+    if (job.timer) clearTimeout(job.timer);
+    job.timer = setTimeout(() => {
+      if (migrationTransfers.get(bridge) === job) stopMigration(bridge, "timeout");
+    }, PROTOCOL.limits.migrationIdleMs - 5000);
+    job.timer.unref?.();
+    if (!bridge.sendRaw(prefix + parts.join(",") + "]}", { essential: true }, "snapshot") &&
+        migrationTransfers.get(bridge) === job) stopMigration(bridge, "conflict");
+  } catch {
+    if (migrationTransfers.get(bridge) === job) stopMigration(bridge, "conflict");
+  }
+}
+
+export function startMigrationPages(bridge: any, key: any, total: number, source?: MigrationSource, proof?: SourceProof): boolean {
+  const state = bridge.keyState, sm = bridge.ctx?.sessionManager;
+  if (state?.stage !== "migrate" || !source || !source.branch?.length || !total ||
+      total > PROTOCOL.limits.migrationMaxMessages || source.ids.length !== total ||
+      !source.ids.every(validBranchId) || typeof sm?.getEntry !== "function" ||
+      typeof sm.getEntryCount !== "function" || typeof sm.getLeafEntry !== "function" ||
+      typeof sm.getSessionId !== "function" || bridge.busy || migrationTransfers.has(bridge)) return false;
+  const leaf = sm.getLeafEntry(), count = sm.getEntryCount();
+  if (!leaf || source.branch.at(-1) !== leaf || !Number.isSafeInteger(count) || count < total) return false;
+  const job: MigrationTransfer = {
+    room: bridge.roomId, socket: bridge.ws, gen: bridge.gen, access: bridge.shareGeneration || 0,
+    account: state.accountId, device: bridge.deviceKey.deviceId,
+    id: crypto.randomBytes(16).toString("hex"), baseRev: bridge.migrationPending.baseRev,
+    key: new WeakRef(key), manager: new WeakRef(sm), leaf: new WeakRef(leaf), count, ids: source.ids,
+    index: -1, landed: 0, bytes: 0, lastHash: "", ready: true, proof,
+  };
+  migrationTransfers.set(bridge, job);
+  if (proof) {
+    // Hold business frames and ordinary probes while the active source
+    // is checked, exactly as while awaiting an encrypted page receipt.
+    bridge.migrationTrailerSent = true;
+    job.timer = setTimeout(() => {
+      if (migrationTransfers.get(bridge) === job) stopMigration(bridge, "timeout");
+    }, PROTOCOL.limits.migrationIdleMs - 5000);
+    job.timer.unref?.();
+    yieldSourceProof(bridge, job);
+  } else sendMigrationPage(bridge, job);
+  return true;
+}
+
+export function deferMigration(bridge: any) {
+  deferredMigrations.set(bridge, { socket: bridge.ws, room: bridge.roomId, gen: bridge.gen });
+}
+
+/** If Pi was already generating when the owner first registered, the
+ * old challenge can expire while the user is waiting. Request a fresh
+ * source once Pi becomes idle, without an interval or a blind retry. */
+export function resumeMigration(bridge: any) {
+  const job = migrationTransfers.get(bridge);
+  if (job?.ready && !bridge.busy) sendMigrationPage(bridge, job);
+  const deferred = deferredMigrations.get(bridge);
+  if (!deferred || bridge.busy) return;
+  deferredMigrations.delete(bridge);
+  if (!job && bridge.keyState?.stage === "migrate" && !bridge.migrationPending &&
+      bridge.roomId === deferred.room && bridge.ws === deferred.socket && bridge.gen === deferred.gen &&
+      bridge.plainHistoryRooms.has(deferred.room)) bridge.requestSync("idle migration");
+}
+
+/** A single-frame replacement needs a deadline too. Otherwise a lost
+ * final receipt can hold all subsequent traffic indefinitely. */
+export function watchSingleMigration(bridge: any) {
+  clearTimeout(migrationTimers.get(bridge));
+  const current = bridge.migrationPending;
+  const timer = setTimeout(() => {
+    if (migrationTimers.get(bridge) !== timer) return;
+    migrationTimers.delete(bridge);
+    if (bridge.migrationPending === current && bridge.migrationTrailerSent) stopMigration(bridge, "timeout");
+  }, PROTOCOL.limits.migrationIdleMs - 5000);
+  timer.unref?.();
+  migrationTimers.set(bridge, timer);
+}
+
+/** A progress receipt never activates a room. Each next page requires
+ * a matching id, position, count and last hash from the current owner. */
+export function migrationResponse(bridge: any, msg: any): boolean {
+  const job = migrationTransfers.get(bridge);
+  if (msg.type === "migration_progress") {
+    if (!job || job.proof || msg.room !== job.room || msg.id !== job.id) return true;
+    if (Number.isSafeInteger(msg.index) && msg.index < job.index) return true;
+    if (job.landed === job.ids.length || msg.index !== job.index ||
+        msg.landed !== job.landed || msg.lastHash !== job.lastHash) {
+      stopMigration(bridge, "conflict");
+      return true;
+    }
+    job.ready = true;
+    resumeMigration(bridge);
+    return true;
+  }
+  if (msg.type === "migration_result") {
+    if (!job) {
+      if (msg.id !== undefined || msg.room !== bridge.roomId) return true;
+      clearTimeout(migrationTimers.get(bridge));
+      migrationTimers.delete(bridge);
+      return false;
+    }
+    if (job.proof || msg.room !== job.room || msg.id !== job.id) return true;
+    if (msg.ok !== false && (msg.ok !== true || job.landed !== job.ids.length ||
+        msg.msgCount !== job.landed || msg.lastHash !== job.lastHash)) {
+      stopMigration(bridge, "conflict");
+      return true;
+    }
+    releaseMigration(bridge, job);
+    return false; // The normal final receipt updates the room state.
+  }
+  if (job && msg.type === "room_registered" && msg.room === job.room) {
+    if (msg.epoch !== undefined && msg.epoch !== job.gen) return true;
+    if (msg.rev !== job.baseRev || msg.enc || msg.historyIncomplete ||
+        msg.migrationSource?.nonce !== bridge.migrationPending?.sourceNonce) stopMigration(bridge, "conflict");
+    return true;
+  }
+  if (job && msg.type === "error" && msg.code === "crypto_required") discardMigration(bridge);
+  return false;
+}
+
+/** Traverse large sources with a bounded amount of work per event loop
+ * turn. A job retains ids and the incremental hash, never the branch.
+ * The first and last positions are relative to the previous transcript. */
+function advanceSourceProof(proof: SourceProof, ids: string[], get: (index: number) => any) {
+  const chunk = proof.index + 512, budget = proof.bytes + 1024 * 1024;
+  do {
+    const index = proof.from + proof.index;
+    const message = get(index);
+    if (!message || !addMigrationSource(proof, message, ids[index])) return false;
+  } while (proof.index < proof.length && proof.index < chunk && proof.bytes < budget);
+  return true;
+}
+
+function yieldSourceProof(bridge: any, job: MigrationTransfer) {
+  job.ready = false;
+  setImmediate(() => {
+    if (migrationTransfers.get(bridge) !== job) return;
+    job.ready = true;
+    resumeMigration(bridge);
+  });
+}
+
+function continueSourceProof(bridge: any, job: MigrationTransfer, sm: any): boolean {
+  const proof = job.proof!;
+  if (!advanceSourceProof(proof, job.ids, i => {
+    const entry = sm.getEntry(job.ids[i]);
+    return entry && entry.id === job.ids[i] && mirrorMessages([entry])[0];
+  })) {
+    stopMigration(bridge, "incomplete");
+    return false;
+  }
+  if (proof.index < proof.length) {
+    yieldSourceProof(bridge, job);
+    return false;
+  }
+  bridge.migrationPending.sourceDigest = proof.hash.digest("hex");
+  job.proof = undefined;
+  // The complete body cannot fit in one base64-encoded frame. Avoid
+  // encrypting the most recent 12 MiB only to discard and repeat it.
+  if (proof.bytes > PROTOCOL.limits.migrationPageBytes * 3 / 4) return true;
+  const entries = job.ids.map(id => sm.getEntry(id));
+  if (entries.some((entry, i) => !entry || entry.id !== job.ids[i])) {
+    stopMigration(bridge, "source");
+    return false;
+  }
+  const messages = mirrorMessages(entries);
+  if (messages.length !== job.ids.length) {
+    stopMigration(bridge, "source");
+    return false;
+  }
+  releaseMigration(bridge, job);
+  bridge.migrationTrailerSent = false;
+  bridge.pushSnapshot("migration", messages, job.room, { ids: job.ids, branch: [sm.getLeafEntry()] });
+  return false;
+}
+
+export function prepareMigration(bridge: any, key: any, messages: any[], source: MigrationSource, info: any, from: number) {
+  try {
+    deferredMigrations.delete(bridge);
+    const proof = migrationSourceProof(bridge, info, from);
+    if (!proof || from + proof.length > messages.length) return historyNotice(bridge, "source");
+    if (messages.length > PROTOCOL.limits.migrationMaxMessages ||
+        !advanceSourceProof(proof, source.ids, i => messages[i])) return historyNotice(bridge, "incomplete");
+    bridge.migrationPending = { roomId: info.room, baseRev: info.rev, sourceNonce: proof.nonce };
+    bridge.migrationTrailerSent = false;
+    if (proof.index < proof.length) {
+      if (!startMigrationPages(bridge, key, messages.length, source, proof)) stopMigration(bridge, "incomplete");
+      return;
+    }
+    bridge.migrationPending.sourceDigest = proof.hash.digest("hex");
+    bridge.pushSnapshot("migration", messages, info.room, source);
+  } catch {
+    stopMigration(bridge, "source");
+  }
+}
+
 // ================ [source: extension/src/branch-history.ts] ================
 const BRANCH_PAGE_ROWS = 60;
 const BRANCH_SOFT_BYTES = 1024 * 1024;
@@ -8648,7 +9154,7 @@ const BRANCH_ID = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
 const BRANCH_KINDS = new Set(["user", "assistant", "summary", "bash", "custom"]);
 type BranchHint = { kind: string; text: string; timestamp?: number };
 
-function validBranchId(id: unknown): id is string {
+export function validBranchId(id: unknown): id is string {
   return typeof id === "string" && BRANCH_ID.test(id);
 }
 
@@ -8699,14 +9205,19 @@ function branchMatches(entry: any, hint: BranchHint): boolean {
   return typeof text === "string" && text.replace(/\s+/g, " ").trim().slice(0, 80) === hint.text;
 }
 
-type BranchProof = {
+export type BranchProof = {
   manager: WeakRef<object>;
-  leaf: WeakRef<object>;
+  leaf?: WeakRef<object>;
   socket?: WeakRef<object>;
   room: string;
   generation: number;
   access: number;
+  account?: string;
+  device?: string;
+  auth?: string;
+  ack?: string;
   count: number;
+  revision: string;
   positions: Map<string, WeakRef<object>>;
 };
 const branchProofs = new WeakMap<object, BranchProof>();
@@ -8714,18 +9225,46 @@ const branchProofs = new WeakMap<object, BranchProof>();
 /** Pi entries are append-only. Keep only bounded weak identities for
  * validated page starts. A new writer, leaf or permission check invalidates
  * them. A caller's arbitrary entry id never grants access to a side branch. */
-function activeBranchProof(bridge: any, sm: any): BranchProof | null {
+export function clearBranchProof(bridge: any) {
+  bridge.branchSummaryRequest?.abort();
+  branchProofs.delete(bridge);
+}
+
+export function activeBranchProof(bridge: any, sm: any, allowEmpty = false): BranchProof | null {
   if (typeof sm.getLeafEntry !== "function" || typeof sm.getEntryCount !== "function" ||
       typeof sm.getEntry !== "function") return null;
   const leaf = sm.getLeafEntry(), count = sm.getEntryCount();
-  if (!leaf || typeof leaf !== "object" || !Number.isSafeInteger(count) || count < 1) throw new RemoteError("stale_cursor");
+  if ((!allowEmpty && !leaf) || (leaf && !validBranchId(leaf.id)) ||
+      !Number.isSafeInteger(count) || count < (leaf ? 1 : 0)) throw new RemoteError("stale_cursor");
+  return bindBranchProof(bridge, sm, { count, leaf, get: id => sm.getEntry(id) });
+}
+
+/** A read cursor survives an append if all new entries descend directly
+ * from the preceding leaf. A tree operation still sees a fresh proof
+ * object after every append, so its write revision always changes. */
+function bindBranchProof(bridge: any, sm: any, reader: BranchSource): BranchProof {
+  const { count, leaf } = reader;
   const socket = bridge.ws || undefined;
   const old = branchProofs.get(bridge);
+  const account = bridge.keyState?.accountId, device = bridge.deviceKey?.deviceId;
+  const auth = bridge.relayAuth, ack = bridge.ackReportedFp;
+  let extended: BranchProof | undefined;
   if (old && old.room === bridge.roomId && old.generation === bridge.gen && old.access === bridge.shareGeneration &&
-      old.socket?.deref() === socket && old.count === count && old.manager.deref() === sm && old.leaf.deref() === leaf) return old;
+      old.account === account && old.device === device && old.auth === auth && old.ack === ack &&
+      old.socket?.deref() === socket && old.manager.deref() === sm) {
+    const previous = old.leaf?.deref();
+    if (old.count === count && (leaf ? previous === leaf : !old.leaf)) return old;
+    if (previous && leaf && count > old.count) {
+      let row = leaf;
+      for (let remaining = count - old.count; row && remaining > 0; remaining--) row = branchParent(reader, row);
+      if (row === previous) extended = old;
+    }
+  }
   const next: BranchProof = {
-    manager: new WeakRef(sm), leaf: new WeakRef(leaf), generation: bridge.gen, access: bridge.shareGeneration,
-    room: bridge.roomId, socket: socket && new WeakRef(socket), count, positions: new Map(),
+    manager: new WeakRef(sm), leaf: leaf ? new WeakRef(leaf) : undefined, generation: bridge.gen, access: bridge.shareGeneration,
+    room: bridge.roomId, socket: socket && new WeakRef(socket), count, account, device, auth, ack,
+    revision: extended?.revision ?? crypto.randomBytes(16).toString("hex"),
+    positions: extended?.positions ?? new Map(),
   };
   branchProofs.set(bridge, next);
   return next;
@@ -8741,7 +9280,7 @@ function rememberBranchStart(proof: BranchProof | null, entry: any) {
 type BranchSource = { count: number; leaf: any; get: (id: string) => any };
 
 function openBranch(sm: any, proof: BranchProof | null): BranchSource {
-  if (proof) return { count: proof.count, leaf: proof.leaf.deref(), get: id => sm.getEntry(id) };
+  if (proof) return { count: proof.count, leaf: proof.leaf?.deref(), get: id => sm.getEntry(id) };
   const entries = sm.getBranch?.();
   if (!Array.isArray(entries)) throw new RemoteError("not_ready");
   const byId = new Map<string, any>();
@@ -8768,12 +9307,14 @@ function branchParent(reader: BranchSource, current: any) {
 /** Look for exactly one contiguous match on the live path. The ring
  * holds at most ten entry references regardless of the size of the
  * session. Check a timestamp before considering any message text. */
-function branchStart(reader: BranchSource, proof: BranchProof | null, args: any) {
+function branchStart(reader: BranchSource, proof: BranchProof | null, args: any, atEnd = false) {
   const head: BranchHint[] = args.head || [];
   const known = proof?.positions.get(args.beforeEntryId)?.deref();
   if (known && known === reader.get(args.beforeEntryId)) return known;
   const pivot = Math.max(0, head.findIndex(h => h.timestamp !== undefined));
   const ring: any[] = new Array(head.length);
+  const ends: any[] | null = atEnd ? new Array(head.length) : null;
+  let end: any;
   let slot = 0, found: any, visible = 0, visited = 0;
   const matches = (n: number) => {
     const candidate = ring[(slot + n) % head.length];
@@ -8782,6 +9323,7 @@ function branchStart(reader: BranchSource, proof: BranchProof | null, args: any)
   for (let row = reader.leaf; row; row = branchParent(reader, row)) {
     // The count bounds even malformed sessions with circular parent links.
     if (++visited > reader.count || !validBranchId(row.id)) throw new RemoteError("stale_cursor");
+    if (ends && !end) end = row;
     const kind = branchMessageKind(row);
     if (!kind || kind === "result") continue;
     if (!head.length) {
@@ -8789,13 +9331,14 @@ function branchStart(reader: BranchSource, proof: BranchProof | null, args: any)
     } else {
       slot = slot ? slot - 1 : head.length - 1;
       ring[slot] = row;
+      if (ends) { ends[slot] = end; end = undefined; }
       if (++visible < head.length || !matches(pivot)) continue;
       let n = 0;
       while (n < head.length && (n === pivot || matches(n))) n++;
       if (n !== head.length) continue;
     }
     if (found) throw new RemoteError("stale_cursor");
-    found = row;
+    found = ends ? ends[(slot + head.length - 1) % head.length] : row;
   }
   if (!found) throw new RemoteError("stale_cursor");
   return found;
@@ -8853,20 +9396,26 @@ function branchGroup(entries: any[], start: number, stop: number, budget: number
  * assistant call from its results. Only a single oversized group may go
  * beyond the soft budget, still below the sealed command response limit. */
 export function readBranchHistory(bridge: any, args: any) {
-  const head = args.head;
-  const limit = args.limit;
-  if (!validBranchId(args.sessionId) ||
-      Object.keys(args).some(k => !["view", "sessionId", "head", "beforeEntryId", "limit"].includes(k)) ||
+  const newer = args.view === "newer", limit = args.limit;
+  const position = newer ? "afterEntryId" : "beforeEntryId", hints = newer ? "tail" : "head";
+  const revision = args.branchRevision, head = args[hints];
+  if (!validBranchId(args.sessionId) || (!newer && args.view !== "history") ||
+      Object.keys(args).some(k => !["view", "sessionId", hints, position, "limit", "branchRevision"].includes(k)) ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > BRANCH_PAGE_ROWS ||
+      (revision !== undefined && (typeof revision !== "string" || !/^[0-9a-f]{32}$/.test(revision))) ||
       (head !== undefined ? !Array.isArray(head) || !head.length || head.length > 10 ||
-       !head.every(branchHint) || args.beforeEntryId !== undefined : !validBranchId(args.beforeEntryId))) {
+       !head.every(branchHint) || args[position] !== undefined : !validBranchId(args[position]) || revision === undefined)) {
     throw new RemoteError("bad_args");
   }
   previewTarget(bridge, { sessionId: args.sessionId });
   const sm = bridge.ctx?.sessionManager;
   if (!sm) throw new RemoteError("not_ready");
-  const proof = activeBranchProof(bridge, sm);
-  const reader = openBranch(sm, proof);
+  const indexed = activeBranchProof(bridge, sm);
+  const reader = openBranch(sm, indexed);
+  if (!reader.leaf) throw new RemoteError("stale_cursor");
+  const proof = indexed ?? bindBranchProof(bridge, sm, reader);
+  if (revision !== undefined && proof.revision !== revision) throw new RemoteError("stale_cursor");
+  if (newer) return newerBranchPage(reader, proof, args);
   const before = branchStart(reader, proof, args);
   const { branch, positions, anchor, earlier } = branchWindow(reader, before, limit);
   const groups: any[][] = [];
@@ -8889,9 +9438,309 @@ export function readBranchHistory(bridge: any, args: any) {
   if (entries.length) rememberBranchStart(proof, branch[positions[start]]);
   const reachedRoot = start === 0 && !earlier;
   return {
-    view: "history", sessionId: args.sessionId, beforeEntryId: before.id, anchorParentId: before.parentId ?? null,
+    view: "history", sessionId: args.sessionId, branchRevision: proof.revision,
+    beforeEntryId: before.id, anchorParentId: before.parentId ?? null,
     oldestEntryId: entries[0]?.id ?? null, reachedRoot, limited: !reachedRoot, entries,
   };
+}
+
+/** Find the end of the selected committed turn on the live path. An
+ * offset from the end of a trimmed browser window is not a stable turn. */
+export function resolveBranchTurn(sm: any, proof: BranchProof, head: any[]) {
+  if (!Array.isArray(head) || !head.length || head.length > 10 || !head.every(branchHint)) throw new RemoteError("bad_args");
+  const reader = openBranch(sm, proof);
+  const target = branchStart(reader, proof, { head });
+  let latest = true, entryId = "", fallback = "";
+  for (let row = reader.leaf; row; row = branchParent(reader, row)) {
+    const role = row.type === "message" && row.message?.role;
+    if (!fallback) fallback = row.id;
+    if (!entryId && (role === "user" || role === "assistant" || role === "toolResult" || role === "bashExecution")) entryId = row.id;
+    if (row.id === target.id) return { entryId: entryId || fallback, isLatest: latest };
+    if (role === "user") { latest = false; entryId = ""; fallback = ""; }
+  }
+  throw new RemoteError("stale_cursor");
+}
+
+type NewerGroup = { end: any; length: number };
+
+/** Walk back from the selected leaf, keeping only the last physical
+ * entry and length of the nearest requested groups. No whole-branch
+ * materialization, no side-tree traversal and no textual projection of
+ * entries outside the requested page. */
+function newerBranchPage(reader: BranchSource, proof: BranchProof, args: any) {
+  const { limit, tail } = args;
+  const after = tail ? branchStart(reader, null, { head: tail }, true).id : args.afterEntryId;
+  const ring: NewerGroup[] = [];
+  let visible = 0, visited = 0, length = 0, found = false, end: any;
+  for (let row = reader.leaf; row; row = branchParent(reader, row)) {
+    if (++visited > reader.count || !validBranchId(row.id)) throw new RemoteError("stale_cursor");
+    if (row.id === after) { found = true; break; }
+    if (!length) end = row;
+    length++;
+    const kind = branchMessageKind(row);
+    if (!kind || kind === "result") continue;
+    const group = ring[visible % limit] ??= { length: 0, end: null };
+    group.length = length;
+    group.end = end;
+    length = 0;
+    visible++;
+  }
+  if (!found || (tail && length)) throw new RemoteError("stale_cursor");
+  const entries: any[] = [];
+  const seen = new Set([after]);
+  let bytes = 1024;
+  const append = (group: NewerGroup) => {
+    if (entries.length + group.length > 65535) return false;
+    const remaining = (entries.length ? BRANCH_SOFT_BYTES : BRANCH_HARD_BYTES) - bytes;
+    if (remaining < 64) return false;
+    const block: any[] = new Array(group.length);
+    let row = group.end;
+    for (let i = group.length - 1; i >= 0; i--) {
+      if (!row || seen.has(row.id)) throw new RemoteError("stale_cursor");
+      seen.add(row.id);
+      block[i] = row;
+      if (i) row = branchParent(reader, row);
+    }
+    if (block[0].parentId !== (entries.at(-1)?.id ?? after)) throw new RemoteError("stale_cursor");
+    let next = branchGroup(block, 0, block.length, remaining);
+    if (!next && !entries.length) next = branchGroup(block, 0, block.length, remaining, true);
+    if (!next) return false;
+    for (const item of next.items) entries.push(item);
+    bytes += next.bytes;
+    return true;
+  };
+  // New tool results or hidden metadata may have landed since a prior
+  // page ended at the then-current leaf. Keep these links with their
+  // previous owner. An initial tail match already includes those links.
+  if (length && !append({ end, length })) throw new RemoteError("payload_too_large");
+  for (let n = 0; n < Math.min(visible, limit); n++) {
+    if (!append(ring[(visible - 1 - n) % limit])) {
+      if (!entries.length) throw new RemoteError("payload_too_large");
+      break;
+    }
+  }
+  const newestEntryId = entries.at(-1)?.id ?? null;
+  const leafId = reader.leaf.id;
+  const reachedLeaf = (newestEntryId ?? after) === leafId;
+  return {
+    view: "newer", sessionId: args.sessionId, branchRevision: proof.revision, afterEntryId: after,
+    leafId, newestEntryId, reachedLeaf, limited: !reachedLeaf, entries,
+  };
+}
+
+// ================ [source: extension/src/session-tree.ts] ================
+const TREE_HIDDEN = new Set(["label", "context_edit", "custom", "model_change", "thinking_level_change", "session_info"]);
+const TREE_MODES = new Set(["default", "no-tools", "user-only", "labeled-only", "all"]);
+const TREE_ACTIVE = 1, TREE_EXTRA = 2, TREE_TOOL = 4, TREE_USER = 8, TREE_MARKED = 16, TREE_FORK = 32;
+type TreeWindow = { mode: string; activeOnly: boolean; positions: Uint32Array; total: number; focus: number };
+type TreeLayout = { ids: string[]; flags: Uint8Array; depths: Uint32Array; window?: TreeWindow };
+type TreeVersion = { revision: string; proof: BranchProof; layout?: TreeLayout };
+const treeVersions = new WeakMap<BranchProof, TreeVersion>();
+
+function treeVersion(bridge: any, sessionId: string, expected?: string) {
+  if (!validBranchId(sessionId) || (expected !== undefined &&
+      (typeof expected !== "string" || !/^[0-9a-f]{32}$/.test(expected)))) throw new RemoteError("bad_args");
+  previewTarget(bridge, { sessionId });
+  const sm = bridge.ctx?.sessionManager;
+  const proof = sm && activeBranchProof(bridge, sm, true);
+  if (!proof) throw new RemoteError("not_ready");
+  let version = treeVersions.get(proof);
+  if (expected && version?.revision !== expected) throw new RemoteError("stale_cursor");
+  if (!version) {
+    version = { revision: crypto.randomBytes(16).toString("hex"), proof };
+    treeVersions.set(proof, version);
+  }
+  return { sm, version, leafId: sm.getLeafEntry()?.id ?? null };
+}
+
+export function checkTreeAction(bridge: any, kind: string, args: any) {
+  if (kind !== "fork" && kind !== "clone" && kind !== "navigate_tree") return;
+  if (args?.sessionId === undefined && args?.ifRevision === undefined) return;
+  if (args?.ifRevision === undefined || (kind === "fork" && !validBranchId(args.entryId)) ||
+      (kind === "navigate_tree" && !validBranchId(args.targetId))) throw new RemoteError("bad_args");
+  treeVersion(bridge, args.sessionId, args.ifRevision);
+  if (!bridge.isIdleNow()) throw new RemoteError("busy");
+}
+
+/** A preview is never a draft. Read just its prefix, including leading
+ * whitespace handling, without joining a multi-megabyte tool result. */
+function treePrefix(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}
+
+function treePreview(entry: any): string {
+  const value = entry.type === "message" ? entry.message : entry;
+  if (!value || value.role === "system" || value.display === false) return "";
+  let source: any;
+  if (entry.type === "branch_summary" || entry.type === "compaction") source = value.summary;
+  else if (entry.type === "message" && value.role === "bashExecution") source = value.command;
+  else if (entry.type === "message" || entry.type === "custom_message") source = value.content;
+  if (typeof source === "string") return treePrefix(source.trimStart(), 120).trimEnd();
+  if (!Array.isArray(source)) return "";
+  let text = "";
+  for (const block of source) {
+    if (block?.type !== "text" || typeof block.text !== "string") continue;
+    const part = text ? block.text : block.text.trimStart();
+    if (text) text += "\n";
+    text += treePrefix(part, 121 - text.length);
+    if (text.length >= 120) break;
+  }
+  return treePrefix(text, 120).trimEnd();
+}
+
+/** Preserve Pi's oldest-first sibling order, increasing presentation
+ * depth at branch points only. The steady-state index contains ids and
+ * numbers. It retains neither the Pi nodes, message text nor labels. */
+function indexSessionTree(sm: any, version: TreeVersion, leafId: string | null): TreeLayout {
+  if (version.layout) return version.layout;
+  const all = sm.getEntries?.();
+  if (!Array.isArray(all)) throw new RemoteError("not_ready");
+  const n = all.length;
+  if (n !== version.proof.count) throw new RemoteError("stale_cursor");
+  const ids: string[] = [], flags = new Uint8Array(n), depths = new Uint32Array(n);
+  const add = (entry: any, depth: number, active: boolean) => {
+    if (entry.type === "usage" || entry.type === "custom_message" && entry.display === false ||
+        entry.type === "message" && (entry.message?.role === "system" ||
+          entry.message?.role === "custom" && entry.message?.display === false)) return;
+    const role = entry.type === "message" && entry.message?.role;
+    let tag = active ? TREE_ACTIVE : 0;
+    if (TREE_HIDDEN.has(entry.type)) tag |= TREE_EXTRA;
+    if (role === "toolResult") tag |= TREE_TOOL;
+    if (role === "user") {
+      tag |= TREE_USER;
+      if (active && treePreview(entry)) tag |= TREE_FORK;
+    }
+    if (typeof sm.getLabel?.(entry.id) === "string") tag |= TREE_MARKED;
+    flags[ids.length] = tag;
+    depths[ids.length] = depth;
+    ids.push(entry.id);
+  };
+  let linear = true, leaf = -1;
+  for (let i = 0; i < n; i++) {
+    const e = all[i];
+    if (!validBranchId(e?.id) || (e.parentId != null && !validBranchId(e.parentId))) throw new RemoteError("stale_cursor");
+    if ((e.parentId ?? null) !== (all[i - 1]?.id ?? null)) linear = false;
+    if (e.id === leafId) leaf = i;
+  }
+  if (leafId && leaf < 0) throw new RemoteError("stale_cursor");
+  if (linear) {
+    for (let i = 0; i < n; i++) add(all[i], 0, i <= leaf);
+  } else {
+    const byId = new Map<string, number>();
+    for (let i = 0; i < n; i++) byId.set(all[i].id, i);
+    if (byId.size !== n) throw new RemoteError("stale_cursor");
+    // The common single-child case needs no per-node child arrays.
+    const only = new Int32Array(n).fill(-1), active = new Uint8Array(n);
+    const forks = new Map<number, number[]>();
+    const stack: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const parent = byId.get(all[i].parentId);
+      if (parent === undefined) stack.push(i);
+      else if (only[parent] === -1) only[parent] = i;
+      else {
+        const siblings = forks.get(parent);
+        if (siblings) siblings.push(i);
+        else forks.set(parent, [only[parent], i]);
+      }
+    }
+    for (let i = leaf; i >= 0; i = byId.get(all[i].parentId) ?? -1) {
+      if (active[i]) throw new RemoteError("stale_cursor");
+      active[i] = 1;
+    }
+    const level = new Uint32Array(n);
+    const time = (i: number) => typeof all[i].timestamp === "number" ? all[i].timestamp : Date.parse(all[i].timestamp);
+    stack.reverse();
+    let visited = 0;
+    while (stack.length) {
+      const i = stack.pop()!;
+      add(all[i], level[i], !!active[i]);
+      visited++;
+      const siblings = forks.get(i);
+      if (siblings) {
+        siblings.sort((a, b) => time(a) - time(b));
+        for (let j = siblings.length - 1; j >= 0; j--) {
+          level[siblings[j]] = level[i] + 1;
+          stack.push(siblings[j]);
+        }
+      } else if (only[i] >= 0) {
+        level[only[i]] = level[i];
+        stack.push(only[i]);
+      }
+    }
+    if (visited !== n) throw new RemoteError("stale_cursor");
+  }
+  const layout = { ids, flags, depths };
+  if (n <= 200000) version.layout = layout;
+  return layout;
+}
+
+function treeRow(sm: any, layout: TreeLayout, i: number) {
+  const id = layout.ids[i], entry = sm.getEntry(id);
+  if (!entry || entry.id !== id) throw new RemoteError("stale_cursor");
+  const preview = treePreview(entry), label = sm.getLabel?.(id);
+  const type = typeof entry.type === "string" ? treePrefix(entry.type, 64) : "other";
+  const role = type === "message" ? entry.message?.role : undefined;
+  return {
+    id, parentId: entry.parentId ?? null, entryType: type, depth: layout.depths[i],
+    onPath: !!(layout.flags[i] & TREE_ACTIVE),
+    ...(typeof role === "string" && role && { role: treePrefix(role, 64) }),
+    ...(typeof label === "string" && { label: treePrefix(label, 256) }),
+    ...(preview && { preview }),
+  };
+}
+
+function selectTreeRows(sm: any, layout: TreeLayout, mode: string, activeOnly: boolean, query: string) {
+  if (!query && layout.window?.mode === mode && layout.window.activeOnly === activeOnly) return layout.window;
+  const words = query ? query.toLowerCase().split(/\s+/) : [];
+  const positions = new Uint32Array(layout.ids.length);
+  let total = 0, focus = -1;
+  for (let i = 0; i < layout.ids.length; i++) {
+    const tag = layout.flags[i];
+    if ((activeOnly && !(tag & TREE_FORK)) ||
+        (mode === "user-only" && !(tag & TREE_USER)) ||
+        (mode === "labeled-only" && !(tag & TREE_MARKED)) ||
+        ((mode === "no-tools" || mode === "default") && tag & TREE_EXTRA) ||
+        (mode === "no-tools" && tag & TREE_TOOL)) continue;
+    if (words.length) {
+      const row = treeRow(sm, layout, i);
+      const text = [row.label, row.preview, row.entryType, row.role, row.id].join(" ").toLowerCase();
+      if (!words.every(word => text.includes(word))) continue;
+    }
+    if (tag & TREE_ACTIVE) focus = total;
+    positions[total++] = i;
+  }
+  const result = { positions, mode, activeOnly, total, focus };
+  if (!query) layout.window = result;
+  return result;
+}
+
+export function readSessionTree(bridge: any, request?: any) {
+  const args = request && Object.keys(request).length ? request : { view: "page", sessionId: bridge.roomId };
+  if (args.view === "turn") {
+    if (Object.keys(args).some(k => !["view", "sessionId", "head"].includes(k))) throw new RemoteError("bad_args");
+    const { sm, version } = treeVersion(bridge, args.sessionId);
+    return { view: "turn", sessionId: args.sessionId, revision: version.revision,
+      ...resolveBranchTurn(sm, version.proof, args.head) };
+  }
+  const { mode = "default", activeOnly = false, query = "", limit = 60, offset } = args;
+  if (args.view !== "page" || Object.keys(args).some(k =>
+        !["view", "sessionId", "mode", "activeOnly", "query", "limit", "offset", "ifRevision"].includes(k)) ||
+      !TREE_MODES.has(mode) || typeof activeOnly !== "boolean" || (activeOnly && mode !== "user-only") ||
+      typeof query !== "string" || query.length > 240 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+      (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0 || args.ifRevision === undefined))) {
+    throw new RemoteError("bad_args");
+  }
+  const { sm, version, leafId } = treeVersion(bridge, args.sessionId, args.ifRevision);
+  const layout = indexSessionTree(sm, version, leafId);
+  const { positions, focus, total } = selectTreeRows(sm, layout, mode, activeOnly, query.trim());
+  if (offset && offset >= total) throw new RemoteError("bad_args");
+  const start = offset ?? (query.trim() || focus < 0 ? 0 : Math.max(0, Math.min(total - limit, focus - Math.floor(0.75 * limit))));
+  const rows: any[] = [];
+  for (let i = start; i < Math.min(total, start + limit); i++) rows.push(treeRow(sm, layout, positions[i]));
+  return { view: "page", sessionId: args.sessionId, revision: version.revision, leafId,
+    total, treeSize: layout.ids.length, offset: start, rows };
 }
 
 // ================ [source: extension/src/bridge-sync.ts] ================
@@ -8938,6 +9787,8 @@ export function bridgeRoomPayload(bridge: any) {
  *  Must bump before syncing; pushing a snapshot first would merge old and new branches. */
 export function bridgeBumpEpoch(bridge: any, reason: string) {
   bridge.liveProgress = null;
+  discardMigration(bridge, true);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   bridge.gen += 1;
@@ -9073,6 +9924,8 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.clearSessionContextDirty();
     }
     if (changed) {
+      discardMigration(bridge, true);
+      clearBranchProof(bridge);
       discardRoomReplies(bridge);
       finishHistory(bridge);
       bridge.liveProgress = null;
@@ -9095,7 +9948,6 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
       // only ever refers to the room it was started for.
-      bridge.startedUserMessages.length = 0;
       bridge.pendingMessageReceipts.clear();
       bridge.pendingRemoteEchoes = [];
       if (bridge.migrationPending && bridge.migrationPending.roomId !== String(id)) bridge.migrationPending = null;
@@ -9127,12 +9979,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
 }
 
 /** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
-export function bridgeMirror(bridge: any, source?: { branch?: any[] }): any[] | null {
+export function bridgeMirror(bridge: any, source?: { branch?: any[]; ids?: string[] }): any[] | null {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   const entries = sm.getBranch() || [];
   if (source) source.branch = entries;
-  return mirrorMessages(entries);
+  return mirrorMessages(entries, source?.ids);
 }
 
 /** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
@@ -9144,6 +9996,10 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
   if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  if (!register && bridge.migrationTrailerSent && bridge.migrationPending) {
+    bridge.migrationPending.needsSync = true;
+    return;
+  }
   if (register) finishHistory(bridge, true);
   else if (historyPending(bridge, true)) return;
   const state = bridge.keyState;
@@ -9177,11 +10033,14 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   if (sent === false) return;
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   const { ws, gen, roomId } = bridge;
+  // A key probe may need the complete previous plaintext generation.
+  // Its source check can wait in the relay's bounded disk worker queue.
+  const syncDeadline = state?.stage === "probe" || state?.stage === "migrate" ? PROTOCOL.limits.migrationIdleMs : 5000;
   bridge.syncTimer = setTimeout(() => {
     bridge.syncTimer = null;
     if (bridge.ws !== ws || bridge.gen !== gen || bridge.roomId !== roomId || !bridge.authed) return;
     bridge.reviveConnection("No session synchronization response for " + reason);
-  }, 5000);
+  }, syncDeadline);
   bridge.syncTimer.unref?.();
 }
 
@@ -9198,16 +10057,16 @@ export function bridgeScheduleProbe(bridge: any, ms: number) {
 /** Check whether relay's stored slice matches a contiguous range [j-n+1, j] of local mirror L.
  *  Both head and tail hashes must match, plus every hash in tailHashes when provided (prevents duplicate appends on repeated content).
  *  Usually j = n-1; truncated snapshots start further into L. */
-export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => string = hashOf): number {
+export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => HistoryAnchor = hashOf): number {
   const n = Number(info.msgCount) || 0;
   if (n <= 0 || L.length < n || !info.lastHash || !info.firstHash) return -1;
   const tail = Array.isArray(info.tailHashes) ? info.tailHashes.filter((h: any) => typeof h === "string" && h) : [];
-  const hashes: string[] = new Array(L.length);
-  const hAt = (i: number) => (hashes[i] !== undefined ? hashes[i] : (hashes[i] = hashFn(L[i])));
+  const hashes: HistoryAnchor[] = new Array(L.length);
+  const match = (i: number, hash: string) => historyMatches(hashes[i] ??= hashFn(L[i]), hash);
   const fits = (j: number) => {
-    if (j - n + 1 < 0 || hAt(j) !== info.lastHash || hAt(j - n + 1) !== info.firstHash) return false;
+    if (j - n + 1 < 0 || !match(j, info.lastHash) || !match(j - n + 1, info.firstHash)) return false;
     if (tail.length && j - tail.length + 1 < 0) return false;
-    for (let t = 0; t < tail.length; t++) if (hAt(j - tail.length + 1 + t) !== tail[t]) return false;
+    for (let t = 0; t < tail.length; t++) if (!match(j - tail.length + 1 + t, tail[t])) return false;
     return true;
   };
   if (fits(n - 1)) return n - 1;
@@ -9240,10 +10099,10 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
     // Even matching end anchors cannot verify a damaged middle record.
     // A full replay restores the live view without replacing suspect files.
     if (n === 0 || info.historyIncomplete === true) {
-      if (L.length) bridge.pushSnapshot("seed", L);
+      if (L.length) bridge.pushSnapshot(n ? "realign" : "seed", L);
       return;
     }
-    const j = bridge.alignTail(L, norm, (m: any) => historyHash(m, enc?.rck));
+    const j = bridge.alignTail(L, norm, (m: any) => historyAnchor(m, enc?.rck));
     if (j >= 0) return appendHistory(bridge, L, j, norm, enc);
     // A changed branch can replace the mirror only when the replacement
     // is complete. A short unmatched tail cannot establish continuity.
@@ -9260,7 +10119,7 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
 
 /** Seed from the newest complete messages. Migrations and replacements
  * require the whole local branch, including its earliest entry. */
-export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string) {
+export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string, source?: MigrationSource) {
   try {
     const room = roomId || bridge.roomId;
     if (!room) return;
@@ -9285,7 +10144,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
     if (bridge.relayAuth === "key" && !enc) return;
     const migrating = bridge.migrationPending?.roomId === room;
-    if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
+    if (migrating && (reason !== "migration" || !enc || bridge.migrationTrailerSent || !L.length)) return;
     if (enc && bridge.encWriteRejected) {
       log("Error: relay rejected encrypted write with crypto_required. Snapshot withheld.");
       return;
@@ -9297,11 +10156,15 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
       extra.migration = true;
     }
     const out = bridge.serializeSnapshot(L, extra, !migrating && reason !== "realign", room, enc?.rck);
+    if (!out && migrating && startMigrationPages(bridge, enc, L.length, source)) return;
     if (!out) return historyNotice(bridge, migrating ? "incomplete" : "conflict");
     if (migrating) bridge.migrationPending = { ...bridge.migrationPending, msgCount: L.length, lastHash: out.lastHash };
     if (out.dropped) log("History frame limited to the newest", L.length - out.dropped, "messages.");
     const sent = bridge.sendRaw(out.json, { essential: true }, "snapshot");
-    if (migrating) bridge.migrationTrailerSent = sent;
+    if (migrating) {
+      bridge.migrationTrailerSent = sent;
+      if (sent) watchSingleMigration(bridge);
+    }
   } catch {
     historyNotice(bridge, "conflict");
   }
@@ -9588,7 +10451,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
   trackLiveProgress(bridge, event);
-  bridge.trackDelivery(event);
+  const delivered = bridge.trackDelivery(event);
   let ev: any;
   try {
     // Notify hooks use allowlist projection to prevent leaking sensitive or non-serializable fields
@@ -9596,6 +10459,16 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   } catch (e: any) {
     log("Event projection failed (skipped):", t, e?.message);
     return;
+  }
+  // A Pi event cannot assert its own network delivery. Only use the
+  // request observed by the input and user-message lifecycle hooks.
+  if (ev && (t === "message_start" || t === "message_end")) {
+    if (ev.cid !== undefined || ev.delivery !== undefined) {
+      ev = { ...ev };
+      delete ev.cid;
+      delete ev.delivery;
+    }
+    if (delivered && t === "message_end" && ev.message?.role === "user") ev = { ...ev, cid: delivered };
   }
   if (ev && bridge.turnStopped && stoppedMarkable(ev)) ev = { ...ev, stopped: true };
   // Live images lack entryId until appendMessage finishes. Queue followers in order.
@@ -9687,6 +10560,7 @@ export function bridgeSetBusy(bridge: any, b: boolean) {
     // The busy flag itself is kept current; only the wire send waits
     // for auth (onAuthSuccess re-sends the current value).
     if (bridge.authed) bridge.send({ type: "state", room: bridge.roomId, busy: b }, { essential: true });
+    if (!b) resumeMigration(bridge);
   }
 }
 
@@ -9814,8 +10688,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (bridge.keyState && bridge.keyState.stage !== "ready" &&
-      !["migration_result", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
-  if (historyResponse(bridge, msg)) return;
+      !["migration_result", "migration_progress", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
+  if (migrationResponse(bridge, msg) || historyResponse(bridge, msg)) return;
   if (msg.type === "live_preview_request") return answerLivePreview(bridge, msg);
   if (msg.type === "migration_result") {
     // Phase 3 (design section 5): the relay verified the migrated
@@ -9823,21 +10697,28 @@ export function bridgeHandle(bridge: any, msg: any) {
     // the plaintext generation. On failure both generations stay put and
     // the migration may be re-entered; nothing is silently dropped here.
     const room = typeof msg.room === "string" ? msg.room : "";
-    if (bridge.migrationPending && room === bridge.migrationPending.roomId) {
+    if (bridge.migrationPending && room === bridge.migrationPending.roomId && bridge.migrationTrailerSent) {
       bridge.migrationTrailerSent = false;
-      if (msg.ok) {
+      if (msg.ok === true && (msg.msgCount !== bridge.migrationPending.msgCount || msg.lastHash !== bridge.migrationPending.lastHash)) {
+        historyNotice(bridge, "conflict");
+        return;
+      }
+      if (msg.ok === true) {
         log("Room", room, "migration completed: relay verified msgCount/lastHash and deleted plaintext generation");
         bridge.plainHistoryRooms.delete(room);
         bridge.relayEncRooms.add(room);
         const needsSync = bridge.migrationPending.needsSync;
         bridge.migrationPending = null;
-        if (needsSync) bridge.scheduleProbe(0);
+        // During key registration the activation frame includes fresh anchors.
+        if (needsSync && (!bridge.keyState || bridge.keyState.stage === "ready")) bridge.scheduleProbe(0);
         if (bridge.activeShell && bridge.activeShell.roomId === room && !bridge.activeShell.encrypted) {
           bridge.closeActiveShell("room_encrypted");
         }
       } else {
-        if (msg.reason === "history_incomplete") historyNotice(bridge, "incomplete");
-        else log("Error: migration verification failed. Previous history preserved.");
+        historyNotice(bridge, msg.reason === "snapshot_cap" ? "snapshot_cap" :
+          msg.reason === "pending_delivery" ? "pending_delivery" :
+          ["source_changed", "source_mismatch"].includes(msg.reason) ? "source" :
+          ["file_cap", "page_cap", "history_incomplete"].includes(msg.reason) ? "incomplete" : "conflict");
       }
     } else {
       log("Received migration_result (room", room + ", ok=" + !!msg.ok + "), no migration pending");
@@ -9998,24 +10879,321 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.noteDialogAnswer(msg);
     return;
   }
-  if (msg.type === "message" && bridge.authed) {
-    const cid = validCid(msg.cid);
-    // A raw text frame has no authenticated command, owner, generation
-    // or retry identity. Encrypted rooms accept only command:prompt.
-    if (roomRequiresSealing(bridge, bridge.roomId) || msg.enc !== undefined || msg.ct !== undefined) {
-      bridge.failRemote("", "Use a protected prompt", null, cid, "crypto_required");
-      return;
-    }
-    if (!msg.room || msg.room !== bridge.roomId) {
-      bridge.failRemote(String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room || ""), cid, "session_switched");
-      return;
-    }
-    void bridge.inject(String(msg.text ?? ""), cid);
-    return;
-  }
   if (msg.type === "command" && bridge.authed) {
     bridge.runCommand(msg);
   }
+}
+
+// ================ [source: extension/src/prompt-args.ts] ================
+/** Shared wire validation. Each attachment is carried as { data, mimeType };
+ * only the workstation adds Pi's type field after accepting the whole send. */
+const PROMPT_KEYS = new Set(["message", "cid", "images", "expectedSelection"]);
+const PROMPT_INPUT = new Set([...PROMPT_KEYS, "streamingBehavior", "expandPromptTemplates"]);
+const PROMPT_IMAGE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const PROMPT_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const PROMPT_LABEL = /^(?!(?:__proto__|constructor|prototype)$)(?!.*[\x00-\x1f\x7f])\S(?:.*\S)?$/;
+
+function promptObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function promptImages(value: unknown): boolean {
+  if (!Array.isArray(value) || !value.length || value.length > 5) return false;
+  let total = 0;
+  for (const item of value) {
+    if (!promptObject(item) || Object.keys(item).length !== 2 ||
+        typeof item.mimeType !== "string" || !PROMPT_IMAGE.has(item.mimeType)) return false;
+    const data = item.data;
+    if (typeof data !== "string" || !data.length || data.length > 131072 || data.length % 4 ||
+        (total += data.length) > 196608) return false;
+    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    if (/[^A-Za-z0-9+/]/.test(data.slice(0, data.length - pad)) ||
+        (pad === 2 && !/[AQgw]==$/.test(data)) || (pad === 1 && !/[AEIMQUYcgkosw048]=$/.test(data))) return false;
+  }
+  return true;
+}
+
+function promptSelection(value: unknown): boolean {
+  if (!promptObject(value) || Object.keys(value).some(k => k !== "model" && k !== "thinkingLevel" && k !== "askOnly")) return false;
+  const { askOnly, model, thinkingLevel } = value;
+  if (askOnly !== undefined && typeof askOnly !== "boolean") return false;
+  if (thinkingLevel !== undefined && (typeof thinkingLevel !== "string" || !PROMPT_THINKING.has(thinkingLevel))) return false;
+  return model === undefined || promptObject(model) && Object.keys(model).length === 2 &&
+    typeof model.provider === "string" && model.provider.length <= 120 && PROMPT_LABEL.test(model.provider) &&
+    typeof model.modelId === "string" && model.modelId.length <= 160 && PROMPT_LABEL.test(model.modelId);
+}
+
+export function validPromptArgs(command: unknown, args: unknown): boolean {
+  if ((command !== "prompt" && command !== "steer" && command !== "follow_up") || !promptObject(args)) return false;
+  const allowed = command === "prompt" ? PROMPT_INPUT : PROMPT_KEYS;
+  if (Object.keys(args).some(k => !allowed.has(k))) return false;
+  const { cid, message, images, expectedSelection, streamingBehavior, expandPromptTemplates } = args;
+  if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid) || typeof message !== "string" ||
+      (images === undefined ? !message.trim() : !promptImages(images))) return false;
+  if (expectedSelection !== undefined && !promptSelection(expectedSelection)) return false;
+  if (streamingBehavior !== undefined && streamingBehavior !== "steer" && streamingBehavior !== "followUp") return false;
+  if (expandPromptTemplates !== undefined && typeof expandPromptTemplates !== "boolean") return false;
+  return !expandPromptTemplates || (images === undefined && /^\/\S/.test(message.trimStart()));
+}
+
+// ================ [source: extension/src/message-delivery.ts] ================
+/** Pi's sendUserMessage has no result. For a direct submission the
+ * async context follows its input hook. During a turn, however, Pi
+ * drains queued messages under the preceding run's context. Never use
+ * that context alone to decide who submitted a user message. */
+type InputLane = "direct" | "steer" | "followUp";
+type MessageShape = { text: string; images: string; count: number };
+type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };
+type Origin = {
+  token?: symbol; lane: InputLane; at: number; shape: MessageShape;
+  expanded: boolean; deferred: boolean; prepared?: MessageShape; stamp?: number;
+};
+type StartMark = { stamp: number | null; shape: MessageShape; cid?: string; at: number; ended: boolean };
+type DeliveryState = {
+  room: string; generation: number; access: number;
+  sources: Origin[]; starts: StartMark[]; overflow: boolean;
+  context?: AsyncLocalStorage<symbol>; active: number;
+};
+const attempts = new WeakMap<object, Attempt>();
+const deliveryStates = new WeakMap<object, DeliveryState>();
+const deferredBatches = new WeakSet<object>();
+
+function deliveryState(bridge: any): DeliveryState {
+  let state = deliveryStates.get(bridge);
+  if (!state || state.room !== bridge.roomId || state.generation !== bridge.gen || state.access !== bridge.shareGeneration) {
+    state?.context?.disable();
+    state = { room: bridge.roomId, generation: bridge.gen, access: bridge.shareGeneration,
+      sources: [], starts: [], overflow: false, active: 0 };
+    deliveryStates.set(bridge, state);
+  }
+  return state;
+}
+
+function deliveryShape(text: string, images?: any[]): MessageShape {
+  const digest = crypto.createHash("sha256").update(text.trim()).digest("hex");
+  if (!Array.isArray(images) || !images.length) return { text: digest, images: "", count: 0 };
+  // Keep neither image bytes nor the original input in the origin ledger.
+  const hash = crypto.createHash("sha256");
+  for (const image of images) {
+    const data = typeof image?.data === "string" ? image.data : "";
+    const mime = typeof image?.mimeType === "string" ? image.mimeType : "";
+    hash.update(JSON.stringify([mime, data.length])).update(data);
+  }
+  return { text: digest, images: hash.digest("hex"), count: images.length };
+}
+
+function sameShape(a: MessageShape, b: MessageShape) {
+  return a.text === b.text && a.count === b.count && a.images === b.images;
+}
+
+export function clearMessageDelivery(bridge: any) {
+  deliveryStates.get(bridge)?.context?.disable();
+  deliveryStates.delete(bridge);
+  deferredBatches.delete(bridge);
+}
+
+export function duringDeferredBatch(bridge: any, active: boolean) {
+  if (active) deferredBatches.add(bridge);
+  else deferredBatches.delete(bridge);
+}
+
+export function submitUserInput(bridge: any, watch: any, text: string, images: any[] | undefined,
+    expanded: boolean, submit: () => any) {
+  if (!watch) return submit();
+  const token = Symbol();
+  const state = deliveryState(bridge);
+  attempts.set(watch, { token, state, shape: deliveryShape(text, images), expanded, deferred: deferredBatches.has(bridge), observed: false });
+  state.active++;
+  const context = state.context ??= new AsyncLocalStorage<symbol>();
+  return context.run(token, submit);
+}
+
+/** Disable Node's async tracking once there is nothing to correlate.
+ * Other Pi work should not pay for a previously connected viewer. */
+export function releaseUserInput(watch: any) {
+  const source = attempts.get(watch);
+  if (!source) return;
+  attempts.delete(watch);
+  const state = source.state;
+  if (--state.active === 0) {
+    state.context?.disable();
+    state.context = undefined;
+  }
+}
+
+export function unknownDelivery(bridge: any, watch: any) {
+  releaseUserInput(watch);
+  const cid = validCid(watch?.cid);
+  if (!cid || !bridge.roomId || watch.room !== bridge.roomId) return;
+  const prior = bridge.pendingMessageReceipts.get(cid);
+  if (prior && prior.type !== "remote_message_unknown") return;
+  bridge.flushPending();
+  bridge.sendEvent({ type: "remote_message_unknown", cid, at: Date.now() }, true);
+}
+
+/** Every input, including terminal and local RPC submissions, reserves
+ * its own place. This prevents a same-text local send from consuming a
+ * later remote receipt. No additional body copies survive this hook. */
+export function observeUserInput(bridge: any, event: any) {
+  if (!bridge.roomId || typeof event?.text !== "string") return;
+  if (!bridge.authed && !event.streamingBehavior && !bridge.pendingDeliveries.length) return;
+  const state = deliveryState(bridge);
+  if (state.overflow) return;
+  if (state.sources.length >= 256) {
+    state.sources.length = 0;
+    state.overflow = true;
+    return;
+  }
+  const shape = deliveryShape(event.text, event.images);
+  const lane = event.streamingBehavior === "steer" || event.streamingBehavior === "followUp" ? event.streamingBehavior : "direct";
+  let owner: Attempt | undefined;
+  if (event.source === "extension") {
+    const slot = state.context?.getStore();
+    for (const watch of bridge.pendingDeliveries) {
+      const source = attempts.get(watch);
+      if (!source || source.state !== state || source.observed || watch.room !== bridge.roomId || !sameShape(source.shape, shape)) continue;
+      if (source.token === slot) { owner = source; break; }
+      // Pi defers submissions made by an agent_settled handler to its
+      // own idle loop. Only those explicit submissions can lose their
+      // original async context before the input hook runs.
+      if (!owner && source.deferred && lane === "direct") owner = source;
+    }
+  }
+  if (owner) owner.observed = true;
+  state.sources.push({ token: owner?.token, expanded: !!owner?.expanded, deferred: !!owner?.deferred, lane, shape, at: Date.now() });
+  return !!owner?.expanded;
+}
+
+/** A busy template expands after the input hook. Use Pi's actual queue
+ * preview at the next turn boundary. A different extension may have
+ * intercepted a prompt, so queue order alone is never a proof of an
+ * expansion. A timestamp excludes later inputs. If more than one input
+ * can own the prepared message, keep the association unresolved. */
+function observePreparedQueue(state: DeliveryState, messages: any[]) {
+  if (!state.sources.some(s => s.token && s.lane !== "direct" && s.expanded)) return;
+  const lane = state.sources.some(s => s.lane === "steer") ? "steer" : "followUp";
+  const native = state.sources.filter(s => s.lane === lane);
+  let index = 0;
+  for (const message of messages) {
+    if (message?.role !== "user") continue;
+    const item = native[index++];
+    if (!item) break;
+    if (!item.token || !item.expanded || item.prepared || !Number.isSafeInteger(message.timestamp) ||
+        message.timestamp < item.at || contentImages(message).length) continue;
+    if (native[index] && message.timestamp >= native[index].at) continue;
+    const prepared = msgText(message);
+    if (!prepared) continue;
+    item.prepared = deliveryShape(prepared);
+    item.stamp = message.timestamp;
+  }
+}
+
+function contentImages(message: any) {
+  return Array.isArray(message?.content) ? message.content.filter((item: any) => item?.type === "image") : [];
+}
+
+function consumeUserOrigin(bridge: any, state: DeliveryState, shape: MessageShape, seen: string, stamp: number | null) {
+  if (state.overflow || !state.sources.length) return;
+  const slot = state.context?.getStore();
+  const direct = slot && state.sources.find(item => item.lane === "direct" && item.token === slot);
+  const matches = (item: Origin) => {
+    if (item.stamp !== undefined && item.stamp !== stamp) return false;
+    if (item.lane !== "direct" && stamp !== null && stamp < item.at) return false;
+    if (item.lane === "direct" && item.token && item !== direct && !item.prepared && !item.deferred) return false;
+    if (item.prepared && sameShape(item.prepared, shape)) return true;
+    if (item.expanded) return false;
+    if (sameShape(item.shape, shape)) return true;
+    if (!item.token) return false;
+    const watch = bridge.pendingDeliveries.find((entry: any) => attempts.get(entry)?.token === item.token);
+    if (!watch || item.shape.count !== shape.count) return false;
+    // Pi may append image-size hints and resize an image at delivery.
+    return !!watch.text && remoteEchoMatchesText(watch.text.trim(), seen.trim()) &&
+      (item.shape.images === shape.images || item === direct);
+  };
+  let owner: Origin | undefined;
+  if (direct) {
+    if (!matches(direct)) return;
+    owner = direct;
+  } else {
+    const queued = state.sources.find(item => item.lane === "steer") ?? state.sources.find(item => item.lane === "followUp");
+    if (queued) {
+      if (!matches(queued)) return;
+      owner = queued;
+    } else {
+      // Prefer evidence of a terminal submission over an old unobserved
+      // remote entry. A new local prompt must not close a delayed watch.
+      owner = state.sources.find(source => !source.token && matches(source)) ?? state.sources.find(matches);
+    }
+  }
+  if (!owner) return;
+  state.sources.splice(state.sources.indexOf(owner), 1);
+  if (!owner.token) return;
+  const watch = bridge.pendingDeliveries.find((entry: any) => attempts.get(entry)?.token === owner.token);
+  if (!watch || watch.room !== bridge.roomId || !bridge.dropDeliveryEntry(watch)) return;
+  const cid = validCid(watch.cid);
+  if (cid) {
+    bridge.flushPending();
+    bridge.sendEvent({ type: "remote_message_delivered", cid, at: Date.now() }, true);
+  }
+  return cid;
+}
+
+/** Correlate a fresh user entry once. Only a completed user message may
+ * carry the resulting cid. A start and its matching end are not two
+ * deliveries, even for identical prompts submitted within one tick. */
+export function bridgeTrackDelivery(bridge: any, event: any): string | undefined {
+  const { type, message } = event;
+  if (type === "turn_end" || type === "agent_before_settle") {
+    const state = deliveryStates.get(bridge);
+    if (state?.active && Array.isArray(event.context?.pendingMessages)) observePreparedQueue(state, event.context.pendingMessages);
+    return;
+  }
+  if (type === "agent_settled") {
+    const state = deliveryStates.get(bridge);
+    if (state) {
+      if (state.active && bridge.pendingMessagesNow() === false) {
+        for (const item of state.sources) {
+          if (!item.token || item.lane === "direct") continue;
+          const watch = bridge.pendingDeliveries.find((p: any) => attempts.get(p)?.token === item.token);
+          if (watch && bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
+        }
+      }
+      state.sources.length = 0;
+      state.overflow = false;
+    }
+    return;
+  }
+  if (type === "before_agent_start") {
+    const slot = deliveryStates.get(bridge)?.context?.getStore();
+    if (slot && typeof event.prompt === "string") {
+      const origin = deliveryState(bridge).sources.find(v => v.token === slot && v.lane === "direct");
+      if (origin) origin.prepared = deliveryShape(event.prompt, event.images);
+    }
+    return;
+  }
+  if ((type !== "message_start" && type !== "message_end") || message?.role !== "user") return;
+  const state = deliveryState(bridge);
+  if (!state.starts.length && !state.sources.length) return;
+  const text = msgText(message);
+  const images = contentImages(message);
+  if (!text && !images.length) return;
+  const shape = deliveryShape(text, images);
+  const now = performance.now();
+  const starts = state.starts;
+  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
+  const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
+  if (type === "message_end") {
+    const same = (start: StartMark) => sameShape(start.shape, shape) && (stamp == null || start.stamp == null || start.stamp === stamp);
+    const started = starts.find(mark => !mark.ended && same(mark));
+    if (started) { started.ended = true; return started.cid; }
+    if (stamp !== null && starts.some(mark => mark.ended && mark.stamp === stamp && same(mark))) return;
+  }
+  const cid = consumeUserOrigin(bridge, state, shape, text, stamp);
+  starts.push({ stamp, shape, cid, at: now, ended: type === "message_end" });
+  if (starts.length > 50) starts.shift();
+  if (type === "message_end") return cid;
 }
 
 // ================ [source: extension/src/bridge-queue.ts] ================
@@ -10033,7 +11211,7 @@ function rememberAcceptedCid(bridge: any, cid?: string | null) {
   if (seen.size > ACCEPTED_CID_LIMIT) seen.delete(seen.keys().next().value!);
 }
 
-const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
+const MESSAGE_FINAL_TYPES = new Set(["remote_message_delivered", "remote_message_failed", "remote_message_canceled", "remote_message_unknown"]);
 const MESSAGE_FINAL_LIMIT = 200;
 
 function receiptScope(bridge: any) {
@@ -10048,6 +11226,7 @@ export function rememberMessageReceipt(bridge: any, event: any): string | undefi
   const cid = validCid(event.cid);
   if (!cid) return;
   const pending = bridge.pendingMessageReceipts;
+  if (event.type === "remote_message_unknown" && pending.has(cid) && pending.get(cid).type !== event.type) return;
   pending.delete(cid);
   // Elapsed time in this process is independent of wall-clock corrections.
   // Keep the calendar timestamp only for the outgoing event.
@@ -10123,15 +11302,16 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
  * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
  *   So delivery must be observed: watchDelivery waits for the user message to actually appear (user message_start or an end-only fallback).
  * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
- *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
- *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
+ *   and dispatches extension commands directly. An expanded template has a real user entry to confirm. A standalone
+ *   extension command may emit none, so acknowledge dispatch only. Neither path should echo the original command text.
  */
 export function bridgeDeliverText(bridge: any, text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) {
   const expand = options?.expandPromptTemplates === true;
   const queueId = options?.queueId;
+  const dispatch = expand && bridge.isExtensionCommand(text);
   const blocked = bridge.cannotPrompt();
   // Extension commands bypass the model; templates/skills still require a model and must be rejected during compaction.
-  if (blocked && !(expand && bridge.isExtensionCommand(text))) throw blocked;
+  if (blocked && !dispatch) throw blocked;
   // Show in the TUI notification area first (doesn't occupy the input box or disappear on typing), then inject into session
   bridge.notifyRemote(text || " (image attached)");
   // Emit echo before injecting: ensures the relay stores the remote record before pi's user message_end so the latter supersedes it
@@ -10139,24 +11319,23 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
   // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
-  // Image-only messages lack a text identity, so skip watch
-  // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
-  const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
+  const watch = dispatch ? null : bridge.watchDelivery(expand ? "" : text, cid, queueId);
   // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
   const deliverAs = behavior === "followUp" || behavior === "follow_up" ? "followUp" : "steer";
   const sendOptions: any = { deliverAs };
   if (expand) sendOptions.expandPromptTemplates = true;
   try {
-    const r = bridge.pi.sendUserMessage(content, sendOptions);
+    const r = submitUserInput(bridge, watch, text, images, expand, () => bridge.pi.sendUserMessage(content, sendOptions));
     rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
-        if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
+        if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
+    return dispatch;
   } catch (e: any) {
     if (watch) bridge.dropDeliveryEntry(watch);
     const m = String(e?.message || e);
@@ -10165,7 +11344,6 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     // Expanded injections have no echo bubble, so command_result carries the error back to the web client.
     bridge.markRemoteQueueFailed(queueId, err.message, err.code);
     if (!expand) bridge.failRemote(text, err.message, null, cid, err.code);
-    err.reported = true;
     throw err;
   }
 }
@@ -10175,6 +11353,7 @@ export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
   const i = entry ? bridge.pendingDeliveries.indexOf(entry) : -1;
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
+  releaseUserInput(bridge.pendingDeliveries[i]);
   bridge.pendingDeliveries.splice(i, 1);
   return true;
 }
@@ -10183,25 +11362,9 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
   const i = bridge.pendingDeliveries.findIndex((p) => p.text === text);
   if (i < 0) return false;
   clearTimeout(bridge.pendingDeliveries[i].timer);
+  releaseUserInput(bridge.pendingDeliveries[i]);
   bridge.pendingDeliveries.splice(i, 1);
   return true;
-}
-
-export async function bridgeInject(bridge: any, text: string, cid?: string) {
-  if (!text || alreadyAcceptedCid(bridge, cid)) return;
-  try {
-    // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
-    if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
-      const blocked = bridge.cannotPrompt();
-      if (blocked) throw blocked;
-      bridge.enqueueRemoteMessage("steer", text, [], cid);
-      if (bridge.isIdleNow()) bridge.flushRemoteQueue("idle");
-      return;
-    }
-    bridge.deliverText(text, "steer", undefined, cid);
-  } catch (e: any) {
-    if (!e?.reported) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
-  }
 }
 
 export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): any {
@@ -10220,17 +11383,18 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
       return;
     }
     bridge.pendingDeliveries.splice(bridge.pendingDeliveries.indexOf(entry), 1);
-    bridge.markRemoteQueueFailed(entry.queueId, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", "timeout");
-    bridge.failRemote(text, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", entry.room, entry.cid, "timeout");
+    unknownDelivery(bridge, entry);
   };
-  entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
+  // No periodic work during the initial grace window. A long busy turn
+  // gets the same opportunity to consume its pending prompts as before.
+  entry.timer = setTimeout(check, DELIVERY_MAX_WAIT_MS);
+  entry.timer.unref?.();
   bridge.pendingDeliveries.push(entry);
   if (bridge.pendingDeliveries.length > 50) {
     const old = bridge.pendingDeliveries.shift();
     if (old) {
       clearTimeout(old.timer);
-      bridge.markRemoteQueueFailed(old.queueId, "Too many messages awaiting delivery confirmation; this message was not confirmed", "busy");
-      bridge.failRemote(old.text, "Too many messages awaiting delivery confirmation; this message was not confirmed", old.room, old.cid, "busy");
+      unknownDelivery(bridge, old);
     }
   }
   return entry;
@@ -10238,6 +11402,7 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
 
 /** On session switch, fail all unconfirmed remote messages from the old session (so identical text in the new session cannot falsely confirm them). */
 export function bridgeAbandonDeliveries(bridge: any, error: string) {
+  clearMessageDelivery(bridge);
   const pending = bridge.pendingDeliveries.splice(0);
   for (const p of pending) {
     clearTimeout(p.timer);
@@ -10252,46 +11417,13 @@ function matchesDeliveryText(expected: string, seen: string) {
   return !!expected && !!seen && remoteEchoMatchesText(expected.trim(), seen.trim());
 }
 
-/** Only a user message confirms delivery. before_agent_start can still be aborted.
- * Pi emits a start and end for one user entry. Remember bounded start identities
- * so the end cannot acknowledge the next copy, even if another send intervenes. */
-export function bridgeTrackDelivery(bridge: any, event: any) {
-  const { type, message } = event;
-  if ((type !== "message_start" && type !== "message_end") || message?.role !== "user") return;
-  const seen = msgText(message);
-  if (!seen) return;
-  const now = Date.now();
-  const starts = bridge.startedUserMessages;
-  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
-  const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
-  const digest = crypto.createHash("sha256").update(seen).digest("hex");
-  if (type === "message_start") {
-    starts.push({ stamp, digest, at: now });
-    if (starts.length > 50) starts.shift();
-  } else {
-    const index = starts.findIndex(start => start.digest === digest && (stamp == null || start.stamp == null || start.stamp === stamp));
-    if (index >= 0) {
-      starts.splice(index, 1);
-      return;
-    }
-  }
-  const i = bridge.pendingDeliveries.findIndex((p) => (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, seen));
-  if (i < 0) return;
-  const hit = bridge.pendingDeliveries[i];
-  clearTimeout(hit.timer);
-  bridge.pendingDeliveries.splice(i, 1);
-  if (hit.cid && bridge.roomId) {
-    bridge.flushPending();
-    bridge.sendEvent({ type: "remote_message_delivered", cid: hit.cid, at: Date.now() }, true);
-  }
-}
-
 /**
  * Busy input: record only when streamingBehavior is steer / followUp. Idle prompts omit this field.
  * Do not mutate event.text. Callers must return undefined so user input isn't treated as handled.
  */
 export function bridgeNoteQueuedInput(bridge: any, event: any) {
   if (!event || typeof event !== "object") return;
+  if (observeUserInput(bridge, event)) return;
   const behavior = event.streamingBehavior;
   if (behavior !== "steer" && behavior !== "followUp") return;
   const body = queueBody(event.text, event.images);
@@ -10661,12 +11793,14 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
   }
   if (!batch.length) return;
   bridge.remoteQueueFlushing = true;
+  if (kind === "settled") duringDeferredBatch(bridge, true);
   try {
     for (const item of batch) {
       if (item.status !== "pending") continue;
       bridge.injectRemoteQueueItem(item);
     }
   } finally {
+    if (kind === "settled") duringDeferredBatch(bridge, false);
     bridge.remoteQueueFlushing = false;
   }
 }
@@ -10742,7 +11876,7 @@ export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   const entry = bridge.encEntry(bridge.roomId);
   if (entry) {
     const h = remoteHashOf(entry.rck, text);
-    bridge.pendingRemoteEchoes.push({ text, h, cid: cid || null });
+    bridge.pendingRemoteEchoes.push({ ...(cid ? {} : { text }), h, cid: cid || null });
     if (bridge.pendingRemoteEchoes.length > 200) bridge.pendingRemoteEchoes.shift();
     const ev: any = { type: "remote_message", enc: 1, ct: encryptTextCt(entry.rck, text), h, at: Date.now() };
     if (cid) ev.cid = cid;
@@ -10788,15 +11922,15 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
  *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
  *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
+  if (!validPromptArgs(kind, args)) throw new RemoteError("bad_args", "Invalid message, attachment or delivery options");
   if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
-  const text = String((args && (args.message ?? args.text)) ?? "").trim();
-  // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
-  const images = normalizeImages(args && args.images);
-  // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
-  if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
+  const text = args.message.trim();
+  // Validate the entire request before enqueueing or echoing. Invalid
+  // images cannot disappear silently while the accompanying text sends.
+  const images = (args.images || []).map((image: any) => ({ type: "image", data: image.data, mimeType: image.mimeType }));
   // An outbox retry can carry a different command or dedupeKey after a reconnect.
   // Reuse a still-pending item, but never infer successful delivery from an old cid.
-  const cid = validCid(args && args.cid);
+  const cid = args.cid;
   if (alreadyAcceptedCid(bridge, cid)) {
     const pending = bridge.remoteQueue.find((item) => item.cid === cid && item.status === "pending");
     if (pending) return { disposition: "queued", queueId: pending.id, queue: bridge.remoteQueueSnapshot() };
@@ -10804,12 +11938,12 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   }
   const selectionError = promptSelectionError(bridge, args?.expectedSelection, images);
   if (selectionError) throw selectionError;
-  let behavior = String((args && args.streamingBehavior) || "").trim();
+  let behavior = args.streamingBehavior;
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
   // Only prompt may dispatch extension commands (rpc-commands.md §Prompting);
   // enable expansion only when web explicitly picks a command from get_commands, never for arbitrary text starting with /.
-  const expandPromptTemplates = kind === "prompt" && !!args && args.expandPromptTemplates === true;
+  const expandPromptTemplates = args.expandPromptTemplates === true;
   if (expandPromptTemplates) {
     const catalog = bridge.commandCatalog();
     if (catalog) {
@@ -10834,7 +11968,8 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   }
   // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
-  bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
+  const dispatched = bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
+  if (dispatched) return { disposition: "dispatched", expanded: true };
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
 
@@ -11044,7 +12179,7 @@ export function roomCommandContext(bridge: any, msg: any, room: string, command:
   if (!roomCommandObject(outer) || outer.enc !== 1 ||
       typeof outer.binding !== "string" || !ROOM_COMMAND_BINDING.test(outer.binding) ||
       Object.keys(outer).some(k => k !== "enc" && k !== "ct" && k !== "binding" && k !== "cid") ||
-      (Object.hasOwn(outer, "cid") && (!ROOM_MESSAGE_COMMANDS.has(command) || !validCid(outer.cid)))) {
+      (ROOM_MESSAGE_COMMANDS.has(command) ? !validCid(outer.cid) : Object.hasOwn(outer, "cid"))) {
     throw new RemoteError("crypto_required");
   }
   checkCommandCiphertext(outer.ct);
@@ -11133,8 +12268,19 @@ export function waitForRoomActivation(bridge: any, frame: any, wire: string): bo
       device: bridge.deviceKey.deviceId, account: state.accountId, ack: bridge.ackReportedFp,
       frames: [], bytes: 0,
     };
-    saved.timer = setTimeout(() => {
+    const expire = () => {
       if (pendingRoomReplies.get(bridge) === saved) discardRoomReplies(bridge);
+    };
+    const current = saved;
+    saved.timer = setTimeout(() => {
+      if (pendingRoomReplies.get(bridge) !== current) return;
+      // Only a still-running source check or migration extends the
+      // normal handoff window. Do not keep an unrelated reply alive.
+      if (sameRoomTransition(bridge, current) && !bridge.shareBlocked &&
+          (state.stage === "probe" || state.stage === "migrate")) {
+        current.timer = setTimeout(expire, PROTOCOL.limits.migrationIdleMs - 12000);
+        current.timer.unref?.();
+      } else expire();
     }, 12000);
     saved.timer.unref?.();
     pendingRoomReplies.set(bridge, saved);
@@ -11617,7 +12763,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
   // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
-  if ((command === "abort" && (!msg.room || !bridge.roomId)) ||
+  const sending = command === "prompt" || command === "steer" || command === "follow_up";
+  if (sending && (typeof id !== "string" || !id || id.length > 128 || !id.trim())) return;
+  if (((sending || command === "abort") && (!bridge.roomId || msg.room !== bridge.roomId)) ||
       (msg.room && String(msg.room) !== bridge.roomId)) {
     bridge.sendResult(room, id, false, null, "The target session changed before the command could run", "session_switched");
     return;
@@ -11832,7 +12980,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "new_session": return bridge.runSessionOp("new_session", {});
     case "switch_session": return bridge.runSessionOp("switch_session", args);
     case "fork": return bridge.runSessionOp("fork", args);
-    case "clone": return bridge.runSessionOp("clone", {});
+    case "clone": return bridge.runSessionOp("clone", args);
     case "navigate_tree": return bridge.runSessionOp("navigate_tree", args);
     case "shell_open": return bridge.cmdShellOpen(args);
     case "shell_input": return bridge.cmdShellInput(args);
@@ -11935,8 +13083,11 @@ export function bridgeCmdGetMessages(bridge: any, args?: any) {
 /** Raw entry stream. Supports since (official cursor) and limit (tail N items); images are degraded as usual
  *  because a single raw base64 image can blow the frame limit. */
 export function bridgeCmdGetEntries(bridge: any, args: any) {
-  if (args?.view === "history") return readBranchHistory(bridge, args);
-  if (args?.view !== undefined || args?.beforeEntryId !== undefined || args?.head !== undefined) throw new RemoteError("bad_args");
+  if (args?.view === "history" || args?.view === "newer") return readBranchHistory(bridge, args);
+  if (args?.view !== undefined || args?.beforeEntryId !== undefined || args?.head !== undefined ||
+      args?.tail !== undefined || args?.afterEntryId !== undefined || args?.branchRevision !== undefined) {
+    throw new RemoteError("bad_args");
+  }
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const leafId = sm && typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
   if (!sm || typeof sm.getEntries !== "function") return { entries: [], leafId };
@@ -12586,56 +13737,9 @@ export function bridgeCmdGetForkMessages(bridge: any) {
   return { messages: out };
 }
 
-/** Session tree. Defaults to lightweight entry summaries (id/parentId/type/timestamp/role/preview/customType)
- *  so large sessions stay under the frame limit; args.full=true returns full entries (images degraded). */
+/** Session tree reads project a bounded page or resolve one selected turn. */
 export function bridgeCmdGetTree(bridge: any, args?: any) {
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  if (!sm || typeof sm.getTree !== "function") return { tree: [], leafId: null };
-  let r: any = null;
-  try { r = sm.getTree(); } catch (e: any) { return { tree: [], leafId: null, error: e?.message }; }
-  const raw = Array.isArray(r) ? r : (r && r.tree) || [];
-  const leafId = r && r.leafId !== undefined ? r.leafId : (typeof sm.getLeafId === "function" ? sm.getLeafId() : null);
-  const full = !!(args && args.full);
-  const lite = (e: any) => {
-    if (!e || typeof e !== "object") return e;
-    const o: any = { id: e.id, parentId: e.parentId ?? null, type: e.type, timestamp: e.timestamp };
-    const m = e.type === "message" ? e.message : null;
-    if (m && m.role) o.role = m.role;
-    if (e.customType) o.customType = e.customType;
-    const text = m ? msgText(m) : typeof e.summary === "string" ? e.summary : e.type === "custom_message" ? msgText(e) : "";
-    if (text) o.preview = text.trim().slice(0, 120);
-    return o;
-  };
-  // Rebuild nodes iteratively (avoid mutating pi's objects and avoid stack overflow on long branches)
-  const tree: any[] = [];
-  const byId = new Map<string, any>();
-  const st: { list: any[]; i: number; dest: any[] }[] = [{ list: raw, i: 0, dest: tree }];
-  while (st.length) {
-    const top = st[st.length - 1];
-    if (top.i >= top.list.length) { st.pop(); continue; }
-    const nd = top.list[top.i++];
-    if (!nd || typeof nd !== "object") continue;
-    const node: any = { ...nd, entry: full ? shrinkEntryDeep(nd.entry) : lite(nd.entry), children: [] };
-    top.dest.push(node);
-    const id = nd.entry && nd.entry.id ? String(nd.entry.id) : null;
-    if (id) byId.set(id, node);
-    if (Array.isArray(nd.children) && nd.children.length) st.push({ list: nd.children, i: 0, dest: node.children });
-  }
-  // Active path (root -> leaf entry id chain), computed server-side since pi's get_tree omits it
-  const path: string[] = [];
-  const onPath = new Set<string>();
-  let cur: any = leafId ? byId.get(String(leafId)) : null;
-  let guard = 0;
-  while (cur && guard++ < 1000000) {
-    const id = String(cur.entry.id);
-    path.push(id);
-    onPath.add(id);
-    const pid = cur.entry.parentId;
-    cur = pid ? byId.get(String(pid)) : null;
-  }
-  path.reverse();
-  for (const [id, node] of byId) node.onPath = onPath.has(id);
-  return { tree, leafId: leafId ?? null, path };
+  return readSessionTree(bridge, args);
 }
 
 /** pi session directory (base for path jail) */
@@ -12951,6 +14055,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   if (kind === "navigate_tree" && bridge.compacting) {
     throw new RemoteError("busy", "pi is compacting context; cannot navigate");
   }
+  checkTreeAction(bridge, kind, args);
   const opArgs = bridge.normalizeOpArgs(kind, args || {});
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
@@ -12965,7 +14070,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const parentId = selected?.parentId, selectedType = selected?.type;
   const user = selectedType === "message" && selected?.message?.role === "user";
   const forkBefore = kind === "fork" && (opArgs.position ?? (user ? "before" : "at")) === "before";
-  const forkText = forkBefore && user ? msgText(selected.message).trim() || null : null;
+  const forkText = forkBefore && user ? msgText(selected.message) || null : null;
   if (forkText && !commandCtx) {
     // A successful fork must return the complete draft, or the user can
     // mistake an oversized result for a failed operation and retry it.
@@ -12979,15 +14084,19 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   if (kind === "switch_session" && args?.fileRevision !== undefined && args.fileRevision !== revision) {
     throw new RemoteError("revision_conflict", "The selected session changed. Refresh the list and try again.");
   }
+  const assertCurrent = () => {
+    if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+        access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
+      throw new RemoteError("session_switched", "The target session is no longer shared.");
+    }
+    checkTreeAction(bridge, kind, args);
+    if (selected) {
+      const current = currentSessionNode(sm, nodeId);
+      if (current.parentId !== parentId || current.type !== selectedType) throw new RemoteError("session_switched");
+    }
+  };
   await bridge.settleBeforeSessionOp(kind);
-  if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
-      access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
-    throw new RemoteError("session_switched", "The target session is no longer shared.");
-  }
-  if (selected) {
-    const current = currentSessionNode(sm, nodeId);
-    if (current.parentId !== parentId || current.type !== selectedType) throw new RemoteError("session_switched");
-  }
+  assertCurrent();
   const before = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   const norm = (p: any) => (p ? String(p).replace(/\\/g, "/") : null);
   const readSessionId = () => {
@@ -12995,6 +14104,11 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     return sid ? String(sid) : null;
   };
 
+  if (kind === "navigate_tree" && sm.getLeafId?.() === opArgs.targetId &&
+      !user && selectedType !== "custom_message") {
+    return { ok: true, cancelled: false, kind, sessionId: readSessionId(), sessionFile: norm(before),
+      noop: true, summary: false, ...(opArgs.summarize && { summarize: true }) };
+  }
   if (kind === "navigate_tree" && opArgs.summarize) {
     // Prefer pi's public navigateTree (fires session_before_tree / session_tree hooks like /tree); fall back when unavailable.
     const navigate = bridge.resolveNavigateTree(commandCtx);
@@ -13030,8 +14144,8 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
       return out;
     }
     // Fallback: public navigateTree unavailable; matches AgentSession summary logic atomically without hooks.
-    const extra = await bridge.navigateTreeWithSummary(opArgs.targetId, commandCtx);
-    bridge.bumpEpoch("navigate_tree");
+    const extra = await bridge.navigateTreeWithSummary(opArgs.targetId, commandCtx, assertCurrent);
+    if (!extra.noop) bridge.bumpEpoch("navigate_tree");
     return { ok: true, cancelled: false, kind, sessionFile: norm(before), sessionId: readSessionId(), summarize: true, ...extra };
   }
 
@@ -13103,7 +14217,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
 /** Navigate tree and summarize the abandoned branch (fallback path when resolveNavigateTree() returns null).
  *  Uses collectEntriesForBranchSummary + generateBranchSummary + SessionManager.branchWithSummary directly.
  *  Known difference: does not fire session_before_tree / session_tree hooks, and keeps the leaf on the selected node. */
-export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: string, commandCtx?: any): Promise<any> {
+export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: string, commandCtx?: any, assertCurrent?: () => void): Promise<any> {
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getLeafId !== "function" || typeof sm.branchWithSummary !== "function" || typeof sm.getEntry !== "function") {
     throw new RemoteError("not_ready", "Navigation with summary is not supported in the current context");
@@ -13113,7 +14227,15 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   const oldLeaf = bridge.safeRead(() => sm.getLeafId(), null);
   if (oldLeaf && String(oldLeaf) === String(targetId)) return { summary: false, noop: true };
 
+  const original = bridge.ctx?.model;
+  const stillCurrent = () => {
+    assertCurrent?.();
+    const model = bridge.ctx?.model;
+    if (sm.getLeafId() !== oldLeaf || model?.provider !== original?.provider || model?.id !== original?.id ||
+        model?.baseUrl !== original?.baseUrl) throw new RemoteError("stale_cursor");
+  };
   const pkg = await bridge.loadPiPackage();
+  stillCurrent();
   const collect = pkg && typeof pkg.collectEntriesForBranchSummary === "function" ? pkg.collectEntriesForBranchSummary : null;
   const generate = pkg && typeof pkg.generateBranchSummary === "function" ? pkg.generateBranchSummary : null;
   if (!collect || !generate) {
@@ -13139,39 +14261,39 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   const model = bridge.ctx ? bridge.ctx.model : null;
   if (!model) throw new RemoteError("no_model", "No model selected in pi, so a branch summary cannot be generated; use direct navigation instead");
 
-  // Resolve auth through modelRegistry like pi internals; fall back to provider env vars.
-  let auth: any = {};
-  try {
-    const registry: any = bridge.ctx ? bridge.ctx.modelRegistry : null;
-    if (registry && typeof registry.getApiKeyAndHeaders === "function") {
-      const resolved = await registry.getApiKeyAndHeaders(model);
-      if (resolved && resolved.ok) auth = resolved;
-    }
-  } catch (e: any) {
-    log("Failed to fetch auth for branch summary (continuing with env vars):", e?.message);
-  }
-
+  // Only Pi's successful resolution authorizes the request, including
+  // its selected endpoint. A failed lookup must not pick another identity.
+  let auth: any;
+  try { auth = await bridge.ctx.modelRegistry?.getApiKeyAndHeaders?.(model); } catch {}
+  if (auth?.ok !== true) throw new RemoteError("no_model", "Pi could not authorize the selected model for a branch summary.");
+  stillCurrent();
+  const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+  const headers = auth.headers && Object.fromEntries(Object.entries(auth.headers).filter(([, value]) => value != null));
+  if (bridge.branchSummaryRequest) throw new RemoteError("busy");
   // Relay summarize timeout is 120s; leave 10s margin and abort without writing a summary on timeout.
   const ac = new AbortController();
+  if (!commandCtx) bridge.branchSummaryRequest = ac;
   const timer = setTimeout(() => ac.abort(), 110000);
   if (timer.unref) timer.unref();
   let result: any = null;
   try {
     result = await generate(entries, {
-      model,
+      model: requestModel,
       apiKey: auth.apiKey,
-      headers: auth.headers,
+      headers,
       env: auth.env,
       signal: ac.signal,
     });
   } catch (e: any) {
     if (ac.signal.aborted) throw new RemoteError("timeout", "Branch summary timed out; did not navigate");
-    throw new RemoteError("internal", "Failed to generate branch summary: " + String((e && e.message) || e));
+    throw new RemoteError("internal", "Pi could not generate a branch summary.");
   } finally {
+    if (bridge.branchSummaryRequest === ac) bridge.branchSummaryRequest = null;
     clearTimeout(timer);
   }
+  stillCurrent();
   if (ac.signal.aborted || (result && result.aborted)) throw new RemoteError("timeout", "Branch summary aborted; did not navigate");
-  if (result && result.error) throw new RemoteError("internal", "Failed to generate branch summary: " + String(result.error));
+  if (result && result.error) throw new RemoteError("internal", "Pi could not generate a branch summary.");
   const summary = String((result && result.summary) || "").trim();
   if (!summary) throw new RemoteError("internal", "Branch summary is empty; did not navigate");
 
@@ -13497,6 +14619,9 @@ export function bridgeStop(bridge: any) {
 }
 
 export function bridgeClearTimers(bridge: any) {
+  clearMessageDelivery(bridge);
+  discardMigration(bridge);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   resetLiveUsage(bridge);
@@ -13839,6 +14964,8 @@ export function bridgeClearAuthDeadline(bridge: any) {
 
 /** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
+  discardMigration(bridge);
+  clearBranchProof(bridge);
   discardRoomReplies(bridge);
   finishHistory(bridge);
   resetLiveUsage(bridge);
@@ -13868,7 +14995,6 @@ export function bridgeSocketGone(bridge: any) {
   // verification trailer must be re-offered after reconnect.
   bridge.encWriteRejected = false;
   bridge.encRejectLogged = false;
-  bridge.migrationTrailerSent = false;
   // Dialog takeover gate resets with the connection (relay re-sends on reconnect); release held dialogs back to local —
   // the answer channel is gone, so holding them would only stall the caller until timeout (fail-open invariant).
   bridge.dialogGateHasViewers = false;
@@ -13990,7 +15116,8 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
   if (stage && stage !== "ready") {
     const custody = what === "ack_report" || what === "content_key_request" || what === "content_key_grant";
     const registration = (stage === "probe" || stage === "declare") && what === "room_register";
-    const migration = stage === "migrate" && (what === "sync" || (what === "snapshot" && bridge.migrationPending));
+    const migration = stage === "migrate" && (what === "sync" || what === "migration_cancel" ||
+      (what === "snapshot" && bridge.migrationPending));
     if (!custody && !registration && !migration) return false;
   }
   const essential = !!(opts && opts.essential);
@@ -14012,6 +15139,9 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
   }
   try {
     bridge.ws.send(payload);
+    // Even a new registration of this same session must obtain fresh
+    // read cursors. A lightweight synchronization probe is not a claim.
+    if (what === "room_register") clearBranchProof(bridge);
     return true;
   } catch (e: any) {
     log("Send failed:", what || "raw", e?.message);
@@ -14046,7 +15176,11 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   if (!bridge.roomId) return;
   // A snapshot can recover messages but cannot reconstruct the client id of
   // a delivery that finished while the transport was down. Keep only its verdict.
-  rememberMessageReceipt(bridge, ev);
+  const receipt = rememberMessageReceipt(bridge, ev);
+  if (ev?.type === "remote_message_unknown") {
+    if (!receipt) return;
+    ev = { type: "remote_message_unknown", cid: receipt, at: Date.now() };
+  }
   // No traffic before auth_result, including recovery metadata.
   if (!bridge.authed) return;
   // A rejected migration leaves a plaintext generation. Do not mix live
@@ -14683,6 +15817,7 @@ export class Bridge {
   private authFailed = false;
 
   private compacting = false;
+  private branchSummaryRequest: AbortController | null = null;
 
   /** Running remote bash processes (id -> AbortController) for cancellation via abort_bash.
    *  Verified via probe8: pi.exec respects signal and returns killed:true when aborted. */
@@ -14780,7 +15915,6 @@ export class Bridge {
 
   relayAuth: string | null = null;
 
-  private startedUserMessages: { stamp: number | null; digest: string; at: number }[] = [];
 
   private pendingDeliveries: { text: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
 
@@ -14915,9 +16049,9 @@ export class Bridge {
   adoptRoomWrap(roomId: string, rckWrap: any, ackFpHint?: string | null): any { return bridgeAdoptRoomWrap(this, roomId, rckWrap, ackFpHint); }
   encEntry(roomId: string | null): any { return bridgeEncEntry(this, roomId); }
   noteRoomCrypto(msg: any): boolean { return bridgeNoteRoomCrypto(this, msg); }
-  maybeMigrateRoom(room: string): boolean { return bridgeMaybeMigrateRoom(this, room); }
+  maybeMigrateRoom(room: string, info: any): boolean { return bridgeMaybeMigrateRoom(this, room, info); }
   maybeContentBecameReady() { return bridgeMaybeContentBecameReady(this); }
-  consumeRemoteEcho(userMessage: any): string | null { return bridgeConsumeRemoteEcho(this, userMessage); }
+  consumeRemoteEcho(userMessage: any, cid?: string): string | null { return bridgeConsumeRemoteEcho(this, userMessage, cid); }
   encryptEventForRoom(ev: any): any { return bridgeEncryptEventForRoom(this, ev); }
   private isRoomEncrypted(roomId: string | null): boolean { return bridgeIsRoomEncrypted(this, roomId); }
 
@@ -14935,15 +16069,15 @@ export class Bridge {
     this.sessionChanged();
   }
   sessionChanged(flush = false) { bridgeSessionChanged(this, flush); }
-  mirror(source?: { branch?: any[] }): any[] | null { return bridgeMirror(this, source); }
+  mirror(source?: { branch?: any[]; ids?: string[] }): any[] | null { return bridgeMirror(this, source); }
   requestSync(reason: string, register = false) { return bridgeRequestSync(this, reason, register); }
   scheduleProbe(ms: number) { return bridgeScheduleProbe(this, ms); }
-  alignTail(L: any[], info: any, hashFn: (m: any) => string = hashOf): number { return bridgeAlignTail(this, L, info, hashFn); }
+  alignTail(L: any[], info: any, hashFn: (m: any) => HistoryAnchor = hashOf): number { return bridgeAlignTail(this, L, info, hashFn); }
   syncSnapshot(info: any) { return bridgeSyncSnapshot(this, info); }
   serializeSnapshot(msgs: any[], extra: any, allowDrop = false, roomId?: string, rck?: Buffer, from = 0, stop = msgs.length) {
     return bridgeSerializeSnapshot(this, msgs, extra, allowDrop, roomId, rck, from, stop);
   }
-  pushSnapshot(reason: string, pre?: any[], roomId?: string) { return bridgePushSnapshot(this, reason, pre, roomId); }
+  pushSnapshot(reason: string, pre?: any[], roomId?: string, source?: MigrationSource) { return bridgePushSnapshot(this, reason, pre, roomId, source); }
   private translateCompactionHook(event: any): boolean { return bridgeTranslateCompactionHook(this, event); }
   forward(event: any, translate = true) {
     if (this.pidRecord?.emptySession && (event?.type === "agent_start" || event?.type === "before_agent_start" ||
@@ -14966,7 +16100,6 @@ export class Bridge {
   deliverText(text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) { return bridgeDeliverText(this, text, behavior, images, cid, options); }
   dropDeliveryEntry(entry: any): boolean { return bridgeDropDeliveryEntry(this, entry); }
   dropDelivery(text: string): boolean { return bridgeDropDelivery(this, text); }
-  async inject(text: string, cid?: string) { return bridgeInject(this, text, cid); }
   watchDelivery(text: string, cid?: string, queueId?: string): any { return bridgeWatchDelivery(this, text, cid, queueId); }
   abandonDeliveries(error: string) { return bridgeAbandonDeliveries(this, error); }
   trackDelivery(event: any) { return bridgeTrackDelivery(this, event); }
@@ -15054,7 +16187,9 @@ export class Bridge {
   resolveNavigateTree(commandCtx?: any): ((targetId: string, options?: any) => Promise<any>) | null { return bridgeResolveNavigateTree(this, commandCtx); }
   navigateTreeError(e: any): RemoteError { return bridgeNavigateTreeError(this, e); }
   async runSessionOp(kind: string, args: any, commandCtx?: any): Promise<any> { return bridgeRunSessionOp(this, kind, args, commandCtx); }
-  async navigateTreeWithSummary(targetId: string, commandCtx?: any): Promise<any> { return bridgeNavigateTreeWithSummary(this, targetId, commandCtx); }
+  async navigateTreeWithSummary(targetId: string, commandCtx?: any, assertCurrent?: () => void): Promise<any> {
+    return bridgeNavigateTreeWithSummary(this, targetId, commandCtx, assertCurrent);
+  }
   async runManualOp(manualArgs: string, cmdCtx: any): Promise<any> { return bridgeRunManualOp(this, manualArgs, cmdCtx); }
   notifySafe(ctx: any, text: string, level?: string) { return bridgeNotifySafe(this, ctx, text, level); }
   notifyRemote(text: string) { return bridgeNotifyRemote(this, text); }

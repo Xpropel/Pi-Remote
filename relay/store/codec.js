@@ -21,11 +21,11 @@ const FLUSH_BUF_MAX_BYTES = 64 * 1024 * 1024; // Buffer byte hard cap on write f
 const FLUSH_BUF_MAX_COUNT = 5000;             // Buffer entry hard cap on write failures (events keep arriving when disk is full)
 const FLUSH_BATCH = 200;
 const INDEX_REMOTE_WINDOW = 2000;             // Track supersede state only for the latest 2000 remotes during indexing
-const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),"m":/;
+const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),(?:"echoRef":\d+,)?"m":/;
 /** Encrypted msg line prefix (crypto Phase 3, design section 4.1): the envelope
- *  fields follow seq in pinned order (enc, role, h, ct), so the fast path can slice
+ *  fields follow seq and any private echoRef in pinned order (enc, role, h, ct), so the fast path can slice
  *  the frame-form envelope out of the stored line without a JSON round trip. */
-const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),"enc":1,/;
+const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),(?:"echoRef":\d+,)?"enc":1,/;
 const HMAC_HEX_RE = /^[0-9a-f]{64}$/;         // envelope h: HMAC-SHA256 hex
 const ACK_FP_RE = /^[0-9a-f]{16}$/;           // content-key fingerprint (protocol limit contentKeyFpChars)
 const CID_RE = /^[A-Za-z0-9_-]{1,64}$/;       // matches protocol limits.cidMax
@@ -58,6 +58,7 @@ const ROOM_FILE_WARN_RATIO = 0.8;
 // Temp files for checkpoint pointers (<room>.ckpt.json.<pid>.<hex>.tmp) live only during one sync write;
 // a hard kill leaves orphans, so startup removes files older than an hour to avoid touching active writers.
 // Manifest files (<room>.index.json) use the same temp-file naming discipline.
+const MIGRATION_PAGE_FILE = /^\.incoming!([\w.-]{1,128})![a-f0-9]{12}\.tmp$/;
 const FIRST_BATCH_FILE = /^\.append!([\w.-]{1,128})![a-f0-9]{12}\.tmp$/;
 const MIGRATION_ARTIFACT = /^\.migrate!([\w.-]{1,128})!([a-f0-9]{12})!(new|\d{4}\.jsonl|index\.json|ckpt\.json)\.tmp$/;
 const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-f]+\.tmp$/;
@@ -365,6 +366,7 @@ module.exports = {
   DIR_FSYNC_RETRY_MAX_MS,
   ROOM_FILE_MAX_BYTES,
   ROOM_FILE_WARN_RATIO,
+  MIGRATION_PAGE_FILE,
   FIRST_BATCH_FILE,
   MIGRATION_ARTIFACT,
   CKPT_TMP_RE,

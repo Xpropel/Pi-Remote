@@ -122,10 +122,10 @@ export function resourceCommandText(name: unknown, arg: unknown): string {
 /**
  * Frame params for resource command execution: sent via `prompt` asking pi to expand templates/skills (`expandPromptTemplates`).
  * Only explicitly selected list commands reach this path; plain prose never sets this flag.
- * While busy, queues per the composer delivery mode; extensions that do not recognize this param treat it as `steer`.
+ * While busy, queue according to the composer delivery mode.
  */
-export function resourceExecArgs(text: string, options?: { busy?: boolean; followUp?: boolean }): Record<string, unknown> {
-  const args: Record<string, unknown> = { message: text, expandPromptTemplates: true }
+export function resourceExecArgs(text: string, cid: string, options?: { busy?: boolean; followUp?: boolean }): Record<string, unknown> {
+  const args: Record<string, unknown> = { message: text, cid, expandPromptTemplates: true }
   if (options?.busy) args.streamingBehavior = options.followUp ? "followUp" : "steer"
   return args
 }

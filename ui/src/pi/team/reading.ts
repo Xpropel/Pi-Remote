@@ -1,8 +1,24 @@
 import type { History } from "./api.ts"
+import { messageBytes } from "./contract.ts"
+import { limits } from "./generated/models.ts"
 
-// Keep the page the member is reading, plus pages they explicitly request.
+// A reader can walk in either direction without retaining the entire
+// conversation. Keep at least one old page adjacent to the incoming page.
 // New activity only replaces the separate bounded live tail.
-export type ReadingWindow = Pick<History, "messages" | "more">
+export type ReadingWindow = Pick<History, "messages" | "more"> & {
+  boundary?: { older: number; newer: number }
+}
+export const readingLimit = { rows: limits.page * 4, bytes: limits.historyBytes * 2 }
+
+function retained(messages: History["messages"], fromEnd: boolean) {
+  let count = 0, total = 0
+  while (count < messages.length && count < readingLimit.rows) {
+    total += messageBytes(messages[fromEnd ? messages.length - 1 - count : count])
+    if (total > readingLimit.bytes) break
+    count++
+  }
+  return count
+}
 
 export function holdPage(page: History): ReadingWindow | undefined {
   return page.messages.length ? { messages: page.messages, more: page.more } : undefined
@@ -12,17 +28,32 @@ export function visibleRows(held: ReadingWindow | undefined, tail: History) {
   if (!held) return { earlier: tail.more, first: [], recent: tail.messages, gap: false }
   const last = held.messages.at(-1)!.seq
   const start = tail.messages[0]?.seq
-  const gap = tail.more && start !== undefined && start > last + 1 && last !== tail.predecessor
+  const adjacent = held.boundary?.older === last && held.boundary.newer === start
+  const gap = tail.more && start !== undefined && start > last + 1 && last !== tail.predecessor && !adjacent
   return { earlier: held.more, first: held.messages, recent: tail.messages.filter(row => row.seq > last), gap }
 }
 
 export function addEarlierPage(held: ReadingWindow, page: History): ReadingWindow {
-  return { ...held, messages: [...page.messages, ...held.messages], more: page.more }
+  const joined = [...page.messages, ...held.messages]
+  const count = retained(joined, false)
+  // The first backward read proves which row immediately precedes the
+  // original tail. Keep just that pair, even when both rows roll out of
+  // the reading window, so an exact forward page never creates a false gap.
+  const previous = page.messages.at(-1)
+  const boundary = held.boundary ?? (previous ? { older: previous.seq, newer: held.messages[0].seq } : undefined)
+  const messages = count === joined.length ? joined : joined.slice(0, count)
+  return { messages, more: page.more, boundary }
 }
 
 export function fillInterval(held: ReadingWindow, page: History["messages"], through: number): ReadingWindow {
   // A response may already contain a newer commit than the active stream
   // has seen. Only bring the requested historical interval into this page.
   const added = page.filter(row => row.seq <= through)
-  return added.length ? { messages: [...held.messages, ...added], more: held.more } : held
+  if (!added.length) return held
+  const joined = [...held.messages, ...added]
+  const start = joined.length - retained(joined, true)
+  return {
+    messages: start ? joined.slice(start) : joined, more: held.more || start > 0,
+    boundary: page[added.length] ? { older: added.at(-1)!.seq, newer: page[added.length].seq } : held.boundary,
+  }
 }

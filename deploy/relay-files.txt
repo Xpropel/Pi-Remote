@@ -3,6 +3,7 @@ accessChange.js
 acktrack.js
 api/content.js
 api/contract.mjs
+api/filePrivacy.js
 api/host.js
 api/lifecycle.js
 api/mcp.js
@@ -13,6 +14,7 @@ api/queries.js
 api/replies.js
 api/sessionFiles.js
 api/settings.js
+canonicalJson.js
 catalog.js
 catalogDatabase.js
 catalogImports.js
@@ -45,12 +47,14 @@ pairing.js
 personalData.js
 prefs.js
 previewRequests.js
+promptArgs.js
 protectedPayload.js
 protocol.json
 purge.js
 readiness.js
 receipts.js
 retention.js
+roomMigration.js
 roomProtection.js
 rooms.js
 roster.js
@@ -71,11 +75,14 @@ store/codec.js
 store/cold-open.js
 store/indexing.js
 store/layout.js
+store/migration.js
 store/pressure.js
 store/recovery.js
 store/removal.js
 store/reverse.js
 store/searchPrivacy.js
+store/sourceChecks.js
+store/sourceProof.js
 store/tail.js
 store/writes.js
 stt.js

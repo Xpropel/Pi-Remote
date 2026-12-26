@@ -2,7 +2,7 @@
 const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches } = require("./access");
 
 const { page, search } = require("./pages");
-const { initialGrants, limits, required } = require("./protocol/models.mjs");
+const { id: resourceId, initialGrants, limits, required, searchKey } = require("./protocol/models.mjs");
 
 const INVITE_LIFETIME = 24 * 60 * 60 * 1000;
 const CLAIM_LIFETIME = 15 * 60 * 1000;
@@ -22,6 +22,34 @@ const reviewing = `p.approval=1 AND ${approveGrant}`;
 const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.revision
   AND j.state='approval' AND j.member!=g.member`;
 const reviewCount = `CASE WHEN ${reviewing} THEN (SELECT count(*) ${pendingReviews}) ELSE 0 END`;
+
+function auditSearch(query) {
+  const key = query.q && searchKey(query.q);
+  if (key && resourceId.is(key)) {
+    return { sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] };
+  }
+  const terms = [], args = [];
+  let prefix = "";
+  if (key) {
+    // Match each directory name once. Only the selected audit rows need
+    // the four joins for display, even for a very rare action or name.
+    const names = search(query, ["name"]);
+    prefix = `WITH named AS MATERIALIZED (SELECT id FROM members WHERE 1${names.sql}) `;
+    terms.push("instr(lower(a.action),?)>0", "a.actor IN named", "a.related_member IN named",
+      `a.target IN (SELECT id FROM named UNION ALL SELECT id FROM projects WHERE 1${names.sql})`);
+    args.push(...names.args, key, ...names.args);
+  }
+  if (query.labels) {
+    if (query.labels.includes("system")) terms.push("a.actor IS NULL");
+    if (query.labels.includes("denied")) terms.push("a.action GLOB 'deny_*'");
+    const actions = query.labels.filter(label => label !== "system" && label !== "denied");
+    if (actions.length) {
+      terms.push("a.action IN (SELECT value FROM json_each(?))");
+      args.push(JSON.stringify(actions));
+    }
+  }
+  return { prefix, args, sql: terms.length ? " AND (" + terms.join(" OR ") + ")" : "" };
+}
 // Index probes for the visible page avoid scanning the team's full workload
 // or returning every grant just to render the member directory.
 const workCounts = `(SELECT count(*) FROM jobs WHERE member=m.id AND state='running') +
@@ -261,12 +289,10 @@ class Membership {
 
   auditPage(actor, query = {}) {
     requireAdmin(actor);
-    const key = query.q?.trim().toLowerCase();
-    const filter = key && /^[a-f0-9]{32}$/.test(key) ?
-      { sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] } :
-      search(query, ["a.action", "m.name", "person.name", "p.name", "related.name"]);
+    const filter = auditSearch(query);
     return page(this.db, actor, query, {
-      kind: "audit", fields: `a.seq,a.created,a.action,a.target,a.version,m.name AS actor,
+      kind: "audit", target: query.labels, prefix: filter.prefix,
+      fields: `a.seq,a.created,a.action,a.target,a.version,m.name AS actor,
         coalesce(person.name,p.name) AS targetName,related.name AS relatedMember,a.request_id AS requestId`,
       source: `FROM audit a LEFT JOIN members m ON a.actor=m.id LEFT JOIN members person ON person.id=a.target
         LEFT JOIN projects p ON p.id=a.target LEFT JOIN members related ON related.id=a.related_member

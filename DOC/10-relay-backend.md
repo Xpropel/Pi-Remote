@@ -1,7 +1,8 @@
 # Backend Detailed Design: Relay Application Logic (Device Window / Manifest / Command Routing)
 
+> This note describes the original relay design. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > Scope: application logic in `relay/*.js` (runs on the cloud server, but belongs to the application rather than ops; see `DOC/30-server-ops.md` for deployment and operations).
-> Shared conventions for frames and commands are in `DOC/50-protocol-delta.md` and `readyUI/data-interface.md`.
 > This document is a design description covering structure and interfaces; it does not contain implementation code.
 
 ## Personal installations on a single computer
