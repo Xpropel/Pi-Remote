@@ -4,6 +4,7 @@
  *
  * Pure TypeScript (no React runtime dependency) so `node --test` can import directly.
  */
+import { cleanServerName } from "../lib/plainText.ts"
 import { isAndroidNative, isIosNative, isNativeApp, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
 import type { ControllerUpdate } from "./data/contract.generated.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
@@ -268,7 +269,7 @@ export function buildControllerJoinPayload(
     const params = new URLSearchParams()
     params.set("url", baseNoSlash)
     if (token) params.set("token", token)
-    const name = String(options.serverName || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64)
+    const name = cleanServerName(options.serverName)
     if (name) params.set("name", name)
     return `pi-remote://connect?${params.toString()}`
   }

@@ -1408,3 +1408,18 @@ test("Android release signing rejects unrelated signers, wrong variants, debug f
   assert.throws(() => checkPackage(meta,"2.5.4",false));
   assert.throws(() => checkPackage(meta + "\napplication-debuggable","2.5.3",false));
 });
+
+test("activity text and chat titles preserve distinct layout and Unicode policies", async () => {
+  const { cleanSessionTitleText, truncateCodePoints } = await import("../ui/src/relay/titleText.ts");
+  for (const code of [...Array.from({ length: 32 }, (_, n) => n), 127]) {
+    const raw = "X" + String.fromCharCode(code) + "Y";
+    assert.equal(sanitizeCardText(raw, "fallback"), "X Y");
+    assert.equal(cleanSessionTitleText(raw), [9, 10, 13].includes(code) ? "X Y" : "XY");
+  }
+  const text = "🧭 中文\u0080保留\u009F";
+  assert.equal(cleanSessionTitleText(text), text);
+  assert.equal(sanitizeCardText(text, "fallback"), text);
+  assert.equal(sanitizeCardText("OK🧭ABC", "", 4), "OK…");
+  assert.equal(sanitizeCardText("🧭ABC", "", 1), "…");
+  assert.equal(truncateCodePoints("🧭".repeat(100_000), 80), "🧭".repeat(80));
+});

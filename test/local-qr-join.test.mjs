@@ -525,3 +525,25 @@ test("phone addresses follow effective LAN policy, IPv6 listeners and the relay'
   assert.match(wildcard.text,/fd01:11/)
   assert.match(wildcard.text,/192\.168\.12\.34/)
 })
+
+test("manual, app and fragment links agree on encoded whitespace, control codes and team-only credentials", () => {
+  const reserved = "ptm1." + "1".repeat(32) + ".fixture";
+  for (const encoded of [
+    ...Array.from({ length: 32 }, (_, n) => "left" + encodeURIComponent(String.fromCharCode(n)) + "right"),
+    "left%7Fright", "left%20right", "left%E3%80%80right", reserved.replace("p", "%70"),
+  ]) {
+    for (const url of [
+      "https://relay.example/#t=" + encoded, "https://relay.example/?token=" + encoded,
+      "pi-remote://connect?url=https%3A%2F%2Frelay.example&token=" + encoded,
+    ]) assert.deepEqual(Object.keys(parseRelayInput(url)), ["error"]);
+    assert.deepEqual(extractViewerTokenFromHash("#t=" + encoded + "&pair=K7Q4MX2P"), {
+      token: "", restHash: "pair=K7Q4MX2P",
+    });
+  }
+  const valid = "a+b/c==";
+  const url = localQr.buildAppDeepLink("https://relay.example", { viewerToken: valid, serverName: "工作 🧭" });
+  assert.equal(parseRelayInput(url).token, valid);
+  assert.equal(parseRelayInput(url).name, "工作 🧭");
+  assert.equal(extractViewerTokenFromHash("#t=" + encodeURIComponent(valid)).token, valid);
+  assert.equal(parseRelayInput("https://relay.example/#t=" + valid).token, valid);
+});

@@ -1,3 +1,4 @@
+import { cleanServerName, hasAsciiControl } from "../lib/plainText.ts"
 import type { ViewerEndpoints } from "./data/contract.generated.ts"
 /**
  * Multi-server relay endpoint parser & localStorage profile store.
@@ -129,6 +130,10 @@ function isLocalOrIpHostname(hostname: string): boolean {
   return false
 }
 
+function invalidLinkText(value: string): boolean {
+  return /\s/.test(value) || hasAsciiControl(value)
+}
+
 function extractParamFromQueryOrHash(url: URL, keys: readonly string[]): string {
   for (const key of keys) {
     const q = url.searchParams.get(key)
@@ -169,7 +174,7 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   const trimmed = String(raw || "").trim()
   if (hasTeamCredential(trimmed)) return { error: teamCredentialHint() }
   if (!trimmed) return { error: t("Enter a relay server address") }
-  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+  if (invalidLinkText(trimmed)) {
     return { error: t("Server address cannot contain spaces or line breaks") }
   }
 
@@ -189,7 +194,9 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
     const token = extractParamFromQueryOrHash(deep, ["token", "t"]) || inner.token
     const rawPair = extractParamFromQueryOrHash(deep, ["pair"])
     const pairCode = normalizePairCodeInput(rawPair) || inner.pairCode
-    const name = extractParamFromQueryOrHash(deep, ["name"]) || inner.name
+    const name = cleanServerName(extractParamFromQueryOrHash(deep, ["name"]) || inner.name)
+    if (token && hasTeamCredential(token)) return { error: teamCredentialHint() }
+    if (token && invalidLinkText(token)) return { error: t("Invalid link format") }
     return {
       ...inner,
       ...(token ? { token } : {}),
@@ -238,6 +245,8 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   const wsUrl = `${wsProto}//${parsed.host}${cleanPath}`
 
   const token = extractParamFromQueryOrHash(parsed, ["token", "t"])
+  if (hasTeamCredential(token)) return { error: teamCredentialHint() }
+  if (invalidLinkText(token)) return { error: t("Invalid link format") }
   const rawPair = extractParamFromQueryOrHash(parsed, ["pair"])
   const pairCode = normalizePairCodeInput(rawPair)
 
@@ -336,7 +345,7 @@ export function loadSavedServers(storage: StorageLike | null = defaultStorage())
       const relayId = typeof rec.relayId === "string" && /^[a-f0-9]{32}$/.test(rec.relayId) ? rec.relayId : undefined
       out.push({
         id: typeof rec.id === "string" && rec.id ? rec.id : parsed.wsUrl,
-        name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : parsed.host,
+        name: cleanServerName(typeof rec.name === "string" ? rec.name : null) || parsed.host,
         url: parsed.wsUrl,
         host: parsed.host,
         ...(typeof rec.token === "string" && rec.token.trim() && !hasTeamCredential(rec.token) ? { token: rec.token.trim() } : {}),
@@ -364,7 +373,7 @@ export function saveServerProfile(
   const prev = existing.find((s) => s.url === parsed.wsUrl)
   const nextProfile: RelayServerProfile = {
     id: prev?.id ?? parsed.wsUrl,
-    name: (input.name && input.name.trim().slice(0, 64)) || prev?.name || parsed.host,
+    name: cleanServerName(input.name) || prev?.name || parsed.host,
     url: parsed.wsUrl,
     host: parsed.host,
     ...(input.token && input.token.trim()
@@ -702,7 +711,7 @@ export function extractViewerTokenFromHash(hash: string): { token: string; restH
           /* keep raw */
         }
         const cleaned = raw.trim()
-        if (!token && cleaned && !/[\u0000-\u001f\u007f\s]/.test(cleaned)) {
+        if (!token && cleaned && !invalidLinkText(cleaned) && !hasTeamCredential(cleaned)) {
           token = cleaned
         }
         continue

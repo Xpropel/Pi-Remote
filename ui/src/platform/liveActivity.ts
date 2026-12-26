@@ -21,6 +21,7 @@
  * Pure TypeScript (no React runtime dependency) so Node unit tests can import
  * and verify state derivation directly.
  */
+import { boundedText, replaceAsciiControls } from "../lib/plainText.ts"
 import { dialogIsApproval } from "../pi/model/dialogCard.ts"
 import { isAndroidNative, isNativeApp, type StorageLike } from "../relay/relayEndpoint.ts"
 
@@ -228,14 +229,13 @@ export function sanitizeEnglishLiveText(raw: string | null | undefined, fallback
  */
 export function sanitizeCardText(raw: string | null | undefined, fallback: string, maxLen = 120): string {
   const s = typeof raw === "string" ? raw : ""
-  const cleaned = s
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+  const cleaned = replaceAsciiControls(s, " ")
     .replace(/[`*_~#>]+/g, "")
     .replace(/\s+/g, " ")
     .trim()
   if (!cleaned) return fallback
   if (cleaned.length <= maxLen) return cleaned
-  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+  return `${boundedText(cleaned, maxLen - 1).trimEnd()}…`
 }
 
 /**

@@ -740,3 +740,24 @@ test("the device list shares one subscription, ignores old updates and clears on
   assert.equal(feed.getSnapshot().controllers.length, 0);
   feed.disconnect();
 });
+
+test("app QR, saved profile and identity row agree on control removal and a Unicode-safe label limit", async () => {
+  const { serverDisplayName } = await import("../ui/src/pi/model/serverName.ts");
+  const { loadSavedServers, saveServerProfile } = await import("../ui/src/relay/relayEndpoint.ts");
+  const { buildAppDeepLink } = require("../deploy/lib/local-qr.cjs");
+  const origin = "https://relay.example";
+  const storage = new Map();
+  const adapter = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  const controls = Array.from({ length: 32 }, (_, n) => String.fromCharCode(n)).join("") + "\x7f";
+  for (const [name, expected] of [
+    [" Test" + controls + "界 🧭 ", "Test界 🧭"], ["x".repeat(63) + "🧭", "x".repeat(63)],
+    ["x".repeat(62) + "🧭", "x".repeat(62) + "🧭"], ["A\u0080B\u009f", "A\u0080B\u009f"],
+  ]) {
+    const qr = buildControllerJoinPayload(origin, { mode: "app", serverName: name });
+    assert.equal(parseRelayInput(qr).name, expected);
+    assert.equal(qr, buildAppDeepLink(origin, { serverName: name }));
+    assert.equal(serverDisplayName(name, ""), expected);
+    saveServerProfile({ url: origin, name }, adapter);
+    assert.equal(loadSavedServers(adapter)[0].name, expected);
+  }
+});

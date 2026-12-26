@@ -96,7 +96,8 @@ function buildAppDeepLink(origin, options = {}) {
   const name = String(options.serverName == null ? "" : options.serverName)
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .trim()
-    .slice(0, 64);
+    .slice(0, 64)
+    .replace(/[\uD800-\uDBFF]$/, "");
   if (name) params.set("name", name);
   return `pi-remote://connect?${params.toString()}`;
 }
