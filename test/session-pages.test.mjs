@@ -286,3 +286,24 @@ test("changes require both capabilities, a known account and device prefix, and 
   const evicted = await query({ ifRevision: many.revision, loaded: 200 })
   assert.ok(evicted.sessions && !evicted.changes)
 })
+
+test("only paged readers near the connection budget receive a bounded refill hint", async t => {
+  const { sessionList } = await import("../relay/sessionPages.js")
+  const { relay } = await setup(t, 7)
+  const config = { ...relay.cfg, rateBurst: 60, ratePerSec: 20 }
+  const query = (tokens, overrides, frame) => sessionList({ id: "probe", deviceId: "pc", limit: 2, ...frame }, {
+    accountId: "admin", index: relay.index, rooms: relay.rooms, paged: true, config, tokens, ...overrides,
+  })
+  const first = query(3)
+  assert.equal(first.sessions.length, 2)
+  assert.ok(!("nextReadAfterMs" in first))
+  const next = query(2, {}, { cursor: first.nextCursor })
+  assert.equal(next.nextReadAfterMs, 50)
+  assert.equal(next.sessions.length, 2)
+  const cached = query(2.5, {}, { ifRevision: first.revision })
+  assert.equal(cached.nextReadAfterMs, 25)
+  assert.equal(cached.unchanged, true)
+  assert.equal(query(0, { config: { ...config, ratePerSec: 1 } }).nextReadAfterMs, 1000)
+  assert.equal(query(0, { config: { ...config, rateBurst: 1 } }).nextReadAfterMs, 50)
+  assert.ok(!("nextReadAfterMs" in query(0, { paged: false })))
+})

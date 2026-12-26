@@ -968,3 +968,23 @@ test("only the last local usage reader withdraws the negotiated request, never a
   c.abort()
   assert.equal(ws.sent.length, 3)
 })
+
+test("page pacing is cancellable and cannot slow down a different socket", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const loader = new SessionPageLoader()
+  let reads = 0
+  const send = async frame => {
+    reads++
+    return { ...page("paced", 250, frame.cursor ? 100 : 0, 100), nextReadAfterMs: 1000 }
+  }
+  await readWindow(loader, "ensure", send)
+  const inFlight = readWindow(loader, "more", send)
+  assert.equal(reads, 1)
+  loader.interrupt()
+  await assert.rejects(inFlight, { name: "AbortError" })
+  const resumed = readWindow(loader, "more", send)
+  assert.equal(reads, 2)
+  await resumed
+  t.mock.timers.tick(2000)
+  assert.equal(reads, 2)
+})

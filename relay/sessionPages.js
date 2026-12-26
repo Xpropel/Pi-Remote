@@ -63,7 +63,7 @@ function publicRow(row, view, paged) {
 
 // Only page when both ends opted in. Filter pending removals BEFORE
 // slicing even on the legacy path so they cannot displace visible rows.
-function sessionList(frame, { accountId, index, rooms, config, paged, changes }) {
+function sessionList(frame, { accountId, index, rooms, config, paged, changes, tokens }) {
   const id = frame.id ? String(frame.id) : null;
   const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
   const fail = (code, message) => errorFrame(code, message, { id, deviceId });
@@ -88,6 +88,10 @@ function sessionList(frame, { accountId, index, rooms, config, paged, changes })
     const { rows, revision } = view;
     const total = rows.length;
     const response = { type: "session_list", id, deviceId };
+    // A deep background refresh shares the socket's bucket with user
+    // input. Leave room for small interactive frames while it refills.
+    const reserve = Math.min(3, config.ratePerSec, config.rateBurst);
+    if (paged && tokens < reserve) response.nextReadAfterMs = Math.ceil((reserve - tokens) * 1000 / config.ratePerSec);
     const start = cursor ? Number(cursor[2]) : 0;
     if (cursor && (cursor[1] !== revision || start >= total)) return fail("stale_cursor");
     const count = paged ? Math.min(max, limit) : max;

@@ -22,6 +22,7 @@ export type SessionListReply = {
   revision?: string
   total?: number
   nextCursor?: string | null
+  nextReadAfterMs?: number
   unchanged?: true
   changes?: unknown
 }

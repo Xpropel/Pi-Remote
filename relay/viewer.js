@@ -1471,7 +1471,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // scope, even when a client supplies an account in the frame.
             send(socket, sessionList(frame, {
               accountId: viewerAccount(), index, rooms, config, paged: hasCap(socket, "session.pages"),
-              changes: hasCap(socket, "session.changes"),
+              changes: hasCap(socket, "session.changes"), tokens: state.tokens,
             }), config);
             break;
           }

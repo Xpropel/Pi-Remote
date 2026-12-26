@@ -19,6 +19,7 @@ type Read = {
   mode: SessionLoad
   paged: boolean
   changes: boolean
+  pace: { next: number }
   controller: AbortController
   queued?: SessionLoad
 }
@@ -153,10 +154,16 @@ async function readWindow(
     if (cursor) cursors.add(cursor)
     const ifRevision = !cursor && !restart ? cached?.page?.revision : undefined
     const loaded = read.changes && ifRevision && depth > 0 ? depth : undefined
+    const pause = read.pace.next - performance.now()
+    if (pause > 0) await waitForRefill(Math.ceil(pause), signal)
     const msg = await requestPage(send, {
       type: "get_sessions", deviceId, limit: PAGE_LIMIT,
       ...(cursor ? { cursor } : ifRevision ? { ifRevision, ...(loaded && { loaded }) } : {}),
     }, signal)
+    const hint = msg.nextReadAfterMs
+    if (typeof hint === "number" && Number.isSafeInteger(hint) && hint > 0 && hint <= 1000) {
+      read.pace.next = Math.max(read.pace.next, performance.now() + hint + 2)
+    }
     const page = pageMetadata(msg, deviceId)
     if (msg.changes !== undefined) {
       if (!loaded || !cached) invalid()
@@ -201,6 +208,9 @@ function redact(window: IndexWindow, gone?: ReadonlySet<string>): IndexWindow {
 /** One active read per device. A refresh triggered by a write or a library
  * change gets one follow-up read. Repeated load-more clicks fetch one page. */
 export class SessionPageLoader {
+  // Session queries share one connection budget. Never delay a command
+  // or carry a previous socket's pacing into the next login.
+  private pace = { next: 0 }
   private active = new Map<string, Read>()
   private cache = new Map<string, IndexWindow>()
   private depths = new Map<string, number>()
@@ -247,7 +257,7 @@ export class SessionPageLoader {
     }
     if (mode === "more" && (!paged || !this.cache.get(deviceId)?.page?.nextCursor)) return null
     if (mode !== "more") this.scheduled?.delete(deviceId)
-    const read = { deviceId, mode, paged, changes: paged && changes, controller: new AbortController() }
+    const read = { deviceId, mode, paged, changes: paged && changes, pace: this.pace, controller: new AbortController() }
     this.active.set(deviceId, read)
     return read
   }
@@ -315,6 +325,7 @@ export class SessionPageLoader {
   }
 
   interrupt(): Set<string> {
+    this.pace = { next: 0 }
     // A recently completed read can still be followed by a library event
     // awaiting its timer. Revalidate both sets on an immediate reconnect.
     const interrupted = this.scheduled ?? new Set<string>()
