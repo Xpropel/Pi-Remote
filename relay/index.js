@@ -316,6 +316,9 @@ class AccountIndex {
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
     this.hotSessions = new Set();
+    // Only live session maps own a sorted view. A replacement, eviction
+    // or failed append also invalidates the order and its page cursors.
+    this.sortedSessions = new WeakMap();
     this.needsCompact = new Set();
     this.lastCompactAt = new Map();
     this.lastTokenCompactAt = new Map();
@@ -371,6 +374,7 @@ class AccountIndex {
         this.hotSessions.delete(file);
         this.needsCompact.delete(file);
       });
+      this.sortedSessions.delete(map);
       for (const row of rows) map.set(row.id, row);
       this.needsCompact.add(file);
     }
@@ -1115,9 +1119,21 @@ class AccountIndex {
    */
   listSessions(accountId, deviceId, { limit = 200 } = {}) {
     const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 200;
-    const all = [...this._map(this._sessionsFile(accountId, deviceId)).values()].filter((row) => row && row.kind === "session" && !row.deleted);
-    all.sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0) || String(left.id).localeCompare(String(right.id)));
+    const all = this.orderedSessions(accountId, deviceId);
     return { sessions: all.slice(0, cap), truncated: all.length > cap, total: all.length };
+  }
+
+  /** Shared immutable ordering. Rows are replaced, never edited in place. */
+  orderedSessions(accountId, deviceId) {
+    const map = this._map(this._sessionsFile(accountId, deviceId));
+    let all = this.sortedSessions.get(map);
+    if (!all) {
+      all = [...map.values()].filter(row => row?.kind === "session" && !row.deleted);
+      all.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) ||
+        a.id.localeCompare(b.id) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      this.sortedSessions.set(map, Object.freeze(all));
+    }
+    return all;
   }
 }
 

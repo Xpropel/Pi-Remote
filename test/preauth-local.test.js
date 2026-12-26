@@ -163,7 +163,7 @@ test("local unauthenticated business frames: auth_failed + 4003 with no subscrib
   assert.equal(relay.devices.size, 0, "unauthenticated device_register must not add a device");
   assert.equal(relay.rooms.commandWaiters.size, 0, "unauthenticated command must not be forwarded or pending");
   assert.equal(relay.rooms.dedupe.size, 0);
-  assert.equal(relay.rooms.viewerQueries.size, 0);
+  assert.equal(relay.rooms.dialogAnswerWaiters.size, 0);
 
   const info = relay.store.info(ROOM);
   assert.equal(info.seq, 0, "unauthenticated event must not write to store");

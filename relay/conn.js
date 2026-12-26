@@ -3,7 +3,7 @@
 const crypto = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { log } = require("./util");
-const { errorFrame, send } = require("./wire");
+const { errorFrame, hasCap, send } = require("./wire");
 
 /** EMA smoothing factor for heartbeat RTT: 0.3 for the new sample, 0.7 for the prior value.
  *  Latency moves slowly; a small factor prevents single-round spikes from swinging the reading
@@ -81,7 +81,20 @@ function attachCommon(ws, config, handlers) {
       state.lastRefill = now;
       const cost = 1 + Math.floor(data.length / 65536);
       if (state.tokens < cost) {
-        send(ws, errorFrame("rate_limited", "Too many requests", { id: parsedMessage && typeof parsedMessage.id === "string" ? parsedMessage.id : undefined }), config);
+        const type = parsedMessage?.type;
+        const read = state.authed && ((type === "list_rooms" && hasCap(ws, "room.delta")) ||
+          ((type === "get_sessions" || type === "usage_get") && hasCap(ws, "session.pages")));
+        const id = parsedMessage?.id ?? (read && type === "usage_get" ? parsedMessage.requestId : undefined);
+        const error = errorFrame("rate_limited", "Too many requests", {
+          id: typeof id === "string" ? id : undefined,
+          deviceId: read && typeof parsedMessage.deviceId === "string" ? parsedMessage.deviceId.slice(0, 256) : undefined,
+        });
+        // This read never reached the handler. The bucket, not a fixed
+        // delay, determines when enough tokens can next be available.
+        if (read && cost <= config.rateBurst) {
+          error.retryAfterMs = Math.max(1, Math.ceil((cost - state.tokens) * 1000 / config.ratePerSec));
+        }
+        send(ws, error, config);
         if (!state.rateLogged || now - state.rateLogged > 5000) {
           state.rateLogged = now;
           log("rate limit dropped:", ws._room ? ws._room.id : "(unauthenticated)", "type=" + (parsedMessage ? parsedMessage.type : "bad_json"), "cmd=" + (parsedMessage && parsedMessage.command ? String(parsedMessage.command) : "-"), "left=" + state.tokens.toFixed(1), "cost=" + cost, "len=" + data.length);

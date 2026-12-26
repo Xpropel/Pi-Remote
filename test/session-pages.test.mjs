@@ -1,0 +1,168 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
+
+async function setup(t, count = 257, options = {}) {
+  const fixture = await openDataRelay(options)
+  t.after(fixture.close)
+  const rows = sessionRows(count)
+  fixture.populate(rows, 1)
+  const viewer = await fixture.connect(["session.pages"])
+  return { ...fixture, rows, viewer, query: viewer.query }
+}
+
+test("viewer pages traverse every tied row once and revalidate without a payload", async t => {
+  const { rows, viewer, query, connect } = await setup(t, 431)
+  assert.ok(viewer.auth.caps.includes("session.pages"))
+  const first = await query()
+  assert.equal(first.total, 431)
+  assert.equal(first.sessions.length, 200)
+  assert.equal(first.sessions[0].online, true)
+  assert.equal(first.sessions[1].online, false)
+  assert.equal(first.sessions[1].lastThinkingLevel, "high")
+  assert.deepEqual(first.sessions[1].lastModel, rows[1].lastModel)
+  const ids = first.sessions.map(row => row.id)
+  let page = first
+  while (page.truncated) {
+    const { nextCursor } = page
+    assert.equal(typeof nextCursor, "string")
+    page = await query({ cursor: nextCursor, limit: 23 })
+    assert.equal(page.revision, first.revision)
+    assert.ok(page.sessions.length > 0 && page.sessions.length <= 23)
+    ids.push(...page.sessions.map(row => row.id))
+    assert.ok(ids.length <= rows.length)
+  }
+  assert.equal(page.nextCursor, null)
+  assert.deepEqual(ids, rows.map(row => row.id))
+  const unchanged = await query({ ifRevision: first.revision })
+  assert.equal(unchanged.unchanged, true)
+  assert.equal(unchanged.nextCursor, first.nextCursor)
+  assert.equal(unchanged.total, first.total)
+  assert.ok(!("sessions" in unchanged))
+  const legacy = await connect()
+  const old = await legacy.query({ cursor: first.nextCursor, limit: 3 })
+  assert.deepEqual(Object.keys(old).sort(), ["deviceId", "id", "sessions", "truncated", "type"])
+  assert.equal(old.sessions.length, 200)
+  assert.equal(old.truncated, true)
+  assert.ok(!("lastModel" in old.sessions[0]))
+})
+
+test("pending removal does not consume a page slot, even with the old protocol", async t => {
+  const { rows, relay, query, connect } = await setup(t, 5, { maxSessionsListed: 2 })
+  const before = await query()
+  const ids = [rows[0].id, rows[2].id]
+  const cleanup = relay.rooms.cleanup
+  assert.equal(cleanup.begin("admin", "pc", ids), true)
+  const stale = await query({ cursor: before.nextCursor })
+  assert.equal(stale.code, "stale_cursor")
+  assert.equal(stale.retryable, true)
+  const after = await query({ ifRevision: before.revision })
+  assert.equal(after.total, 3)
+  assert.deepEqual(after.sessions.map(r => r.id), [rows[1].id, rows[3].id])
+  assert.deepEqual((await (await connect()).query()).sessions.map(r => r.id), [rows[1].id, rows[3].id])
+  assert.equal(cleanup.finish("pc", ids, "admin"), true)
+  assert.equal((await query({ cursor: after.nextCursor })).code, "stale_cursor")
+  assert.equal((await query()).total, 5)
+})
+
+test("only a committed change invalidates the cached order, including removals, platform and live ownership", async t => {
+  const { rows, relay, query } = await setup(t, 5)
+  const { index, rooms } = relay
+  const first = await query({ limit: 2 })
+  const sorted = index.orderedSessions("admin", "pc")
+  assert.ok(Object.isFrozen(sorted))
+  const update = row => index.applyManifest("admin", "pc", { sessions: [row], updatedAt: 100001 })
+  assert.equal(update(rows[1]).written, 0)
+  assert.equal(index.orderedSessions("admin", "pc"), sorted)
+  assert.ok((await query({ ifRevision: first.revision })).unchanged)
+  assert.equal(update({ ...rows[4], updatedAt: 100001, name: "Moved" }).written, 1)
+  assert.notEqual(index.orderedSessions("admin", "pc"), sorted)
+  assert.equal((await query({ cursor: first.nextCursor })).code, "stale_cursor")
+  const moved = await query({ ifRevision: first.revision, limit: 2 })
+  assert.equal(moved.sessions[0].name, "Moved")
+  assert.equal(index.forgetSession("admin", "pc", rows[4].id, 100002), true)
+  assert.equal((await query({ cursor: moved.nextCursor })).code, "stale_cursor")
+  const removed = await query({ limit: 2 })
+  assert.equal(removed.total, 4)
+  rooms.peek(rows[0].id).deviceId = "other"
+  const offline = await query({ ifRevision: removed.revision })
+  assert.equal(offline.sessions[0].online, false)
+  index.upsertDevice("admin", { id: "pc", platform: "windows", updatedAt: 100003 })
+  assert.notEqual((await query({ ifRevision: offline.revision })).revision, offline.revision)
+  index.release()
+  assert.equal((await query({ cursor: removed.nextCursor })).code, "stale_cursor")
+  assert.deepEqual((await query()).sessions.map(row => row.id), rows.slice(0, 4).map(row => row.id))
+})
+
+test("cursors are device-scoped, the socket owns the account and query failures stay correlated", async t => {
+  const { populate, relay, rows, query } = await setup(t, 5)
+  populate(rows, 0, "phone")
+  populate([{ id: "private", name: "other account" }], 0, "pc", "other")
+  const first = await query({ limit: 1, accountId: "other" })
+  assert.equal(first.sessions[0].id, rows[0].id)
+  assert.equal((await query({ deviceId: "phone", cursor: first.nextCursor })).code, "stale_cursor")
+  assert.equal((await query({ deviceId: "absent" })).code, "no_device")
+  for (const invalid of [{ limit: null }, { limit: -1 }, { limit: 201 }, { limit: "30" }, { limit: 1.1 }, { cursor: "" },
+    { cursor: {} }, { cursor: first.nextCursor, ifRevision: first.revision }, { ifRevision: 123 }]) {
+    const error = await query(invalid)
+    assert.equal(error.code, "bad_args")
+    assert.equal(error.deviceId, "pc")
+    assert.ok(error.id)
+  }
+  const get = relay.index.getDeviceRow
+  relay.index.getDeviceRow = () => { throw new Error("do not expose disk path") }
+  const failure = await query()
+  relay.index.getDeviceRow = get
+  assert.equal(failure.type, "error")
+  assert.equal(failure.code, "server_error")
+  assert.equal(failure.retryable, true)
+  assert.equal(failure.deviceId, "pc")
+  assert.doesNotMatch(failure.message, /disk path/)
+  assert.equal((await query()).total, 5)
+})
+
+test("byte-limited pages advance from the first unsent UTF-8 row, with a terminal error for an indivisible row", async t => {
+  const { relay, query, rows } = await setup(t, 27, { viewerMaxBufferBytes: 4800 })
+  relay.index.applyManifest("admin", "pc", { sessions: rows.map(r => ({ ...r, name: "你好".repeat(128) })), updatedAt: 100001 })
+  const seen = []
+  let cursor
+  do {
+    const page = await query({ cursor })
+    assert.equal(page.type, "session_list")
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 4800)
+    assert.ok(page.sessions.length > 0 && page.sessions.length < rows.length)
+    seen.push(...page.sessions.map(row => row.id))
+    assert.ok(seen.length <= rows.length)
+    cursor = page.nextCursor
+  } while (cursor)
+  assert.deepEqual(seen, rows.map(row => row.id))
+  relay.index.applyManifest("admin", "pc", { sessions: [{ ...rows[0], name: "太长".repeat(1500) }], updatedAt: 100002 })
+  const oversize = await query()
+  assert.equal(oversize.code, "payload_too_large")
+  assert.equal(oversize.deviceId, "pc")
+})
+
+test("a burst above the viewer budget returns a correlated read delay without weakening the limit", async t => {
+  const { connect, populate, close } = await openDataRelay({ rateBurst: 1, ratePerSec: 2 })
+  t.after(close)
+  populate(sessionRows(5))
+  const viewer = await connect(["room.delta", "session.pages"])
+  const busy = await viewer.query()
+  assert.equal(busy.code, "rate_limited")
+  assert.equal(busy.deviceId, "pc")
+  assert.ok(Number.isInteger(busy.retryAfterMs) && busy.retryAfterMs > 0 && busy.retryAfterMs <= 500)
+  viewer.send({ type: "usage_get", requestId: "activity", deviceId: "pc" })
+  const usage = await viewer.next(msg => msg.id === "activity")
+  assert.equal(usage.code, "rate_limited")
+  assert.equal(usage.deviceId, "pc")
+  viewer.send({ type: "list_rooms", id: "reload" })
+  const retry = await viewer.next(msg => msg.id === "reload")
+  assert.equal(retry.code, "rate_limited")
+  await new Promise(resolve => setTimeout(resolve, retry.retryAfterMs + 10))
+  viewer.send({ type: "list_rooms", id: "reload" })
+  assert.equal((await viewer.next(msg => msg.id === "reload")).type, "room_list")
+  const old = await connect()
+  const legacy = await old.query()
+  assert.equal(legacy.code, "rate_limited")
+  assert.ok(!("retryAfterMs" in legacy))
+})

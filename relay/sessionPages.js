@@ -1,0 +1,122 @@
+"use strict";
+
+// A revision identifies an ordered, visible device library in this relay
+// process. No cursors on disk and no retained per-viewer copy of the rows.
+const { randomBytes } = require("node:crypto");
+const { canonicalCwd, UNREGISTERED_DEVICE } = require("./devices");
+const { DEFAULT_ACCOUNT } = require("./index");
+const { limits } = require("./protocol.json");
+const { errorFrame } = require("./wire");
+const { log } = require("./util");
+
+const CURSOR = /^([a-zA-Z0-9_-]{16})\.([1-9][0-9]{0,14})$/;
+const REVISION = /^[a-zA-Z0-9_-]{16}$/;
+const views = new WeakMap();
+
+function equalIds(a, b) {
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+function visibleSessions(index, rooms, accountId, deviceId, platform) {
+  const rows = index.orderedSessions(accountId, deviceId);
+  const online = new Set();
+  for (const room of rooms.map.values()) {
+    if (room.online && (room.deviceId || UNREGISTERED_DEVICE) === deviceId &&
+        (room.accountId || DEFAULT_ACCOUNT) === accountId) online.add(room.id);
+  }
+  const hidden = new Set();
+  if (rooms.cleanup?.pending.size) {
+    for (const { id } of rows) if (rooms.cleanup.has(accountId, deviceId, id)) hidden.add(id);
+  }
+  const last = views.get(rows);
+  if (last && last.platform === platform && equalIds(last.online, online) && equalIds(last.hidden, hidden)) return last;
+  const view = {
+    revision: randomBytes(12).toString("base64url"),
+    rows: hidden.size ? rows.filter(row => !hidden.has(row.id)) : rows,
+    platform, online, hidden, pageEnds: new Map(),
+  };
+  views.set(rows, view);
+  return view;
+}
+
+function publicRow(row, view, paged) {
+  return {
+    ...(row.clearedAt ? { clearedAt: row.clearedAt } : {}),
+    id: row.id,
+    name: row.name || "",
+    path: row.path || "",
+    parentSession: row.parentSession || null,
+    firstMessage: row.firstMessageEnc || row.firstMessage || null,
+    cwd: canonicalCwd(row.cwd || "", view.platform),
+    messageCount: row.messageCount || 0,
+    sizeBytes: row.sizeBytes || 0,
+    updatedAt: row.updatedAt || 0,
+    active: !!row.active,
+    online: view.online.has(row.id),
+    deleted: false,
+    ...(paged && row.lastModel ? { lastModel: row.lastModel } : {}),
+    ...(paged && row.lastThinkingLevel ? { lastThinkingLevel: row.lastThinkingLevel } : {}),
+  };
+}
+
+// Only page when both ends opted in. Filter pending removals BEFORE
+// slicing even on the legacy path so they cannot displace visible rows.
+function sessionList(frame, { accountId, index, rooms, config, paged }) {
+  const id = frame.id ? String(frame.id) : null;
+  const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
+  const fail = (code, message) => errorFrame(code, message, { id, deviceId });
+  if (!deviceId) return fail("no_device");
+  const max = config.maxSessionsListed || limits.sessionPageMax;
+  const limit = paged && frame.limit !== undefined ? frame.limit : limits.sessionPageMax;
+  let cursor = null;
+  if (paged) {
+    if (deviceId.length > 256 || !Number.isSafeInteger(limit) || limit < 1 || limit > limits.sessionPageMax ||
+        (frame.ifRevision !== undefined && (typeof frame.ifRevision !== "string" || !REVISION.test(frame.ifRevision))) ||
+        (frame.cursor !== undefined && (frame.ifRevision !== undefined || typeof frame.cursor !== "string" ||
+          !(cursor = CURSOR.exec(frame.cursor))))) return fail("bad_args");
+  }
+  try {
+    const device = index.getDeviceRow(accountId, deviceId);
+    if (!device) return fail("no_device");
+    if (rooms.cleanup?.unavailable) return fail("server_error", "Session cleanup status is unavailable. Try again shortly.");
+    const view = visibleSessions(index, rooms, accountId, deviceId, device.platform);
+    const { rows, revision } = view;
+    const total = rows.length;
+    const response = { type: "session_list", id, deviceId };
+    if (!paged) {
+      return { ...response, sessions: rows.slice(0, max).map(row => publicRow(row, view, false)), truncated: total > max };
+    }
+    const start = cursor ? Number(cursor[2]) : 0;
+    if (cursor && (cursor[1] !== revision || start >= total)) return fail("stale_cursor");
+    const count = Math.min(max, limit);
+    const page = end => ({ ...response, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null });
+    const unchanged = frame.ifRevision === revision;
+    if (unchanged && view.pageEnds.has(count)) return { ...page(view.pageEnds.get(count)), unchanged: true };
+
+    // A smaller socket budget may require fewer than 'limit' rows.
+    // Count UTF-8 bytes and keep the cursor at the first unsent row.
+    const sessions = [];
+    const budget = config.viewerMaxBufferBytes || Infinity;
+    const header = { ...page(total), truncated: false, nextCursor: revision + "." + total, sessions };
+    let bytes = Buffer.byteLength(JSON.stringify(header));
+    for (let i = start; i < Math.min(total, start + count); i++) {
+      const row = publicRow(rows[i], view, true);
+      bytes += Buffer.byteLength(JSON.stringify(row)) + (sessions.length ? 1 : 0);
+      if (bytes > budget) {
+        if (!sessions.length) return fail("payload_too_large");
+        break;
+      }
+      sessions.push(row);
+    }
+    const end = start + sessions.length;
+    if (!start) view.pageEnds.set(count, end);
+    return { ...page(end), ...(unchanged ? { unchanged: true } : { sessions }) };
+  } catch (error) {
+    log("get_sessions failed:", error.message);
+    return fail("server_error", "Failed to read session list");
+  }
+}
+
+module.exports = { sessionList };

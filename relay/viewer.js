@@ -18,10 +18,11 @@ const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairChec
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
-const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, canonicalCwd, cwdAllowed, underRoots, boundAccount } = require("./devices");
+const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { replaySessionArchives, requestPreview } = require("./sessionArchive");
+const { sessionList } = require("./sessionPages");
 const { purgeSessions } = require("./purge");
-const { inspectLiveHistory, cancelResend, restartResend, queryKey, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
+const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
@@ -146,7 +147,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       result.cleanupPending = !!rooms.cleanup?.pending.size;
     }
     if (config.personalAccess && result.ok && loopbackViewer(socket)) result.localCheck = true;
-    send(socket, result, config);
+    rooms.rosters.publish([socket], result, true);
   }
 
   /* ---------------- Viewer identity keys (crypto Phase 2, design §3.2–§3.5 / §7) ---------------- */
@@ -1312,10 +1313,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "list_rooms": {
             const listFrame = { type: "room_list", devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), rooms: rooms.listFor(socket) };
+            if (hasCap(socket, "room.delta") && typeof frame.id === "string" && frame.id.length <= 128) listFrame.id = frame.id;
             if (hasCap(socket, "session.cleanup")) listFrame.cleanupPending = !!rooms.cleanup?.pending.size;
             // Inbox ledger snapshot (design D section 1): capability-gated like auth_result.
             if (hasCap(socket, "room.inbox")) listFrame.inbox = rooms.inboxSnapshotFor(socket);
-            send(socket, listFrame, config);
+            rooms.rosters.publish([socket], listFrame, true);
             break;
           }
           case "controllers_get": {
@@ -1460,72 +1462,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "get_sessions": {
-            const origId = frame.id ? String(frame.id) : null;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            // R-5: trust only the connection's authenticated account (viewerAccount), ignoring frame.accountId.
-            const accountId = viewerAccount();
-            if (origId) {
-              const key = queryKey(socket, origId);
-              // Clear any previous timer for the same (connection, id) so a duplicate query cannot time out the newer one.
-              const stale = rooms.viewerQueries.get(key);
-              if (stale) clearTimeout(stale.timer);
-              const timer = setTimeout(() => {
-                if (!rooms.viewerQueries.has(key)) return;
-                rooms.viewerQueries.delete(key);
-                send(socket, errorFrame("timeout", "Query timed out", { id: origId, deviceId }), config);
-              }, 10000);
-              timer.unref();
-              rooms.viewerQueries.set(key, { ws: socket, timer });
-            }
-            const finishQuery = () => {
-              const query = origId && rooms.viewerQueries.get(queryKey(socket, origId));
-              if (!query) return;
-              clearTimeout(query.timer);
-              rooms.viewerQueries.delete(queryKey(socket, origId));
-            };
-            try {
-              let row = null;
-              if (deviceId) {
-                try { row = index.getDeviceRow(accountId, deviceId); } catch (rosterError) { log("get_sessions roster read failed:", rosterError.message); }
-              }
-              if (!deviceId || !row) {
-                send(socket, errorFrame("no_device", DEVICE_ERRORS.no_device, { id: origId, deviceId }), config);
-                return;
-              }
-              const limit = config.maxSessionsListed || 200;
-              const listed = index.listSessions(accountId, deviceId, { limit });
-              const sessions = listed.sessions.filter(row => !rooms.cleanup?.has(accountId, deviceId, row.id)).map((listedSession) => {
-                const room = rooms.peek(listedSession.id);
-                return {
-                  ...(listedSession.clearedAt ? { clearedAt: listedSession.clearedAt } : {}),
-                  id: listedSession.id,
-                  name: listedSession.name || "",
-                  path: listedSession.path || "",
-                  // Forward fork lineage pointer (R3-3) stored by AccountIndex
-                  parentSession: listedSession.parentSession || null,
-                  // Crypto Phase 3: a sealed preview envelope stored on the
-                  // index row is served inside firstMessage -- the form the
-                  // web session parser reads (firstMessageEncOf) -- so the
-                  // device library list can decrypt it; plaintext rows are
-                  // served exactly as before.
-                  firstMessage: listedSession.firstMessage ? listedSession.firstMessage : (listedSession.firstMessageEnc || null),
-                  // Normalize legacy stored paths (e.g. D:/x) on output without mutating disk records
-                  cwd: canonicalCwd(listedSession.cwd || "", row.platform),
-                  messageCount: listedSession.messageCount || 0,
-                  sizeBytes: listedSession.sizeBytes || 0,
-                  updatedAt: listedSession.updatedAt || 0,
-                  active: !!listedSession.active,
-                  online: !!(room?.online && ownsSession(room, deviceId, accountId)),
-                  deleted: false,
-                };
-              });
-              send(socket, { type: "session_list", id: origId, deviceId, sessions, truncated: !!listed.truncated }, config);
-            } catch (queryError) {
-              log("get_sessions failed:", queryError.message);
-              send(socket, errorFrame("server_error", "Failed to read session list", { id: origId }), config);
-            } finally {
-              finishQuery();
-            }
+            // Synchronous read. Only the authenticated socket determines
+            // scope, even when a client supplies an account in the frame.
+            send(socket, sessionList(frame, {
+              accountId: viewerAccount(), index, rooms, config, paged: hasCap(socket, "session.pages"),
+            }), config);
             break;
           }
           case "subscribe": {
@@ -2452,6 +2393,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         }
       }
       relayContext.usage?.viewerDisconnected(socket);
+      rooms.rosters.forget(socket);
       const wasViewer = rooms.viewers.delete(socket);
       const room = socket._room;
       leaveRoom();
@@ -2460,11 +2402,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         if (waiter.ws !== socket) continue;
         rooms.dialogAnswerWaiters.delete(aid);
         if (waiter.timer) clearTimeout(waiter.timer);
-      }
-      for (const [queryId, query] of rooms.viewerQueries) {
-        if (query.ws !== socket) continue;
-        clearTimeout(query.timer);
-        rooms.viewerQueries.delete(queryId);
       }
       // Detach this socket's waiters from in-flight commands (results stay in dedupe cache for retries);
       // keep harness_start armed until result/timeout so startInFlight is not released early.

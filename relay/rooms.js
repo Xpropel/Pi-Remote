@@ -1,6 +1,7 @@
 "use strict";
 /** Rooms: in-memory room registry, list broadcasts, resend fallback, image downsizing, and local socket ownership */
 const crypto = require("node:crypto");
+const { RosterPublisher } = require("./roster");
 const { turnTransition } = require("./turn");
 const { prefix } = require("./liveDraft");
 const { DEFAULT_ACCOUNT } = require("./index");
@@ -1052,12 +1053,6 @@ function inboxViewFor(socket, entries) {
 }
 
 /* ---------------- Rooms ---------------- */
-/** get_sessions query key combining connection sequence and client id to avoid collisions across viewers. */
-let querySeq = 0;
-function queryKey(socket, sessionId) {
-  if (!socket._qseq) socket._qseq = ++querySeq;
-  return socket._qseq + "|" + sessionId;
-}
 class Rooms {
   constructor(config) {
     this.config = config;
@@ -1067,10 +1062,10 @@ class Rooms {
     this.shuttingDown = false;
     this.disposed = false;
     this.viewers = new Set();
+    this.rosters = new RosterPublisher(config);
     this.commandWaiters = new Map(); // wireId -> CommandEntry
     this.dialogAnswerWaiters = new Map(); // aid -> { ws, origId, room, dialogId, timer } (O2 receipt correlation)
     this.dedupe = new Map();         // `${room}|${dedupeKey}` -> CommandEntry
-    this.viewerQueries = new Map();  // queryKey(ws,id) -> {ws, timer}
     // Last viewer-set values of the three conversation switches (dialog
     // remote answer / ask_user / approval gate), account-wide. Settings
     // surfaces present the trio as one global set, so an explicit set
@@ -1112,16 +1107,15 @@ class Rooms {
     this.map.clear();
     for (const timer of this._inboxGrace.values()) clearTimeout(timer);
     this._inboxGrace.clear();
-    for (const pending of [this.viewerQueries, this.dialogAnswerWaiters]) {
-      for (const request of pending.values()) clearTimeout(request.timer);
-      pending.clear();
-    }
+    for (const request of this.dialogAnswerWaiters.values()) clearTimeout(request.timer);
+    this.dialogAnswerWaiters.clear();
     for (const entry of this.commandWaiters.values()) {
       for (const waiter of entry.waiters) finishWaiter(waiter);
       settleEntry(entry);
     }
     this.commandWaiters.clear();
     this.dedupe.clear();
+    for (const viewer of this.viewers) this.rosters.forget(viewer);
     this.viewers.clear();
   }
   /** Bind transcript store (used by running-tool catch-up to skip settled toolResults). */
@@ -1840,7 +1834,7 @@ class Rooms {
           // crypto.dialog view of it (group members share the cap bit).
           frame.inbox = inboxViewFor(group.sample, scopedInbox);
         }
-        broadcast(group.conns, JSON.stringify(frame), this.config);
+        this.rosters.publish(group.conns, frame);
       }
       if (typeof this.deviceConns === "function") {
         // Device windows only need their own device/rooms with zero extra capabilities.
@@ -2143,4 +2137,4 @@ function clearSessionState(room, { keepSchedules = false } = {}) {
   return hadTurnEnd;
 }
 
-module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, queryKey, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, clearRoomTurnEnd, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
+module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, clearRoomTurnEnd, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
