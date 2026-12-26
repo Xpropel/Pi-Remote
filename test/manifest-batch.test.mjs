@@ -202,3 +202,23 @@ test("implicit removals are limited to the exact file depths the host observed",
     assert.deepEqual(read(), remaining, coverage)
   }
 })
+
+test("only the device's verified custom-project rows restore a previously removed file outside the primary root", async t => {
+  const { source, read, relay, seed } = await setup(t)
+  source.send({ type: "device_register", device: { id: "pc", name: "Workstation", platform: "linux", projects: ["/work/demo"] } })
+  const rows = ["custom", "outside", "unverified", "incremental"].map(id => ({
+    ...row(id), path: "/work/demo/history/" + id + ".jsonl", cwd: "/work/demo", projectFile: id !== "unverified",
+  }))
+  rows[1].path = "/work/other/history/outside.jsonl"
+  seed(rows)
+  relay.index.forgetSessions("admin", "pc", rows.map(r => r.id), 100)
+  source.send({ type: "session_manifest", deviceId: "pc", scope: "device", updatedAt: 101,
+    root: "/sessions", full: true, coverage: "listed", sessions: rows.slice(0, 3) })
+  await barrier(source)
+  assert.deepEqual(read(), ["custom"])
+  source.send({ type: "session_manifest", deviceId: "pc", root: "/sessions", full: false, discovered: true,
+    updatedAt: 102, sessions: rows.slice(-1) })
+  await barrier(source)
+  assert.deepEqual(read(), ["custom", "incremental"])
+  assert.equal(relay.index.getSession("admin", "pc", "custom").clearedAt, 100)
+})

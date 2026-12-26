@@ -188,6 +188,9 @@ async function scan(ctl, op, full) {
         id = archive.id;
         // Break references from short previews to the full message strings.
         const row = JSON.parse(JSON.stringify(ctl.manifestWire(archive)));
+        // Only a header/filename pair verified against this workspace
+        // can restore a session from a project-specific history folder.
+        if (owners && project && ctl.manifestBatch) row.projectFile = true;
         if (!full) delete row.active;
         else if (online.has(id)) row.active = true;
         record = { id, file, stamp: stamp(st), mtime: st.mtimeMs, row, project };

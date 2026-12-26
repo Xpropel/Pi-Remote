@@ -14,7 +14,7 @@ const { RELAY_CAPS, parseHello, helloVersionError, helloText, hasCap, failureCod
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, p256PubKey, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
 const { REMOTE_MESSAGE_EVENTS, finishWaiter, hostDisconnected, rememberCommandResult, settleEntry } = require("./commands");
-const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, underRoots, cleanProjects, blankDevice, boundAccount } = require("./devices");
+const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, normPath, underRoots, cleanProjects, blankDevice, boundAccount } = require("./devices");
 const { inspectLiveHistory, queuePreview, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, broadcastRoomWaiting, snapshotBodyWithFinalFrames } = require("./rooms");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
 const { createNotifier } = require("./notify");
@@ -1672,6 +1672,18 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 : null;
               // Normalize cwd to device platform form (older extensions emit forward slashes on Windows).
               const platform = dev ? dev.platform : "";
+              const observedProjects = new Map();
+              if (fromWindow && hasCap(socket, "session.batch") && !frame.truncated && Array.isArray(frame.sessions) &&
+                  (deviceScope && frame.full || frame.discovered === true && frame.sessions.length === 1)) {
+                const projects = new Set(dev.projects.map(cwd => normPath(cwd, platform)));
+                for (const item of frame.sessions) {
+                  if (item?.projectFile !== true || !safeId(item.id) || typeof item.cwd !== "string" ||
+                      typeof item.path !== "string" || !item.path.endsWith(".jsonl")) continue;
+                  if (projects.has(normPath(item.cwd, platform)) && underRoots([item.cwd], item.path, platform)) {
+                    observedProjects.set(item.id, item.path);
+                  }
+                }
+              }
               let confirmed;
               const result = index.applyManifest(accountId, deviceId, {
                 canRemove: id => canRemove(rooms, accountId, deviceId, id),
@@ -1682,7 +1694,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 },
                 allowRestore: (row, restored) => {
                   if (rooms.cleanup?.has(accountId, deviceId, row.id)) return false;
-                  if (restored) return true;
+                  if (restored || observedProjects.get(row.id) === row.path) return true;
                   if (fromWindow && frame.discovered === true && frame.truncated !== true &&
                       frame.sessions.length === 1 && typeof frame.root === "string" && frame.root &&
                       typeof row.path === "string" && row.path) {
