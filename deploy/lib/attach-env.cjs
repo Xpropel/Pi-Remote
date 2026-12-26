@@ -34,7 +34,7 @@ const ATTACH_VERSION = "4.0.0";
  *   device.ops        System operations: device-level restart / update commands
  *   session.file_ops  Device-level unloaded session file operations (rename/export/cold fork without an active room)
  */
-const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch"];
+const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status"];
 const PAIR_TIMEOUT_MS = 15000;
 /** Interval for reverse-sync scanning of the local session directory (P9 B): default 30s, PI_REMOTE_LIBRARY_RESCAN_MS, min 5s. */
 const LIBRARY_RESCAN_MS = 30000;

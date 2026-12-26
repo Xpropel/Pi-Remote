@@ -1,6 +1,9 @@
 "use strict";
 /** Session transcripts while a device is online: kept in memory only to forward to viewers, never written to data/. */
-const { send, broadcast, hasCap } = require("./wire");
+const { send, broadcast, hasCap, errorFrame } = require("./wire");
+const {
+  watching, previewStatus, updateWatchers, discardPreview, stopPreview, fetchPreview, acceptPreview,
+} = require("./previewRequests");
 
 const ARCHIVE_MAX_BYTES = 200 * 1024;
 // Maximum number of cached session transcripts per device (aligned with default maxSessionsListed):
@@ -122,13 +125,19 @@ function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
   const sanitized = sanitizeArchive(session);
   if (!sanitized) return false;
   const sealed = isSealedArchive(sanitized);
-  const recipients = [...rooms.viewers].filter((viewer) => {
+  const recipients = [];
+  for (const viewer of rooms.viewers) {
+    if (accountId && viewer?._state?.accountId !== accountId) continue;
     if (hasCap(viewer, "session.preview") &&
-        (viewer._preview?.deviceId !== deviceId || viewer._preview.id !== sanitized.id)) return false;
-    if (sealed && !hasCap(viewer, "crypto.content")) return false;
-    if (accountId && viewer && viewer._state && viewer._state.accountId && viewer._state.accountId !== accountId) return false;
-    return true;
-  });
+        !watching(viewer, accountId ?? viewer._state.accountId, deviceId, sanitized.id)) continue;
+    if (sealed && !hasCap(viewer, "crypto.content")) {
+      previewStatus(viewer, "crypto_required", config);
+      continue;
+    }
+    if (viewer._preview?.requestId) {
+      send(viewer, { type: "session_archive", id: viewer._preview.requestId, deviceId, session: sanitized }, config);
+    } else recipients.push(viewer);
+  }
   if (recipients.length) broadcast(recipients, { type: "session_archive", deviceId, session: sanitized }, config);
   return true;
 }
@@ -140,68 +149,64 @@ function warmLegacy(device, config) {
   send(socket, { type: "session_preview", deviceId: device.id, legacy: true }, config);
 }
 
-// Outstanding preview reads live only on the originating device socket.
-// A fresh manifest supersedes a slow read. Requests for the same version
-// share one host operation, even if several browsers select it together.
-function fetchPreview(device, sessionId, config) {
-  const socket = device.conn;
-  if (!device.online || !hasCap(socket, "session.preview")) return;
-  const pending = socket._previewRequests ??= new Map();
-  const at = Date.now();
-  const prior = pending.get(sessionId);
-  if (prior && at - prior.at < 10000) return;
-  const previewId = String(socket._nextPreview = (socket._nextPreview || 0) + 1);
-  if (!send(socket, { type: "session_preview", deviceId: device.id, sessionId, previewId }, config)) return;
-  pending.delete(sessionId);
-  pending.set(sessionId, { previewId, at });
-  if (pending.size > 256) pending.delete(pending.keys().next().value);
-}
-
-function acceptPreview(socket, id, frame) {
-  if (frame.previewId === undefined) return true; // legacy push or local edit
-  const requests = socket._previewRequests;
-  if (!requests || requests.get(id)?.previewId !== frame.previewId) return false;
-  requests.delete(id);
-  return true;
-}
-
 function requestPreview(socket, frame, { devices, rooms, index, accountId, config }) {
   if (!hasCap(socket, "session.preview")) return;
-  socket._preview = null;
-  const { deviceId, sessionId: id } = frame;
-  if (typeof deviceId !== "string" || !deviceId || typeof id !== "string" || !id || id.length > 200) return;
-  const device = devices.get(deviceId);
-  if (!device || device.accountId !== accountId || rooms.cleanup?.unavailable ||
-      rooms.cleanup?.has(accountId, deviceId, id)) return;
-  let row;
-  try { row = index.getSession(accountId, deviceId, id); }
-  catch { return; }
-  if (row?.deleted) return;
-  const cached = device.archives?.get(id);
-  if (!row && !cached) return;
-  socket._preview = { deviceId, id };
-  if (cached) {
-    if (!isSealedArchive(cached) || hasCap(socket, "crypto.content")) {
-      send(socket, { type: "session_archive", deviceId, session: cached }, config);
-    }
+  const tracked = hasCap(socket, "session.preview-status");
+  const requestId = tracked && typeof frame.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(frame.id) ? frame.id : undefined;
+  if (tracked && !requestId) {
+    send(socket, errorFrame("bad_args", "A preview needs a request id"), config);
     return;
   }
-  fetchPreview(device, id, config);
+  const { deviceId, sessionId: id } = frame;
+  if (deviceId === undefined && id === undefined) {
+    if (!tracked || socket._preview?.requestId === requestId) stopPreview(socket, rooms, devices);
+    return;
+  }
+  if (typeof deviceId !== "string" || !deviceId || deviceId.length > 256 ||
+      typeof id !== "string" || !id || id.length > 200) {
+    if (tracked) send(socket, errorFrame("bad_args", undefined, { id: requestId }), config);
+    else stopPreview(socket, rooms, devices);
+    return;
+  }
+  if (!watching(socket, accountId, deviceId, id)) stopPreview(socket, rooms, devices);
+  socket._preview = { deviceId, id, ...(requestId && { requestId }) };
+  const fail = code => previewStatus(socket, code, config);
+  const device = devices.get(deviceId);
+  if (device && device.accountId !== accountId) return fail("no_device");
+  if (rooms.cleanup?.unavailable) return fail("server_error");
+  if (rooms.cleanup?.has(accountId, deviceId, id)) return fail("cleanup_pending");
+  let row;
+  try { row = index.getSession(accountId, deviceId, id); }
+  catch { return fail("server_error"); }
+  if (row?.deleted) return fail("not_found");
+  const cached = device?.archives?.get(id);
+  if (!row && !cached) return fail("not_found");
+  if (cached) {
+    if (isSealedArchive(cached) && !hasCap(socket, "crypto.content")) return fail("crypto_required");
+    send(socket, { type: "session_archive", ...(requestId && { id: requestId }), deviceId, session: cached }, config);
+    return;
+  }
+  if (!device) return fail("device_offline");
+  previewStatus(socket, fetchPreview(device, id, rooms, config), config);
 }
 
-// Once the host changes its directory, invalidate old copies and refresh
-// only previews actually displayed. Multiple readers share one host query.
+// Only open previews need a fresh disk read. One changed manifest
+// invalidates all outstanding reads for the reported file versions.
 function refreshPreviews(device, rooms, entries, config) {
-  if (!device || !Array.isArray(entries) || !hasCap(device.conn, "session.preview")) return;
+  if (!device || !Array.isArray(entries)) return;
   const viewing = new Set();
   for (const viewer of rooms.viewers) {
-    if (viewer._preview?.deviceId === device.id) viewing.add(viewer._preview.id);
+    if (viewer._state?.accountId === device.accountId && viewer._preview?.deviceId === device.id) viewing.add(viewer._preview.id);
   }
+  if (!hasCap(device.conn, "session.preview")) return;
   for (const id of new Set(entries.map(row => row?.id))) {
     if (!id) continue;
     device.archives?.delete(id);
-    device.conn._previewRequests?.delete(id);
-    if (viewing.has(id) && !rooms.cleanup?.has(device.accountId, device.id, id)) fetchPreview(device, id, config);
+    discardPreview(device.conn, id);
+    if (viewing.has(id) && !rooms.cleanup?.has(device.accountId, device.id, id)) {
+      const code = fetchPreview(device, id, rooms, config);
+      updateWatchers(rooms, device.accountId, device.id, id, code, config);
+    }
   }
 }
 

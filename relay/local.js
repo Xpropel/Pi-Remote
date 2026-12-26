@@ -19,6 +19,7 @@ const { inspectLiveHistory, queuePreview, cancelResend, restartResend, sendCache
 const { ackTrackerOf, isAckFp } = require("./acktrack");
 const { createNotifier } = require("./notify");
 const { acceptPreview, storeSessionArchive, broadcastSessionArchive, refreshPreviews, warmLegacy } = require("./sessionArchive");
+const { dropPreviewHost, updateWatchers } = require("./previewRequests");
 const { purgeSessions, canRemove } = require("./purge");
 
 /** Subset of attach capabilities relevant to the relay (P9 B/C): gates device-level session.files and folder browsing */
@@ -1567,12 +1568,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             if (dev.conn && dev.conn !== socket) {
               const old = dev.conn;
+              dropPreviewHost(old, rooms, config);
               try { send(old, { type: "device_replaced" }, config); } catch {}
               try { old.close(4009, "device replaced"); } catch {}
             }
             if (socket._deviceId && socket._deviceId !== id) {
               const prev = devices.get(socket._deviceId);
               if (prev && prev.conn === socket) {
+                batch.discard();
+                catalog.cancel();
+                dropPreviewHost(socket, rooms, config);
                 prev.conn = null;
                 prev.online = false;
               }
@@ -1757,6 +1762,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             try { relayContext.usage && relayContext.usage.onSnapshot(deviceId, accountId, frame, socket); } catch (usageError) { log("usage_snapshot handling failed:", usageError && usageError.message); }
             break;
           }
+          case "session_preview_result": {
+            const { deviceId, sessionId, previewId } = frame;
+            const device = devices.get(deviceId);
+            if (!hasCap(socket, "session.preview-status") || device?.conn !== socket || socket._deviceId !== deviceId ||
+                frame.ok !== false || typeof sessionId !== "string" || typeof previewId !== "string" ||
+                !acceptPreview(socket, sessionId, frame)) return;
+            const code = ["not_found", "payload_too_large"].includes(frame.code) ? frame.code : "server_error";
+            updateWatchers(rooms, device.accountId, deviceId, sessionId, code, config);
+            break;
+          }
           case "session_archive": {
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
             if (!deviceId) return;
@@ -1781,6 +1796,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (!acceptPreview(socket, sessionId, frame)) return;
             const body = storeSessionArchive(dev, frame.session);
             if (body) broadcastSessionArchive(rooms, deviceId, body, config, archiveAccountId);
+            else updateWatchers(rooms, archiveAccountId, deviceId, sessionId, "payload_too_large", config);
             break;
           }
           case "room_register": {
@@ -2559,6 +2575,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       if (socket._room?.local === socket) socket._room.replays?.flush();
       batch.discard();
       catalog.cancel();
+      dropPreviewHost(socket, rooms, config);
       relayContext.usage?.hostDisconnected(socket);
       // A disconnected keyed end no longer counts in ackFp reconciliation.
       const cs = socket._state;

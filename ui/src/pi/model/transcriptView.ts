@@ -285,7 +285,7 @@ export function observeThinking(clock: PiThinkingClock, items: readonly Item[], 
 /** Shape of relay.history (history state in useRelay) */
 export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" }
 
-export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
+export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity" | "retry-preview"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
 
 /**
  * History backfill top row (D02, driven by relay.history, unchanged backfill rules [test history-backfill]):
@@ -319,6 +319,32 @@ export function historyTopLineOf(history: HistoryLike | null | undefined, roomId
  */
 export function cryptoRequiredTopLineOf(): PiTopLine {
   return { text: __piT("This room is encrypted; the current viewer can't read the encrypted content"), tone: "error", action: "enable-identity", actionText: __piT("Enable viewer identity") }
+}
+
+/** Preview reads only. A retry must never send a prompt or start Pi. */
+export function previewTopLineOf(status: { state: "loading" | "unavailable"; code?: string }, cached: boolean): PiTopLine {
+  if (status.state === "loading") return { text: __piT("Loading session preview…"), spinner: true }
+  if (status.code === "crypto_required") return cryptoRequiredTopLineOf()
+  let text: string
+  switch (status.code) {
+    case "device_offline":
+    case "no_device":
+      text = __piT("The device is offline. Reconnect it to load the preview.")
+      break
+    case "not_found":
+      text = __piT("The device could not find this session file.")
+      break
+    case "payload_too_large":
+      text = __piT("This preview is too large for the connection. Open the session on the device.")
+      break
+    case "unsupported":
+      text = __piT("Update the device software to load session previews.")
+      break
+    default:
+      text = __piT("Could not read the session preview.")
+  }
+  if (cached) text += " " + __piT("The saved preview may be out of date.")
+  return { text, tone: "muted", action: "retry-preview", actionText: __piT("Retry preview") }
 }
 
 export type PiArchiveLike = { truncated: boolean; omitted: number }

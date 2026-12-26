@@ -19,6 +19,7 @@ const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
+const { stopPreview } = require("./previewRequests");
 const { replaySessionArchives, requestPreview } = require("./sessionArchive");
 const { sessionList } = require("./sessionPages");
 const { purgeSessions } = require("./purge");
@@ -2393,6 +2394,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         }
       }
       relayContext.usage?.viewerDisconnected(socket);
+      stopPreview(socket, rooms, devices);
       rooms.rosters.forget(socket);
       const wasViewer = rooms.viewers.delete(socket);
       const room = socket._room;

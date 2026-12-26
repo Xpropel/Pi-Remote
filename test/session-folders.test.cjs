@@ -262,3 +262,35 @@ test("a full multi-page scan cannot publish an independent removal until the mat
   assert.ok(frames.every(frame => !frame.removed?.length));
   assert.ok(ctl.publishedPaths.has("original"));
 });
+
+test("constrained manifest budgets apply to UTF-8 incremental titles, removals and archive previews", async t => {
+  const { ctl, frames } = setup(t);
+  ctl.manifestBatch = { pageBytes: 1900, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
+  const api = require("../deploy/lib/attach-library.cjs");
+  const ids = Array.from({ length: 205 }, (_, i) => "session-" + i);
+  for (const id of ids) ctl.publishedIds.add(id);
+  assert.ok(api.sendRemoved(ctl, ids));
+  assert.deepEqual(frames.flatMap(frame => frame.removed), ids);
+  assert.equal(ctl.publishedIds.size, 0);
+  const title = "很长的名字🌱".repeat(200);
+  const row = { id: "title", name: title, path: "/folder/one.jsonl", cwd: "/work" };
+  assert.ok(api.sendUpdate(ctl, row, "/folder"));
+  assert.equal(row.name, title);
+  const entry = frames.at(-1).sessions[0];
+  assert.ok(entry.name.endsWith("…") && !entry.name.includes("\uFFFD"));
+  assert.equal(entry.path, row.path);
+  const preview = { id: "summary", messages: Array.from({ length: 20 }, (_, i) => ({ role: "user", text: "Context ".repeat(45) + i })) };
+  assert.equal(api.sendArchiveBody(ctl, preview, "op1"), null);
+  const short = frames.at(-1).session;
+  assert.ok(short.truncated && short.messages.length > 0);
+  assert.equal(short.messages.length + short.omitted, 20);
+  assert.deepEqual(short.messages.at(-1), preview.messages.at(-1));
+  ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+  assert.equal(api.sendArchiveBody(ctl, preview, "op2"), null);
+  assert.equal(frames.at(-1).session.enc, 1);
+  assert.ok(!JSON.stringify(frames.at(-1)).includes("Context"));
+  const before = frames.length;
+  assert.equal(api.sendArchiveBody(ctl, { id: "huge", messages: [{ role: "user", text: title }] }, "op3"), "payload_too_large");
+  assert.equal(frames.length, before);
+  assert.ok(frames.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 1900));
+});

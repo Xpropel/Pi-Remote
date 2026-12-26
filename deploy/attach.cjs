@@ -1035,8 +1035,8 @@ class AttachController {
   }
 
   /** session_archive payloads leave sealed whenever this device holds the account ACK. */
-  archiveWire(archive) {
-    return archiveWireBody(archive, this.archiveAckKey());
+  archiveWire(archive, maxBytes) {
+    return archiveWireBody(archive, this.archiveAckKey(), maxBytes);
   }
 
   /** session_manifest rows leave with sealed previews whenever this device holds the account ACK. */
@@ -1116,6 +1116,7 @@ class AttachController {
       this.trackLaunch = Array.isArray(frame.caps) && frame.caps.includes("session.launch");
       this.resyncEnabled = Array.isArray(frame.caps) && frame.caps.includes("session.resync");
       this.previewOnDemand = Array.isArray(frame.caps) && frame.caps.includes("session.preview");
+      this.previewStatus = this.previewOnDemand && frame.caps.includes("session.preview-status");
       this.manifestBatch = Array.isArray(frame.caps) && frame.caps.includes("session.batch") ? frame.manifestBatch : null;
       this.legacyPreviews = false;
       this.authMode = typeof frame.auth === "string" ? frame.auth : null;
@@ -1161,6 +1162,10 @@ class AttachController {
     if (frame.type === "session_resync" && this.authed && this.resyncEnabled) {
       if (frame.deviceId === this.deviceId && typeof frame.resyncId === "string" && /^[a-f0-9]{32}$/.test(frame.resyncId) &&
           !this.libraryScan) void library.runScan(this, true, frame.resyncId);
+      return;
+    }
+    if (frame.type === "session_preview_cancel" && this.authed && this.previewStatus) {
+      library.cancelPreview(this, frame);
       return;
     }
     if (frame.type === "session_preview" && this.authed && this.previewOnDemand) {
@@ -1524,23 +1529,8 @@ class AttachController {
     if (!res) return null;
     const wireSession = res.archive ? this.manifestWire(res.archive) : res.session;
     if (wireSession?.id) this.libraryScan?.changed.add(wireSession.id);
-    if (wireSession) {
-      this.send({
-        type: "session_manifest",
-        deviceId: this.deviceId,
-        full: false,
-        updatedAt: Date.now(),
-        sessions: [wireSession],
-      });
-    }
-    if (res.archive) {
-      this.send({
-        type: "session_archive",
-        deviceId: this.deviceId,
-        session: this.archiveWire(res.archive),
-      });
-      this.archiveSentAt.set(String(res.archive.id), Date.now());
-    }
+    if (wireSession) library.sendUpdate(this, wireSession);
+    if (res.archive) library.sendArchiveBody(this, res.archive);
     this.scheduleLibrary();
     return wireSession;
   }

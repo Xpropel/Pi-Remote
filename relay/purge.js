@@ -9,6 +9,7 @@
  */
 const fs = require("node:fs");
 const { broadcast, hasCap } = require("./wire");
+const { discardPreview, updateWatchers } = require("./previewRequests");
 const { log, safeId } = require("./util");
 
 /**
@@ -67,7 +68,8 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
   // disk error may keep the transcript on disk for longer.
   if (journal) for (const id of candidates) {
     deviceRecord?.archives?.delete(id);
-    deviceRecord?.conn?._previewRequests?.delete(id);
+    discardPreview(deviceRecord?.conn, id);
+    if (rooms.viewers) updateWatchers(rooms, accountId, deviceId, id, "cleanup_pending", config);
   }
   // A timer must never send after the original file was removed, even
   // when the body or the final index rewrite needs another attempt.

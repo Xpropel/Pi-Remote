@@ -1180,7 +1180,7 @@ test("attach auth frame: uses device auth when deviceToken is present, keeping s
     { proto: f.proto, kind: f.client.kind, platform: f.client.platform, deviceId: f.deviceId, deviceToken: f.deviceToken, token: f.token },
     { proto: 4, kind: "attach", platform: "macos", deviceId: "d1", deviceToken: "dt", token: "lt" },
   );
-  assert.deepEqual(f.caps, ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch"]);
+  assert.deepEqual(f.caps, ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status"]);
   const legacy = attach.attachAuthFrame({ token: "lt", deviceId: "d1", platform: "win32" });
   assert.equal("deviceToken" in legacy, false);
   assert.equal(legacy.client.platform, "windows");

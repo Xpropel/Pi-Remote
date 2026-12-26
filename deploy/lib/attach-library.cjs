@@ -25,20 +25,67 @@ function cancelLibrary(ctl) {
   ctl.archiveTimer = null;
 }
 
+const wireBytes = value => Buffer.byteLength(JSON.stringify(value));
+const pageBytes = ctl => Math.min(PAGE_BYTES, ctl.manifestBatch?.pageBytes || PAGE_BYTES);
+
+// Under a small socket budget only a display title may be shortened.
+// Never split a character, path, ID, message or sealed envelope. The
+// original file and the locally cached metadata stay untouched.
+function fitTitle(row, limit) {
+  if (wireBytes(row) <= limit) return row;
+  if (typeof row.name !== "string" || !row.name) return null;
+  const chars = Array.from(row.name);
+  const copy = { ...row, name: "…" };
+  if (wireBytes(copy) > limit) return null;
+  let low = 0, high = chars.length;
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    copy.name = chars.slice(0, mid).join("") + "…";
+    if (wireBytes(copy) <= limit) low = mid;
+    else high = mid;
+  }
+  return { ...copy, name: chars.slice(0, low).join("") + "…" };
+}
+
+function sendUpdate(ctl, row, discoveryRoot) {
+  const frame = {
+    type: "session_manifest", deviceId: ctl.deviceId, full: false, updatedAt: Date.now(), sessions: [],
+    ...(discoveryRoot ? { discovered: true, root: discoveryRoot } : {}),
+  };
+  const fitted = fitTitle(row, pageBytes(ctl) - wireBytes(frame));
+  if (!fitted) return false;
+  frame.sessions.push(fitted);
+  return ctl.send(frame);
+}
+
+function sendArchiveBody(ctl, archive, previewId) {
+  const frame = { type: "session_archive", deviceId: ctl.deviceId, previewId, session: null };
+  const limit = pageBytes(ctl) - wireBytes(frame) + 4; // replace "null" with the object
+  const body = ctl.archiveWire(archive, limit);
+  if (wireBytes(body) > limit || (archive.messages?.length && body.omitted >= archive.messages.length + (archive.omitted || 0))) {
+    return "payload_too_large";
+  }
+  frame.session = body;
+  if (!ctl.send(frame)) return "server_error";
+  ctl.archiveSentAt.set(String(archive.id), Date.now());
+  return null;
+}
+
 // Keep only metadata for deferred work. Never retain a whole library of
 // prompts/answers or send a stale copy after a rename, delete or reconnect.
-async function sendArchive(ctl, record, previewId) {
+async function sendArchive(ctl, record, read) {
   if (ctl.publishedFiles.get(record.file) !== record || !record.stamp) return false;
   try {
     if (stamp(fs.statSync(record.file)) !== record.stamp) return false;
     const socket = ctl.ws;
-    const current = () => ctl.authed && socket === ctl.ws && ctl.publishedFiles.get(record.file) === record;
+    const current = () => ctl.authed && socket === ctl.ws && ctl.publishedFiles.get(record.file) === record &&
+      (!read || ctl.previewReads.get(record.id) === read);
     const archive = await readLibraryPreview(record.file, current);
     if (!current()) return false;
     if (archive.id !== record.id || stamp(fs.statSync(record.file)) !== record.stamp) return false;
-    if (!ctl.send({ type: "session_archive", deviceId: ctl.deviceId, previewId, session: ctl.archiveWire(archive) })) return false;
-    ctl.archiveSentAt.set(record.id, Date.now());
-    return true;
+    const code = sendArchiveBody(ctl, archive, read?.previewId);
+    if (read) read.code = code;
+    return !code;
   } catch { return false; }
 }
 
@@ -72,21 +119,32 @@ function remember(ctl, record) {
   ctl.publishedMtimes.set(record.id, record.mtime);
 }
 
+function forget(ctl, id) {
+  ctl.publishedIds.delete(id);
+  ctl.publishedMtimes.delete(id);
+  ctl.publishedFiles.delete(ctl.publishedPaths.get(id));
+  ctl.publishedPaths.delete(id);
+  ctl.archiveSentAt.delete(id);
+}
+
 function sendRemoved(ctl, ids, origin) {
   const gone = [...new Set(ids.filter(Boolean))];
-  for (let offset = 0; offset < gone.length; offset += 200) {
-    const removed = gone.slice(offset, offset + 200);
-    if (!ctl.send({
-      type: "session_manifest", deviceId: ctl.deviceId, full: false,
-      updatedAt: Date.now(), sessions: [], removed,
-    })) return false;
-    for (const id of removed) {
+  for (let offset = 0; offset < gone.length;) {
+    const frame = {
+      type: "session_manifest", deviceId: ctl.deviceId, full: false, updatedAt: Date.now(), sessions: [], removed: [],
+    };
+    let bytes = wireBytes(frame);
+    while (offset < gone.length && frame.removed.length < 200) {
+      const id = gone[offset];
+      bytes += wireBytes(id) + (frame.removed.length ? 1 : 0);
+      if (bytes > pageBytes(ctl)) break;
+      frame.removed.push(id);
+      offset++;
+    }
+    if (!frame.removed.length || !ctl.send(frame)) return false;
+    for (const id of frame.removed) {
       if (ctl.libraryScan && ctl.libraryScan !== origin) ctl.libraryScan.changed.add(id);
-      ctl.publishedIds.delete(id);
-      ctl.publishedMtimes.delete(id);
-      ctl.publishedFiles.delete(ctl.publishedPaths.get(id));
-      ctl.publishedPaths.delete(id);
-      ctl.archiveSentAt.delete(id);
+      forget(ctl, id);
     }
   }
   return true;
@@ -104,16 +162,17 @@ function sendFull(ctl, op, records, incomplete) {
     ...base, truncated: true, sessions: [], resyncId: op.resyncId,
     batch: { id, index: policy.maxParts, count: policy.maxParts, total: records.length },
   })) : 0;
-  const limit = policy ? Math.min(PAGE_BYTES, policy.pageBytes) - header : PAGE_BYTES;
+  const limit = pageBytes(ctl) - header;
   if (limit < 1) return false;
   const pages = [[]];
   let bytes = 0;
   let totalBytes = 0;
   for (const record of records) {
-    const size = Buffer.byteLength(JSON.stringify(record.row)) + 1;
-    if (size > limit) { incomplete = true; continue; }
+    const row = fitTitle(record.row, limit - 1);
+    if (!row) { incomplete = true; continue; }
+    const size = wireBytes(row) + 1;
     if (bytes + size > limit) { pages.push([]); bytes = 0; }
-    pages.at(-1).push(record);
+    pages.at(-1).push({ record, row });
     bytes += size;
     totalBytes += size;
   }
@@ -132,7 +191,7 @@ function sendFull(ctl, op, records, incomplete) {
       ...(op.resyncId && !incomplete && index === pages.length - 1 ? { resyncId: op.resyncId } : {}),
       sessions: page.map(r => r.row),
     })) return false;
-    if (!batch) for (const record of page) remember(ctl, record);
+    if (!batch) for (const { record } of page) remember(ctl, record);
   }
   // Interrupted uploads have no published rows at the relay.
   if (batch) {
@@ -140,7 +199,7 @@ function sendFull(ctl, op, records, incomplete) {
     op.batched = true;
     ctl.pendingLibraryAck = { id, socket: op.socket, checkMissing: op.checkMissing };
   }
-  op.partial = incomplete;
+  op.partial = incomplete || !!(policy && pages.length > 1 && !batch);
   return true;
 }
 
@@ -223,11 +282,7 @@ async function scan(ctl, op, full) {
     if (!history.covers(scope, record)) {
       // Stop serving an old path as soon as it leaves the allowed set.
       // The existing relay copy is not evidence of a local file deletion.
-      ctl.publishedFiles.delete(file);
-      ctl.publishedPaths.delete(id);
-      ctl.publishedIds.delete(id);
-      ctl.publishedMtimes.delete(id);
-      ctl.archiveSentAt.delete(id);
+      forget(ctl, id);
       continue;
     }
     // A file recreated during the scan must be read on the next pass.
@@ -252,11 +307,7 @@ async function scan(ctl, op, full) {
       const { id } = record;
       if (op.changed.has(id)) continue;
       const known = ctl.publishedIds.has(id);
-      if (!ctl.send({
-        type: "session_manifest", deviceId: ctl.deviceId, full: false,
-        updatedAt: Date.now(), sessions: [record.row],
-        ...(!known ? { discovered: true, root: op.root } : {}),
-      })) return;
+      if (!sendUpdate(ctl, record.row, !known && op.root)) { incomplete = true; continue; }
       remember(ctl, record);
       const last = ctl.archiveSentAt.get(id) || 0;
       if ((!ctl.previewOnDemand || ctl.legacyPreviews) && (!known || Date.now() - last >= ARCHIVE_RESEND_MS)) await sendArchive(ctl, record);
@@ -305,9 +356,33 @@ function preview(ctl, frame) {
     return;
   }
   const id = frame.sessionId;
-  if (typeof id !== "string") return;
-  const record = ctl.publishedFiles.get(ctl.publishedPaths.get(id));
-  if (record && record.id === id) sendArchive(ctl, record, frame.previewId);
+  if (typeof id !== "string" || typeof frame.previewId !== "string") return;
+  const reads = ctl.previewReads ??= new Map();
+  const read = { previewId: frame.previewId, socket: ctl.ws };
+  reads.set(id, read);
+  const current = () => reads.get(id) === read && ctl.authed && read.socket === ctl.ws;
+  return (async () => {
+    try {
+      if (ctl.libraryScan) await ctl.libraryScan.promise;
+      if (!current()) return;
+      const record = ctl.publishedFiles.get(ctl.publishedPaths.get(id));
+      if (record && record.id === id && await sendArchive(ctl, record, read)) return;
+      if (current() && ctl.previewStatus) {
+        ctl.send({
+          type: "session_preview_result", deviceId: ctl.deviceId, sessionId: id, previewId: read.previewId,
+          ok: false, code: read.code || (record ? "server_error" : "not_found"),
+        });
+      }
+    } finally {
+      if (reads.get(id) === read) reads.delete(id);
+    }
+  })();
 }
 
-module.exports = { runScan, sendRemoved, cancelLibrary, confirmed, preview };
+function cancelPreview(ctl, frame) {
+  if (frame.deviceId !== ctl.deviceId || typeof frame.previewId !== "string") return;
+  const read = ctl.previewReads?.get(frame.sessionId);
+  if (read?.socket === ctl.ws && read?.previewId === frame.previewId) ctl.previewReads.delete(frame.sessionId);
+}
+
+module.exports = { runScan, sendUpdate, sendRemoved, sendArchiveBody, cancelLibrary, confirmed, preview, cancelPreview };

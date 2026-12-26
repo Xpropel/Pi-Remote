@@ -396,7 +396,7 @@ function sealAckText(ack, text) {
  * The local archive object is never mutated -- attach's own window/status
  * surfaces keep working on the plaintext in memory.
  */
-function archiveWireBody(archive, ack) {
+function archiveWireBody(archive, ack, maxBytes = 200 * 1024) {
   const body = archiveBody(archive);
   const messages = body.messages || [];
   const preview = { ...body, messages: [] };
@@ -410,7 +410,7 @@ function archiveWireBody(archive, ack) {
   // Relay admission is based on serialized bytes, not JS character count.
   // Budget for JSON escapes, the existing envelope and base64 padding, plus
   // a little room for the final omitted count. Seal only once, after fitting.
-  const available = 200 * 1024 - Buffer.byteLength(JSON.stringify(preview)) - 64;
+  const available = Math.min(maxBytes, 200 * 1024) - Buffer.byteLength(JSON.stringify(preview)) - 64;
   const wrapper = Buffer.byteLength('{"messages":[]}') + 12 + 16;
   let used = 0, start = messages.length;
   while (start > 0) {
