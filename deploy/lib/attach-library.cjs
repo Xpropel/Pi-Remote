@@ -7,6 +7,7 @@ const { sessionContentTag, sessionFileRevision } = require("./read-file.cjs");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { readLibraryMetadata, readLibraryPreview, sessionIdFromFileName } = require("../session-library.cjs");
 const history = require("./session-folders.cjs");
+const { SessionIndexes, LARGE } = require("./session-stream.cjs");
 const catalog = require("./attach-catalog.cjs");
 const { stamp, version } = require("./attach-rows.cjs");
 const { samePinnedDir } = require("./attach-env.cjs");
@@ -19,6 +20,7 @@ const wireBytes = value => Buffer.byteLength(JSON.stringify(value));
 function contentMode(ctl) {
   const key = ctl.archiveAckKey();
   const tag = sessionContentTag(key, ctl.deviceKeys || ctl.authMode === "key");
+  if (ctl.libraryIndexes && ctl.libraryIndexes.tag !== tag) ctl.libraryIndexes = null;
   return { key, tag };
 }
 
@@ -31,24 +33,31 @@ function authorized(ctl, scope, id, expected, mode) {
   if (!item || ctl.publishedFiles.get(item.file) !== item) return { code: "not_found" };
   if (item.generation !== ctl.manifestBatch?.generation || item.contentTag !== mode.tag ||
       (expected && item.row.fileRevision !== expected)) return conflict;
-  const outside = { code: "session_outside_root" };
-  if (!history.covers(scope, item)) return outside;
+  const outside = () => {
+    ctl.libraryIndexes?.delete(item.file);
+    return { code: "session_outside_root" };
+  };
+  if (!history.covers(scope, item)) return outside();
   try {
     const st = fs.lstatSync(item.file, { throwIfNoEntry: false, bigint: true });
     if (!st) return conflict;
-    if (!st.isFile() || st.nlink !== 1n || !samePinnedDir(path.resolve(item.file), fs.realpathSync.native(item.file), ctl.platform)) return outside;
+    if (!st.isFile() || st.nlink !== 1n || !samePinnedDir(path.resolve(item.file), fs.realpathSync.native(item.file), ctl.platform)) return outside();
     if (version(st) !== item.stamp) return conflict;
     return { record: item };
   } catch { return conflict; }
 }
 
 function remember(ctl, record) {
+  if (ctl.libraryIndexes && ctl.libraryIndexes.entries.get(record.file)?.stamp !== record.stamp) {
+    ctl.libraryIndexes.delete(record.file);
+  }
   record.generation = ctl.manifestBatch.generation;
   const pending = ctl.sessionCommits?.get(record.id);
   if (pending?.wanted === record.stamp) pending.record = record;
   const prior = ctl.publishedSessions.get(record.id);
   if (prior && prior.file !== record.file && ctl.publishedFiles.get(prior.file) === prior) {
     ctl.publishedFiles.delete(prior.file);
+    ctl.libraryIndexes?.delete(prior.file);
   }
   ctl.publishedSessions.set(record.id, record);
   ctl.publishedFiles.set(record.file, record);
@@ -62,11 +71,15 @@ function removed(ctl, id) {
 
 function forget(ctl, id) {
   const record = ctl.publishedSessions.get(id);
-  if (record && ctl.publishedFiles.get(record.file) === record) ctl.publishedFiles.delete(record.file);
+  if (record && ctl.publishedFiles.get(record.file) === record) {
+    ctl.publishedFiles.delete(record.file);
+    ctl.libraryIndexes?.delete(record.file);
+  }
   ctl.publishedSessions.delete(id);
 }
 
 function cancelLibrary(ctl) {
+  ctl.libraryIndexes = null;
   catalog.cancel(ctl);
   ctl.libraryScan = null;
   ctl.previewReads.clear();
@@ -84,6 +97,15 @@ function authenticate(ctl, handshake) {
   ctl.manifestBatch = policy;
   ctl.librarySequence = 1;
   return true;
+}
+
+// Leave first discovery and ordinary small files on the zero-cache
+// path. Every reuse starts from an authorized, acknowledged observation.
+function prepareIndex(ctl, record, tag, version) {
+  if (!record || record.generation !== ctl.manifestBatch?.generation || record.contentTag !== tag ||
+      record.row.sizeBytes <= LARGE || ctl.uncertainSessions.has(record.id)) return;
+  ctl.libraryIndexes ??= new SessionIndexes(tag);
+  return ctl.libraryIndexes.begin(record.file, record.stamp, version);
 }
 
 async function observe(ctl, op, scope, file) {
@@ -112,7 +134,8 @@ async function observe(ctl, op, scope, file) {
       !!prior.row.projectFile === !!owners) {
     record = prior;
   } else {
-    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op));
+    const index = op.commit ? null : prepareIndex(ctl, prior, op.content.tag, version);
+    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index);
     if (!validId(archive.id) || version !== stamp(file)) throw new Error("Session changed while reading");
     const row = ctl.manifestWire(archive, op.content.key);
     row.fileRevision = sessionFileRevision(file, version, op.content.tag);
@@ -127,6 +150,7 @@ async function observe(ctl, op, scope, file) {
       }
     }
     if (owners) row.projectFile = true;
+    if (index && catalog.current(ctl, op)) index.commit();
     record = { file, id: row.id, project, contentTag: op.content.tag, stamp: version, row };
   }
   const { id } = record;
@@ -398,9 +422,11 @@ async function readPreview(ctl, id, read, current) {
   if (mode.tag === "locked") return "crypto_required";
   const { record, code } = authorized(ctl, history.forRecord(ctl, ctl.publishedSessions.get(id)), id, read.fileRevision, mode);
   if (code) return code === "revision_conflict" ? "session_switched" : "not_found";
-  const archive = await readLibraryPreview(record.file, current);
+  const index = prepareIndex(ctl, record, mode.tag, record.stamp);
+  const archive = await readLibraryPreview(record.file, current, index);
   if (!current()) return null;
   if (archive.id !== id || authorized(ctl, history.forRecord(ctl, record), id, record.row.fileRevision, contentMode(ctl)).code) return "session_switched";
+  index?.commit();
   return sendArchiveBody(ctl, archive, read, mode.key);
 }
 

@@ -1,14 +1,17 @@
+import { appendHistory, finishHistory, historyHash, historyNotice, historyPending, historyResponse } from "./room-history";
+import { resetLiveUsage } from "./live-usage";
+import { answerLivePreview, trackLiveProgress } from "./live-preview";
 import { bridgeConfirmKeyRoom } from "./bridge-crypto";
-import { roomRequiresSealing } from "./room-commands";
+import { discardRoomReplies, releaseRoomReplies, roomRequiresSealing } from "./room-commands";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FRAME_MAX_BYTES, INTERNAL_EVENTS, PROTOCOL, RECONNECT_MIN, validCid } from "./constants";
+import { INTERNAL_EVENTS, PROTOCOL, RECONNECT_MIN, validCid } from "./constants";
 import { canonicalCwd, currentPiVersion, deviceIdentity, log } from "./diag";
 import { replayMessageReceipts } from "./bridge-queue";
 import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./file-prefetch";
-import { NOTIFY_PROJECTED, OVERSIZE_STRING_KEEP, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, shrinkDeep, stoppedMarkable, truncateStringsDeep } from "./event-projection";
-import { contentHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
+import { NOTIFY_PROJECTED, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, stoppedMarkable } from "./event-projection";
+import { signAuthChallenge } from "./crypto";
 import { profileRuntimeOverrides } from "./config-io";
 import { canShareSession } from "./session-files";
 import { settingsAgentDir, settingsFilePath, settingsReadFile } from "./config-bridge";
@@ -55,6 +58,9 @@ export function bridgeRoomPayload(bridge: any) {
 /** Branch epoch bump: increment epoch and re-register (relay resets store -> replies 0 items -> full seed).
  *  Must bump before syncing; pushing a snapshot first would merge old and new branches. */
 export function bridgeBumpEpoch(bridge: any, reason: string) {
+  bridge.liveProgress = null;
+  discardRoomReplies(bridge);
+  finishHistory(bridge);
   bridge.gen += 1;
   log("Session epoch ->", bridge.gen, "(", reason, ")");
   bridge.requestSync(reason, true);
@@ -188,6 +194,9 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.clearSessionContextDirty();
     }
     if (changed) {
+      discardRoomReplies(bridge);
+      finishHistory(bridge);
+      bridge.liveProgress = null;
       // Release omitted images and their queued events under the old
       // room ID. The incoming context will publish its own usage below.
       if (bridge.pendingImageAddress) {
@@ -200,6 +209,7 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       // Remote pending queue does not cross sessions: fail old pending items and start empty
       if (bridge.roomId) bridge.resetRemoteQueueForSession("Target session changed; pending message was not injected", "session_switched", bridge.roomId);
       bridge.closeActiveShell("session_switched");
+      resetLiveUsage(bridge);
       bridge._lastUsagePayload = "";
       // "Allow for this session" approval entries live only within this session (section 4.3)
       bridge.approvalSessionAllow.clear();
@@ -238,10 +248,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
 }
 
 /** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
-export function bridgeMirror(bridge: any): any[] | null {
+export function bridgeMirror(bridge: any, source?: { branch?: any[] }): any[] | null {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
-  return mirrorMessages(sm.getBranch() || []);
+  const entries = sm.getBranch() || [];
+  if (source) source.branch = entries;
+  return mirrorMessages(entries);
 }
 
 /** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
@@ -253,14 +265,28 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
   if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  if (register) finishHistory(bridge, true);
+  else if (historyPending(bridge, true)) return;
   const state = bridge.keyState;
   if (state) {
     if (state.stage === "waiting" || !bridge.contentReady() || !bridge.ackReportedFp) return;
     if (state.roomId !== bridge.roomId || state.gen !== bridge.gen) {
       if (!register) return;
+      // A confirmed host changing branch in the same room can present
+      // the exact original declaration immediately. A fresh empty probe
+      // would briefly remove that room from the viewer's roster.
+      const prior = state.active;
+      const cached = bridge.roomKeyCache.get(bridge.roomId);
+      const sameRoom = state.stage === "ready" && state.roomId === bridge.roomId &&
+        bridge.confirmedRoom === bridge.roomId && prior?.socket === bridge.ws &&
+        prior?.ack === bridge.ackReportedFp && prior?.access === (bridge.shareGeneration || 0) &&
+        cached && prior.key.deref() === cached && cached.rckWrap && cached.ackFp &&
+        !bridge.keyStaleRooms.has(bridge.roomId) && !bridge.plainHistoryRooms.has(bridge.roomId) &&
+        !bridge.encWriteRejected && !bridge.migrationPending && bridge.relayEncRooms.has(bridge.roomId);
+      state.active = undefined;
       state.roomId = bridge.roomId;
       state.gen = bridge.gen;
-      state.stage = "probe";
+      state.stage = sameRoom ? "declare" : "probe";
       bridge.confirmedRoom = null;
     }
     if ((!register && !["ready", "migrate"].includes(state.stage)) ||
@@ -311,9 +337,12 @@ export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: an
 }
 
 export function bridgeSyncSnapshot(bridge: any, info: any) {
+  // The timeline and task list must describe the same branch. Keep the
+  // array only for this one synchronous projection.
+  const source: { branch?: any[] } = {};
   try {
-    if (!bridge.roomId) return;
-    const L = bridge.mirror();
+    if (!bridge.roomId || historyPending(bridge) || !canShareSession(bridge)) return;
+    const L = bridge.mirror(source);
     if (!L) return;
     // Phase 3: for an enc room the relay anchors on envelope h values,
     // not hashOf. Accept both field spellings (lastHash/firstHash with
@@ -335,76 +364,23 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
       if (L.length) bridge.pushSnapshot("seed", L);
       return;
     }
-    const j = bridge.alignTail(L, norm, enc ? (m: any) => contentHashOf(enc.rck, shrinkImagesWithBudget(m)) : undefined);
-    if (j >= 0) {
-      const tail = L.slice(j + 1);
-      if (!tail.length) return;
-      const payload = enc
-        ? bridge.serializeSnapshot(
-            tail.map((m) => sealBody(enc.rck, shrinkImagesWithBudget(m))),
-            { mode: "append", base: { count: n, hash: norm.lastHash }, enc: 1 },
-            false,
-            undefined,
-            true,
-          )
-        : bridge.serializeSnapshot(tail.map((m) => shrinkDeep(m)), { mode: "append", base: { count: n, hash: norm.lastHash } });
-      if (payload) {
-        bridge.sendRaw(payload.json, { essential: true }, "snapshot");
-        log("Appended mirror tail:", tail.length, "items");
-        return;
-      }
-    }
-    log("Mirror not contiguous with relay (relay", n, "items, local", L.length, "items); pushing full snapshot");
-    bridge.pushSnapshot("realign", L);
-  } catch (e: any) {
-    log("Mirror sync failed:", e?.message);
+    const j = bridge.alignTail(L, norm, (m: any) => historyHash(m, enc?.rck));
+    if (j >= 0) return appendHistory(bridge, L, j, norm, enc);
+    // A changed branch can replace the mirror only when the replacement
+    // is complete. A short unmatched tail cannot establish continuity.
+    if (L.length) bridge.pushSnapshot("realign", L);
+    else historyNotice(bridge, "conflict");
+  } catch {
+    historyNotice(bridge, "conflict");
   } finally {
     // When sync is already aligned or only appends tail, no snapshot frame is sent; re-push task list and remote queue in case relay restarted.
-    try { bridge.pushTaskList(); } catch {}
+    try { bridge.pushTaskList(source.branch); } catch {}
     try { bridge.publishRemoteQueue(); } catch {}
   }
 }
 
-/** Serialize messages once and pack from the tail up to the frame budget (O(n)).
- *  Strings in any single message exceeding 1/4 budget are truncated (keeping head so hash stays unchanged).
- *  When allowDrop=false (append), return null if it doesn't fit so caller falls back to full snapshot. */
-export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, allowDrop = false, roomId?: string, preEnveloped = false): { json: string; dropped: number } | null {
-  const budget = FRAME_MAX_BYTES - 64 * 1024;
-  const parts: string[] = new Array(msgs.length);
-  const sizes: number[] = new Array(msgs.length);
-  for (let i = 0; i < msgs.length; i++) {
-    let s: string;
-    try {
-      s = JSON.stringify(msgs[i]);
-    } catch {
-      s = JSON.stringify({ role: msgs[i] && msgs[i].role, timestamp: msgs[i] && msgs[i].timestamp, content: [{ type: "text", text: "[message cannot be serialized]" }] });
-    }
-    // Pre-enveloped items (Phase 3) skip the oversize string truncation:
-    // truncating a ciphertext string would corrupt the envelope. Size
-    // budgeting below still applies at whole-envelope granularity.
-    if (!preEnveloped && s.length * 3 > budget / 4 && Buffer.byteLength(s, "utf8") > budget / 4) {
-      s = JSON.stringify({ ...truncateStringsDeep(msgs[i], OVERSIZE_STRING_KEEP), truncated: true });
-    }
-    parts[i] = s;
-    sizes[i] = Buffer.byteLength(s, "utf8") + 1;
-  }
-  let start = msgs.length;
-  let total = 0;
-  while (start > 0 && total + sizes[start - 1] <= budget) total += sizes[--start];
-  const dropped = start;
-  if (dropped && !allowDrop) return null;
-  const head: any = { type: "snapshot", room: roomId || bridge.roomId, busy: bridge.busy, ...extra };
-  if (dropped) {
-    head.truncated = true;
-    head.dropped = dropped;
-  }
-  const h = JSON.stringify(head);
-  const json = h.slice(0, -1) + `,"messages":[` + parts.slice(start).join(",") + `]}`;
-  return { json, dropped };
-}
-
-/** Full snapshot: relay uses seedOrMerge to decide resume vs generation replace. Drops oldest messages when over budget.
- *  Defaults to current room; resend_snapshot passes the room from the frame. */
+/** Seed from the newest complete messages. Migrations and replacements
+ * require the whole local branch, including its earliest entry. */
 export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string) {
   try {
     const room = roomId || bridge.roomId;
@@ -412,7 +388,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // Snapshots are business frames too: they wait for auth_result ok.
     // Every caller is reachable post-auth (post room_registered, relay
     // snapshot requests, the -- auth-gated -- requestSync fallback).
-    if (!bridge.authed) return;
+    if (!bridge.authed || !canShareSession(bridge)) return;
     // Phase 4 gate A: a key_stale room has no key to seal a snapshot
     // with, and a plaintext snapshot must never be seeded into its
     // encrypted relay generation. Withhold it loudly -- the same stop
@@ -431,41 +407,24 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     if (bridge.relayAuth === "key" && !enc) return;
     const migrating = bridge.migrationPending?.roomId === room;
     if (migrating && (!enc || bridge.migrationTrailerSent || !L.length)) return;
-    if (enc) {
-      if (bridge.encWriteRejected) {
-        log("Error: relay rejected encrypted write for this room with crypto_required; snapshot withheld (will not fall back to plaintext)");
-        return;
-      }
-      const envs = L.map((m) => sealBody(enc.rck, shrinkImagesWithBudget(m)));
-      const extra: any = { enc: 1 };
-      if (migrating) {
-        extra.ackFp = enc.ackFp;
-        extra.rckWrap = enc.rckWrap;
-        extra.migration = { msgCount: envs.length, lastHash: envs[envs.length - 1].h };
-        bridge.migrationPending = { roomId: room, ...extra.migration };
-      }
-      // Only ordinary snapshots may drop older items. Never submit an
-      // incomplete generation as a verified replacement.
-      const out = bridge.serializeSnapshot(envs, extra, !migrating, room, true);
-      if (!out) {
-        if (migrating) log("Migration exceeds snapshot budget; keeping previous history:", room);
-        return;
-      }
-      if (out.dropped) log("Encrypted snapshot exceeded budget; dropped", out.dropped, "oldest items");
-      const sent = bridge.sendRaw(out.json, { essential: true }, "snapshot");
-      if (migrating) bridge.migrationTrailerSent = sent;
-      if (!sent) return;
-      log("Pushed full encrypted snapshot (", reason, "):", envs.length - out.dropped, "items");
+    if (enc && bridge.encWriteRejected) {
+      log("Error: relay rejected encrypted write with crypto_required. Snapshot withheld.");
       return;
     }
-    const out = bridge.serializeSnapshot(L.map((m) => shrinkDeep(m)), {}, true, room);
-    if (!out) return;
-    if (out.dropped) log("Snapshot exceeded budget; dropped", out.dropped, "oldest items,", L.length - out.dropped, "remaining");
-    bridge.sendRaw(out.json, { essential: true }, "snapshot");
-    log("Pushed full snapshot (", reason, "):", L.length - out.dropped, "items");
-  } catch (e: any) {
-    // sessionManager getter throws directly when runtime is stale (assertActive)
-    log("Snapshot failed:", e?.message);
+    const extra: any = enc ? { enc: 1 } : {};
+    if (migrating) {
+      extra.ackFp = enc.ackFp;
+      extra.rckWrap = enc.rckWrap;
+      extra.migration = true;
+    }
+    const out = bridge.serializeSnapshot(L, extra, !migrating && reason !== "realign", room, enc?.rck);
+    if (!out) return historyNotice(bridge, migrating ? "incomplete" : "conflict");
+    if (migrating) bridge.migrationPending = { ...bridge.migrationPending, msgCount: L.length, lastHash: out.lastHash };
+    if (out.dropped) log("History frame limited to the newest", L.length - out.dropped, "messages.");
+    const sent = bridge.sendRaw(out.json, { essential: true }, "snapshot");
+    if (migrating) bridge.migrationTrailerSent = sent;
+  } catch {
+    historyNotice(bridge, "conflict");
   }
 }
 
@@ -749,6 +708,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   else if (t === "compaction_end") bridge.compacting = false;
   // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
+  trackLiveProgress(bridge, event);
   bridge.trackDelivery(event);
   let ev: any;
   try {
@@ -759,7 +719,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
     return;
   }
   if (ev && bridge.turnStopped && stoppedMarkable(ev)) ev = { ...ev, stopped: true };
-  // Live message_end with omitted image lacks entryId until appendMessage finishes; pause frame and queue followers.
+  // Live images lack entryId until appendMessage finishes. Queue followers in order.
   const waitingAddress = !!ev && t === "message_end" && bridge.beginImageAddressWait(event, ev);
   if (ev && !waitingAddress) bridge.emitEvent(ev);
   // Local abort (e.g. terminal Esc): an aborted assistant message marks the turn stopped for trailing events.
@@ -794,8 +754,8 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   // Terminal `!cmd` bashExecution skips message_end and persists on completion
   else if (t === "user_bash") bridge.scheduleProbe(2000);
   else if (t === "bash_execution_update") bridge.scheduleProbe(1500);
-  // Update live usage totals after assistant message or compaction
-  if (t === "compaction_end" || (t === "message_end" && event.message && event.message.role === "assistant")) bridge.pushUsage();
+  if (t === "compaction_end" || t === "model_select" || t === "session_tree" ||
+      (t === "message_end" && event.message && (event.message.role === "assistant" || event.message.usage))) bridge.pushUsage();
   if (t === "model_select" || t === "thinking_level_changed" || t === "thinking_level_select" ||
       t === "session_tree" || t === "compaction_end" || t === "session_compact") bridge.sessionChanged();
   if (t === "session_info_changed") {
@@ -842,6 +802,7 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
 export function bridgeSetBusy(bridge: any, b: boolean) {
   if (bridge.busy === b) return;
   bridge.busy = b;
+  if (!b) bridge.liveProgress = null;
   if (bridge.roomId) {
     bridge.flushPending();
     // The busy flag itself is kept current; only the wire send waits
@@ -862,6 +823,7 @@ export function bridgeIsIdleNow(bridge: any): boolean {
 export function bridgeNoteTurnStopped(bridge: any, source: "remote" | "local") {
   if (bridge.turnStopped) return;
   if (source === "remote" && bridge.isIdleNow()) return;
+  bridge.liveProgress = null;
   bridge.turnStopped = true;
   if (bridge.roomId) bridge.emitEvent({ type: "turn_stopped", source, at: Date.now() });
 }
@@ -890,7 +852,6 @@ export function bridgeOnAuthSuccess(bridge: any) {
   if (bridge.keyState && bridge.keyState.stage !== "ready") return;
   bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
   bridge._lastUsagePayload = "";
-  bridge.pushUsage("reconnect");
   bridge.sessionChanged();
 }
 
@@ -942,7 +903,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.applyRelayCaps(msg);
     // Encryption phase 1: enable ACK custody logic only when we hold a device key and relay accepted key auth (auth:"key").
     if (bridge.deviceKey) bridge.noteKeyAuthed(msg);
-    bridge.onAuthSuccess();
+    if (bridge.authed && !bridge.authFailed) bridge.onAuthSuccess();
     return;
   }
   if (bridge.authFailed) return;
@@ -975,6 +936,8 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (bridge.keyState && bridge.keyState.stage !== "ready" &&
       !["migration_result", "room_registered", "snapshot_request", "error", "key_mismatch"].includes(msg.type)) return;
+  if (historyResponse(bridge, msg)) return;
+  if (msg.type === "live_preview_request") return answerLivePreview(bridge, msg);
   if (msg.type === "migration_result") {
     // Phase 3 (design section 5): the relay verified the migrated
     // generation (msgCount + lastHash) and -- only on success -- deleted
@@ -994,7 +957,8 @@ export function bridgeHandle(bridge: any, msg: any) {
           bridge.closeActiveShell("room_encrypted");
         }
       } else {
-        log("Error: room", room, "migration verification failed (", msg.reason || msg.message || "no reason provided", "); relay kept both generations and can retry");
+        if (msg.reason === "history_incomplete") historyNotice(bridge, "incomplete");
+        else log("Error: migration verification failed. Previous history preserved.");
       }
     } else {
       log("Received migration_result (room", room + ", ok=" + !!msg.ok + "), no migration pending");
@@ -1007,6 +971,7 @@ export function bridgeHandle(bridge: any, msg: any) {
       // non-cap end). Never retry as plaintext: stop body sends for the
       // room on this connection and say so loudly (design section 4.1
       // version gate + section 7 error vocabulary).
+      discardRoomReplies(bridge);
       bridge.encWriteRejected = true;
       log("Error: relay rejected encrypted room operation with crypto_required (", msg.message || "", "); stopping body sends on this connection (no plaintext fallback)");
     }
@@ -1037,6 +1002,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "room_registered") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
+    if (msg.epoch !== undefined && msg.epoch !== bridge.gen) return;
     if (bridge.keyState && (bridge.keyState.stage === "waiting" || bridge.keyState.roomId !== bridge.roomId ||
         bridge.keyState.gen !== bridge.gen || !bridge.ackReportedFp)) return;
     bridge.confirmedRoom = bridge.roomId;
@@ -1046,11 +1012,12 @@ export function bridgeHandle(bridge: any, msg: any) {
     // A migration offer replaces regular alignment until the relay verifies it.
     if (!bridge.noteRoomCrypto(msg)) bridge.syncSnapshot(msg);
     if (pending && bridge.keyState?.stage === "ready") {
+      releaseRoomReplies(bridge);
       bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
       bridge._lastUsagePayload = "";
-      bridge.pushUsage("content-ready");
       bridge.sessionChanged();
     }
+    if (!bridge._lastUsagePayload) bridge.pushUsage("registered");
     replayMessageReceipts(bridge);
     // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
     // so they follow the snapshot frame and aren't wiped by relay alignment.
@@ -1065,15 +1032,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     try { bridge.emitExtStatus(); } catch {}
     return;
   }
-  if (msg.type === "snapshot_request") {
-    if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
-    log("Relay requested full snapshot:", msg.reason || "");
-    bridge.pushSnapshot("snapshot_request");
-    bridge.pushTaskList();
-    bridge.publishRemoteQueue();
-    return;
-  }
   if (msg.type === "resend_snapshot") {
+    if (historyPending(bridge)) return;
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
       log("Ignoring resend_snapshot for other room:", room);

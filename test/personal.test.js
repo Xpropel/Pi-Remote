@@ -964,3 +964,78 @@ test("paired-only setup distinguishes a reachable service from a configured devi
   assert.equal(after.checks.find(c=>c.id==="pairing").code, "configured");
   assert(!JSON.stringify(after).includes("synthetic-device-token"));
 });
+
+function bundledFixture(t) {
+  const group = fixture(t);
+  const { root } = group;
+  const lib = require("../deploy/lib/personal-web.cjs");
+  const web = path.join(root, "web");
+  const receipt = path.join(root, "deploy", "web-build.json");
+  const late = path.join(web, "assets/secondary-12345678.js");
+  fs.mkdirSync(path.join(web, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(web, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-bundle123.js"></script>');
+  fs.writeFileSync(path.join(web, "assets/entry-bundle123.js"), "bundle");
+  fs.writeFileSync(late, "secondary");
+  fs.mkdirSync(path.join(root, "ui", "public"));
+  for (const dir of [web, path.join(root, "ui/public")]) fs.writeFileSync(path.join(dir, "favicon.svg"), "mark");
+  fs.writeFileSync(receipt, JSON.stringify(lib.bundleInventory(root)));
+  return { ...group, web, late, receipt, lib };
+}
+
+test("the device archive avoids UI downloads on first run, preserves read-only plans and restores late chunks offline", t => {
+  const { setup, commands, logs, root, late, lib } = bundledFixture(t);
+  setup(["--plan"]);
+  assert.match(logs.join("\n"), /Use the verified bundled web app/);
+  assert.deepEqual(commands, []);
+  assert.equal(fs.existsSync(path.join(root, ".personal-web")), false);
+  setup();
+  assert.equal(commands.filter(c => c.startsWith("ci ")).length, 1, "only the relay needs npm");
+  assert.equal(fs.existsSync(path.join(root, "ui/node_modules")), false);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  assert.throws(() => setup(["--rollback-web"]), /no previous web release/);
+  fs.unlinkSync(late);
+  const before = [...commands];
+  setup();
+  setup(["--check"]);
+  assert.deepEqual(commands, before);
+  assert.equal(fs.readFileSync(late, "utf8"), "secondary");
+  setup(["--rebuild"]);
+  assert.equal(commands.filter(c => c === "run build").length, 1);
+  setup(["--rollback-web"]);
+  assert.equal(fs.readFileSync(late, "utf8"), "secondary");
+});
+
+for (const problem of ["late chunk", "missing icon", "changed source", "changed lock", "altered manifest", "broken receipt"]) {
+  test("device bundle mismatch builds from source without offering a damaged rollback: " + problem, t => {
+    const { root, setup, web, late, receipt, commands, lib } = bundledFixture(t);
+    if (problem === "late chunk") fs.writeFileSync(late, "partial");
+    if (problem === "missing icon") fs.unlinkSync(path.join(web, "favicon.svg"));
+    if (problem === "changed source") fs.appendFileSync(path.join(root, "ui/index.html"), " ");
+    if (problem === "changed lock") fs.appendFileSync(path.join(root, "ui/package-lock.json"), " ");
+    if (problem === "broken receipt") fs.writeFileSync(receipt, "{");
+    if (problem === "altered manifest") {
+      const inventory = JSON.parse(fs.readFileSync(receipt, "utf8"));
+      inventory.files[0][0] = "../.env";
+      fs.writeFileSync(receipt, JSON.stringify(inventory));
+    }
+    assert.equal(lib.inspectWeb(root).bundled, null);
+    setup();
+    assert.equal(commands.filter(c => c === "run build").length, 1);
+    const result = lib.inspectWeb(root);
+    assert.equal(result.ready, true);
+    assert.equal(result.state.previous, null);
+    assert.ok(!result.files.some(([name]) => name.startsWith("assets/secondary")));
+  });
+}
+
+test("an incomplete bundle never overwrites a custom index or follows a receipt symlink", t => {
+  const { root, web, receipt, lib } = bundledFixture(t);
+  const custom = path.join(web, "index.html");
+  fs.writeFileSync(custom, "personal site");
+  assert.throws(() => lib.prepareWeb(root, false, () => assert.fail("unexpected build")), /Unrecognized web/);
+  assert.equal(fs.readFileSync(custom, "utf8"), "personal site");
+  if (process.platform === "win32") return;
+  fs.unlinkSync(receipt);
+  fs.symlinkSync(custom, receipt);
+  assert.throws(() => lib.inspectWeb(root), /regular file/);
+});

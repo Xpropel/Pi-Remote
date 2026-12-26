@@ -154,14 +154,18 @@ test("appendMessages: appends only when anchor matches; skips live messages alre
   const s = openStore();
   const u1 = user("u1", 1), a1 = asst("a1", 2), u2 = user("u2", 3), a2 = asst("a2", 4), u3 = user("u3", 5);
   s.seedOrMerge("r1", [u1, a1]);
-  assert.equal(s.appendMessages("r1", { count: 2, hash: "nope" }, [u2]).ok, false);
-  assert.equal(s.appendMessages("r1", { count: 3, hash: hashOf(a1) }, [u2]).ok, false, "count exceeds stored messages");
-  const ok = s.appendMessages("r1", { count: 2, hash: hashOf(a1) }, [u2]);
+  assert.equal(s.appendMessages("r1", { rev: s.info("r1").rev, count: 2, hash: "nope" }, [u2]).ok, false);
+  assert.equal(s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(a1) }, [u2]).ok, false, "count exceeds stored messages");
+  const ok = s.appendMessages("r1", { rev: s.info("r1").rev, count: 2, hash: hashOf(a1) }, [u2]);
   assert.equal(ok.ok, true);
   assert.equal(ok.merged, 1);
   // a2 arrived live after the extension queried count=3: uploaded [a2, u3] skips existing a2 and appends only u3
   s.record("r1", end(a2));
-  const overlap = s.appendMessages("r1", { count: 3, hash: hashOf(u2) }, [a2, u3]);
+  const stale = s.appendMessages("r1", { rev: "different", count: 3, hash: hashOf(u2) }, [a2, u3]);
+  assert.deepEqual(stale, { ok: false, reason: "history_conflict" });
+  const wrongBase = s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(u1) }, [a2, u3]);
+  assert.equal(wrongBase.ok, false, "the overlapping records do not prove the previous boundary");
+  const overlap = s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(u2) }, [a2, u3]);
   assert.equal(overlap.ok, true);
   assert.equal(overlap.merged, 1);
   assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u1", "assistant:a1", "user:u2", "assistant:a2", "user:u3"]);
@@ -266,9 +270,9 @@ test("appendMessages verifies full tail-window overlap, not just the last hash",
   const cWrong = { role: "custom", customType: "remote-bash", content: [{ type: "text", text: "Ran `pwd`" }], timestamp: 4 };
   const u3 = user("u3", 5);
   s.seedOrMerge("r1", [u1, c1, u2]);
-  const bad = s.appendMessages("r1", { count: 1, hash: hashOf(u1) }, [cWrong, u2, u3]);
+  const bad = s.appendMessages("r1", { rev: s.info("r1").rev, count: 1, hash: hashOf(u1) }, [cWrong, u2, u3]);
   assert.equal(bad.ok, false);
-  const good = s.appendMessages("r1", { count: 1, hash: hashOf(u1) }, [c1, u2, u3]);
+  const good = s.appendMessages("r1", { rev: s.info("r1").rev, count: 1, hash: hashOf(u1) }, [c1, u2, u3]);
   assert.equal(good.ok, true);
   assert.equal(good.merged, 1);
   assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u1", "custom:Ran `ls`", "user:u2", "user:u3"]);
@@ -1418,7 +1422,7 @@ test("R-4: seed/append queue during indexing and replay against real anchor once
   // syncScanMaxBytes: 0 -> any non-empty file enters async path on first open
   const s = new RoomStore(dir, { persist: true, prewarm: false, syncScanMaxBytes: 0 });
   assert.equal(s.info("s1").indexing, true);
-  const app = s.appendMessages("s1", { count: anchor.msgCount, hash: anchor.lastHash }, [asst("m4", 4)]);
+  const app = s.appendMessages("s1", { rev: anchor.rev, count: anchor.msgCount, hash: anchor.lastHash }, [asst("m4", 4)]);
   assert.equal(app.ok, true, "append reports ok provisionally while indexing (real anchor check deferred to replay)");
   assert.equal(app.merged, 0, "does not falsely report merged count while indexing");
   const seed = s.seedOrMerge("s1", [user("m1", 1), asst("m2", 2), user("m3", 3), asst("m4", 4)]);

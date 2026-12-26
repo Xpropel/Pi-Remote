@@ -7,7 +7,8 @@
   --pt-muted: var(--cw-pi-text-secondary);
   --pt-safe: var(--cw-pi-safe-bottom, 0px);
   position: absolute;
-  inset: 0;
+  inset: 0 var(--cw-pi-inset-right, 0px) var(--cw-pi-keyboard-h, 0px) var(--cw-pi-inset-left, 0px);
+  container: team / size;
   font-size: 14px;
   line-height: 1.5;
   background: var(--cw-bg);
@@ -296,16 +297,17 @@
 .pt-side .pt-stack { min-width: 0; }
 .pt-nav { padding: 8px 10px; color: var(--cw-text); justify-content: flex-start; border-radius: 11px; font-weight: 450; gap: 10px; }
 .pt-nav[aria-current="true"] { color: var(--pt-brand); background: var(--pt-tint); font-weight: 550; }
-.pt-conversation { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+.pt-conversation {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(min(14%, 68px), 1fr) auto;
+}
 .pt-chat-title { position: relative; padding: 10px 22px; gap: 6px; }
 .pt-transcript { overflow-anchor: none; }
-.pt-section { display: flow-root; }
-.pt-source {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  line-height: var(--cw-leading-base);
-  content-visibility: auto;
-}
+/* Keep navigation outside text, gap controls and the message send target. */
+.pt-link.pt-latest { flex-shrink: 0; padding-inline: 12px; border-radius: 20px; background: var(--pt-tint); }
 .pt-thread, .pt-compose { width: min(100%,800px); margin: 0 auto; padding: 16px 24px; }
 .pt-thread { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; padding-bottom: 24px; }
 .pt-thread article > small { display: block; font-size: 12px; margin-bottom: 7px; }
@@ -315,32 +317,44 @@
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 8px 12px;
+  gap: 0 6px;
+  padding: 0 6px;
   border: 1px dashed var(--pt-border);
   border-radius: 12px;
 }
-.pt-gap .pt-link { min-height: 28px; font-size: 13px; }
+.pt-gap small { padding-block: 6px; text-align: center; }
+.pt-gap .pt-link { min-height: 44px; min-width: 44px; font-size: 13px; }
 .pt-readonly { text-align: center; padding: 15px 20px calc(22px + var(--pt-safe)); background: var(--cw-surface); }
-.pt-compose { padding-bottom: calc(20px + var(--pt-safe)); min-width: 0; }
+.pt-compose {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: calc(20px + var(--pt-safe));
+}
+/* Leave the editor and send action reachable when a keyboard, schedule
+   or several notices together leave less room than the full composer. */
+.pt-compose-info { overflow-y: auto; overscroll-behavior: contain; }
+.pt-compose-info:has(.pt-revision) { margin-bottom: 7px; border-radius: 12px; }
 .pt-compose-hints { display: flex; align-items: center; flex-wrap: wrap; column-gap: 14px; }
 .pt-compose-hints > * { margin-bottom: 8px !important; }
 .pt-compose-box {
   display: grid;
+  flex-shrink: 0;
   border: 1px solid var(--pt-border);
   border-radius: 25px;
   background: var(--cw-surface);
   box-shadow: var(--cw-pi-shadow-dock);
   padding: 8px 9px;
 }
-.pt-compose-box > .pt-field { padding: 5px 9px; }
+.pt-compose-info > .pt-field { padding: 5px 12px 10px; }
 .pt-compose-row { display: flex; align-items: flex-end; gap: 4px; min-width: 0; }
 .pt-compose-row textarea {
   margin: 0;
   font: inherit;
   line-height: 22px;
   min-height: 38px;
-  max-height: min(28dvh, 210px);
+  max-height: clamp(38px, calc(var(--app-height, 100dvh) * .28 - 22px), 210px);
   resize: none;
   min-width: 0;
   flex: 1;
@@ -360,10 +374,17 @@
   .pt-body { padding-inline: 16px; }
   .pt-item { padding: 14px 13px; font-size: 14px; gap: 9px; }
   .pt-item > small { flex-shrink: 0; }
-  .pt-modal { padding: 15px 18px 20px; max-height: min(calc(100dvh - 50px - var(--pt-safe)), calc(100% - 36px)); }
+  .pt-modal {
+    padding: 15px 18px 20px;
+    top: var(--kv-top, 0px);
+    bottom: var(--cw-pi-keyboard-h, 0px);
+    max-height: min(calc(var(--app-height, 100dvh) - 48px - var(--pt-safe)), calc(100% - 36px));
+  }
   .pt-modal .pt-checks { gap: 3px 8px; }
   .pt-admin-item { gap: 7px; padding-right: 12px; }
   .pt-header, .pt-chat-title { padding: 8px 14px; gap: 7px; }
+  .pt-link.pt-latest { width: 44px; height: 44px; border-radius: 50%; }
+  .pt-latest span { display: none; }
   .pt-project { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
   .pt-side { border: none; }
   .pt-compose, .pt-thread { padding-inline: 15px; }
@@ -534,6 +555,11 @@
 @media (max-width: 430px) {
   .pt-task-tabs button { flex-direction: column-reverse; gap: 2px; padding-inline: 3px; font-size: 12px; }
 }
+@container team (max-width: 767px) and (max-height: 530px) {
+  .pt-header, .pt-chat-title { padding-block: 0; }
+  .pt-header:has(+ .pt-project) .pt-identity small, .pt-chat-title .pt-identity small, .pt-chat-title::after { display: none; }
+  .pt-thread { padding-bottom: 6px; }
+}
 
 .pt-grant-tools { gap: 6px; flex-wrap: wrap; }
 .pt-grant-tools label { display: flex; align-items: center; gap: 7px; min-height: 42px; font-size: 13px; }
@@ -583,3 +609,17 @@
 .pt-usage-parts dd { margin: 0; }
 .pt-usage summary { cursor: pointer; color: var(--pt-brand); min-height: 44px; padding-block: 10px; }
 .pt-usage-day { display: grid; gap: 3px; padding-block: 10px; border-top: 1px solid var(--pt-border); }
+
+.pt-task-actions { flex-wrap: wrap; }
+.pt-task-actions .pt-link { min-height: 44px; }
+.pt-revision {
+  display: grid;
+  gap: 3px;
+  padding: 5px 12px 10px;
+  margin-bottom: 9px;
+  background: var(--pt-tint);
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+.pt-revision .pt-link { min-height: 42px; font-size: 13px; }
+.pt-revision .pt-row .pt-link { flex-shrink: 0; max-width: 42%; }

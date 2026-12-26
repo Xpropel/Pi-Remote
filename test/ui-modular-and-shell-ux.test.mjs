@@ -304,70 +304,65 @@ describe("relayFrameParsers pure frame normalizers", () => {
 })
 
 describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
-  test("sealShellInputArgs seals control bytes, ANSI escapes, and UTF-8 with no plaintext data", async () => {
+  const room = "project-room"
+  const keys = { shellId: "sh_0123456789ab", inputId: "b".repeat(32) }
+  const part = { ...keys, seq: 42 }
+  function output(key, data, seq = part.seq) {
+    return sealCtText(key, JSON.stringify({ type: "shell.output", room, shellId: part.shellId, seq, data }), subtle)
+  }
+
+  test("shell inputs bind control bytes, ANSI escapes, and UTF-8 to their ordered destination", async () => {
     const rck = await makeAesKey()
-    const samples = ["ls -la\r", "\x03", "\x1b[A", "echo \u4f60\u597d \u{1F680}\n"]
-    for (const sample of samples) {
-      const args = await sealShellInputArgs(rck, "sh-1", sample, subtle)
+    for (const data of ["ls -la\r", "\x03", "\x1b[A", "echo 你好 🚀\n"]) {
+      const args = await sealShellInputArgs(rck, room, part, data, subtle)
       assert.ok(args)
-      assert.equal(args.shellId, "sh-1")
-      assert.equal(args.enc, 1)
-      assert.equal("data" in args, false, "must never include plaintext data field")
-      const opened = await decryptCtText(rck, args.ct, subtle)
-      assert.equal(opened, sample)
+      assert.deepEqual(args, { ...part, enc: 1, ct: args.ct })
+      assert.deepEqual(JSON.parse(await decryptCtText(rck, args.ct, subtle)), { type: "shell.input", room, ...part, data })
     }
-    // Fail-closed when key or shellId is missing
-    assert.equal(await sealShellInputArgs(null, "sh-1", "secret", subtle), null)
-    assert.equal(await sealShellInputArgs(rck, "", "secret", subtle), null)
+    assert.equal(await sealShellInputArgs(null, room, part, "secret", subtle), null)
+    for (const extra of [{ shellId: "" }, { inputId: "" }, { seq: -1 }]) {
+      assert.equal(await sealShellInputArgs(rck, room, { ...part, ...extra }, "secret", subtle), null)
+    }
   })
 
-  test("decryptShellOpenBuffer decrypts bufferEnc, allows empty encrypted buffer, and fails closed on bad key/ct", async () => {
+  test("the initial shell buffer binds the stream, including an empty terminal", async () => {
     const rck = await makeAesKey()
     const wrongRck = await makeAesKey()
-    const scrollback = "$ uname -a\r\nDarwin arm64\r\n"
-    const bufferEnc = await sealCtText(rck, scrollback, subtle)
-
-    const ok = await decryptShellOpenBuffer(rck, { enc: 1, bufferEnc }, subtle)
-    assert.deepEqual(ok, { ok: true, text: scrollback })
-
-    const emptyEnc = await decryptShellOpenBuffer(rck, { enc: 1, bufferEnc: "" }, subtle)
-    assert.deepEqual(emptyEnc, { ok: true, text: "" })
-
-    const noKey = await decryptShellOpenBuffer(null, { enc: 1, bufferEnc }, subtle)
-    assert.equal(noKey.ok, false)
-
-    const badKey = await decryptShellOpenBuffer(wrongRck, { enc: 1, bufferEnc }, subtle)
-    assert.equal(badKey.ok, false)
-
-    const plain = await decryptShellOpenBuffer(null, { buffer: "plain scrollback" }, subtle)
-    assert.deepEqual(plain, { ok: true, text: "plain scrollback" })
+    for (const data of ["", "$ uname -a\r\nDarwin arm64\r\n"]) {
+      const bufferEnc = await sealCtText(rck, JSON.stringify({ type: "shell.buffer", room, ...part, data }), subtle)
+      const res = { ...part, enc: 1, buffer: "", bufferEnc }
+      assert.deepEqual(await decryptShellOpenBuffer(rck, room, res, subtle), { ok: true, text: data })
+      for (const change of [{ inputId: "c".repeat(32) }, { buffer: "leak" }, { bufferEnc: "" }, { seq: 5 }]) {
+        assert.equal((await decryptShellOpenBuffer(rck, room, { ...res, ...change }, subtle)).ok, false)
+      }
+      assert.equal((await decryptShellOpenBuffer(rck, "other", res, subtle)).ok, false)
+      assert.equal((await decryptShellOpenBuffer(null, room, res, subtle)).ok, false)
+      assert.equal((await decryptShellOpenBuffer(wrongRck, room, res, subtle)).ok, false)
+    }
+    assert.deepEqual(await decryptShellOpenBuffer(null, room, { ...part, buffer: "plain" }, subtle), { ok: true, text: "plain" })
   })
 
-  test("decryptShellOutputEvent decrypts encrypted output, preserves seq, and drops corrupt frames", async () => {
+  test("encrypted output rejects a wrong room, input envelope, mixed text or changed sequence", async () => {
     const rck = await makeAesKey()
     const wrongRck = await makeAesKey()
-    const ct = await sealCtText(rck, "\x1b[32mPASS\x1b[0m\r\n", subtle)
-    const raw = { type: "shell_output", shellId: "sh-1", enc: 1, ct, seq: 42 }
-
+    const data = "\x1b[32mPASS\x1b[0m\r\n"
+    const raw = { type: "shell_output", shellId: part.shellId, enc: 1, ct: await output(rck, data), seq: part.seq }
+    const opened = await decryptShellOutputEvent(rck, room, raw, subtle)
     assert.equal(isEncryptedShellOutputEvent(raw), true)
-    const opened = await decryptShellOutputEvent(rck, raw, subtle)
     assert.equal(opened.drop, false)
     assert.equal(opened.failures, 0)
-    assert.equal(opened.event.data, "\x1b[32mPASS\x1b[0m\r\n")
-    assert.equal(opened.event.seq, 42)
-    assert.equal("ct" in opened.event, false)
-    assert.equal("enc" in opened.event, false)
-
-    const corrupt = await decryptShellOutputEvent(wrongRck, raw, subtle)
-    assert.equal(corrupt.drop, true)
-    assert.equal(corrupt.failures, 1)
-
-    const missingKey = await decryptShellOutputEvent(null, raw, subtle)
-    assert.equal(missingKey.drop, true)
-    assert.equal(missingKey.failures, 1)
-
+    assert.deepEqual(opened.event, { type: raw.type, shellId: part.shellId, data, seq: part.seq })
+    const input = await sealShellInputArgs(rck, room, part, data, subtle)
+    for (const [key, name, frame] of [
+      [wrongRck, room, raw], [null, room, raw], [rck, "other", raw],
+      [rck, room, { ...raw, data }], [rck, room, { ...raw, ct: input.ct }], [rck, room, { ...raw, seq: 77 }],
+    ]) {
+      const res = await decryptShellOutputEvent(key, name, frame, subtle)
+      assert.equal(res.drop, true)
+      assert.equal(res.failures, 1)
+    }
     const plain = { type: "shell_output", shellId: "sh-1", data: "hello", seq: 7 }
-    const pass = await decryptShellOutputEvent(rck, plain, subtle)
+    const pass = await decryptShellOutputEvent(null, room, plain, subtle)
     assert.equal(pass.event, plain)
     assert.equal(pass.drop, false)
   })
@@ -384,7 +379,7 @@ describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
     const sealed = await Promise.all(
       chunks.map(async (c) => ({
         ...c,
-        raw: { type: "shell_output", shellId: "sh-1", enc: 1, ct: await sealCtText(rck, c.text, subtle), seq: c.seq },
+        raw: { type: "shell_output", shellId: part.shellId, enc: 1, ct: await output(rck, c.text, c.seq), seq: c.seq },
       })),
     )
 
@@ -392,7 +387,7 @@ describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
     const tasks = sealed.map((item) =>
       chain.enqueue("room-a", async () => {
         await new Promise((r) => setTimeout(r, item.delayMs))
-        const res = await decryptShellOutputEvent(rck, item.raw, subtle)
+        const res = await decryptShellOutputEvent(rck, room, item.raw, subtle)
         if (!res.drop) delivered.push({ seq: res.event.seq, data: res.event.data })
       }),
     )
@@ -510,7 +505,7 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     ]) {
       assert.match(src, new RegExp(`export\\b[^\\n]*\\b${sym}\\b`), `useRelay.ts must still export ${sym}`)
     }
-    assert.match(src, /decryptShellOutputEvent\(key, rawEvent\)/)
+    assert.match(src, /decryptShellOutputEvent\(key, roomId, rawEvent\)/)
     assert.match(src, /encryptShellInput/)
     assert.match(src, /decryptShellText/)
   })
@@ -524,8 +519,9 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     assert.match(pane, /onPointerDown=\{preventBlur\}/)
     assert.match(pane, /e\.preventDefault\(\)/)
     assert.match(pane, /roomEncrypted \? \{ enc: 1 \} : \{\}/)
-    assert.match(pane, /res\.bufferEnc/)
-    assert.match(pane, /runCommand\("shell_input", \{ shellId: sid, enc: 1, ct \}\)/)
+    assert.match(pane, /await decryptor\(roomId, res\)/)
+    assert.match(pane, /new ShellInputQueue/)
+    assert.match(pane, /runCommand\("shell_input", args, roomId\)/)
     assert.match(pane, /navigator\.clipboard\?\.readText/)
     assert.match(pane, /paste/i)
     // User-facing strings are wrapped in t() under English-first i18n
@@ -537,7 +533,8 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     assert.match(container, /roomEncrypted=\{roomEncrypted\}/)
     assert.match(container, /encryptShellInput=\{relay\.encryptShellInput\}/)
     assert.match(container, /decryptShellText=\{relay\.decryptShellText\}/)
-    assert.match(container, /!roomEncrypted \|\| relay\.roomCryptoStatus === "ready"/)
+    assert.match(container, /function shellAvailable/)
+    assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /showShell = shellAvailable\(relay\)/)
   })
 
   test("Vite 8 config uses import.meta.dirname and codeSplitting, and usePiShortcuts removes ineffective dynamic import", () => {

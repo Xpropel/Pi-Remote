@@ -103,6 +103,8 @@ const handlers = {
     check(host.id === body.projectId, "bad_key", 401);
     return { projectId: host.id };
   },
+  hostSnapshots: ({ store, host }) => store.hostSnapshots(host),
+  publishSnapshots: ({ store, host, body, outcome }) => store.publishSnapshots(host, body, outcome),
 };
 
 function taskList({ store, actor, params, query, operation }) {
@@ -122,6 +124,7 @@ function notify({ live, operation, outcome, actor, params, body }, data) {
     case "replaceHost":
     case "removeProject": return live.projectChanged(params.projectId, outcome);
     case "enrollHost": return live.projectChanged(data.project.id, outcome);
+    case "publishSnapshots": return live.change(params.projectId, "files");
     case "join": return live.admin("audit");
     case "invite":
     case "registerProject":
@@ -153,7 +156,11 @@ function notify({ live, operation, outcome, actor, params, body }, data) {
 function execute(context, req, limiter) {
   const { spec, store, operation, body, requestId, outcome } = context;
   if (operation === "login") context.device = platform(req.headers["user-agent"]);
-  if (spec.surface === "operator") check(req.headers.origin === undefined, "forbidden", 403);
+  if (spec.surface === "operator" || spec.surface === "host") check(req.headers.origin === undefined, "forbidden", 403);
+  if (spec.surface === "host") {
+    context.host = store.host(/^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1]);
+    check(context.host.id === context.params.projectId, "bad_key", 401);
+  }
   if (spec.surface === "member" || spec.surface === "admin") {
     const actor = context.actor = store.session(/^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1]);
     check(actor, "unauthorized", 401);

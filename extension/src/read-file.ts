@@ -83,7 +83,7 @@ function privateFile() {
  * unless they belong to the selected installation or a Pi profile. */
 function privateFileName(file) {
   const key = file.replace(/\\/g, "/");
-  return /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|pi-remote\.env|pi-remote-device\.key\.json|pi-remote-credentials-[a-f0-9-]+\.tmp|\.(?:auth|settings|models|mcp|mcp-auth)\.json\.tmp-[^/]+)(?:~)?$/i.test(key) ||
+  return /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|pi-remote\.env|pi-remote-device\.key\.json(?:\.[0-9]+\.tmp)?|\.pi-remote-device\.key\.json\.tmp-[^/]+|pi-remote-credentials-[a-f0-9-]+\.tmp|\.(?:auth|settings|models|mcp|mcp-auth)\.json\.tmp-[^/]+)(?:~)?$/i.test(key) ||
     /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.pi\/agent)\//i.test(key) ||
     /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config|\.git\/config|\.pi\/(?:auth|settings|models|mcp)\.json)(?:[.~][^/]*)?$/i.test(key);
 }
@@ -135,11 +135,15 @@ function filePrivacy(root, platform, options) {
     return [...paths];
   };
   const protectedFiles = collect(files);
+  // Atomic profile writes stage data next to the target under
+  // .<basename>.tmp-*. This also covers custom identity and env paths.
+  const staging = protectedFiles.map(p => pa.join(pa.dirname(String(p)), "." + pa.basename(String(p)) + ".tmp-"));
   const protectedDirs = collect(dirs);
   return (file) => {
     const value = key(file);
     if (privateFileName(value) ||
         protectedFiles.some(p => value === p || value.startsWith(p + ".") || value === p + "~") ||
+        staging.some(prefix => value.startsWith(prefix)) ||
         protectedDirs.some(p => pathWithin(p, value, platform))) throw privateFile();
   };
 }

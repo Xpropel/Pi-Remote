@@ -6,6 +6,7 @@ const { MESSAGE_COMMANDS } = require("./commands");
 const { sameEncMeta } = require("./store/codec");
 const { validCiphertext, validBinding } = require("./protectedPayload");
 const { hasCap } = require("./wire");
+const { terminalRequest, terminalReply } = require("./terminal");
 
 const protectedCommands = new Set(sealedRoomCommands);
 const argumentFields = new Set(["enc", "binding", "cid", "ct"]);
@@ -25,7 +26,12 @@ function canSend(keys, viewer, room) {
 function commandProtection(keys, viewer, room, frame, meta) {
   const { args, command } = frame;
   if (!protectedCommands.has(command)) {
+    if (command === "shell_open" || command === "shell_input") {
+      if ((meta && !canSend(keys, viewer, room)) || (!meta && room.contentKeyHost)) return { code: "crypto_required" };
+      return terminalRequest(viewer, room, command, args, !!meta);
+    }
     if (meta && command === "queue_cancel") {
+      if (!canSend(keys, viewer, room)) return { code: "crypto_required" };
       if (typeof args?.id !== "string" || !/^rq_[a-f0-9]{12}$/.test(args.id) || Object.keys(args).length !== 1) {
         return { code: "bad_args" };
       }
@@ -73,6 +79,7 @@ function safeFailure(code) {
 // Never cache a copied plaintext body or raw exception in the dedupe map.
 function commandReply(entry, frame, store, config) {
   const grant = entry.protection;
+  if (grant?.terminal) return terminalReply(entry, frame, store);
   if (grant?.plain) {
     if (entry.room.contentKeyHost || entry.room.sealing || store.encInfo(entry.room.id)) return safeFailure("crypto_required");
     return null;

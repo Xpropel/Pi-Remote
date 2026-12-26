@@ -1,3 +1,5 @@
+import { tpl } from "../../i18n/index.ts"
+
 /**
  * Transcript render window and "new messages" count (PLAN 4.3; design D01, D21). Pure functions tested directly with Node (test/pi-p4-b.test.mjs).
  *
@@ -27,9 +29,35 @@ export function transcriptWindowOf<T>(items: readonly T[], limit: number, page: 
   return { visible: hidden > 0 ? items.slice(hidden) : items, hidden, nextPage: Math.min(hidden, Math.max(0, page)) }
 }
 
+// Keep adjacent pages overlapping so the reader's current turn remains
+// mounted during either direction of navigation. The live tail still uses
+// the normal initial window.
+export const TRANSCRIPT_OVERLAP = 36
+
+export function readingWindow<T extends { key: string }>(items: readonly T[], first: string | null) {
+  const hidden = first == null
+    ? Math.max(0, items.length - PI_TRANSCRIPT_WINDOW)
+    : Math.max(0, items.findIndex(item => item.key === first))
+  const stop = Math.min(items.length, hidden + PI_TRANSCRIPT_WINDOW + TRANSCRIPT_OVERLAP)
+  const newer = items.length - stop
+  return {
+    visible: hidden || newer ? items.slice(hidden, stop) : items,
+    hidden,
+    nextPage: Math.min(hidden, PI_TRANSCRIPT_WINDOW),
+    newer,
+    earlierKey: hidden ? items[Math.max(0, hidden - PI_TRANSCRIPT_WINDOW)].key : null,
+    newerKey: newer ? items[Math.min(items.length - PI_TRANSCRIPT_WINDOW, hidden + PI_TRANSCRIPT_WINDOW)].key : null,
+  }
+}
+
+export function showNewerText(remaining: number): string {
+  const n = Math.min(remaining, PI_TRANSCRIPT_WINDOW)
+  return n === 1 ? tpl`Show ${n} newer message` : tpl`Show ${n} newer messages`
+}
+
 /** Label for the top row of the stream (D01) */
 export function showEarlierText(nextPage: number): string {
-  return `Show ${nextPage} earlier ${nextPage === 1 ? "message" : "messages"}`
+  return nextPage === 1 ? tpl`Show ${nextPage} earlier message` : tpl`Show ${nextPage} earlier messages`
 }
 
 /**

@@ -59,7 +59,8 @@ test("v5 schema, relay and browser validators are generated from the checked API
     assert.equal(c.DATA_PROTOCOL, 5)
     assert.deepEqual(c.dataSchema(), schema)
     for (const [key, limit] of Object.entries({
-      roomCommandBytes: "roomCommandBytes", roomCommandCtMax: "roomCommandCtMax",
+      roomCommandBytes: "roomCommandBytes", roomCommandCtMax: "roomCommandCtMax", livePreviewCtMax: "livePreviewCtMax",
+      shellInputChars: "shellInputChars", shellPacketCtMax: "shellPacketCtMax",
       page: "sessionPageMax", changes: "sessionChangesMax", search: "sessionMatchesMax",
       searchChars: "sessionSearchChars", usageDays: "usageDaysMax", models: "usageModelsMax",
     })) assert.equal(c.DATA_LIMITS[key], protocol.limits[limit])

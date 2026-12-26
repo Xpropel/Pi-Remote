@@ -60,7 +60,8 @@ test("machine-readable HTTP and socket contracts, browser mirror and handlers st
       assert.deepEqual(entry["x-exclusive-query"] ?? [], directions)
       for (const response of Object.values(entry.responses)) assert(response.headers["X-Request-Id"].required)
       const secured = route.surface === "member" || route.surface === "admin"
-      assert.deepEqual(entry.security, secured ? [{ session: [] }] : [])
+      assert.deepEqual(entry.security, secured ? [{ session: [] }] : route.surface === "host" ? [{ host: [] }] : [])
+      if (method === "put") assert.equal(entry["x-idempotent"], true)
     }
   }
   for (const channel of Object.values(sockets)) {
@@ -81,7 +82,18 @@ test("machine-readable HTTP and socket contracts, browser mirror and handlers st
   assert(refs > expected.length)
   assert.equal(openapi["x-limits"].logins, 32)
   assert.equal(openapi["x-credentialKinds"].host, "pth1")
+  const privacy = openapi["x-privateText"]
+  const marker = new RegExp(privacy.pattern, privacy.flags)
+  for (const prefix of Object.values(openapi["x-credentialKinds"])) assert(marker.test(prefix + "." + "1".repeat(32) + "."))
+  assert(!marker.test("The ptm1 format"))
+  assert.deepEqual(privacy.body, ["name", "device", "title", "message", "rejectionReason"])
   assert.equal(openapi.components.schemas.Name["x-maxUtf16Units"], 64)
+  assert.equal(openapi.components.schemas.Prompt.pattern, "\\S")
+  const body = { message: "  \n", operationId: randomUUID(), projectRevision: 1 }
+  for (const table of [browser, operations]) {
+    assert.equal(table.submitTask.body.is(body), false)
+    assert.equal(table.submitTask.body.is({ ...body, message: "    x\n" }), true)
+  }
   assert.throws(() => routePath("threads", { projectId: "../auth" }))
   assert.throws(() => routePath("messages", { threadId: opaqueId() }, { since: "1", before: "2" }))
   assert.throws(() => routePath("me", {}, { extra: "x" }))
@@ -162,6 +174,17 @@ test("an independently routed HTTP client completes every team operation using t
   const { files } = await call("project", admin, p)
   const file = await call("file", admin, { ...p, fileId: files[0].id })
   assert.equal(file.content, "Snapshot")
+  const inventory = await call("hostSnapshots", hostKey, p)
+  assert.equal(inventory.files[0].id, file.id)
+  assert.equal(inventory.files[0].content, undefined)
+  const publication = await call("publishSnapshots", hostKey, p, {
+    snapshotRevision: inventory.snapshotRevision, projectRevision: inventory.project.revision,
+    files: [{ name: file.name, content: "A new snapshot" }],
+  })
+  assert(publication.changed)
+  assert.notEqual(publication.snapshotRevision, inventory.snapshotRevision)
+  const updated = await call("file", admin, { ...p, fileId: publication.files[0].id })
+  assert.equal(updated.content, "A new snapshot")
   const target = { memberId: invitation.id }
   const before = await call("grants", admin, target)
   const one = await call("grant", admin, { ...target, ...p })
@@ -198,6 +221,12 @@ test("an independently routed HTTP client completes every team operation using t
   assert.equal((await call("project", admin, p)).project.reviewerAvailable, false)
   await call("decideTask", admin, taskRef, { ...mutation(), taskRevision: task.revision, action: "reject" })
   assert.equal((await call("history", writer, p)).items[0].id, task.id)
+  const revised = await call("submitTask", writer, th, {
+    ...mutation(), message: "Revision", retryOf: { ...taskRef, taskRevision: 2 },
+  })
+  assert.equal(revised.state, "approval")
+  assert.equal((await call("history", writer, p)).total, 0)
+  assert.equal((await call("task", writer, taskRef)).state, "dismissed")
   assert.deepEqual((await call("messages", writer, th)).items, [])
   await call("deleteThread", admin, th, { ...mutation(), proof })
   await call("logout", writer, {}, {})

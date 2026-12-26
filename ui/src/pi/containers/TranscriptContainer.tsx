@@ -184,10 +184,14 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
               ? `Retrying (${activeRetry.attempt}/${activeRetry.maxAttempts})…`
               : "Retrying…"
             : relay.activity || undefined
-  const expanded = useMemo(
-    () => liveExpandedOf(liveItems, { running: busy, waiting, paneOpen: variant === "desktop" && ui.pane != null }),
+  // Body deltas often change only text. Keep the same expansion keys
+  // while a thinking block or command stays open so the preceding turns
+  // retain their memoized views.
+  const expandedKey = useMemo(
+    () => JSON.stringify(liveExpandedOf(liveItems, { running: busy, waiting, paneOpen: variant === "desktop" && ui.pane != null })),
     [liveItems, busy, waiting, variant, ui.pane],
   )
+  const expanded = useMemo(() => JSON.parse(expandedKey) as string[], [expandedKey])
   const subagents = useMemo(() => subagentsOf(relay.agentState), [relay.agentState])
 
   // Fetch original image (get_image): tracks loading state per entryId + blockIndex; clears on session switch
@@ -230,29 +234,29 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   })
   const retrySend = useMessageRetry(relay)
   const notify = relay.notify
-  const queueSendNow = relay.queueSendNow
-  const queueCancel = relay.queueCancel
-  const runCommand = relay.runCommand
-  const lazySessionId = relay.lazySession?.id ?? null
   const forkingRef = useRef(false)
-  const busyRef = useRef(false)
   const legacy = useLegacyStyle()
-  const legacyRef = useRef(legacy)
+  // Context is read by every rendered turn. Only event handlers need the
+  // latest draft, retry settings and command functions. Bind them after
+  // commit instead of replacing the context on every keystroke or token.
+  const handlers = useRef({ owner, relay, retrySend, legacy })
   useLayoutEffect(() => {
-    busyRef.current = relay.busy
-    legacyRef.current = legacy
-  }, [relay.busy, legacy])
+    handlers.current = { owner, relay, retrySend, legacy }
+  }, [owner, relay, retrySend, legacy])
   const scope = JSON.stringify([relay.relayUrl, owner])
   const [picker, setChoices] = useState<{ scope: string; paths: string[] } | null>(null)
   if (picker && picker.scope !== scope) setChoices(null)
   const actions = useMemo<PiTranscriptActions>(
     () => ({
       openFile: (path, origin) => {
+        if (handlers.current.owner !== owner) return
         const targets = fileRefChoices(path, itemsRef.current, origin)
         if (targets.length > 1) setChoices({ scope, paths: targets })
         else act.openFile(targets[0])
       },
-      retrySend,
+      retrySend: (item) => {
+        if (handlers.current.owner === owner) handlers.current.retrySend(item)
+      },
       // F4: queued-bubble actions. Send-now shares the queue panel's lock
       // and honors the same "send-now behavior" preference; cancel drops
       // the bubble via the relay's queue-drop path; edit opens the queue
@@ -260,8 +264,9 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       // owns full-text fetch and conflict handling.
       queueSendNow: (item: PiUserItem) => {
         const id = item.queueId
-        if (!id || !sharedSendNowLock.begin(id)) return
-        void queueSendNow(id, legacyRef.current.queueSend === "interrupt").then(
+        const current = handlers.current
+        if (current.owner !== owner || !id || !sharedSendNowLock.begin(id)) return
+        void current.relay.queueSendNow(id, current.legacy.queueSend === "interrupt").then(
           () => sharedSendNowLock.end(id),
           (error) => {
             sharedSendNowLock.end(id)
@@ -270,15 +275,17 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         )
       },
       queueCancel: (item: PiUserItem) => {
-        if (!item.queueId) return
-        void queueCancel(item.queueId).catch((error) => notify(commandErrorText(error, t("Queue operation failed")), "bad"))
+        if (handlers.current.owner !== owner || !item.queueId) return
+        void handlers.current.relay.queueCancel(item.queueId).catch((error) => notify(commandErrorText(error, t("Queue operation failed")), "bad"))
       },
-      queueEdit: (item) => item.queueId && openQueueEdit(act, variant, item.queueId),
+      queueEdit: (item) => handlers.current.owner === owner && item.queueId && openQueueEdit(act, variant, item.queueId),
       regenerate: () => {
+        if (handlers.current.owner !== owner) return
         hapticImpact("light")
-        void runRegenerateNow(relay)
+        void runRegenerateNow(handlers.current.relay)
       },
       copyReply: async (item) => {
+        if (handlers.current.owner !== owner) return false
         const text = turnTextOf(itemsRef.current, item.key)
         if (!text) return false
         const ok = await piCopyText(text)
@@ -286,9 +293,11 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         return ok
       },
       forkReply: async (item) => {
-        if (!roomId || forkingRef.current) return
+        if (!roomId || forkingRef.current || handlers.current.owner !== owner) return
+        const { relay } = handlers.current
+        const { runCommand, lazySession: lazy } = relay
         const selection = relay.captureDraft()
-        if (lazySessionId === roomId && lazy) {
+        if (lazy?.id === roomId) {
           const entryId = item.key.startsWith("archive-") ? item.key.slice("archive-".length) : ""
           if (!entryId) {
             notify(t("Could not locate this turn in the session tree"), "bad")
@@ -299,7 +308,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           })
           return
         }
-        if (busyRef.current) {
+        if (relay.busy) {
           notify(t("Wait for the current response to finish before branching"))
           return
         }
@@ -332,6 +341,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         return ref ? loadMap[imageKey(ref)] : undefined
       },
       quoteSelection: (selected) => {
+        if (handlers.current.owner !== owner) return
+        const { relay } = handlers.current
         const clean = selected.trim().slice(0, 1200)
         if (!clean) return
         const quoted = clean
@@ -345,7 +356,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         input?.focus()
       },
     }),
-    [act, variant, roomId, lazySessionId, scope, setChoices, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, lazy, relay],
+    [act, variant, roomId, owner, scope, setChoices, notify, loadImage, loadMap, itemsRef],
   )
 
   // Stream top line: shell notice + local archive / loading snapshot + backfill status
@@ -377,8 +388,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     (!storage?.deviceId || !relay.inbox.some(row => row.roomId === roomId && row.subkind === "turn" &&
       row.deviceId && row.deviceId !== storage.deviceId)))
   const history = lazy ? null : historyTopLineOf(relay.history, roomId)
-  if (history) own.push(history)
-  const lines: PiStreamTopLineItem[] = own.map((l) => ({
+  const line = (l: PiTopLine): PiStreamTopLineItem => ({
     text: l.text,
     tone: l.tone,
     spinner: l.spinner,
@@ -395,7 +405,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
               act.openSettings()
             }
           : undefined,
-  }))
+  })
+  const lines = own.map(line)
   const topLine: ReactNode =
     extras?.topLine != null || lines.length > 0 ? (
       <>
@@ -446,6 +457,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       <PiTranscript
         ref={stickRef}
         items={markedItems}
+        history={history ? { line: line(history), loads: relay.history.loads } : undefined}
         variant={variant}
         density={ui.prefs.density}
         now={now}

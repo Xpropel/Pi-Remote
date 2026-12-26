@@ -39,6 +39,11 @@ export const credential = model("Credential", string({ min: 1, max: 256 }))
 export const credentialKinds = Object.freeze({
   member: "ptm1", invite: "pti1", host: "pth1", enrollment: "pte1", session: "pts1",
 })
+// A name field can truncate a pasted key. Recognize the namespace and
+// team ID even when some or all of the secret did not fit.
+export const credentialMarker = /pt[miehs]1\.[a-f0-9]{32}\./i
+export const hasTeamCredential = (text        ) => credentialMarker.test(text)
+export const sharedTextFields = ["name", "device", "title", "message", "rejectionReason"]
 export const loginDevice = model("LoginDevice", object({
   id, created: timestamp, current: bool, online: bool,
   platform: choice("android", "ios", "windows", "macos", "linux", "other"),
@@ -47,7 +52,7 @@ export const role = model("Role", choice("member", "admin"))
 export const bits = model("PermissionBits", integer(0, 127))
 export const fileName = model("SnapshotName", string({ min: 1, max: 150 }))
 export const fileContent = model("SnapshotContent", string({ bytes: limits.fileBytes }))
-export const prompt = model("Prompt", string({ min: 1, bytes: limits.promptBytes }))
+export const prompt = model("Prompt", string({ min: 1, bytes: limits.promptBytes, pattern: /\S/ }))
 export const reply = model("Reply", string({ min: 1, bytes: limits.responseBytes }))
 
 const memberFields = { id, name, role, revision }
@@ -69,6 +74,13 @@ export const device = model("DeviceProject", object({
   ...projectFields, online: bool, enrolled: bool, expires: nullable(timestamp), owner, reviewers: nullable(integer()),
 }))
 export const snapshot = model("Snapshot", object({ id, name: fileName }))
+export const sharedFiles = array(object({ name: fileName, content: fileContent }), limits.files)
+const publishedFile = model("PublishedFile", object({
+  id, name: fileName, bytes: integer(0, limits.fileBytes), sha256: string({ pattern: /^[a-f0-9]{64}$/ }),
+}))
+const inventory = { project, snapshotRevision: id, files: array(publishedFile, limits.files) }
+export const snapshotInventory = model("SnapshotInventory", object(inventory))
+export const snapshotPublication = model("SnapshotPublication", object({ ...inventory, changed: bool }))
 export const thread = model("Thread", object({ id, title, updated: timestamp }))
 export const initialGrants = model("InitialGrants", dictionary(id, object({
   projectRevision: revision, bits: integer(1, 127),
@@ -91,6 +103,8 @@ export const taskIssue = model("TaskIssue", nullable(choice(...taskIssues)))
 export const taskSection = model("TaskSection", choice("active", "reviews", "history"))
 export const decision = model("Decision", choice("approve", "reject", "cancel", "dismiss"))
 export const rejectionReason = model("RejectionReason", string({ min: 1, max: limits.rejectionUnits }))
+export const retrySource = model("RetrySource", object({ taskId: id, taskRevision: revision }))
+
 const taskFields = { id, threadId: id, revision }
 export const taskStatus = model("TaskStatus", object({ ...taskFields, state: choice(...activeStates) }))
 export const taskItem = model("TaskItem", object({

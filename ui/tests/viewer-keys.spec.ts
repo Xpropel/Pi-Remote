@@ -1,55 +1,7 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test } from "@playwright/test"
 import { randomBytes, randomUUID } from "node:crypto"
-import { createIdentityBackup } from "../src/pi/settings/pages/identityBackup"
 import { openDataRelay } from "../../test/helpers/data-relay.mjs"
-
-async function register(page: Page, relay: Awaited<ReturnType<typeof openDataRelay>>["relay"], admin: string) {
-  const requests: string[] = []
-  const received: string[] = []
-  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
-    const server = client.connectToServer()
-    client.onMessage(raw => {
-      const { type } = JSON.parse(String(raw))
-      if (["ack_report", "content_key_request", "content_key_grant", "viewer_register"].includes(type)) requests.push(type)
-      server.send(raw)
-    })
-    server.onMessage(raw => {
-      const { type } = JSON.parse(String(raw))
-      if (["content_key_request", "content_key_grant"].includes(type)) received.push(type)
-      client.send(raw)
-    })
-  })
-  const home = "http://127.0.0.1:" + relay.viewerPort + "/"
-  await page.goto(home)
-  await page.getByLabel("Viewer token", { exact: true }).fill(relay.cfg.viewerToken)
-  await page.getByRole("button", { name: "Connect", exact: true }).click()
-  const open = async () => {
-    await page.getByRole("button", { name: "Settings", exact: true }).click()
-    await page.getByRole("button", { name: "Device", exact: true }).click()
-  }
-  await open()
-  await page.getByRole("button", { name: "Enable viewer identity", exact: true }).click()
-  await page.locator("[data-pi-registration] input").fill(admin)
-  await page.getByRole("checkbox", { name: /I understand the risk/ }).check()
-  await page.getByRole("button", { name: "Confirm enable", exact: true }).click()
-  await expect.poll(() => requests.filter(t => t === "content_key_request").length).toBe(1)
-  await expect(page.getByText(/waiting for the account content key/).first()).toBeVisible()
-  return { requests, received, open }
-}
-
-async function restoreBackup(page: Page) {
-  // Generate in memory only. The real browser import path must report
-  // the recovered key before an existing waiter can receive a grant.
-  const passphrase = randomUUID()
-  const pkg = await createIdentityBackup({ ack: randomBytes(32), passphrase })
-  await page.getByRole("button", { name: "Import backup", exact: true }).click()
-  const picker = page.waitForEvent("filechooser")
-  await page.getByRole("button", { name: "Choose backup file", exact: true }).click()
-  await (await picker).setFiles({ name: "test-backup.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(pkg)) })
-  await page.getByLabel("Backup password", { exact: true }).fill(passphrase)
-  await page.getByRole("button", { name: "Import and restore content key", exact: true }).click()
-  await expect(page.getByRole("button", { name: "Export backup", exact: true })).toBeVisible()
-}
+import { openKeyedRoom, register, restoreBackup } from "./keyedRoom"
 
 test("a newly trusted viewer receives one key without a room, then reconnects with only a report", async ({ page, browser }) => {
   const admin = randomUUID()
@@ -77,5 +29,50 @@ test("a newly trusted viewer receives one key without a room, then reconnects wi
     await page.close()
     await extra.close()
     await host.close()
+  }
+})
+
+// A real authenticated relay and browser, with a disposable keyed
+// publisher standing in for Pi. Hold the final message until the DOM
+// proves that each intermediate fragment has actually been decrypted.
+test("joining or reloading an encrypted live reply resumes a single bubble before completion", async ({ page }) => {
+  const { host, room, roomKey, show, sealAckText, keyBarrier, close } = await openKeyedRoom(page)
+  try {
+    const timestamp = Date.now()
+    const update = (event: object) => host.send({ type: "event", room, event })
+    const message = (text: string, stopReason = "pending") => ({
+      enc: 1, role: "assistant", h: randomBytes(32).toString("hex"),
+      ct: sealAckText(roomKey, JSON.stringify({ role: "assistant", content: [{ type: "text", text }], timestamp, stopReason })),
+    })
+    const part = (text: string) => update({ type: "message_update", assistantMessageEvent: {
+      type: "text_delta", contentIndex: 0, enc: 1, delta: sealAckText(roomKey, text),
+    } })
+    const resume = async (text: string) => {
+      const { requestId } = await host.type("live_preview_request", (frame: { room: string }) => frame.room === room, 6000)
+      host.send({ type: "live_preview_result", room, requestId, ok: true, message: message(text) })
+      await expect(page.getByText(text, { exact: true })).toHaveCount(1)
+      await expect(page.getByText(text, { exact: true })).toBeVisible()
+    }
+    host.send({ type: "state", room, busy: true })
+    update({ type: "message_start", message: message("") })
+    part("Reading")
+    await keyBarrier(host)
+    await show()
+    await resume("Reading")
+    part(" the document")
+    await expect(page.getByText("Reading the document", { exact: true })).toBeVisible()
+    await page.reload()
+    await resume("Reading the document")
+    part(" again")
+    const answer = "Reading the document again"
+    await expect(page.getByText(answer, { exact: true })).toHaveCount(1)
+    update({ type: "message_end", message: message(answer, "stop") })
+    host.send({ type: "state", room, busy: false })
+    await keyBarrier(host)
+    await page.reload()
+    await expect(page.getByText(answer, { exact: true })).toHaveCount(1)
+    expect(host.frames.filter((frame: { type: string }) => frame.type === "live_preview_request")).toHaveLength(2)
+  } finally {
+    await close()
   }
 })

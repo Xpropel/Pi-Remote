@@ -327,10 +327,46 @@ function linkifyBareFileChildren(children: ReactNode): ReactNode {
   return changed ? output : children
 }
 
-/**
- * Element mapping: # / ## = section heading (h3, 15/600, e.g. "Changes", "Tests"); ###+ = subheading (h4, 14/600, matching replica h node).
- * Avoid larger display sizes in chat: replies are conversation, not documents. Fences use PiCodeBlock; tables/blockquotes/tasks match node renderer.
- */
+function ReplyTable({ children }: { children?: ReactNode }) {
+  return (
+    <div data-pi-part="table" className={TABLE_WRAP}>
+      <table
+        className={cn(
+          TABLE,
+          "[&_thead_tr]:border-b [&_thead_tr]:border-(--cw-border) [&_tbody_tr]:border-b [&_tbody_tr]:border-(--cw-divider)",
+        )}
+      >
+        {children}
+      </table>
+    </div>
+  )
+}
+
+// Streaming a plain table appends rows. Reuse each unchanged row, including
+// its file links, while preserving one native table for the full report.
+const TableRow = memo(function TableRow({ line, header = false }: { line: string; header?: boolean }) {
+  const Cell = header ? "th" : "td"
+  return (
+    <tr>
+      {line.slice(1, -1).split("|").map((value, i) => (
+        <Cell key={i} className={header ? TH : TD}>{linkifyBareFileChildren(value.trim())}</Cell>
+      ))}
+    </tr>
+  )
+})
+
+export function PlainReplyTable({ rows }: { rows: readonly string[] }) {
+  return (
+    <AgentProse data-pi-part="prose">
+      <ReplyTable>
+        <thead><TableRow line={rows[0]} header /></thead>
+        <tbody>{rows.slice(2).map((line, i) => <TableRow key={i} line={line} />)}</tbody>
+      </ReplyTable>
+    </AgentProse>
+  )
+}
+
+/** Reply headings use the same compact sizes as the structured node renderer. */
 const MD_COMPONENTS: Components = {
   p: ({ children }) => <p>{linkifyBareFileChildren(children)}</p>,
   h1: ({ children }) => <h3>{linkifyBareFileChildren(children)}</h3>,
@@ -350,18 +386,7 @@ const MD_COMPONENTS: Components = {
   },
   code: MdCode,
   a: MdAnchor,
-  table: ({ children }) => (
-    <div data-pi-part="table" className={TABLE_WRAP}>
-      <table
-        className={cn(
-          TABLE,
-          "[&_thead_tr]:border-b [&_thead_tr]:border-(--cw-border) [&_tbody_tr]:border-b [&_tbody_tr]:border-(--cw-divider)",
-        )}
-      >
-        {children}
-      </table>
-    </div>
-  ),
+  table: ReplyTable,
   th: ({ children }) => <th className={TH}>{linkifyBareFileChildren(children)}</th>,
   td: ({ children }) => <td className={TD}>{linkifyBareFileChildren(children)}</td>,
   blockquote: ({ children }) => <blockquote className={QUOTE}>{linkifyBareFileChildren(children)}</blockquote>,

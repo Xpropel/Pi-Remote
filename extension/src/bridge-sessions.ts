@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { NAME_SCAN_FILES, RemoteError, relayUrlOf } from "./constants";
+import { NAME_SCAN_FILES, PROTOCOL, RemoteError, relayUrlOf } from "./constants";
 import { attachDiagState, deviceIdentity, log, readFdBytes } from "./diag";
 import { setWindowControl, stopAttachWindow } from "./auto-online";
 import { msgText, shrinkEntryDeep } from "./event-projection";
@@ -251,6 +251,17 @@ export function bridgeResolveSession(bridge: any, q: string): any {
   return null;
 }
 
+function sessionNodeId(value: unknown): value is string {
+  return typeof value === "string" && /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(value);
+}
+
+function currentSessionNode(sm: any, id: string) {
+  const entry = typeof sm.getEntry === "function" ? sm.getEntry(id) :
+    sm.getEntries?.()?.find((e: any) => e?.id === id);
+  if (!entry || entry.id !== id) throw new RemoteError("not_found");
+  return entry;
+}
+
 /** Normalize session-op args: **remote commands and manual /pi-remote share one path** so defaults/validation never drift. */
 export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any {
   const a = raw || {};
@@ -276,6 +287,8 @@ export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any 
     return { sessionPath };
   }
   if (kind === "fork") {
+    if ((a.entryId !== undefined && !sessionNodeId(a.entryId)) ||
+        (a.position !== undefined && a.position !== "at" && a.position !== "before")) throw new RemoteError("bad_args");
     let entryId = a.entryId ? String(a.entryId) : "";
     if (!entryId) {
       const ms = bridge.cmdGetForkMessages().messages;
@@ -287,12 +300,14 @@ export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any 
     return out;
   }
   if (kind === "navigate_tree") {
-    let targetId = String(a.targetId || a.entryId || "").trim();
+    if ((a.targetId !== undefined && !sessionNodeId(a.targetId)) || (a.entryId !== undefined && !sessionNodeId(a.entryId)) ||
+        (a.targetId && a.entryId && a.entryId !== a.targetId)) throw new RemoteError("bad_args");
+    let targetId = a.targetId || a.entryId || "";
     if (!targetId) {
       // Default to current leaf when omitted
-      const tree = bridge.cmdGetTree();
-      if (!tree || !tree.leafId) throw new RemoteError("bad_args", "navigate_tree requires targetId (use get_tree to get node ids)");
-      targetId = String(tree.leafId);
+      const leaf = bridge.ctx?.sessionManager?.getLeafId?.();
+      if (!sessionNodeId(leaf)) throw new RemoteError("bad_args", "navigate_tree requires targetId (use get_tree to get node ids)");
+      targetId = leaf;
     }
     const out: any = { targetId };
     // Matches pi navigateTree(targetId, {summarize}); only generate a summary when explicitly true.
@@ -459,15 +474,36 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const access = bridge.shareGeneration || 0;
   const socket = bridge.ws;
   const room = bridge.roomId;
+  const generation = bridge.gen;
+  const nodeId = kind === "fork" ? opArgs.entryId : kind === "navigate_tree" ? opArgs.targetId : null;
+  // Validate before interrupting a live reply. A missing "before" target
+  // must never turn into a new empty session.
+  const selected = nodeId ? currentSessionNode(sm, nodeId) : null;
+  const parentId = selected?.parentId, selectedType = selected?.type;
+  const user = selectedType === "message" && selected?.message?.role === "user";
+  const forkBefore = kind === "fork" && (opArgs.position ?? (user ? "before" : "at")) === "before";
+  const forkText = forkBefore && user ? msgText(selected.message).trim() || null : null;
+  if (forkText && !commandCtx) {
+    // A successful fork must return the complete draft, or the user can
+    // mistake an oversized result for a failed operation and retry it.
+    const bytes = PROTOCOL.limits.roomCommandBytes - 64 * 1024;
+    if (forkText.length > bytes || (forkText.length * 6 > bytes && Buffer.byteLength(JSON.stringify(forkText)) > bytes)) {
+      throw new RemoteError("payload_too_large");
+    }
+  }
   const target = opArgs.sessionPath || opArgs.parentSession;
   const revision = target && switchRevision(bridge, target);
   if (kind === "switch_session" && args?.fileRevision !== undefined && args.fileRevision !== revision) {
     throw new RemoteError("revision_conflict", "The selected session changed. Refresh the list and try again.");
   }
   await bridge.settleBeforeSessionOp(kind);
-  if (room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+  if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
       access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
     throw new RemoteError("session_switched", "The target session is no longer shared.");
+  }
+  if (selected) {
+    const current = currentSessionNode(sm, nodeId);
+    if (current.parentId !== parentId || current.type !== selectedType) throw new RemoteError("session_switched");
   }
   const before = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   const norm = (p: any) => (p ? String(p).replace(/\\/g, "/") : null);
@@ -521,7 +557,6 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   }
   bridge.snapshotPreSwitchContext(sm);
   let newFile: string | null = null;
-  let forkText: string | null = null;
   if (kind === "new_session") {
     const r = sm.newSession(opArgs.parentSession ? { parentSession: opArgs.parentSession } : {});
     newFile = typeof r === "string" ? r : bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
@@ -531,15 +566,9 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   } else if (kind === "fork") {
     // Official fork semantics: position==="before" (or default for user messages) branches at parentId and prefills text;
     // position==="at" (or default for non-user entries) branches at the selected entry without prefilling text.
-    const entries = typeof sm.getEntries === "function" ? (bridge.safeRead(() => sm.getEntries(), []) || []) : [];
-    const selectedEntry = entries.find((e: any) => e && String(e.id) === String(opArgs.entryId))
-      || (typeof sm.getEntry === "function" ? bridge.safeRead(() => sm.getEntry(opArgs.entryId), null) : null);
-    const isUser = !!(selectedEntry?.type === "message" && selectedEntry?.message?.role === "user");
-    const pos = opArgs.position || (isUser ? "before" : "at");
-    if (pos === "before") {
-      forkText = isUser ? (msgText(selectedEntry.message).trim() || null) : null;
-      const r = selectedEntry?.parentId
-        ? sm.createBranchedSession(selectedEntry.parentId)
+    if (forkBefore) {
+      const r = parentId
+        ? sm.createBranchedSession(parentId)
         : sm.newSession(before ? { parentSession: before } : {});
       newFile = typeof r === "string" ? r : bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
     } else {

@@ -2,7 +2,7 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { isOwnSendAppended, lastKeyOf, newItemsAfter } from "../ui/src/pi/model/transcriptWindow.ts"
+import { isOwnSendAppended, lastKeyOf, newItemsAfter, readingWindow } from "../ui/src/pi/model/transcriptWindow.ts"
 import { modelMenuListOf, PI_MODEL_MENU_UNCONFIGURED_MAX } from "../ui/src/pi/model/models.ts"
 
 const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
@@ -29,11 +29,19 @@ describe("O-R1 stick-to-bottom: new message count and own sends", () => {
     assert.equal(isOwnSendAppended([{ key: "e2", kind: "user", from: "local" }], "e2"), false)
     assert.equal(isOwnSendAppended([], null), false)
   })
-  test("PiTranscript: mark stores key + index; calls scrollToBottom after own send", () => {
-    const src = read("components/pi/conversation/PiTranscript.tsx")
-    assert.match(src, /setMark\(\{ key: lastKey, at: items\.length - 1 \}\)/)
-    assert.match(src, /newItemsAfter\(items, mark\?\.key \?\? null, mark\?\.at\)/)
-    assert.match(src, /if \(isOwnSendAppended\(items, prev\)\) scrollToBottom\(\)/)
+  test("an older reading window holds remote arrivals and includes the outgoing message when returning to the latest page", () => {
+    const history = Array.from({ length: 650 }, (_, i) => ({ key: "m" + i }))
+    const older = readingWindow(history, readingWindow(history, null).earlierKey)
+    const mark = { key: lastKeyOf(history), at: history.length - 1 }
+    const remote = [...history, { key: "answer", kind: "assistant" }]
+    assert.equal(newItemsAfter(remote, mark.key, mark.at), 1)
+    assert.equal(isOwnSendAppended(remote, mark.key), false)
+    assert.deepEqual(readingWindow(remote, older.visible[0].key).visible, older.visible)
+    const sent = [...remote, { key: "echo", kind: "user", from: "local" }]
+    assert.equal(isOwnSendAppended(sent, lastKeyOf(remote)), true)
+    const latest = readingWindow(sent, null)
+    assert.equal(lastKeyOf(latest.visible), "echo")
+    assert.equal(latest.newer, 0)
   })
 })
 

@@ -112,7 +112,7 @@ jobs:
 
       - name: Build web bundle
         working-directory: ui
-        run: npx tsc -b && npm run build
+        run: npm run build
 
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
@@ -122,46 +122,7 @@ jobs:
 
       - name: Package device & relay archives
         run: |
-          mkdir -p dist/release-packages
-          BASE_ITEMS=(
-            .env.example
-            LICENSE
-            README.md
-            README.zh-CN.md
-            DOC
-            package.json
-            package-lock.json
-            protocol/v5.json
-            relay
-            team
-            deploy
-            web
-          )
-          EXCLUDES=(
-            -x "relay/config.json"
-            -x "team/config.json"
-            -x "relay/data/*"
-            -x "team/data/*"
-            -x "node_modules/*"
-            -x "*/node_modules/*"
-            -x ".env"
-            -x "*/.env"
-            -x "*.DS_Store"
-            -x "._*"
-            -x "*/._*"
-          )
-
-          RELAY_ZIP="dist/release-packages/Pi-Remote-relay-${TAG}.zip"
-          zip -qry "$RELAY_ZIP" "${BASE_ITEMS[@]}" "${EXCLUDES[@]}"
-
-          DEVICE_BASE="dist/release-packages/Pi-Remote-device-linux-${TAG}.zip"
-          zip -qry "$DEVICE_BASE" "${BASE_ITEMS[@]}" extension/pi-remote-sync.ts "${EXCLUDES[@]}"
-          # Personal setup verifies its build against the locked UI sources.
-          # Add only tracked files, never node_modules, local env, or caches.
-          git -c core.quotePath=false ls-files ui | zip -q "$DEVICE_BASE" -@
-          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-macos-${TAG}.zip"
-          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-windows-${TAG}.zip"
-
+          npm run package:release -- "$TAG"
           ls -lh dist/release-packages/
 
       - name: Verify archive contents & hygiene
@@ -175,13 +136,18 @@ jobs:
               "relay/config.example.json" \
               "team/config.example.json" \
               "team/config.js" \
+              "team/protocol/contract.mjs" \
+              "team/protocol/openapi.cjs" \
+              "protocol/personal-v5.schema.json" \
+              "relay/api/contract.mjs" \
+              "deploy/relay-files.txt" \
               "README.md" \
               "README.zh-CN.md" \
               ".env.example"; do
               grep -qxF "$required" <<<"$LIST" || { echo "Missing $required in $z"; exit 1; }
             done
             if [[ "$z" == *"-device-"* ]]; then
-              for src in extension/pi-remote-sync.ts ui/index.html ui/package-lock.json ui/src/pi/main.tsx; do
+              for src in deploy/web-build.json deploy/lib/account-keys.cjs deploy/lib/contract.generated.mjs extension/pi-remote-sync.ts ui/index.html ui/package-lock.json ui/src/pi/main.tsx; do
                 grep -qxF "$src" <<<"$LIST" || { echo "Missing $src in $z"; exit 1; }
               done
             fi
@@ -192,6 +158,9 @@ jobs:
             fi
           done
           echo "All package archives passed hygiene checks."
+
+      - name: Start both servers from isolated release archives
+        run: node --no-experimental-strip-types test/labs/release.mjs
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4

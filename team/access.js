@@ -1,7 +1,7 @@
 "use strict";
 
 const { createHash, randomBytes, timingSafeEqual } = require("node:crypto");
-const { rights, has: permits, operationId, credentialKinds: prefix } = require("./protocol/models.mjs");
+const { rights, has: permits, hasTeamCredential, operationId, credentialKinds: prefix } = require("./protocol/models.mjs");
 
 // Scope comes from the authenticated session, never from the request body.
 class TeamError extends Error {
@@ -21,14 +21,21 @@ function requestId(value) {
   check(operationId.is(value));
   return value;
 }
-function text(value, max = 64) {
+function normalized(value, max = 64) {
   check(typeof value === "string");
   const clean = value.trim().normalize("NFC");
   check(clean.length > 0 && clean.length <= max && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(clean));
   return clean;
 }
+function text(value, max) {
+  const clean = normalized(value, max);
+  check(!hasTeamCredential(clean), "private_content");
+  return clean;
+}
 function identity(value) {
-  return text(value).normalize("NFKC").toLowerCase();
+  // Existing member lookups, including offline recovery, never create a
+  // new public label. Keep their normalization stable across upgrades.
+  return normalized(value).normalize("NFKC").toLowerCase();
 }
 function checkedMask(value) {
   check(Number.isInteger(value) && value >= 0 && value <= 127);

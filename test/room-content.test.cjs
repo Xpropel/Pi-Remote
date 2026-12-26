@@ -266,3 +266,296 @@ test("live and late subscribers get only the sealed queue and status, while a ca
   assert.equal(JSON.stringify(viewer.frames).includes(marker), false);
   assert.equal(relay.store.info(room).msgCount, 0);
 });
+
+async function liveRoom(t) {
+  const ctx = await setup(t);
+  const { relay, host, admin, pointer, seal, open } = ctx;
+  const watch = async (name, subscribe = true) => {
+    const client = await enrollReader(t, relay, admin, name);
+    await reportKey(client, pointer.ackFp);
+    if (subscribe) await join(client);
+    return client;
+  };
+  const join = async (client, extras = {}) => {
+    client.send({ type: "subscribe", room, ...extras });
+    return client.type("snapshot", f => f.room === room);
+  };
+  const update = event => host.send({ type: "event", room, event });
+  const envelope = (text, stopReason = "pending") => ({
+    enc: 1, role: "assistant", h: random(32),
+    ct: seal({ role: "assistant", timestamp: 1337, content: [{ type: "text", text }], stopReason }),
+  });
+  async function start() {
+    host.send({ type: "state", room, busy: true });
+    update({ type: "message_start", message: envelope("") });
+    await keyBarrier(host);
+  }
+  function end(text) {
+    update({ type: "message_end", message: envelope(text, "stop") });
+  }
+  const request = () => host.type("live_preview_request", f => f.room === room);
+  const respond = (job, message, fields = {}) =>
+    host.send({ type: "live_preview_result", requestId: job.requestId, room, ok: true, message, ...fields });
+  const preview = client => client.type("room_event", f => f.event?.type === "live_preview");
+  const count = client => client.frames.filter(f => f.event?.type === "live_preview").length;
+  return { ...ctx, open, watch, join, update, envelope, start, end, request, respond, preview, count };
+}
+
+test("a single encrypted projection reaches only concurrent joiners, ordered before subsequent deltas", async t => {
+  const { relay, host, viewer, watch, join, update, envelope, start, request, respond, preview, count, open, seal } = await liveRoom(t);
+  await join(viewer);
+  await start();
+  const initial = random();
+  update({ type: "message_update", assistantMessageEvent: { type: "text_delta", enc: 1, delta: seal(initial) } });
+  const b = await watch("second");
+  const pending = await request();
+  assert.match(pending.requestId, /^[0-9a-f]{32}$/);
+  const c = await watch("third");
+  const d = await watch("fourth");
+  d.send({ type: "unsubscribe" });
+  await keyBarrier(d);
+  const msg = envelope(initial);
+  respond({ requestId: random() }, msg);
+  update({ type: "live_preview", message: msg, resume: true });
+  respond(pending, msg);
+  respond(pending, msg);
+  update({ type: "message_update", assistantMessageEvent: { type: "text_delta", enc: 1, delta: seal("after") } });
+  for (const peer of [b, c]) {
+    const caught = await preview(peer);
+    const after = await peer.type("room_event", f => f.event?.type === "message_update");
+    assert.ok(peer.frames.indexOf(caught) < peer.frames.indexOf(after));
+    assert.equal(caught.event.resume, true);
+    assert.deepEqual(caught.event.message, msg);
+    assert.equal(open(caught.event.message.ct).content[0].text, initial);
+    assert.equal(open(after.event.assistantMessageEvent.delta), "after");
+    assert.equal(count(peer), 1);
+    assert.equal(JSON.stringify(peer.frames).includes(initial), false);
+  }
+  await keyBarrier(viewer);
+  await keyBarrier(d);
+  assert.equal(count(viewer), 0);
+  assert.equal(count(d), 0);
+  assert.equal(host.frames.filter(f => f.type === "live_preview_request").length, 1);
+  const record = relay.rooms.peek(room);
+  assert.equal(record.livePull, null);
+  assert.equal(record.assistantDraft, null);
+  assert.equal(relay.store.info(room).msgCount, 0, "resume must not insert a message");
+});
+
+test("an encrypted delta subscriber resumes, but a late preview cannot replace a final or a different turn", async t => {
+  const { host, viewer, join, start, end, request, respond, envelope, preview, count } = await liveRoom(t);
+  const first = await join(viewer);
+  viewer.send({ type: "unsubscribe" });
+  await keyBarrier(viewer);
+  await start();
+  const snapshot = await join(viewer, { since: { rev: first.rev, seq: first.seq } });
+  assert.equal(snapshot.delta, true);
+  const job = await request();
+  const msg = envelope("active");
+  respond(job, msg, { partial: true });
+  const got = await preview(viewer);
+  assert.equal(got.event.partial, true);
+  await join(viewer);
+  const late = await request();
+  end("done");
+  respond(late, msg);
+  await viewer.type("room_event", f => f.event?.type === "message_end");
+  await start();
+  respond(late, msg);
+  await keyBarrier(host);
+  await keyBarrier(viewer);
+  assert.equal(count(viewer), 1);
+});
+
+test("room projection cannot be supplied by another socket or expose an oversized or mixed plaintext frame", async t => {
+  const { host, relay, viewer, join, watch, start, request, respond, envelope, count, preview } = await liveRoom(t);
+  const other = await watch("wrong", false);
+  await start();
+  for (const extra of [{ content: "private" }, { ct: "a".repeat(limits.livePreviewCtMax + 4) }, { role: "user" }]) {
+    await join(viewer);
+    const job = await request();
+    respond(job, { ...envelope("active"), ...extra });
+    await keyBarrier(host);
+    assert.equal(relay.rooms.peek(room).livePull, null);
+  }
+  await join(viewer);
+  const job = await request();
+  other.send({ type: "live_preview_result", requestId: job.requestId, room, ok: true, message: envelope("wrong") });
+  await keyBarrier(other);
+  await keyBarrier(viewer);
+  assert.equal(count(viewer), 0);
+  const expected = envelope("active");
+  respond(job, expected);
+  assert.deepEqual((await preview(viewer)).event.message, expected);
+  assert.equal(count(viewer), 1);
+});
+
+test("content search and export share a key on the exact two endpoints and never return stale or plaintext payloads", async t => {
+  const { host, viewer, seal, open, key } = await setup(t, false);
+  const { observation, publisher } = require("./helpers/catalog.cjs");
+  host.send({ type: "device_register", device: {
+    id: deviceId, sessionAccess: "all", name: "Studio", platform: "linux", projects: [roomInfo.cwd],
+  } });
+  const roster = await host.type("room_list", f => f.devices.some(d => d.id === deviceId && d.accessRevision));
+  const { accessRevision } = roster.devices.find(d => d.id === deviceId);
+  const row = observation({ id: room, cwd: roomInfo.cwd });
+  await publisher({
+    auth: host.frames.find(f => f.type === "auth_result"), send: frame => host.send(frame),
+    next: filter => host.wait(filter),
+  }, deviceId).publish([row], { full: true });
+  async function query(op, params) {
+    const id = random(8);
+    viewer.send({ type: "query", id, op, params: { ...params, deviceId, accessRevision } });
+    return viewer.type("result", f => f.id === id);
+  }
+  const marker = random(28);
+  const binding = random();
+  const lookup = { query: { enc: 1, ct: seal({ type: "search.query", deviceId, binding, text: marker }) } };
+  const file = { sessionId: room, fileRevision: row.fileRevision, clearedAt: 0, binding, format: "jsonl" };
+  const search = () => query("sessions.searchContent", lookup);
+  const read = () => query("sessions.export", file);
+  const fingerprint = crypto.hash("sha256", key).slice(0, 16);
+  await reportKey(viewer, fingerprint);
+  for (const ask of [search, read]) assert.equal((await ask()).error.code, "crypto_required");
+  await reportKey(host, random(8));
+  for (const ask of [search, read]) assert.equal((await ask()).error.code, "key_mismatch");
+  assert.equal(host.frames.some(f => ["content_search", "session_file"].includes(f.type)), false);
+  await reportKey(host, fingerprint);
+  const address = { deviceId, sessionId: room, fileRevision: row.fileRevision, format: file.format };
+  const answer = (job, data) => host.send({
+    type: job.type === "content_search" ? "content_result" : "session_file_result",
+    deviceId, requestId: job.requestId, ok: true, data,
+  });
+  const summary = { scannedFiles: 1, skippedFiles: 0, partialFiles: 0 };
+  const metrics = { ...address, bytes: marker.length, chars: marker.length };
+  const first = search();
+  const job = await host.type("content_search");
+  assert.equal(open(job.query.ct).text, marker);
+  assert.deepEqual(job.files, [{ id: room, fileRevision: row.fileRevision, clearedAt: 0 }]);
+  answer(job, { ...summary, results: [] });
+  assert.equal((await first).error.code, "invalid_response");
+  const second = read();
+  answer(await host.type("session_file"), { ...metrics, text: marker });
+  assert.equal((await second).error.code, "crypto_required");
+
+  const text = { enc: 1, ct: seal({ type: "session.export", binding, ...address, text: marker }) };
+  const results = { enc: 1, ct: seal({ type: "search.results", deviceId, binding, results: [] }) };
+  for (const rotate of [false, true]) {
+    const a = search(), b = read();
+    const request = await host.type("content_search");
+    const exportJob = await host.type("session_file");
+    assert.equal(exportJob.binding, binding);
+    if (rotate) {
+      const fp = random(8);
+      await reportKey(viewer, fp);
+      await reportKey(host, fp);
+    }
+    answer(request, { ...summary, results });
+    answer(exportJob, { ...metrics, text });
+    if (rotate) {
+      assert.equal((await a).error.code, "key_mismatch");
+      assert.equal((await b).error.code, "key_mismatch");
+    } else {
+      assert.equal(open((await a).data.results.ct).binding, binding);
+      assert.equal(open((await b).data.text.ct).text, marker);
+    }
+  }
+  assert.equal(JSON.stringify(viewer.frames).includes(marker), false);
+});
+
+test("terminal receipts stay on the owning subscription and never leak a host exception or scrollback", async t => {
+  const { host, viewer, relay, watch, join, call, reply, seal } = await liveRoom(t);
+  const marker = random();
+  const id = "sh_" + random(6);
+  const first = random(), second = random();
+  const cmd = (command, args, peer) => call({ id: random(), type: "command", command,
+    args, room, dedupeKey: "no-terminal-cache", ...address }, peer);
+  const next = name => host.type("command", f => f.command === name);
+  const open = (peer = viewer) => cmd("shell_open", { cols: 80, rows: 30, enc: 1 }, peer);
+  const opened = inputId => ({
+    enc: 1, buffer: "", bufferEnc: seal({ type: "shell.buffer", room, shellId: id, inputId, seq: 7, data: marker }),
+    pty: true, shellId: id, inputId, shell: "bash", cwd: "/work", cols: 80, rows: 30, reused: true, seq: 7,
+  });
+  const bytes = (inputId, seq) => ({ shellId: id, inputId, enc: 1, seq,
+    ct: seal({ type: "shell.input", room, shellId: id, inputId, seq, data: marker }) });
+  assert.equal((await open()).code, "room_offline");
+  await join(viewer);
+  const b = await watch("other-reader");
+  const mixed = open();
+  reply(await next("shell_open"), { ...opened(first), buffer: marker });
+  assert.equal((await mixed).code, "invalid_response");
+  const active = open();
+  reply(await next("shell_open"), opened(first));
+  assert.equal((await active).data.inputId, first);
+  assert.equal((await cmd("shell_input", bytes(first, 1), b)).code, "session_switched");
+  assert.equal((await cmd("shell_input", bytes(first, 2))).code, "session_switched");
+  assert.equal((await cmd("shell_input", { ...bytes(first, 1), data: marker })).code, "crypto_required");
+  assert.equal(host.frames.filter(f => f.command === "shell_input").length, 0);
+  const good = cmd("shell_input", bytes(first, 1));
+  reply(await next("shell_input"), { ok: true, shellId: id, inputId: first, seq: 1, extra: marker });
+  assert.deepEqual((await good).data, { ok: true, shellId: id, inputId: first, seq: 1 });
+  assert.equal((await cmd("shell_input", bytes(first, 1))).code, "session_switched");
+  const pending = cmd("shell_input", bytes(first, 2));
+  const delayed = await next("shell_input");
+  const reattach = open();
+  reply(await next("shell_open"), opened(second));
+  assert.equal((await reattach).data.inputId, second);
+  reply(delayed, { ok: true, shellId: id, inputId: first, seq: 2 });
+  assert.equal((await pending).code, "session_switched");
+  assert.equal((await cmd("shell_input", bytes(first, 3))).code, "session_switched");
+  const closed = cmd("shell_input", bytes(second, 1));
+  const sequence = await next("shell_input");
+  host.send({ type: "command_result", id: sequence.id, room, ok: false, error: marker, code: "not_found" });
+  assert.equal((await closed).code, "not_found");
+  host.send({ type: "event", room, event: { type: "shell_output", enc: 1, seq: 8, shellId: id, ct: seal({}), data: marker } });
+  assert.equal((await host.type("error", f => f.room === room)).code, "crypto_required");
+  await keyBarrier(b);
+  assert.equal(JSON.stringify(viewer.frames).includes(marker), false);
+  assert.equal(JSON.stringify(b.frames).includes(marker), false);
+  assert.equal(relay.rooms.dedupe.size, 0);
+});
+
+test("an encrypted history cannot be replaced by an unaligned tail, partial migration or late page of another branch", async t => {
+  const { relay, host, pointer, seal } = await setup(t);
+  const make = label => ({ enc: 1, h: random(32), role: "assistant", ct: seal({ label }) });
+  const first = [make("first branch"), make("same tail on both branches")];
+  const send = data => host.send({ type: "snapshot", room, enc: 1, ...data });
+  const checkpoint = async () => {
+    const requestId = random();
+    host.send({ type: "sync", room, requestId });
+    return host.type("room_registered", f => f.requestId === requestId);
+  };
+  const refused = async data => {
+    send(data);
+    const conflict = await host.type("error", f => f.room === room);
+    assert.equal(conflict.code, "history_conflict");
+  };
+  send({ messages: first });
+  const a = await checkpoint();
+  assert.equal(a.msgCount, 2);
+  await refused({ messages: [], truncated: true, dropped: 4 });
+  await refused({ messages: [make("new")], truncated: true, dropped: 4 });
+  send({ messages: first, truncated: true, dropped: 4, ...pointer,
+    migration: { msgCount: first.length, lastHash: first.at(-1).h } });
+  const migration = await host.type("migration_result");
+  assert.equal(migration.ok, false);
+  assert.equal(migration.reason, "history_incomplete");
+  assert.equal((await checkpoint()).rev, a.rev);
+  const second = [make("second branch"), first.at(-1)];
+  send({ messages: second });
+  const b = await checkpoint();
+  assert.notEqual(a.rev, b.rev);
+  for (const rev of [undefined, a.rev]) {
+    await refused({ mode: "append", base: { count: 2, hash: a.lastHash, rev }, messages: [make("stale")] });
+    assert.equal((await checkpoint()).msgCount, 2);
+  }
+  const next = make("continuation");
+  send({ mode: "append", base: { count: 2, hash: b.lastHash, rev: b.rev }, messages: [next] });
+  const c = await checkpoint();
+  assert.equal(c.msgCount, 3);
+  assert.equal(c.rev, b.rev);
+  assert.equal(c.lastHash, next.h);
+  assert.deepEqual(c.keyInfo, pointer);
+  const snap = relay.store.snapshot(room, { limit: 10, maxBytes: 64 * 1024 });
+  assert.deepEqual(snap.items.map(item => JSON.parse(item).h), [...second, next].map(m => m.h));
+});

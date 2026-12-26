@@ -20,7 +20,7 @@ All HTTP paths below are relative to `/team/v2/`. Use HTTPS and WSS outside loop
 
 ## HTTP rules
 
-Send exactly the documented fields. Send UTF-8 `application/json` objects with POST, PATCH and DELETE, even when the object is empty. The request body limit is 200 KiB of encoded JSON, or 2,400 KiB for host enrollment. A successful operation returns HTTP 200. This example shows a first submission. All IDs here are illustrative.
+Send exactly the documented fields. Send UTF-8 `application/json` objects with POST, PUT, PATCH and DELETE, even when the object is empty. The request body limit is 200 KiB of encoded JSON, or 2,400 KiB for host enrollment and snapshot publication. A successful operation returns HTTP 200. This example shows a first submission. All IDs here are illustrative.
 
 ~~~json
 {
@@ -67,6 +67,10 @@ Verify the response shape, resource IDs, member and project scope, sequence orde
 A code lasts 24 hours. A candidate lasts at most 15 minutes and expires with the invitation if sooner. A repeated claim replaces any unactivated candidate. This lets a member recover from a lost claim response. After a successful first sign-in, reuse the saved key. A reset or a withdrawn invitation invalidates earlier candidates.
 
 Credentials have the form `kind.teamId.secret`. The secret is 32 random bytes encoded as unpadded base64url. Kinds are `ptm1` for a member key, `pti1` for an invitation, `pts1` for a session, `pte1` for enrollment and `pth1` for a host. The server issues these credentials except for the host key, which the worker generates and safely stores before enrollment.
+
+Use `x-privateText.pattern` and `x-privateText.flags` from the OpenAPI document to guard the listed shared fields. Reject a match anywhere in the input, including clipboard text before field length limits apply. The marker includes the credential kind, team ID and following dot. It also catches a truncated secret. Keep the previous draft intact. The server independently rejects these markers in new shared labels, messages, rejection reasons and snapshot names and contents. Search terms containing them are invalid.
+
+Previously stored content is preserved. A queued prompt with a recognized marker fails before dispatch and its author can edit or dismiss it. Such rows are skipped when constructing automatic worker context. This guard cannot identify arbitrary secrets, obfuscated keys or other providers’ credentials. Rotate exposed keys immediately.
 
 | Operation | Effect |
 | --- | --- |
@@ -124,7 +128,9 @@ Use `GET threads/{threadId}/messages?since=0` to open the latest window. Message
 - `?after=<previous>` returns the nearest newer window from an older page. Message cursors are decimal sequence strings. `before`, `after` and `since` are mutually exclusive.
 - A reply with `stopReason` equal to `length` was cut off. A continuation requires a deliberate new task. Treat only committed rows as the shared record.
 
-The web client retains one recent window and one overlap row during passive viewing, with an upper bound of 704 KiB of message bodies. If a reader scrolls back or explicitly opens earlier pages, retain their position and make gaps visible.
+The web client retains one recent window and one overlap row while following the latest messages. The upper bound is 704 KiB of committed message bodies. Scrolling back holds the page being read separately, with the same per-window bound. New arrivals keep updating the recent window. They cannot silently extend the reading page or move the reader to the end.
+
+When the windows lose contact, show a gap and request `?after=<last-held-seq>` to load the next part in reading order. Keep deliberate page loads until the reader moves into the newer window or returns to the latest messages. Rows can arrive in another thread between two consecutive local messages. Use known overlaps and observed successors across updates to distinguish a missing interval from a normal jump in sequence numbers. Jumping to the latest view can cancel an in-flight historical read. Older messages remain available on the server.
 
 ## Durable writes and tasks
 
@@ -133,17 +139,17 @@ Generate a unique `operationId` of 16 to 90 ASCII letters, digits, underscores o
 | Operation | Additional inputs and result |
 | --- | --- |
 | `POST projects/{projectId}/threads` | Send `title`. Returns the original `id`, `projectId` and `title`. |
-| `POST threads/{threadId}/tasks` | Send `message`, optionally `due`. Returns task `id`, current `state` and `revision`, including on replay. |
+| `POST threads/{threadId}/tasks` | Send `message`, optionally `due` and `retryOf`. Returns task `id`, current `state` and `revision`, including on replay. |
 | `POST tasks/{taskId}/decisions` | Send `action` and `taskRevision`, plus `reviewId` when required. Returns the state and revision immediately after that decision, even if later transitions occurred. |
 | `DELETE threads/{threadId}` | Include `proof` when required by policy. Deletes shared messages and pending work for everyone. A replay under the same authority confirms the same deleted ID. |
 
-A member may have 100 active tasks across projects. The prompt limit is 32 KiB. `due` is a future UTC instant expressed as Unix milliseconds. Resolve local clock gaps and repeated times before submission. A scheduled task more than 15 minutes late becomes `missed`. Dispatch commits the user message. Completion commits the assistant reply, up to 192 KiB.
+A member may have 100 active tasks across projects. The prompt must contain a non-whitespace character. Its 32 KiB limit includes indentation, trailing spaces and line breaks. Preserve all of them in the submitted message and any retry. A changed message under the same operation ID conflicts. `due` is a future UTC instant expressed as Unix milliseconds. Resolve local clock gaps and repeated times before submission. A scheduled task more than 15 minutes late becomes `missed`. Dispatch commits the user message. Completion commits the assistant reply, up to 192 KiB.
 
 | GET path | Visibility |
 | --- | --- |
 | `projects/{projectId}/tasks/active` | Your `approval`, `queued` and `running` tasks |
 | `projects/{projectId}/tasks/reviews` | Other members’ `approval` tasks if you can approve |
-| `projects/{projectId}/tasks/history` | Your `interrupted`, `failed`, `rejected` and `missed` tasks awaiting dismissal |
+| `projects/{projectId}/tasks/history` | Your `interrupted`, `failed`, `rejected` and `missed` tasks available to edit or dismiss |
 | `tasks/{taskId}` | Current state, revision, timestamps and optional cause for the author or an eligible pending reviewer |
 | `tasks/{taskId}/prompt?revision=<taskRevision>` | The retained full prompt at that revision, if still authorized |
 
@@ -156,6 +162,28 @@ On approval projects a different authorized member decides `approve` or `reject`
 Only `reject` accepts an optional `rejectionReason`. Use a single, nonempty line of at most 280 UTF-16 units with no control, formatting or team credential text. The server trims and NFC-normalizes it. A retry must have the same normalized reason. Only the requester can read it through their history page or the retained full prompt. It stays out of receipts, audit records, events, shared messages and model context. Dismissal, a change to the requester's authority, session deletion or worker replacement clears it. A decision receipt retains the digest needed to identify a replay.
 
 The service checks author, approver, project and worker revisions at dispatch and before committing output. Credential and permission changes stop affected work. Running tasks interrupted by a worker disconnect or server restart are never dispatched automatically a second time. A cancellation cannot retract a prompt already sent to a provider.
+
+### Edit and submit a previous request
+
+For an entry in your task history, load the complete text before editing. Keep any unsent draft separate. Explain that an interrupted or failed prompt may already have reached the worker. Clear the prior schedule and let the member explicitly choose whether and when to send. Submit to the original thread ID with a fresh operation ID. The following request asks for immediate processing.
+
+~~~json
+{
+  "operationId": "e1ab4329-0a4e-4013-bb55-5a56ac32f948",
+  "projectRevision": 1,
+  "message": "Please check the revised dates.",
+  "retryOf": {
+    "taskId": "00000000000000000000000000000002",
+    "taskRevision": 2
+  }
+}
+~~~
+
+The server checks the author, original thread and project, current authorization, worker and source task revisions. It applies the current queue, permission and approval rules. On success it creates one new task and dismisses the source in the same transaction. This clears the source’s retained prompt and rejection reason. Activity records for both tasks share the request ID. Shared conversation entries remain visible.
+
+If delivery of the receipt is uncertain, repeat **all** inputs unchanged, including `operationId`, `retryOf` and the exact scheduled instant. The original successful receipt remains retrievable after dismissal. A competing edit or dismissal returns 409 if the source is already resolved. An inaccessible source returns 404. Refresh the task before continuing. Never silently remove `retryOf` or submit the draft to a similarly named thread.
+
+In a client that restores an earlier draft, protect it from a second tap or keystroke intended for the previous submission. Require a deliberate edit or resume action before sending that draft. Discarding a local draft does not cancel any request accepted by the server.
 
 ## Completed reply usage
 
@@ -248,7 +276,9 @@ Every subsequent server frame advances `seq` by exactly one, including `pulse` a
 | `access` | On `revoked=true` clear that project’s views, requests, preview and drafts immediately. Refresh the project list. |
 | `pulse` | Record liveness. It carries no project data. |
 
-The remaining `change.resource` values are `projects`, `project`, `threads`, `tasks`, `logins`, `directory` and `audit`. Administrative notices carry no project content. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
+The remaining `change.resource` values are `projects`, `project`, `files`, `threads`, `tasks`, `logins`, `directory` and `audit`. Administrative notices carry no project content. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
+
+A `files` change goes to viewers subscribed to this project with file access. It includes only the project ID alongside the event metadata. Immediately hide stale file text and cancel pending file and project reads. Fetch `GET projects/{projectId}` again. Reject responses from before the change, including when multiple changes arrive during a slow read. An unchanged file keeps its ID. If the name now points to another ID, offer a fresh read. Do the same access check after reconnection.
 
 A new or withdrawn review can trigger `projects` for eligible home subscriptions. This event carries no project or task identifiers. A change in whether an author has another reviewer triggers `project` for affected open projects.
 
@@ -260,9 +290,31 @@ After local confirmation, generate a `pth1` host key and persist it in a private
 
 A snapshot contains a unique approved basename and UTF-8 text. The limits are 16 files, 96 KiB each and 384 KiB total. Select and inspect them locally. Hidden paths, links, common credential filenames and recognizable private key material are rejected. Manually review all content. Files are static snapshots and are excluded from automatic Pi context.
 
+### Publish an updated set of snapshots
+
+Only the currently enrolled worker can publish. Verify the team via `GET service` before supplying the host key. The two operations below use the OpenAPI `host` security scheme. Send `Authorization: Bearer <host-key>` from the local operator client. A member session, an administrator key, another host's key or a browser Origin cannot be used.
+
+1. Read `GET hosts/{projectId}/snapshots`. The response contains the project, an opaque `snapshotRevision` and the file list. Each file has an ID, basename, UTF-8 byte count and lowercase `sha256` of the UTF-8 content. No file bodies or local paths are returned. Never resolve server-provided names against local disk.
+2. Build the full desired set from locally selected files. Show the device owner the additions, changes, removals and retained names. Obtain explicit approval for the exact project, versions and contents. An empty list removes every shared snapshot.
+3. Send `PUT hosts/{projectId}/snapshots` with the project's current `projectRevision`, the inspected `snapshotRevision` and all desired `files` as name and content pairs. The response returns the resulting inventory and `changed`. Compare the names, sizes and hashes with the approved set.
+
+~~~json
+{
+  "projectRevision": 1,
+  "snapshotRevision": "00000000000000000000000000000012",
+  "files": [{ "name": "README.md", "content": "Current project notes\n" }]
+}
+~~~
+
+This PUT is state-based and marked `x-idempotent`. When the content already matches, it returns `changed: false` under the current host and project revision, even if the previous response was lost. It does not take a member operation ID. A different set with an obsolete revision returns 409. Re-read the inventory and obtain fresh approval. After an uncertain response, compare the inventory before any new publication.
+
+One transaction changes the selected files and records `publish_files` in activity. Changed files get new IDs. A removed or superseded ID returns 404. No local files are deleted. The project revision, grants, worker connection, approval policy, ongoing tasks and usage remain intact. Keep the activity records with the database because their publication order distinguishes successive versions, including repeated empty sets.
+
+### Run a turn
+
 Connect to `/team/v2/worker`. Verify `hello` as above with `channel=worker`. Authenticate with the host key in `token` and a fresh 32-hex `instanceId` per worker process. Keep that ID for reconnects by the same process. Verify the project ID and revision in `ready`.
 
-1. The server sends an `offer` with `taskId` and `projectRevision`. Send `claim` with the task ID. Wait for `run` or `skip`. Only `run` authorizes execution and contains the message, thread and up to 24 previous rows within 96 KiB.
+1. The server sends an `offer` with `taskId` and `projectRevision`. Send `claim` with the task ID. Wait for `run` or `skip`. Only `run` authorizes execution. It contains the message, thread and up to 96 KiB of context from the last 24 shared rows. User messages without a committed reply are skipped, including cancelled, interrupted and failed requests.
 2. Run at most one task per project. Send `progress` with `taskId`, `offset` and nonempty `text`. Start at zero and advance by each fragment’s UTF-8 bytes. Keep the complete preview within 192 KiB.
 3. On `abort` stop execution and return a terminal `result`. Send a `done` result with the complete `text` and optional `stopReason` of `length`, an `interrupted` result, or a `failed` result with the documented issue. Never include raw provider errors.
 4. Wait for `settled`. A disposition of `committed` means the supplied terminal state was recorded. `failed` reports a rejected output and `discarded` reports an obsolete result. Never retry a dispatched provider call because its connection failed.
@@ -294,6 +346,9 @@ Run browser measurements from a disposable checkout after building the matching 
 ~~~sh
 node test/labs/team-browser.mjs --rounds 2 --cpu 4 --latency 35 --kib 160 --shape markdown
 node test/labs/team-workload.mjs --rounds 3 --cpu 4
+node test/labs/team-history.mjs --mode reader --turns 120 --kib 64 --cpu 4
 ~~~
 
 The workload lab runs six independent synthetic workers and members while a foreground phone types and reads. It checks accepted reply counts and reports latency percentiles. Use `--usage-reads` to include repeated project report requests. These are measurements on the current machine, with no external models or profiles.
+
+The history lab measures a phone kept on an earlier question as new replies arrive. It checks reading position, visible gaps, bounded message counts and draft retention. Reports include browser heap after garbage collection, long tasks, submission through rendering and text input through two animation frames. Use `--mode following` for a phone that stays at the end.

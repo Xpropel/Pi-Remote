@@ -1,8 +1,8 @@
 import { memo, useCallback, useState, type FormEvent } from "react"
 import { t, tpl } from "@/i18n/index"
-import { hasTeamCredential } from "@/relay/credentials"
 import { problemOf, type Device, type TeamClient, type TeamProblem, type Ticket } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
+import { sharedInput } from "./sharedInput"
 import { limits } from "./generated/models"
 import { permissionList } from "./labels"
 import { usePager } from "./Pager"
@@ -40,7 +40,7 @@ export function Invitation({ client, channel, scope, version, latest, completed,
   const [problem, setProblem] = useState<TeamProblem>()
   const stale = version !== latest
   const rows = Object.values(selection)
-  const valid = !!name.trim() && (!scope || !!rows.length) && (!client.requireAdminProof || !!proof.trim())
+  const valid = !problem?.privateText && !!name.trim() && (!scope || !!rows.length) && (!client.requireAdminProof || !!proof.trim())
   const change = useCallback<Change>((project, bits) => {
     setProof("")
     select(current => {
@@ -75,8 +75,7 @@ export function Invitation({ client, channel, scope, version, latest, completed,
     <Dialog title={t("Invite member")} busy={busy} close={close}>
       <form className="pt-stack" onSubmit={event => void invite(event)} autoComplete="off">
         <label className="pt-field">{t("Invited name")}
-          <input value={name} maxLength={64} required disabled={busy}
-            onChange={event => setName(hasTeamCredential(event.target.value) ? "" : event.target.value)} />
+          <input value={name} maxLength={64} required disabled={busy} {...sharedInput(setName, setProblem)} />
         </label>
         {scope ? (
           <ChoiceRow project={scope} bits={selection[scope.id]?.bits ?? 0} change={change} disabled={busy || stale} />

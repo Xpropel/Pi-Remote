@@ -1,3 +1,4 @@
+import { compactHistoryMessage } from "./message-view";
 import * as crypto from "node:crypto";
 import { FORWARD_RAW, FRAME_MAX_BYTES, HEAVY_FIELD_CHARS, IMAGE_MAX_CHARS, PARTIAL_TAIL_CHARS, PROTOCOL } from "./constants";
 import { dialogText } from "./dialog-approval";
@@ -379,12 +380,6 @@ function addressMirroredMessage(message: any, entry: any): any {
   return addressMessageImages(message, entryId);
 }
 
-/** Whether a projected message contains any image block replaced with an omitted placeholder. */
-export function projectedHasOmittedImage(message: any): boolean {
-  if (!message || !Array.isArray(message.content)) return false;
-  return message.content.some((b: any) => b && b.type === "image" && b.omitted === true);
-}
-
 /** Whether a raw message contains any image block with fetchable base64 data. */
 export function rawHasAddressableImage(message: any): boolean {
   if (!message || !Array.isArray(message.content)) return false;
@@ -678,18 +673,6 @@ export function mergeableDelta(ev: any): boolean {
   return true;
 }
 
-/** Per-message wire cap: keep the head + truncation marker (preserving the head keeps hashOf unchanged). */
-export const OVERSIZE_STRING_KEEP = 256 * 1024;
-
-export function truncateStringsDeep(v: any, max: number, depth = 0): any {
-  if (typeof v === "string") return v.length > max ? v.slice(0, max) + `\n...[remote mirror truncated ${v.length - max} chars]` : v;
-  if (!v || typeof v !== "object" || depth > 12) return v;
-  if (Array.isArray(v)) return v.map((x) => truncateStringsDeep(x, max, depth + 1));
-  const o: any = {};
-  for (const k of Object.keys(v)) o[k] = truncateStringsDeep(v[k], max, depth + 1);
-  return o;
-}
-
 /** Fallback frame when exceeding the per-frame limit: truncate long message strings, error command results, or keep event type only. */
 export function oversizeFallback(obj: any, bytes: number): any {
   if (!obj || typeof obj !== "object") return null;
@@ -699,7 +682,8 @@ export function oversizeFallback(obj: any, bytes: number): any {
   }
   if (obj.type === "event" && obj.event && typeof obj.event === "object") {
     const ev = obj.event;
-    if (ev.message) return { ...obj, event: { ...ev, message: { ...truncateStringsDeep(ev.message, OVERSIZE_STRING_KEEP), truncated: true } } };
+    if (ev.enc === 1 || ev.message?.enc === 1 || ev.assistantMessageEvent?.enc === 1) return null;
+    if (ev.message) return { ...obj, event: { type: ev.type, message: compactHistoryMessage(ev.message) } };
     // Keep tool card identity fields (without toolCallId the card stays stuck on "running")
     // and small terminal exit/status metadata.
     const keep: any = { type: ev.type, omitted: true, bytes };

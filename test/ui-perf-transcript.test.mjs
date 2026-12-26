@@ -7,6 +7,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   BASH_OUTPUT_MAX_CHARS,
+  LIVE_TEXT_MAX_CHARS,
   SNAPSHOT_CONTENT_BLOCKS_MAX,
   SNAPSHOT_IMAGES_MAX,
   SNAPSHOT_TASKS_MAX,
@@ -14,6 +15,7 @@ import {
   bashOutputTail,
   emptyTranscript,
   estimateItemBytes,
+  historyDroppedOf,
   imagesOf,
   reduceTranscript,
   textOf,
@@ -22,6 +24,7 @@ import {
   TRANSCRIPT_MAX_BYTES,
   TRANSCRIPT_MAX_ITEMS,
 } from "../ui/src/relay/transcript.ts"
+import { PI_TRANSCRIPT_WINDOW, readingWindow, TRANSCRIPT_OVERLAP } from "../ui/src/pi/model/transcriptWindow.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
@@ -33,6 +36,63 @@ const stamp = () => (ts += 1000)
 const user = (text = "question") => ({ role: "user", content: [{ type: "text", text }], timestamp: stamp() })
 const bashExecution = (output, command = "ls") => ({ role: "bashExecution", command, output, exitCode: 0, timestamp: stamp() })
 const totalBytes = (state) => state.items.reduce((sum, item) => sum + estimateItemBytes(item), 0)
+
+test("a complete server snapshot can still omit local history before any page was fetched", () => {
+  const large = "x".repeat(512 * 1024)
+  const items = Array.from({ length: 12 }, () => user(large))
+  const initial = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: items })
+  assert(initial.items.length < items.length)
+  assert.equal(historyDroppedOf(initial), items.length - initial.items.length)
+  assert.deepEqual(backfillInfoOf(initial), { head: 0, trimmed: 0 })
+  const appended = reduceTranscript(initial, { type: "append", messages: [user(large)] })
+  assert.equal(historyDroppedOf(appended), historyDroppedOf(initial) + 1)
+  const replaced = reduceTranscript(appended, { type: "snapshot", messages: [user("New branch")] })
+  assert.equal(historyDroppedOf(replaced), 0)
+})
+
+for (const slots of [1, 80]) {
+  test("a large streamed reply preserves earlier messages and accepts its authoritative end across " + slots + " blocks", () => {
+    const prior = Array.from({ length: 35 }, (_, i) => user("Earlier " + i))
+    let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: prior })
+    const start = { role: "assistant", timestamp: stamp(), content: [], stopReason: "pending" }
+    state = reduceTranscript(state, { type: "message-start", message: start })
+    for (let i = 0; i < 80; i++) {
+      const delta = (i === 0 ? "始" : "") + "💬".repeat(82 * 1024) + (i === 79 ? "終" : "")
+      state = reduceTranscript(state, { type: "message-update", event: { type: "text_delta", contentIndex: i % slots, delta } })
+      assert.equal(state.items.length, prior.length + 1)
+      assert.ok(totalBytes(state) <= TRANSCRIPT_MAX_BYTES)
+    }
+    const draft = state.items.at(-1)
+    assert.equal(draft.truncated, true)
+    assert.equal(draft.blocks.length, slots)
+    const shown = draft.blocks.map(block => block.text).join("")
+    assert(shown.startsWith("始") && shown.endsWith("終"))
+    assert.equal(shown.split("…").length, 2)
+    assert(shown.length <= LIVE_TEXT_MAX_CHARS)
+    assert.equal(shown.isWellFormed(), true)
+    state = reduceTranscript(state, { type: "message-end", message: { ...start, stopReason: "stop", content: "Complete answer" } })
+    assert.equal(state.items.length, prior.length + 1)
+    assert.equal(state.items[0].text, "Earlier 0")
+    assert.equal(state.items.at(-1).truncated, undefined)
+    assert.equal(state.items.at(-1).blocks[0].text, "Complete answer")
+  })
+}
+
+test("a large pending snapshot and a late content index keep the visible timeline aligned", () => {
+  const pending = { role: "assistant", timestamp: stamp(), stopReason: "pending", content: "a".repeat(5 * 1024 * 1024) }
+  const before = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [user("Earlier"), pending] })
+  assert.equal(before.items[0].text, "Earlier")
+  assert.equal(before.items.length, 2)
+  assert.equal(before.items[1].truncated, true)
+  const after = reduceTranscript(before, { type: "message-update", event: { type: "text_delta", contentIndex: 3, delta: "latest" } })
+  assert.equal(after.items[1].blocks.length, 4)
+  assert.equal(after.items[1].blocks[3].text, "latest")
+  assert.equal(after.items[1].blocks[1].text, "")
+  for (const contentIndex of [-1, 0.5, SNAPSHOT_CONTENT_BLOCKS_MAX]) {
+    const event = { type: "text_delta", contentIndex, delta: "invalid" }
+    assert.equal(reduceTranscript(after, { type: "message-update", event }), after)
+  }
+})
 const bashItems = (state) => state.items.filter((item) => item.kind === "bash")
 
 describe("medium-3: per-item bash output cap (keeps tail) + batch action", () => {
@@ -119,10 +179,12 @@ describe("medium-4: prepend backfill hard cap + incremental byte accounting", ()
   test("prepending past byte budget evicts from head and records trimmed count", () => {
     const held = [user("Tail message")]
     let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: held })
-    // Single page exceeds backfill byte budget (UTF-16 estimated at 2 bytes/char)
-    const huge = "X".repeat(Math.floor(TRANSCRIPT_BACKFILL_MAX_BYTES / 2) + 1000)
-    state = reduceTranscript(state, { type: "prepend", messages: [user(huge)] })
-    assert.equal(state.items.length, 1, "oversized prepended page evicted from head")
+    // Seven complete messages exceed the combined byte budget. A single
+    // oversized original is projected before applying this combined cap.
+    const large = "X".repeat(1024 * 1024)
+    state = reduceTranscript(state, { type: "prepend", messages: Array.from({ length: 7 }, () => user(large)) })
+    assert.equal(state.items.at(-1).text, "Tail message")
+    assert.ok(state.items.length > 1 && state.items.length < 8)
     assert.ok(backfillInfoOf(state).trimmed >= 1, "evicted items recorded in trimmed")
     assert.ok(totalBytes(state) <= TRANSCRIPT_BACKFILL_MAX_BYTES)
   })
@@ -170,13 +232,15 @@ describe("UI low-risk 18: snapshot parser item caps", () => {
     assert.deepEqual(imagesOf(behind), [], "images beyond block cap are not parsed")
   })
 
-  test("assistant snapshot: caps content blocks and drops tail", () => {
+  test("assistant snapshot caps content blocks and marks the gap before the final text", () => {
     const content = Array.from({ length: SNAPSHOT_CONTENT_BLOCKS_MAX + 3 }, (_, index) => ({ type: "text", text: `b${index}` }))
     const state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [{ role: "assistant", content, timestamp: stamp(), model: "m" }] })
     const item = state.items[0]
     assert.equal(item.kind, "assistant")
     assert.equal(item.blocks.length, SNAPSHOT_CONTENT_BLOCKS_MAX)
-    assert.equal(item.blocks[item.blocks.length - 1].text, `b${SNAPSHOT_CONTENT_BLOCKS_MAX - 1}`)
+    assert.equal(item.truncated, true)
+    assert.equal(item.blocks[0].text, "b0")
+    assert.equal(item.blocks.at(-1).text, `\n…\nb${SNAPSHOT_CONTENT_BLOCKS_MAX + 2}`)
   })
 
   test("toolResult snapshot: caps tasks array length", () => {
@@ -194,5 +258,56 @@ describe("UI low-risk 18: snapshot parser item caps", () => {
     assert.equal(block.kind, "tool")
     assert.equal(block.tasks.length, SNAPSHOT_TASKS_MAX)
     assert.equal(block.tasks[block.tasks.length - 1].content, `Task ${SNAPSHOT_TASKS_MAX - 1}`)
+  })
+})
+
+describe("reading a long transcript without growing the mounted window", () => {
+  for (const count of [0, 1, 300, 301, 336, 337, 600, 880, 10_000]) {
+    test(`${count} turns are reachable in either direction`, () => {
+      const items = Array.from({ length: count }, (_, i) => ({ key: "m-" + i }))
+      const latest = readingWindow(items, null)
+      assert.deepEqual(latest.visible, items.slice(-PI_TRANSCRIPT_WINDOW))
+      const check = (view) => {
+        const { hidden, visible, newer } = view
+        assert.equal(hidden + visible.length + newer, count)
+        assert.equal(view.nextPage, Math.min(hidden, PI_TRANSCRIPT_WINDOW))
+        assert.ok(visible.length <= PI_TRANSCRIPT_WINDOW + TRANSCRIPT_OVERLAP)
+        assert.deepEqual(visible, items.slice(hidden, count - newer))
+      }
+      check(latest)
+      let view = latest
+      const backward = new Set(view.visible)
+      while (view.earlierKey) {
+        const next = readingWindow(items, view.earlierKey)
+        assert.ok(next.hidden < view.hidden)
+        assert.ok(next.visible.includes(view.visible[0]))
+        check(next)
+        view = next
+        view.visible.forEach(item => backward.add(item))
+      }
+      assert.equal(view.hidden, 0)
+      assert.equal(backward.size, count)
+      const forward = new Set(view.visible)
+      while (view.newerKey) {
+        const next = readingWindow(items, view.newerKey)
+        assert.ok(next.newer < view.newer)
+        assert.ok(next.visible.includes(view.visible.at(-1)))
+        check(next)
+        view = next
+        view.visible.forEach(item => forward.add(item))
+      }
+      assert.equal(view.newer, 0)
+      assert.deepEqual([...forward], items)
+    })
+  }
+
+  test("a prepend or append does not move an open reading window", () => {
+    const items = Array.from({ length: 850 }, (_, i) => ({ key: "m-" + i }))
+    const key = items[300].key
+    const view = readingWindow(items, key)
+    const next = readingWindow([{ key: "older" }, ...items, { key: "newer" }], key)
+    assert.deepEqual(next.visible, view.visible)
+    assert.equal(next.hidden, view.hidden + 1)
+    assert.equal(next.newer, view.newer + 1)
   })
 })

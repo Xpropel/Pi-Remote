@@ -955,6 +955,11 @@
   box-shadow: var(--cw-pi-island-shadow);
   overflow: hidden;
 }
+/* A large superellipse clip forces Chromium to rerasterize the whole
+   conversation on scroll. Keep the same 22px outline with a round clip. */
+[data-pi-root][data-pi-mode="product"] [data-pi-shell="desktop"] > [data-pi-main] {
+  corner-shape: round;
+}
 [data-pi-root][data-pi-mode="product"] [data-pi-shell="desktop"] > [data-pi-pane][data-floating] {
   top: 6px;
   right: 6px;
@@ -2125,6 +2130,26 @@
   background: var(--pi-tint-blue) !important;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--cw-blue) 16%, transparent) !important;
 }
+
+/* A pinned transcript follows the end of the latest answer. Browser scroll
+   anchoring to an earlier paragraph can look like a user scrolling away
+   when a large new section arrives. Restore native anchors while reading. */
+[data-pi-stick="bottom"],
+[data-pi-stick="bottom"] [data-cw-scroller] { overflow-anchor: none; }
+
+/* Keep the complete searchable source until a long reply section enters
+   the viewport. Its intrinsic height reserves space on initial navigation. */
+.pi-reply-section { display: flow-root; }
+.pi-reply-source {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: var(--cw-leading-base);
+  content-visibility: auto;
+}
+/* The personal timeline has mixed-height cards and two possible scroll
+   roots. Keep the source's true height so jumping to an offscreen find
+   result also lands on the selected line on narrow screens. */
+[data-pi-stick] .pi-reply-source { content-visibility: visible; }
 
 /* Markdown ordered/unordered list hanging indent optimization (Hanging Indent) */
 [data-pi-root] [data-slot="prose"] ul,

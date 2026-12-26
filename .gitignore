@@ -1,6 +1,8 @@
 node_modules/
 .env
 relay/config.json
+team/config.json
+deploy/web-build.json
 logs/
 *.log
 web/
@@ -32,6 +34,7 @@ mock-evidence/
 
 # Disposable staging directory for the personal setup build
 .personal-build-*/
+.release-stage-*/
 
 # Private recovery material during local setup
 .pi-remote-move.pending

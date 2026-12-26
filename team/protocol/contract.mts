@@ -5,7 +5,7 @@ import {
   BASE, VERSION, auditEntry, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
-  initialGrants, usageReport, usageScope,
+  hasTeamCredential, initialGrants, retrySource, sharedFiles, snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mts"
 
 const noQuery = object({})
@@ -31,17 +31,17 @@ const policy = model("Policy", object({ requireAdminProof: bool }))
 const access = model("ProjectAccess", object({ project: currentProject, files: array(snapshot, limits.files) }))
 const tasks = model("Tasks", object({ projectId: id, ...collection(taskItem), total: integer() }))
 
-export type Surface = "public" | "auth" | "operator" | "member" | "admin"
-export type Method = "GET" | "POST" | "PATCH" | "DELETE"
-function read<P extends string, R, Q = Infer<typeof noQuery>>(path: P, surface: Surface, data: Schema<R>, query?: Schema<Q>) {
+export type Surface = "public" | "auth" | "operator" | "host" | "member" | "admin"
+export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+function read<P extends string, S extends Surface, R, Q = Infer<typeof noQuery>>(path: P, surface: S, data: Schema<R>, query?: Schema<Q>) {
   return {
     method: "GET" as const, path, surface, data, query: (query ?? noQuery) as Schema<Q>,
     body: literal(null), durable: false as const,
     success: object({ ok: literal(true), requestId: id, data }),
   }
 }
-function action<M extends Exclude<Method, "GET">, P extends string, B, R, D extends boolean = false>(
-  method: M, path: P, surface: Surface, body: Schema<B>, data: Schema<R>, durable?: D,
+function action<M extends Exclude<Method, "GET">, P extends string, S extends Surface, B, R, D extends boolean = false>(
+  method: M, path: P, surface: S, body: Schema<B>, data: Schema<R>, durable?: D,
 ) {
   const common = { ok: literal(true), requestId: id, data }
   return {
@@ -84,7 +84,7 @@ export const operations = {
   })),
   taskPrompt: read("tasks/{taskId}/prompt", "member", taskPrompt, object({ revision: sequence })),
   submitTask: action("POST", "threads/{threadId}/tasks", "member", object({
-    ...write, message: prompt, due: optional(nullable(timestamp)),
+    ...write, message: prompt, due: optional(nullable(timestamp)), retryOf: optional(retrySource),
   }), taskResult, true),
   decideTask: action("POST", "tasks/{taskId}/decisions", "member", union(
     object({ ...transition, action: choice("cancel", "dismiss") }),
@@ -126,15 +126,20 @@ export const operations = {
     object({ project, operator: name })),
   enrollHost: action("POST", "hosts/enrollments", "operator", object({
     projectId: id, code: credential, approval: bool, hostKey: credential,
-    files: array(object({ name: fileName, content: fileContent }), limits.files),
+    files: sharedFiles,
     grantOwner: bool,
   }), object({ project })),
   confirmHost: action("POST", "hosts/confirmations", "operator", object({ projectId: id, key: credential }),
     object({ projectId: id })),
+  hostSnapshots: read("hosts/{projectId}/snapshots", "host", snapshotInventory),
+  publishSnapshots: action("PUT", "hosts/{projectId}/snapshots", "host", object({
+    projectRevision: revision, snapshotRevision: id, files: sharedFiles,
+  }), snapshotPublication),
 } as const
 
 export type Operation = keyof typeof operations
 type Route<K extends Operation> = typeof operations[K]
+export type MemberOperation = { [K in Operation]: Route<K>["surface"] extends "member" | "admin" ? K : never }[Operation]
 export type ReadOperation = { [K in Operation]: Route<K>["method"] extends "GET" ? K : never }[Operation]
 export type Mutation = Exclude<Operation, ReadOperation>
 export type Result<K extends Operation> = Infer<Route<K>["data"]>
@@ -152,7 +157,7 @@ export function validQuery(route: Operation, query: Record<string, string>) {
   if (directions.filter(key => Object.hasOwn(query, key)).length > 1) return false
   if ((route === "messages" || route === "taskPrompt") &&
     Object.values(query).some(value => !Number.isSafeInteger(Number(value)))) return false
-  return q === undefined || (q.trim().length > 0 && !/pt[miehs]1\.[a-f0-9]{32}\./i.test(q))
+  return q === undefined || (q.trim().length > 0 && !hasTeamCredential(q))
 }
 
 export function routePath<K extends Operation>(

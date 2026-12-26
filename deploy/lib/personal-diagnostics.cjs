@@ -69,6 +69,7 @@ function checkFiles(add, root, agent, inspectPi, env) {
     const web = inspectWeb(root);
     if (web.ready) add("web", "ok", "verified", "Web files and their recovery copy are intact.");
     else if (web.state.pending) add("web", "fail", "interrupted", "A web update was interrupted.", REPAIR);
+    else if (web.bundled) add("web", "fail", "uninstalled", "The bundled web app is verified and ready to install.", REPAIR);
     else if (web.changed) add("web", "fail", "build", "The web app needs a build.", REPAIR);
     else add("web", "fail", "damaged", "The web app or its recovery copy is damaged.", REPAIR);
   } catch {

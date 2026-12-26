@@ -1,0 +1,280 @@
+// Real relay, SQLite catalog, host and concurrent viewer sockets.
+// The host can lie about its cursor or return a body after permissions
+// have changed. The relay must not expose that data to the reader.
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import { join } from "node:path"
+import { once } from "node:events"
+import { openDataRelay } from "./helpers/data-relay.mjs"
+import { publisher, observation } from "./helpers/catalog.cjs"
+
+const op = "sessions.searchContent"
+const deviceId = "pc"
+const params = { deviceId, query: "needle" }
+const cwd = "/work/project"
+const range = n => Array.from({ length: n }, (_, i) => observation({ id: "doc-" + i, updatedAt: 1_000 - i, cwd }))
+const offered = frame => frame.type === "content_search"
+const seal = JSON.stringify({ k: "meta", enc: 1, seq: 0, rev: "r", ackFp: "1".repeat(16), rckWrap: "wrapped" }) + "\n"
+const header = JSON.stringify({ k: "meta", rev: "r", seq: 0 }) + "\n"
+
+function hit(row) {
+  return {
+    id: row.id, session: row.path, title: row.name, cwd: row.cwd, mtime: row.updatedAt, fileRevision: row.fileRevision,
+    clearedAt: row.clearedAt || 0, matchCount: 1, snippets: [{ text: "needle" }],
+  }
+}
+
+async function barrier(peer) {
+  const done = once(peer.socket, "pong")
+  peer.socket.ping()
+  await done
+}
+
+async function fixture(t, rows = range(4)) {
+  const app = await openDataRelay({ persistTranscripts: true, prewarm: false })
+  t.after(app.close)
+  const { connect, relay } = app
+  const pc = await connect([], "local")
+  const device = { id: deviceId, name: "Studio", sessionAccess: "all", platform: "linux", requiresSealedContent: false }
+  pc.send({ type: "device_register", device })
+  await pc.next(m => m.type === "room_list")
+  const catalog = publisher(pc)
+  await catalog.publish(rows, { full: true })
+  const directory = relay.store._ownedDir({ accountId: "admin", deviceId, platform: "linux", cwd, project: cwd })
+  fs.mkdirSync(directory, { recursive: true })
+  const path = (index, suffix = "jsonl") => join(directory, rows[index].id + "." + suffix)
+  const read = () => pc.next(offered)
+  const reply = (job, fields = {}, source = pc) => source.send({
+    type: "content_result", deviceId, requestId: job.requestId, ok: true,
+    data: { scannedFiles: job.files.length, partialFiles: 0, skippedFiles: 0, results: [], ...fields },
+  })
+  const [a, b] = await Promise.all([connect(), connect()])
+  return { ...app, pc, a, b, catalog, read, rows, directory, path, reply, device }
+}
+
+test("search checks cold sealed, segmented, rotated and incomplete histories once per directory", async t => {
+  const rows = range(12)
+  rows[0].firstMessageEnc = { enc: 1, ct: "sealed" }
+  const { a, rows: entries, read, reply, directory, path, relay } = await fixture(t, rows)
+  fs.writeFileSync(path(1), header + seal)
+  // An old plaintext generation followed by a late metadata record
+  // whose encryption field straddles a 128 KiB read.
+  const pad = 128 * 1024 - Buffer.byteLength(header + '{"k":"msg","m":"') - 3 - seal.indexOf('"enc"') - 2
+  fs.writeFileSync(path(2), header + '{"k":"msg","m":"' + "a".repeat(pad) + '"}\n' + seal)
+  fs.writeFileSync(path(3, "0001.jsonl"), seal)
+  fs.writeFileSync(path(3), header)
+  fs.writeFileSync(path(4, "index.json"), JSON.stringify({ encMeta: JSON.parse(seal) }))
+  fs.writeFileSync(path(5, "ckpt.json"), JSON.stringify({ encMeta: JSON.parse(seal) }))
+  fs.writeFileSync(path(6), header)
+  fs.writeFileSync(path(7), header + JSON.stringify({ k: "msg", seq: 1, m: { role: "user", content: "enc" } }) + "\n")
+  fs.writeFileSync(join(directory, ".migrate!doc-8!rev!new.tmp"), header)
+  const legacy = relay.store._groupedDir({ deviceId, cwd })
+  fs.mkdirSync(legacy, { recursive: true })
+  fs.writeFileSync(join(legacy, "doc-9.jsonl"), seal)
+  fs.writeFileSync(join(relay.store.dir, "doc-10.jsonl"), seal)
+  const original = fs.promises.readdir
+  const dirs = []
+  t.mock.method(fs.promises, "readdir", async (dir, ...args) => {
+    dirs.push(dir)
+    return original(dir, ...args)
+  })
+  const page = a.call(op, params)
+  const job = await read()
+  assert.deepEqual(job.files.map(f => f.id), ["doc-6", "doc-7", "doc-11"])
+  assert.equal(dirs.filter(d => d === directory).length, 1)
+  assert.ok(job.files.every(f => Object.keys(f).sort().join(",") === "clearedAt,fileRevision,id"))
+  reply(job, { results: [hit(entries[6])] })
+  const data = await page
+  assert.equal(data.scannedFiles, 3)
+  assert.equal(data.skippedFiles, 9)
+  assert.equal(data.totalFiles, 12)
+  assert.equal(data.results[0].id, "doc-6")
+  assert.equal(data.nextCursor, null)
+  assert.equal(data.truncated, true)
+  assert.equal(relay.store.rooms.size, 0, "a search cannot load idle histories into the hot transcript cache")
+})
+
+test("a masked page advances locally even when no file may be offered; partial replies resume at the first unread row", async t => {
+  const rows = range(207)
+  for (const i of [...Array.from({ length: 200 }, (_, i) => i), 201, 203]) rows[i].firstMessageEnc = { enc: 1, ct: "hidden" }
+  const { a, pc, read, reply, catalog } = await fixture(t, rows)
+  const first = await a.call(op, params)
+  assert.equal(first.skippedFiles, 200)
+  assert.ok(first.nextCursor.endsWith(".200"))
+  assert.equal(pc.messages.some(offered), false)
+  const second = a.call(op, { ...params, cursor: first.nextCursor })
+  const target = await read()
+  assert.deepEqual(target.files.map(f => f.id), ["doc-200", "doc-202", "doc-204", "doc-205", "doc-206"])
+  reply(target, { scannedFiles: 1, partialFiles: 1, results: [hit(rows[200])] })
+  const partial = await second
+  assert.equal(partial.skippedFiles, 2)
+  assert.ok(partial.nextCursor.endsWith(".204"))
+  const third = a.call(op, { ...params, cursor: partial.nextCursor })
+  const tail = await read()
+  assert.deepEqual(tail.files.map(f => f.id), ["doc-204", "doc-205", "doc-206"])
+  reply(tail)
+  assert.equal((await third).truncated, false)
+  await catalog.publish([{ ...rows[205], fileRevision: "updated" }])
+  assert.equal((await a.request(op, { ...params, cursor: partial.nextCursor })).error.code, "stale_cursor")
+})
+
+test("the relay verifies host identity, counts, record membership, native path and exact revision", async t => {
+  const { read, reply, a, rows, connect } = await fixture(t)
+  const second = await connect([], "local")
+  const valid = hit(rows[0])
+  for (const change of [
+    { scannedFiles: 0 }, { scannedFiles: 5 }, { skippedFiles: 1 }, { results: [valid, valid] },
+    { results: [{ ...valid, fileRevision: "other" }] }, { results: [{ ...valid, clearedAt: 3 }] },
+    { results: [{ ...valid, session: "/other" }] }, { results: [{ ...valid, cwd: "/outside" }] },
+    { results: [hit(rows[2])], scannedFiles: 2 }, { results: [{ ...valid, id: "unknown" }] },
+    { results: [valid], scannedFiles: 0, skippedFiles: 2 }, { results: { enc: 1, ct: "opaque" } },
+  ]) {
+    const result = a.request(op, params)
+    const job = await read()
+    reply(job, { results: [valid] }, second)
+    await barrier(second)
+    reply(job, change)
+    assert.equal((await result).error.code, "invalid_response")
+  }
+})
+
+function stallDirectory(t, directory) {
+  const original = fs.promises.readdir
+  const observed = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let count = 0
+  t.mock.method(fs.promises, "readdir", async (dir, ...args) => {
+    if (dir === directory) {
+      count++
+      observed.resolve()
+      await resume.promise
+    }
+    return original(dir, ...args)
+  })
+  t.after(resume.resolve)
+  return { started: observed.promise, release: resume.resolve, count: () => count }
+}
+
+test("shared disk checks coalesce concurrent readers, not their terms; one cancellation preserves the other", async t => {
+  const { pc, a, b, directory, path, read, reply, rows } = await fixture(t)
+  fs.writeFileSync(path(0), header)
+  const gate = stallDirectory(t, directory)
+  const send = (caller, id, query) => caller.send({ id, type: "query", op, params: caller.scoped(op, { deviceId, query }) })
+  send(a, "first", "apple")
+  await gate.started
+  send(b, "second", "orange")
+  await barrier(b)
+  a.send({ type: "cancel", op, id: "first" })
+  await barrier(a)
+  const active = await a.call("sessions.list", { deviceId })
+  assert.equal(active.total, 4, "another reader can use SQLite while a disk lookup is blocked")
+  assert.equal(pc.messages.some(offered), false)
+  gate.release()
+  const job = await read()
+  assert.equal(gate.count(), 1)
+  assert.equal(job.query, "orange")
+  reply(job, { results: [hit(rows[2])] })
+  const result = await b.next(f => f.id === "second")
+  assert.equal(result.data.results[0].id, "doc-2")
+  assert.equal(pc.messages.some(offered), false)
+  assert.equal(a.messages.some(f => f.id === "first"), false)
+})
+
+for (const change of ["cancel", "duplicate", "withdraw", "edit", "replace"]) {
+  test("a pending search never reaches the wrong host after " + change, async t => {
+    const { a, pc, directory, device, catalog, rows, connect } = await fixture(t)
+    const gate = stallDirectory(t, directory)
+    const id = "interrupted"
+    const query = { type: "query", id, op, params: a.scoped(op, params) }
+    a.send(query)
+    await gate.started
+    let current = pc
+    if (change === "cancel") a.send({ type: "cancel", op, id })
+    if (change === "duplicate") a.send(query)
+    if (change === "withdraw") {
+      current = await connect([], "local")
+      current.send({ type: "device_register", device: { ...device, sessionAccess: "projects", projects: [] } })
+      await current.next(m => m.type === "room_list" && m.devices.some(d => d.sessionAccess === "projects"))
+    }
+    if (change === "edit") await catalog.publish([{ ...rows[0], fileRevision: "changed" }])
+    if (change === "replace") {
+      current = await connect([], "local")
+      current.send({ type: "device_register", device })
+      await current.next(m => m.type === "room_list")
+    }
+    await barrier(a)
+    gate.release()
+    if (change !== "cancel") {
+      const response = await a.next(msg => msg.id === id)
+      const expected = { duplicate: "duplicate_request", withdraw: "access_changed", edit: "stale_cursor", replace: "device_offline" }
+      assert.equal(response.error.code, expected[change])
+    }
+    await a.call("roster.get")
+    await barrier(current)
+    assert.equal(pc.messages.some(offered), false)
+    assert.equal(current.messages.some(offered), false)
+    assert.equal(a.messages.some(m => m.id === id), false)
+  })
+}
+
+test("cancel after handoff targets precisely one reader and a late result is ignored", async t => {
+  const { a, pc, read, reply, rows } = await fixture(t)
+  const id = "in-flight"
+  a.send({ type: "query", id, op, params: a.scoped(op, params) })
+  const first = await read()
+  const pending = a.call(op, { ...params, query: "another" }, "keep")
+  const other = await read()
+  assert.notEqual(first.requestId, other.requestId)
+  a.send({ type: "cancel", id, op })
+  const cancel = await pc.next(msg => msg.type === "content_cancel")
+  assert.equal(cancel.requestId, first.requestId)
+  reply(first, { results: [hit(rows[0])] })
+  reply(other)
+  const result = await pending
+  assert.deepEqual(result.results, [])
+  assert.equal(a.messages.some(f => f.id === id), false)
+})
+
+test("a cold file sealed during a search invalidates the pending reply and the previous cleartext proof", async t => {
+  const { a, path, read, reply, rows } = await fixture(t)
+  const file = path(0)
+  fs.writeFileSync(file, header + " ".repeat(seal.length))
+  const before = fs.statSync(file)
+  const pending = a.request(op, params)
+  const job = await read()
+  assert.equal(job.files[0].id, "doc-0")
+  const replacement = file + ".replacement"
+  fs.writeFileSync(replacement, header + seal)
+  fs.utimesSync(replacement, before.atime, before.mtime)
+  fs.renameSync(replacement, file)
+  assert.equal(fs.statSync(file).size, before.size)
+  reply(job, { results: [hit(rows[0])] })
+  const denied = await pending
+  assert.equal(denied.error.code, "crypto_required")
+  assert.doesNotMatch(JSON.stringify(denied), /needle/)
+  const next = a.call(op, params)
+  const fresh = await read()
+  assert.equal(fresh.files.some(f => f.id === "doc-0"), false)
+  reply(fresh)
+  assert.equal((await next).skippedFiles, 1)
+})
+
+test("read failures, non-regular transcript paths and pending migrations cannot authorize plaintext", async t => {
+  const { a, path, read, reply } = await fixture(t)
+  fs.writeFileSync(path(0), header)
+  fs.mkdirSync(path(1))
+  fs.writeFileSync(path(2), header)
+  const open = fs.promises.open
+  t.mock.method(fs.promises, "open", (file, ...args) => {
+    if (file === path(0)) throw Object.assign(new Error("synthetic read failure"), { code: "EIO" })
+    return open(file, ...args)
+  })
+  const page = a.call(op, params)
+  const job = await read()
+  assert.deepEqual(job.files.map(f => f.id), ["doc-2", "doc-3"])
+  reply(job)
+  const data = await page
+  assert.equal(data.skippedFiles, 2)
+  assert.equal(data.truncated, true)
+})

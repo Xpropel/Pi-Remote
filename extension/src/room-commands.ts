@@ -1,3 +1,4 @@
+import { canShareSession } from "./session-files";
 import { PROTOCOL, RemoteError, validCid } from "./constants";
 import { decryptTextCt, encryptTextCt } from "./crypto";
 import { deviceIdentity } from "./diag";
@@ -29,7 +30,7 @@ export function roomRequiresSealing(bridge: any, room: string): boolean {
     bridge.keyStaleRooms.has(room) || bridge.roomKeyCache.has(room));
 }
 
-function roomCommandRck(bridge: any, room: string): Buffer {
+export function confirmedRoomKey(bridge: any, room: string): Buffer {
   // Do not mint a new key while receiving a request. Only a verified
   // registration can authorize access to an existing conversation.
   const state = bridge.keyState;
@@ -63,7 +64,7 @@ export function roomCommandContext(bridge: any, msg: any, room: string, command:
     }
     return null;
   }
-  const rck = roomCommandRck(bridge, room);
+  const rck = confirmedRoomKey(bridge, room);
   if (!room || msg.room !== room || msg.command !== command) throw new RemoteError("session_switched");
   if (command === "queue_cancel") {
     if (!roomCommandObject(outer) || Object.keys(outer).length !== 1 ||
@@ -84,7 +85,7 @@ export function roomCommandContext(bridge: any, msg: any, room: string, command:
  * the active key, device and account after waiting behind a model call. */
 export function openRoomCommand(bridge: any, msg: any, context: RoomCommandContext): any {
   const { room, command, rck, binding } = context;
-  if (roomCommandRck(bridge, room) !== rck) throw new RemoteError("session_switched");
+  if (confirmedRoomKey(bridge, room) !== rck) throw new RemoteError("session_switched");
   if (binding === null) return { id: msg.args.id };
   const identity = deviceIdentity(process.env, bridge.platform);
   const device = bridge.deviceKey?.deviceId;
@@ -122,4 +123,77 @@ export function sealRoomResult(context: RoomCommandContext, data: any): any {
   const ct = encryptTextCt(rck, text);
   if (ct.length > PROTOCOL.limits.roomCommandCtMax) throw new RemoteError("payload_too_large");
   return { enc: 1, binding, ct };
+}
+
+type PendingRoomReplies = {
+  socket: any; room: string; gen: number; access: number;
+  device: string; account: string; ack: string;
+  bytes: number; frames: string[]; timer?: ReturnType<typeof setTimeout>;
+};
+
+const pendingRoomReplies = new WeakMap<object, PendingRoomReplies>();
+
+function sameRoomTransition(bridge: any, saved: PendingRoomReplies) {
+  return bridge.ws === saved.socket && bridge.roomId === saved.room && bridge.gen === saved.gen &&
+    bridge.keyState?.accountId === saved.account && bridge.deviceKey?.deviceId === saved.device &&
+    bridge.ackReportedFp === saved.ack && (bridge.shareGeneration || 0) === saved.access;
+}
+
+export function discardRoomReplies(bridge: any) {
+  const saved = pendingRoomReplies.get(bridge);
+  if (!saved) return;
+  pendingRoomReplies.delete(bridge);
+  if (saved.timer) clearTimeout(saved.timer);
+}
+
+/** A fork or navigation can finish while the next room is registering.
+ * The relay accepts no business traffic in this interval. Keep already
+ * sealed results under the original request's binding. Never re-encrypt
+ * a previous reply for its destination or repeat the command. */
+export function waitForRoomActivation(bridge: any, frame: any, wire: string): boolean {
+  const state = bridge.keyState;
+  if (frame?.type !== "command_result" || !state || state.stage === "ready" || !bridge.authed ||
+      !["probe", "declare", "migrate"].includes(state.stage) || state.roomId !== bridge.roomId ||
+      state.gen !== bridge.gen || !bridge.deviceKey || !bridge.ackReportedFp) return false;
+  let saved = pendingRoomReplies.get(bridge);
+  if (!saved || !sameRoomTransition(bridge, saved)) {
+    discardRoomReplies(bridge);
+    saved = {
+      socket: bridge.ws, room: bridge.roomId, gen: bridge.gen, access: bridge.shareGeneration || 0,
+      device: bridge.deviceKey.deviceId, account: state.accountId, ack: bridge.ackReportedFp,
+      frames: [], bytes: 0,
+    };
+    saved.timer = setTimeout(() => {
+      if (pendingRoomReplies.get(bridge) === saved) discardRoomReplies(bridge);
+    }, 12000);
+    saved.timer.unref?.();
+    pendingRoomReplies.set(bridge, saved);
+  }
+  // A metadata-only session operation reports the newly bound id.
+  // Unrelated reads that raced a switch must be refreshed in that room.
+  const data = frame.data;
+  const protectedData = data?.enc === 1 && typeof data.binding === "string" && ROOM_COMMAND_BINDING.test(data.binding) &&
+    typeof data.ct === "string" && Object.keys(data).length === 3;
+  const switched = data?.sessionId === saved.room && data.ok === true && data.cancelled === false &&
+    (data.kind === "new_session" || data.kind === "switch_session") &&
+    Object.keys(data).every(k => ["ok", "kind", "cancelled", "sessionId", "sessionFile"].includes(k));
+  const code = !frame.ok ? (Object.hasOwn(PROTOCOL.errors, frame.code) ? frame.code : "internal") :
+    !protectedData && !switched ? "session_switched" :
+    saved.bytes + Buffer.byteLength(wire) > PROTOCOL.limits.roomCommandCtMax ? "payload_too_large" : "";
+  if (code) wire = JSON.stringify({ type: "command_result", id: frame.id, room: frame.room, ok: false, code });
+  if (saved.frames.length >= 128) return false;
+  saved.frames.push(wire);
+  saved.bytes += Buffer.byteLength(wire);
+  return true;
+}
+
+export function releaseRoomReplies(bridge: any) {
+  const saved = pendingRoomReplies.get(bridge);
+  if (!saved) return;
+  discardRoomReplies(bridge);
+  if (!sameRoomTransition(bridge, saved) || bridge.shareBlocked || !canShareSession(bridge)) return;
+  try { confirmedRoomKey(bridge, saved.room); } catch { return; }
+  for (const wire of saved.frames) {
+    if (!bridge.sendRaw(wire, { essential: true }, "command_result")) break;
+  }
 }

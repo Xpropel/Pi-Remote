@@ -1010,6 +1010,9 @@ const writeMethods = {
     if (candidates.length !== trailer.msgCount || lastHash !== trailer.lastHash) {
       return fail("trailer_mismatch", { landed: { msgCount: candidates.length, lastHash } });
     }
+    // The trailer authenticates only the proposed set. A self-consistent
+    // suffix cannot authorize replacing the complete local mirror.
+    if (candidates.length < room.msgCount) return fail("history_incomplete");
     const next = this._newRoom(roomId, room.file);
     next.dir = room.dir;
     next.rev = newRev();
@@ -1135,16 +1138,21 @@ const writeMethods = {
    *   - Continuation (head/tail anchors match) -> append only new messages after index N
    *   - Head-truncated snapshot -> locate hot-cache tail window in snapshot and append following items;
    *     if full tail misses, accept memory-suffix == snapshot-prefix (subject to minimum overlap + timestamp anchor)
-   *   - Otherwise (branch jump / switched session) -> reset and reseed (never merge!)
+   *   - Refuse incomplete snapshots that cannot prove continuity. Only
+   *     a complete snapshot can replace the branch after a session switch.
    *  Returns {seeded, merged, reset, baseSeq, items} where items are appended JSON strings for incremental broadcast. */
   seedOrMerge(roomId, messages, { truncated = false, keepLive = false } = {}) {
     const none = { seeded: 0, merged: 0, reset: false, baseSeq: 0, items: [] };
-    if (!Array.isArray(messages) || !messages.length) return none;
+    const conflict = { ...none, reason: "history_conflict" };
+    if (!Array.isArray(messages) || !messages.length) return truncated ? conflict : none;
     const room = this._room(roomId, { create: true });
     if (!room) return none;
     // Indexing in flight: anchors do not exist yet, so queue the full seed for replay once indexing completes.
     if (this._journalIfIndexing(room, { op: "seed", messages, truncated, keepLive })) return none;
     const incoming = messages.filter((message) => message && typeof message.role === "string" && message.role !== "system");
+    if (truncated && (incoming.length !== messages.length || room._indexFailed || room.indexPartial || room.resetFailed)) {
+      return conflict;
+    }
     if (!incoming.length) return none;
 
     if (room._indexFailed && !room._isolated) this._isolateHistory(room);
@@ -1195,11 +1203,6 @@ const writeMethods = {
             for (let messageIndex = 0; messageIndex < overlap; messageIndex++) if (hashPinsTimestamp(incoming[messageIndex])) { pinned = true; break; }
             if (overlap >= TRUNC_FALLBACK_MIN_OVERLAP && pinned) {
               appendFrom = overlap;
-            } else {
-              console.warn(
-                `[store] room ${roomId} truncated snapshot fallback overlap insufficient (${overlap} item(s), ` +
-                  `timestampAnchor=${pinned ? "yes" : "no"}): resetting and reseeding`,
-              );
             }
             break;
           }
@@ -1214,7 +1217,7 @@ const writeMethods = {
     }
 
     if (appendFrom < 0) {
-      if (truncated) console.warn(`[store] room ${roomId} truncated snapshot could not align tail anchor: resetting and reseeding`);
+      if (truncated) return conflict;
       if (this.persist && !room._indexFailed) return this._replaceBranch(room, incoming, truncated, keepLive);
       if (!this.reset(roomId)) {
         // Old file truncation failed: never append a new generation onto the old file.
@@ -1304,25 +1307,29 @@ const writeMethods = {
     if (room._indexFailed && !room._isolated) return { ok: false, reason: "history_incomplete" };
     // Refuse appends after a failed reset so the extension switches to a full seed (which retries reset first).
     if (room.resetFailed) return { ok: false, reason: "reset_failed" };
-    // Indexing in flight: queue for replay against real anchors without triggering a spurious full snapshot.
+    // Revision checks must run against the real indexed record, including
+    // when this operation is replayed out of the indexing journal.
     if (this._journalIfIndexing(room, { op: "append", base, messages })) {
       return { ok: true, seeded: 0, merged: 0, reset: false, baseSeq: 0, items: [] };
     }
-    const count = Number(base && base.count);
-    const hash = base && base.hash ? String(base.hash) : null;
+    if (!base?.rev || base.rev !== room.rev) return { ok: false, reason: "history_conflict" };
+    const count = base.count;
+    const hash = typeof base.hash === "string" ? base.hash : null;
     const incoming = (Array.isArray(messages) ? messages : []).filter((message) => message && typeof message.role === "string" && message.role !== "system");
-    const fail = () => ({ ok: false, reason: `anchor mismatch (relay ${room.msgCount}/${room.lastMsgHash}, extension ${count}/${hash})` });
-    if (!Number.isInteger(count) || count < 0 || count > room.msgCount) return fail();
+    const fail = () => ({ ok: false, reason: "anchor_mismatch" });
+    if (!Number.isSafeInteger(count) || count <= 0 || count > room.msgCount ||
+        !hash || !Array.isArray(messages) || incoming.length !== messages.length) return fail();
     if (count === room.msgCount) {
-      if (count > 0 && hash !== room.lastMsgHash) return fail();
+      if (hash !== room.lastMsgHash) return fail();
       return { ok: true, ...this._appendFrom(room, incoming, 0) };
     }
     const landedSinceAsk = room.msgCount - count;
     if (incoming.length < landedSinceAsk) return fail();
-    // Verify the entire k-message overlap, not just the last hash (avoids colliding custom entries).
-    const tail = this._tailHashes(room, landedSinceAsk);
-    if (tail.length !== landedSinceAsk) return fail();
-    for (let tailIndex = 0; tailIndex < landedSinceAsk; tailIndex++) if (anchorOf(incoming[tailIndex]) !== tail[tailIndex]) return fail();
+    // Live events may have advanced the tail after the query. Check the
+    // original boundary as well as every event that landed after it.
+    const tail = this._tailHashes(room, landedSinceAsk + 1);
+    if (tail.length !== landedSinceAsk + 1 || tail[0] !== hash) return fail();
+    for (let i = 0; i < landedSinceAsk; i++) if (anchorOf(incoming[i]) !== tail[i + 1]) return fail();
     return { ok: true, ...this._appendFrom(room, incoming, landedSinceAsk) };
   },
 

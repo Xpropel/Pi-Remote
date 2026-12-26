@@ -36,7 +36,7 @@ const parseLines = (file) => readLines(file).map((line) => JSON.parse(line));
 
 /* ---------------- High-1: minimum overlap for truncated snapshot fallback alignment ---------------- */
 
-test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing timestamp anchor always resets", () => {
+test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing timestamp anchor preserves the original", () => {
   // Single-item overlap: last in-memory item matches first snapshot item (custom hash ignores timestamp);
   // old code treated it as aligned and appended the rest of the snapshot onto the old branch.
   const s = new RoomStore(tmpDir(), { persist: false });
@@ -44,16 +44,18 @@ test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing ti
   const sameContent = custom("ls", 99);
   assert.equal(hashOf(sameContent), hashOf(custom("ls", 3)), "custom hash must ignore timestamp (precondition)");
   const one = s.seedOrMerge("r1", [sameContent], { truncated: true });
-  assert.equal(one.reset, true, "single-item overlap must reset instead of merging divergent branch");
-  assert.equal(one.seeded, 1);
-  assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["custom:Ran `ls`"], "old branch must be replaced completely");
+  assert.equal(one.reset, false, "a fragment cannot authorize a reset");
+  assert.equal(one.reason, "history_conflict");
+  assert.equal(one.seeded, 0);
+  assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u", "assistant:a", "custom:Ran `ls`"]);
 
   // Two overlapping custom items with no timestamp anchor: still insufficient to prove alignment.
   const s2 = new RoomStore(tmpDir(), { persist: false });
   s2.seedOrMerge("r1", [custom("a", 1), custom("b", 2), custom("c", 3)]);
   const two = s2.seedOrMerge("r1", [custom("b", 4), custom("c", 5)], { truncated: true });
-  assert.equal(two.reset, true, "2-item overlap without timestamp anchor must reset");
-  assert.deepEqual(texts(s2.snapshot("r1", LIMITS)), ["custom:Ran `b`", "custom:Ran `c`"]);
+  assert.equal(two.reset, false);
+  assert.equal(two.reason, "history_conflict");
+  assert.deepEqual(texts(s2.snapshot("r1", LIMITS)), ["custom:Ran `a`", "custom:Ran `b`", "custom:Ran `c`"]);
 
   // Threshold met: 3 overlapping items including a timestamped assistant -> align suffix to prefix without reset.
   const s3 = new RoomStore(tmpDir(), { persist: false });
@@ -664,7 +666,7 @@ test("aggregate cache: compress the only copy without changing anchors, Unicode 
   assert.equal(store.cacheStats().evicted, 0);
   assert.equal(store.cachePressure(), false);
   assert.equal(store.info("r").lastHash, lastHash);
-  assert.equal(store.appendMessages("r", { count: 2, hash: lastHash }, [user("follow up", 3)]).merged, 1);
+  assert.equal(store.appendMessages("r", { rev: store.info("r").rev, count: 2, hash: lastHash }, [user("follow up", 3)]).merged, 1);
   assert.deepEqual(texts(store.snapshot("r", { since: { rev, seq } })), ["user:follow up"]);
   assert.deepEqual(store.recent("r").messages, [...messages, user("follow up", 3)]);
   assert.equal(fs.readdirSync(dir).length, 0);
@@ -758,4 +760,34 @@ test("aggregate cache: unsupported directory fsync (Windows EPERM/ENOTSUP) still
   assert.equal(store.rooms.size, 0, "must evict once file is synced even when dir fsync is unsupported");
   assert.equal(store.cacheStats().evicted, 1);
   assertCleanJsonl(store._file("win-job"), [1]);
+});
+
+test("a missing range in a truncated sync keeps the full JSONL and its revision across restart", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const db = new RoomStore(dir, FAST);
+  const records = Array.from({ length: 16 }, (_, i) => user("original " + i, i + 1));
+  db.seedOrMerge("important", records);
+  db.flushAll();
+  const before = db.info("important");
+  const file = path.join(dir, "important.jsonl");
+  const bytes = fs.readFileSync(file);
+  for (const missing of [[], [user("later", 62)], [custom("ls", 40), user("later", 62)]]) {
+    const result = db.seedOrMerge("important", missing, { truncated: true, keepLive: true });
+    assert.equal(result.reason, "history_conflict");
+    assert.equal(result.reset, false);
+    assert.equal(result.merged, 0);
+    db.flushAll();
+    assert.deepEqual(db.info("important"), before);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
+  await db.close();
+  const reopened = new RoomStore(dir, FAST);
+  t.after(() => reopened.close());
+  assert.equal(reopened.info("important").rev, before.rev);
+  assert.deepEqual(reopened.snapshot("important", LIMITS).items.map(item => JSON.parse(item)), records);
+  const merged = reopened.seedOrMerge("important", [...records.slice(-4), user("next", 17)], { truncated: true });
+  assert.equal(merged.merged, 1);
+  assert.equal(reopened.info("important").rev, before.rev);
+  assert.equal(reopened.info("important").msgCount, 17);
 });

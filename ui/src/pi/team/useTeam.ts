@@ -24,6 +24,7 @@ type ReadOptions<T> = {
   onData?: (value: T) => void
   onMissing?: () => void
   connection?: number
+  restart?: number
   paused?: boolean
   observe?: (read: () => void) => () => void
 }
@@ -32,7 +33,7 @@ type ReadOptions<T> = {
 // View changes cancel obsolete reads before any new view can display them.
 export function useTeamData<T>(
   client: TeamClient, resource: Resource<T> | undefined, generation: number,
-  { onData, onMissing, connection = 0, paused = false, observe }: ReadOptions<T> = {},
+  { onData, onMissing, connection = 0, restart = 0, paused = false, observe }: ReadOptions<T> = {},
 ): { data?: T; error?: string; generation?: number } {
   const key = resource?.key
   const update = useEffectEvent((value: T) => onData?.(value))
@@ -42,13 +43,17 @@ export function useTeamData<T>(
   if (snapshot && (snapshot.client !== client || snapshot.key !== key || snapshot.connection !== connection)) {
     setSnapshot(undefined)
   }
+  const retain = useEffectEvent(() =>
+    snapshot?.client === client && snapshot.key === key && snapshot.connection === connection ? snapshot.data : undefined)
   const request = useRef<(generation: number) => void>(() => {})
   useLayoutEffect(() => {
     if (!key) return
     const controller = new AbortController()
     const { signal } = controller
     let pending = false, requested: number | undefined
-    let previous: T | undefined
+    // An explicit restart supersedes a delayed read without unmounting
+    // unaffected views that still use the same resource and login.
+    let previous = retain()
     request.current = async revision => {
       if (signal.aborted) return
       requested = revision
@@ -77,18 +82,18 @@ export function useTeamData<T>(
       pending = false
     }
     return () => controller.abort()
-  }, [client, key, connection])
+  }, [client, key, connection, restart])
   useEffect(() => {
     if (!key || paused) return
     const read = () => request.current(generation)
     read()
     return observe?.(read)
-  }, [client, key, generation, connection, paused, observe])
+  }, [client, key, generation, connection, restart, paused, observe])
   return snapshot?.client === client && snapshot.key === key && snapshot.connection === connection ? snapshot : {}
 }
 
 type Selection = { project: string; thread: string; admin: boolean; devices: boolean }
-const initial = { home: 0, project: 0, directory: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
+const initial = { home: 0, project: 0, files: 0, directory: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
 type Revision = keyof typeof initial
 const all = Object.keys(initial) as Revision[]
 
@@ -128,6 +133,9 @@ export function useTeamChannel(
     setRevisions(old => {
       const next = { ...old }
       for (const key of keys) next[key]++
+      // File lists belong to a particular project read. Presence changes
+      // can refresh the project without invalidating an open snapshot.
+      if (keys.includes("files")) next.files = next.project
       return next
     })
   }, [])
@@ -151,6 +159,12 @@ export function useTeamChannel(
       }
     } else if (resource === "projects") keys.add("home")
     else if (id === active.project) {
+      if (resource === "files") {
+        keys.add("project")
+        keys.add("files")
+        flush()
+        return
+      }
       if (resource === "project" || resource === "threads" || resource === "tasks") keys.add(resource)
       else {
         keys.add("threads")

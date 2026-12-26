@@ -1924,3 +1924,40 @@ test("MCP runtime keeps registration metadata separate from available tool names
     registrations: [], namespaces: [],
   });
 });
+
+test("missing and stale branch selections cannot stop an active reply or create an unrelated session", async () => {
+  const bridge = new ext.Bridge()
+  const calls = []
+  const entries = [{ id: "u1", type: "message", parentId: null, message: { role: "user", content: "One" } }]
+  const manager = {
+    getEntry: id => entries.find(e => e.id === id),
+    getEntries: () => { throw Error("indexed lookup should not enumerate the raw log") },
+    getLeafId: () => "u1",
+    branch: () => calls.push("jump"),
+    newSession: () => calls.push("empty"),
+    createBranchedSession: () => calls.push("fork"),
+  }
+  bridge.ctx = { isIdle: () => false, sessionManager: manager }
+  bridge.settleBeforeSessionOp = async () => { calls.push("settle") }
+  for (const args of [{ entryId: null }, { entryId: "" }, { entryId: [] }, { entryId: "x", position: "wrong" }]) {
+    await assert.rejects(bridge.runSessionOp("fork", args), e => e.code === "bad_args")
+  }
+  for (const position of ["before", "at"]) {
+    await assert.rejects(bridge.runSessionOp("fork", { entryId: "missing", position }), e => e.code === "not_found")
+  }
+  await assert.rejects(bridge.runSessionOp("navigate_tree", { targetId: "missing" }), e => e.code === "not_found")
+  assert.deepEqual(calls, [])
+  assert.equal(bridge.normalizeOpArgs("navigate_tree", {}).targetId, "u1")
+  entries[0].message.content = "z".repeat(8 * 1024 * 1024)
+  await assert.rejects(bridge.runSessionOp("fork", { entryId: "u1" }), e => e.code === "payload_too_large")
+  assert.deepEqual(calls, [])
+  entries[0].message.content = "Text"
+  bridge.settleBeforeSessionOp = async () => { entries[0].parentId = "changed" }
+  await assert.rejects(bridge.runSessionOp("fork", { entryId: "u1" }), e => e.code === "session_switched")
+  bridge.settleBeforeSessionOp = async () => { bridge.gen++ }
+  await assert.rejects(bridge.runSessionOp("fork", { entryId: "u1" }), e => e.code === "session_switched")
+  bridge.settleBeforeSessionOp = async () => { bridge.ctx.sessionManager = { ...manager } }
+  await assert.rejects(bridge.runSessionOp("fork", { entryId: "u1" }), e => e.code === "session_switched")
+  assert.deepEqual(calls, [])
+  bridge.clearTimers()
+})

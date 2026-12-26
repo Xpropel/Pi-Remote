@@ -1,99 +1,81 @@
-/**
- * Pure WebCrypto helpers for end-to-end encrypted interactive PTY shells
- * (zero React dependencies so Node ESM tests can exercise them directly).
- *
- * Wire contract (shared with extension/src/pty-shell.ts):
- *   - `shell_open` args on an encrypted room include `{ enc: 1 }`.
- *   - `shell_open` reply carries `{ enc: 1, bufferEnc }` (bare AES-256-GCM ct
- *     sealed under the room RCK, opened with `decryptCtText`).
- *   - `shell_output` room_event carries `{ type: "shell_output", shellId, enc: 1, ct, seq }`
- *     and MUST be decrypted in strict arrival order per room before reaching xterm.
- *   - `shell_input` args on an encrypted shell carry `{ shellId, enc: 1, ct }`
- *     (sealed with `sealCtText`, NO plaintext `data`).
- */
+/** Input, output and initial scrollback use distinct, authenticated
+ *  JSON bodies. The outer coordinates are routing hints until verified. */
 import { decryptCtText, sealCtText } from "./contentDecrypt.ts"
+import { DATA_LIMITS } from "./data/contract.generated.ts"
 
-export interface EncryptedShellOutputEvent extends Record<string, unknown> {
-  type: "shell_output"
-  enc: 1
-  ct: string
-  shellId?: unknown
-  seq?: unknown
+export type ShellTicket = { shellId: string; inputId: string }
+export type ShellInputPart = ShellTicket & { seq: number }
+export type ShellOpenBufferLike = ShellInputPart & { buffer?: string; enc?: 1; bufferEnc?: string }
+export type ShellOutputDecryptResult = { event: Record<string, unknown>; failures: number; drop: boolean }
+export type EncryptedShellOutputEvent = Record<string, unknown> & {
+  type: "shell_output"; enc: 1; ct: string; shellId: string; seq: number
 }
 
-export interface ShellOutputDecryptResult {
-  event: Record<string, unknown>
-  failures: number
-  drop: boolean
+export function isShellTicket(value: ShellTicket) {
+  return typeof value.shellId === "string" && /^sh_[a-f0-9]{12}$/.test(value.shellId) &&
+    typeof value.inputId === "string" && /^[a-f0-9]{32}$/.test(value.inputId)
 }
 
-export interface ShellOpenBufferLike {
-  enc?: unknown
-  buffer?: unknown
-  bufferEnc?: unknown
-}
-
-/** True when a room_event is an encrypted `shell_output` frame. */
 export function isEncryptedShellOutputEvent(event: Record<string, unknown>): event is EncryptedShellOutputEvent {
-  return event.type === "shell_output" && event.enc === 1 && typeof event.ct === "string"
+  return event.type === "shell_output" && event.enc === 1 && typeof event.ct === "string" &&
+    typeof event.shellId === "string" && typeof event.seq === "number" && Number.isSafeInteger(event.seq)
 }
 
-/**
- * Decrypt an encrypted `shell_output` event under the room RCK.
- * Plaintext `shell_output` or other event types pass through untouched by
- * reference. When an encrypted chunk cannot be opened (missing key or corrupt
- * ciphertext), `drop: true` prevents ciphertext from ever reaching xterm.
- */
-export async function decryptShellOutputEvent(
-  key: CryptoKey | null,
-  event: Record<string, unknown>,
-  subtle?: SubtleCrypto,
-): Promise<ShellOutputDecryptResult> {
-  if (!isEncryptedShellOutputEvent(event)) return { event, failures: 0, drop: false }
-  const plain = key ? await decryptCtText(key, event.ct, subtle) : null
-  if (plain === null) return { event, failures: 1, drop: true }
-  const out: Record<string, unknown> = { ...event, data: plain }
-  delete out.enc
-  delete out.ct
-  return { event: out, failures: 0, drop: false }
-}
-
-/**
- * Seal `shell_input` plaintext into the encrypted wire args `{ shellId, enc: 1, ct }`.
- * Returns null if no room key is available or WebCrypto sealing fails -- callers
- * must fail closed and NEVER fall back to plaintext `data`.
- */
-export async function sealShellInputArgs(
-  key: CryptoKey | null,
-  shellId: string,
-  data: string,
-  subtle?: SubtleCrypto,
-): Promise<{ shellId: string; enc: 1; ct: string } | null> {
-  if (!key || !shellId) return null
-  const ct = await sealCtText(key, data, subtle)
-  if (ct === null) return null
-  return { shellId, enc: 1, ct }
-}
-
-/**
- * Decrypt the initial scrollback buffer carried on a `shell_open` reply.
- * Encrypted replies (`enc === 1`) open `bufferEnc` under the room RCK; an empty
- * `bufferEnc` succeeds with empty text. Plaintext replies return `buffer`.
- */
-export async function decryptShellOpenBuffer(
-  key: CryptoKey | null,
-  res: ShellOpenBufferLike,
-  subtle?: SubtleCrypto,
-): Promise<{ ok: boolean; text: string }> {
-  if (res.enc === 1) {
-    if (typeof res.bufferEnc === "string" && res.bufferEnc) {
-      if (!key) return { ok: false, text: "" }
-      const plain = await decryptCtText(key, res.bufferEnc, subtle)
-      return plain !== null ? { ok: true, text: plain } : { ok: false, text: "" }
-    }
-    return { ok: true, text: "" }
+async function openText(
+  key: CryptoKey | null, type: "shell.output" | "shell.buffer", room: string,
+  packet: { shellId: string; seq: number; inputId?: string }, ct: unknown, subtle?: SubtleCrypto,
+): Promise<string | null> {
+  if (!key || !room || typeof ct !== "string" || !ct || ct.length > DATA_LIMITS.shellPacketCtMax) return null
+  const text = await decryptCtText(key, ct, subtle)
+  if (!text) return null
+  try {
+    const body = JSON.parse(text)
+    if (body?.type !== type || body.room !== room || body.shellId !== packet.shellId ||
+        body.seq !== packet.seq || body.inputId !== packet.inputId || typeof body.data !== "string" ||
+        Object.keys(body).length !== (type === "shell.buffer" ? 6 : 5)) return null
+    return body.data
+  } catch {
+    return null
   }
-  return { ok: true, text: typeof res.buffer === "string" ? res.buffer : "" }
+}
+
+export async function decryptShellOutputEvent(
+  key: CryptoKey | null, room: string, event: Record<string, unknown>, subtle?: SubtleCrypto,
+): Promise<ShellOutputDecryptResult> {
+  if (event.type !== "shell_output" || (event.enc === undefined && event.ct === undefined)) {
+    return { event, failures: 0, drop: false }
+  }
+  if (isEncryptedShellOutputEvent(event) && event.seq > 0 && event.data === undefined) {
+    const data = await openText(key, "shell.output", room, event, event.ct, subtle)
+    if (data !== null) {
+      return { event: { type: event.type, shellId: event.shellId, seq: event.seq, data }, failures: 0, drop: false }
+    }
+  }
+  return { event, failures: 1, drop: true }
+}
+
+export async function sealShellInputArgs(
+  key: CryptoKey | null, room: string, part: ShellInputPart, data: string, subtle?: SubtleCrypto,
+): Promise<(ShellInputPart & { enc: 1; ct: string }) | null> {
+  if (!key || !room || !isShellTicket(part) || !Number.isSafeInteger(part.seq) || part.seq <= 0 ||
+      !data || data.length > DATA_LIMITS.shellInputChars) return null
+  const coords = { shellId: part.shellId, inputId: part.inputId, seq: part.seq }
+  const ct = await sealCtText(key, JSON.stringify({ type: "shell.input", room, ...coords, data }), subtle)
+  if (!ct || ct.length > DATA_LIMITS.shellPacketCtMax) return null
+  return { ...coords, enc: 1, ct }
+}
+
+export async function decryptShellOpenBuffer(
+  key: CryptoKey | null, room: string, res: ShellOpenBufferLike, subtle?: SubtleCrypto,
+): Promise<{ ok: boolean; text: string }> {
+  const failed = { ok: false, text: "" }
+  if (!isShellTicket(res) || !Number.isSafeInteger(res.seq) || res.seq < 0) return failed
+  if (res.enc === 1) {
+    if (res.buffer !== "") return failed
+    const text = await openText(key, "shell.buffer", room, res, res.bufferEnc, subtle)
+    return text === null ? failed : { ok: true, text }
+  }
+  return typeof res.buffer === "string" && !res.bufferEnc ? { ok: true, text: res.buffer } : failed
 }
 
 /**

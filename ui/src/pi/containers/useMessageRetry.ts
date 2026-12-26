@@ -12,6 +12,10 @@ import { commandErrorText } from "./cShared"
 export function useMessageRetry(relay: Relay) {
   const inFlight = useRef(new Set<string>())
   return useCallback((item: PiUserItem) => {
+    if (item.truncated) {
+      relay.notify(t("Only part of this message is shown. Open the original in Pi on your computer."), "warn")
+      return
+    }
     if (!relay.retryReady) {
       relay.notify(t("Message not sent. Review the draft and settings before sending."), "warn")
       return

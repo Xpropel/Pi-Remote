@@ -6,7 +6,11 @@ const path = require("node:path");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
-const { service } = require("./helpers/team");
+const http = require("node:http");
+const { once } = require("node:events");
+const { fixture, service } = require("./helpers/team");
+const { openTeam } = require("../team/database");
+const { limits } = require("../team/protocol/models.mjs");
 const { authLimit, clientAddress, appendVary, local, makeWebCspBuilder } = require("../team/server");
 const { RESPONSE_BYTES } = require("../team/jobs");
 
@@ -543,4 +547,209 @@ test("members can end their other logins without exposing bearer tokens, affecti
   const active = await f.login(one.key);
   assert.equal((await active.call("me/sessions")).items.length, 32);
   await one.call("me", null, 401);
+});
+
+const projectPath = p => "projects/" + p.id;
+const route = p => "hosts/" + p.id + "/snapshots";
+const inspect = (f, p) => f.asHost(p.key).call(route(p));
+const file = (name, content) => ({ name, content });
+const publication = (prior, files) => ({
+  projectRevision: prior.project.revision, snapshotRevision: prior.snapshotRevision, files,
+});
+const publish = (f, p, body, expected = 200) => f.asHost(p.key).call(route(p), body, expected, "PUT");
+const initial = file("info.md", "Shared on Desk");
+async function grant(f, p, name, bits) {
+  const account = await f.member(name);
+  await f.owner.edit(account.member.id, { [p.id]: bits });
+  return f.login(account.key);
+}
+
+test("publishing snapshots keeps grants, live work and schedules and notifies only current file readers", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk");
+  const thread = await f.owner.start(p.id, { title: "Delivery" });
+  const reader = await grant(f, p, "Reader", 9);
+  const writer = await grant(f, p, "Writer", 19);
+  const worker = await f.connect(p.key, true);
+  const work = await writer.submit(thread.id, { message: "In progress" });
+  await worker.wait("offer");
+  worker.send({ type: "claim", taskId: work.id });
+  await worker.wait("run");
+  await writer.submit(thread.id, { message: "Later", due: Date.now() + 600000 });
+  const before = await inspect(f, p);
+  const rights = await f.owner.guard(writer.member.id);
+  const pending = await writer.summary(p.id);
+  assert.equal(pending.pending.length, 2);
+  assert.equal(before.files[0].content, undefined);
+  assert.equal(before.files[0].bytes, Buffer.byteLength(initial.content));
+  const observers = await Promise.all([reader, writer, f.owner, reader].map(s => f.connect(s.session)));
+  const barrier = async () => Promise.all(observers.map((peer, index) => index < 2 ? peer.watch(p.id, thread.id)
+    : peer.watch(null, null, { administration: index === 2 })));
+  await barrier();
+  observers.forEach(peer => { peer.frames.length = 0; });
+  const text = file("Plan.txt", "Delivery on Wednesday");
+  const next = await publish(f, p, publication(before, [initial, text]));
+  assert.equal(next.changed, true);
+  assert.equal(next.project.revision, before.project.revision);
+  assert.notEqual(next.snapshotRevision, before.snapshotRevision);
+  assert.deepEqual(next.files.find(r => r.name === initial.name), before.files[0]);
+  await barrier();
+  const events = observers.map(peer => peer.frames.filter(row => row.type === "change"));
+  assert.deepEqual(events.map(rows => rows.map(row => row.resource)), [["files"], [], ["audit"], []]);
+  assert.deepEqual(Object.keys(events[0][0]).sort(), ["projectId", "resource", "seq", "type"]);
+  assert.equal(events[0][0].projectId, p.id);
+  const newId = next.files.find(row => row.name === text.name).id;
+  assert.equal((await reader.call(projectPath(p) + "/files/" + newId)).content, text.content);
+  await writer.call(projectPath(p) + "/files/" + newId, undefined, 403);
+  assert.equal((await writer.call(projectPath(p))).files.length, 0);
+  assert.deepEqual(await writer.summary(p.id), pending);
+  const retained = await f.owner.guard(writer.member.id);
+  assert.equal(retained.version, rights.version);
+  assert.deepEqual(retained.impact, rights.impact);
+  assert.equal(worker.frames.some(row => row.type === "abort"), false);
+  worker.send({ type: "result", state: "done", taskId: work.id, text: "Still here" });
+  await worker.wait("settled");
+  assert.equal((await reader.history(thread.id)).items.at(-1).body, "Still here");
+  assert.equal((await writer.summary(p.id)).pending[0].state, "queued");
+  assert.equal((await writer.call(projectPath(p) + "/usage")).items[0].replies, 1);
+});
+
+test("competing hosts cannot overwrite each other or use stale file IDs, even across restarts and repeated empty sets", async t => {
+  const profile = fixture(t);
+  const f = await service(t, profile);
+  const p = await f.project("Desk");
+  const reader = await f.connect(f.owner.session);
+  await reader.watch(p.id);
+  const before = await inspect(f, p);
+  const attempts = ["Tuesday", "Thursday"].map(day => publication(before, [file(initial.name, day)]));
+  async function put(body) {
+    const response = await fetch(f.api + route(p), {
+      method: "PUT", headers: { Authorization: "Bearer " + p.key, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    return { status: response.status, ...await response.json() };
+  }
+  const results = await Promise.all(attempts.map(put));
+  assert.deepEqual(results.map(row => row.status).sort(), [200, 409]);
+  const winner = results.findIndex(row => row.ok);
+  const current = results[winner].data;
+  assert.notEqual(current.files[0].id, before.files[0].id);
+  await f.owner.call(projectPath(p) + "/files/" + before.files[0].id, undefined, 404);
+  const after = await f.owner.call(projectPath(p) + "/files/" + current.files[0].id);
+  assert.equal(after.content, attempts[winner].files[0].content);
+  const again = await publish(f, p, attempts[winner]);
+  assert.deepEqual(again, { ...current, changed: false });
+  await reader.watch(p.id);
+  assert.equal(reader.frames.filter(row => row.resource === "files").length, 1);
+  const audit = await f.owner.call("admin/audit?q=" + results[winner].requestId);
+  assert.equal(audit.items.length, 1);
+  assert.equal(audit.items[0].action, "publish_files");
+  assert.equal(audit.items[0].target, p.id);
+  assert.equal(JSON.stringify(audit).includes(initial.name), false);
+  assert.equal(JSON.stringify(audit).includes(after.content), false);
+  const empty = await publish(f, p, publication(current, []));
+  const add = publication(empty, [initial]);
+  const added = await publish(f, p, add);
+  const cleared = await publish(f, p, publication(added, []));
+  assert.notEqual(cleared.snapshotRevision, empty.snapshotRevision);
+  await f.app.close();
+  const g = await service(t, profile);
+  assert.deepEqual(await inspect(g, p), {
+    files: [], project: cleared.project, snapshotRevision: cleared.snapshotRevision,
+  });
+  await publish(g, p, add, 409);
+  await publish(g, p, attempts[winner], 409);
+  assert.deepEqual((await g.owner.call(projectPath(p))).files, []);
+  const fresh = await publish(g, p, publication(cleared, [initial]));
+  assert.notEqual(fresh.files[0].id, before.files[0].id);
+});
+
+test("only this project's current non-browser host may read metadata or publish, including when authentication changes mid-body", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk");
+  const other = await f.project("Guest");
+  const before = await inspect(f, p);
+  const body = publication(before, []);
+  await f.owner.call(route(p), undefined, 401);
+  await f.asHost(other.key).call(route(p), undefined, 401);
+  await f.asHost(f.owner.key).call(route(p), body, 401, "PUT");
+  await f.anonymous(route(p), undefined, 401);
+  await f.asHost(p.key).call(projectPath(p), undefined, 401);
+  for (const method of ["GET", "PUT"]) {
+    const res = await fetch(f.api + route(p), { method, headers: {
+      Authorization: "Bearer " + p.key, Origin: f.base, "Content-Type": "application/json",
+    }, body: method === "PUT" ? JSON.stringify(body) : undefined });
+    assert.equal(res.status, 403);
+    await res.arrayBuffer();
+  }
+  await publish(f, p, { ...body, projectRevision: p.revision + 1 }, 409);
+  await publish(f, p, { ...body, snapshotRevision: null }, 400);
+  await publish(f, p, { ...body, extra: true }, 400);
+  const payload = JSON.stringify(body);
+  const delayed = http.request(f.api + route(p), {
+    method: "PUT", headers: { Authorization: "Bearer " + p.key, "Content-Type": "application/json", "Content-Length": payload.length },
+  });
+  const reply = once(delayed, "response");
+  delayed.write(payload.slice(0, 1));
+  const replacement = await f.owner.call("admin/projects/" + p.id + "/replacements",
+    { ...await f.owner.guard(), projectRevision: p.revision });
+  const fresh = await f.enroll({ projectId: p.id, code: replacement.code, approval: false, grantOwner: true,
+    files: [file("review.md", "Protected")] });
+  delayed.end(payload.slice(1));
+  const [res] = await reply;
+  assert.equal(res.statusCode, 401);
+  res.resume();
+  await f.asHost(p.key).call(route(p), undefined, 401);
+  await publish(f, p, body, 401);
+  const visible = await inspect(f, fresh);
+  assert.equal(visible.files[0].name, "review.md");
+  assert.notEqual(visible.snapshotRevision, before.snapshotRevision);
+  await publish(f, fresh, { ...body, projectRevision: fresh.revision }, 409);
+});
+
+test("a failed server commit leaves old bytes, revision, file references and observers intact", async t => {
+  const profile = fixture(t);
+  const database = openTeam(profile.dir);
+  database.db.exec("CREATE TRIGGER no_snapshots BEFORE INSERT ON audit WHEN new.action='publish_files' " +
+    "BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END");
+  database.close();
+  const f = await service(t, profile);
+  const p = await f.project("Desk");
+  const peer = await f.connect(f.owner.session);
+  await peer.watch(p.id);
+  const before = await inspect(f, p);
+  const body = publication(before, [file(initial.name, "Edited"), file("New", "More")]);
+  const failure = await publish(f, p, body, 503);
+  assert.equal(failure.retryable, true);
+  await peer.watch(p.id);
+  assert.equal(peer.frames.filter(row => row.resource === "files").length, 0);
+  assert.deepEqual(await inspect(f, p), before);
+  assert.equal((await f.owner.call(projectPath(p) + "/files/" + before.files[0].id)).content, initial.content);
+  await f.app.close();
+  const repaired = openTeam(profile.dir);
+  repaired.db.exec("DROP TRIGGER no_snapshots");
+  repaired.close();
+  const g = await service(t, profile);
+  const saved = await publish(g, p, body);
+  assert.equal(saved.files.length, 2);
+});
+
+test("snapshot lists enforce normalized unique names, private fields and byte limits before swapping any file", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk");
+  const before = await inspect(f, p);
+  const full = "\u0001".repeat(limits.fileBytes);
+  const exact = [0, 1, 2, 3].map(i => file(i + ".txt", full));
+  const many = Array.from({ length: limits.files }, (_, i) => file(i + ".txt", ""));
+  for (const files of [
+    [file("a", "b".repeat(limits.fileBytes + 1))], [...many, file("extra", "")], [...exact, file("extra", "a")],
+    [file("Café", "a"), file("Cafe\u0301", "b")], [file("../other", "")], [file(".secret", "")],
+    [file("auth.json", "hidden")], [file("sample", "ptm1." + "0".repeat(32) + ".")], [file("nul", "a\0b")],
+  ]) await publish(f, p, publication(before, files), 400);
+  assert.deepEqual(await inspect(f, p), before);
+  const maximum = await publish(f, p, publication(before, exact));
+  assert.equal(maximum.files.reduce((n, row) => n + row.bytes, 0), limits.snapshotBytes);
+  assert.equal((await publish(f, p, publication(maximum, [...exact].reverse()))).changed, false);
+  const empty = await publish(f, p, publication(maximum, many));
+  assert.equal(empty.files.length, limits.files);
+  assert(empty.files.every(row => row.bytes === 0));
 });

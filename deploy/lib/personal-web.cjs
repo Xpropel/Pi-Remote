@@ -23,6 +23,42 @@ function inputs(root) {
   return { names, source: hash(JSON.stringify(records)), dependencies: hash(JSON.stringify(packages)) };
 }
 
+// A device archive contains the UI sources and the matching production
+// build. This receipt belongs outside the served tree. It is a consistency
+// check within a verified release archive, not a signature for an untrusted
+// download. Derive all paths locally, never read paths supplied by the file.
+const receipt = root => path.join(root, "deploy", "web-build.json");
+function bundleInventory(root, snapshot = inputs(root)) {
+  const output = path.join(root, "web");
+  if (!webReady(output)) throw new Error("The packaged web app is incomplete.");
+  const assets = new Set(snapshot.names.filter(name => name.startsWith("public/")).map(name => name.slice(7)));
+  const names = tree(output);
+  const files = names.map(name => {
+    if (name !== "index.html" && !assets.delete(name) &&
+        !/^assets\/[\w][\w.+@-]*-[\w-]{6,}\.(?:css|js|woff2?|png|svg)$/.test(name)) {
+      throw new Error("Unexpected file in production web output. Use a clean build directory.");
+    }
+    return [name, hash(fs.readFileSync(path.join(output, name)))];
+  });
+  if (assets.size) throw new Error("Public files are missing from the production build.");
+  return { version: 1, source: snapshot.source, dependencies: snapshot.dependencies, id: hash(JSON.stringify(files)), files };
+}
+
+function packagedWeb(root, snapshot) {
+  const file = receipt(root);
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isFile()) throw new Error("Expected a regular file at deploy/web-build.json.");
+  if (info.size > 1024 * 1024) return null;
+  try {
+    const shipped = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (shipped?.version !== 1 || shipped.source !== snapshot.source ||
+        shipped.dependencies !== snapshot.dependencies) return null;
+    const verified = bundleInventory(root, snapshot);
+    return require("node:util").isDeepStrictEqual(verified, shipped) ? verified : null;
+  } catch { return null; }
+}
+
 function inspectWeb(root) {
   const state = stateOf(root);
   const snapshot = inputs(root);
@@ -36,7 +72,8 @@ function inspectWeb(root) {
   }
   const intact = !!files && webReady(web) && corresponds(web, files);
   const saved = !!files && corresponds(path.join(release(root, current.id), "web"), files);
-  return { state, snapshot, files, changed, intact, saved, ready: !state.pending && !changed && intact && saved };
+  const bundled = !state.pending && !current ? packagedWeb(root, snapshot) : undefined;
+  return { state, snapshot, files, changed, intact, saved, bundled, ready: !state.pending && !changed && intact && saved };
 }
 
 // A lockfile can look complete after npm omitted the platform-specific
@@ -131,14 +168,14 @@ function build(root, work, snapshot, last, run, write) {
   return compile(copy, "clean-web");
 }
 
-function previousInstall(root, dependencies) {
+function previousInstall(root, dependencies, damaged = false) {
   const web = path.join(root, "web");
   const entry = path.join(web, "index.html");
   if (!fs.lstatSync(entry, { throwIfNoEntry: false })) return null;
   if (!fs.lstatSync(entry).isFile() || !fs.readFileSync(entry, "utf8").includes("Pi-Remote")) {
     throw new Error("Unrecognized web/index.html. Back up and move the custom web app before installing.");
   }
-  if (!webReady(web)) return null;
+  if (damaged || !webReady(web)) return null;
   // A working pre-manifest build can be the first rollback target. Only
   // adopt the entry point, hashed build assets and standard public files.
   const names = ["index.html"];
@@ -154,11 +191,11 @@ function previousInstall(root, dependencies) {
 }
 
 function prepareWeb(root, rebuild, run, write = () => {}) {
-  let { state, snapshot, ready, changed, files, intact, saved } = inspectWeb(root);
+  let { state, snapshot, ready, changed, files, intact, saved, bundled } = inspectWeb(root);
   if (state.pending) {
     activate(root, state, state.pending, write);
     write("Recovered a web update interrupted during publication.");
-    ({ state, snapshot, ready, changed, files, intact, saved } = inspectWeb(root));
+    ({ state, snapshot, ready, changed, files, intact, saved, bundled } = inspectWeb(root));
   }
   if (!rebuild && ready) {
     if (state.hold === snapshot.source) write("Using your restored web version. Pass --rebuild to update.");
@@ -175,7 +212,18 @@ function prepareWeb(root, rebuild, run, write = () => {}) {
     write("Restored the installed web files from the verified local copy.");
     return false;
   }
-  const before = state.current || previousInstall(root, snapshot.dependencies);
+  if (!rebuild && bundled) {
+    const current = saveRelease(root, path.join(root, "web"), snapshot.source, snapshot.dependencies);
+    if (current.id !== bundled.id || inputs(root).source !== snapshot.source) {
+      throw new Error("The packaged web files changed during setup. Check the archive and retry.");
+    }
+    activate(root, state, { current }, write);
+    write("Verified the bundled web app. No UI dependency installation or build was needed.");
+    return false;
+  }
+  if (bundled === null) write("The bundled web app or its sources changed. Rebuilding from the locked sources.");
+  // Never offer an unverified or damaged archive as a rollback target.
+  const before = state.current || previousInstall(root, snapshot.dependencies, bundled === null);
   const work = fs.mkdtempSync(path.join(root, ".personal-build-"));
   let current;
   try {
@@ -194,4 +242,4 @@ function restorePrevious(root, write) {
   rollbackWeb(root, source, write);
 }
 
-module.exports = { inspectWeb, prepareWeb, restorePrevious, webReady };
+module.exports = { bundleInventory, inspectWeb, prepareWeb, restorePrevious, webReady };

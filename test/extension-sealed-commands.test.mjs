@@ -272,15 +272,78 @@ test("a waiting write cannot cross a key, room, generation, permission or socket
   }
 })
 
-test("fork replies are sealed for the original room during the destination handshake", async t => {
-  const { bridge, request, execute } = fixture(t)
+async function pendingResult(t, kind = "fork") {
+  const { bridge, room, request, sent, rck } = fixture(t)
+  bridge.ackReportedFp = bridge.roomKeyCache.get(room).ackFp
+  const destination = kind === "navigate_tree" ? room : "new-room"
   bridge.executeCommand = () => {
-    bridge.roomId = "new-room"
-    bridge.keyState = { ...bridge.keyState, roomId: bridge.roomId, stage: "probe" }
-    return { text: marker }
+    bridge.roomId = destination
+    if (kind === "navigate_tree") bridge.gen++
+    bridge.requestSync("operation", true)
+    const result = { ok: true, cancelled: false, kind, sessionId: destination, sessionFile: "/session.jsonl" }
+    return kind === "fork" ? { ...result, text: marker } : result
   }
-  assert.deepEqual(await execute(request("fork", { entryId: "entry" })), { text: marker })
-})
+  const sealed = ext.PROTOCOL.sealedRoomCommands.includes(kind)
+  const command = sealed ? request(kind, { entryId: "entry" }) :
+    { type: "command", id: token(), room, command: kind, args: kind === "switch_session" ?
+      { sessionId: destination, sessionPath: path.join(temp, "target.jsonl"), fileRevision: "revision" } : {} }
+  bridge.handle(command)
+  await nextTick()
+  const replies = () => sent.filter(frame => frame.type === "command_result" && frame.id === command.id)
+  assert.equal(bridge.keyState.stage, "probe")
+  assert.equal(replies().length, 0, "the relay blocks all business frames during a room claim")
+  const prior = bridge.roomKeyCache.get(room)
+  const registered = key => ({
+    type: "room_registered", room: destination, msgCount: 0, rev: "012345abcdef", epoch: bridge.gen, enc: key ? 1 : 0,
+    ...(key && { keyInfo: { ackFp: key.ackFp, rckWrap: key.rckWrap } }),
+  })
+  bridge.handle({ ...registered(room === destination ? prior : null), keyPending: true })
+  assert.equal(bridge.keyState.stage, "declare")
+  assert.equal(replies().length, 0)
+  const key = bridge.roomKeyCache.get(destination)
+  const activate = () => bridge.handle(registered(key))
+  return { bridge, room, rck, key, activate, command, sealed, replies }
+}
+
+for (const kind of ["fork", "clone", "navigate_tree", "new_session", "switch_session"]) {
+  test(kind + " replies once after the destination is ready, under the original binding", async t => {
+    const { room, rck, key, command, activate, sealed, replies } = await pendingResult(t, kind)
+    activate()
+    activate()
+    assert.equal(replies().length, 1)
+    const result = replies()[0]
+    assert.equal(result.room, room)
+    assert.equal(result.ok, true)
+    if (sealed) {
+      assert.equal(result.data.enc, 1)
+      assert.equal(result.data.binding, command.args.binding)
+      const box = JSON.parse(ext.decryptTextCt(rck, result.data.ct))
+      assert.equal(box.room, room)
+      assert.equal(box.data.kind, kind)
+      if (kind === "fork") assert.ok(box.data.text === marker)
+      if (kind !== "navigate_tree") assert.equal(ext.decryptTextCt(key.rck, result.data.ct), null)
+    } else assert.equal(result.data.kind, kind)
+  })
+}
+
+for (const changed of ["socket", "permission", "account", "ack", "disconnect", "expired"]) {
+  test("a delayed original-room reply is discarded on " + changed + " changes", async t => {
+    if (changed === "expired") t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { bridge, activate, replies } = await pendingResult(t)
+    if (changed === "socket") bridge.ws = { ...bridge.ws }
+    if (changed === "permission") bridge.shareGeneration = 12
+    if (changed === "account") bridge.keyState.accountId = "another"
+    if (changed === "ack") bridge.ackReportedFp = "different"
+    if (changed === "disconnect") bridge.socketGone()
+    if (changed === "expired") {
+      clearTimeout(bridge.syncTimer)
+      bridge.syncTimer = null
+      t.mock.timers.tick(12001)
+    }
+    activate()
+    assert.equal(replies().length, 0)
+  })
+}
 
 test("tool data, streamed errors, compaction instructions, retry diagnostics and status labels stay private", t => {
   const { bridge, rck, room, sent } = fixture(t)
@@ -317,4 +380,64 @@ test("tool data, streamed errors, compaction instructions, retry diagnostics and
   const large = JSON.parse(ext.decryptTextCt(rck, sent.at(-1).event.textEnc.ct))
   assert.equal(large.truncated, true)
   assert.equal(large.title, null)
+})
+
+function confirmedClaim(t) {
+  const fixtureData = fixture(t)
+  const { bridge, room, sent } = fixtureData
+  const existing = bridge.roomKeyCache.get(room)
+  bridge.ackReportedFp = existing.ackFp
+  const registered = epoch => ({
+    type: "room_registered", room, enc: 1, epoch, msgCount: 0,
+    keyInfo: { ackFp: existing.ackFp, rckWrap: existing.rckWrap },
+  })
+  bridge.handle(registered(bridge.gen))
+  sent.length = 0
+  return { ...fixtureData, registered, existing }
+}
+
+test("a confirmed live branch change preserves the room declaration, waits for its new epoch and replies only once", async t => {
+  const { bridge, request, registered, existing, sent, rck } = confirmedClaim(t)
+  const command = request("navigate_tree", { targetId: "middle" })
+  const previous = bridge.gen
+  bridge.executeCommand = () => {
+    bridge.bumpEpoch("navigate_tree")
+    return { ok: true }
+  }
+  bridge.handle(command)
+  await nextTick()
+  const results = () => sent.filter(f => f.type === "command_result")
+  const declarations = () => sent.filter(f => f.type === "room_register")
+  assert.equal(bridge.keyState.stage, "declare")
+  assert.equal(declarations().length, 1)
+  assert.equal(declarations()[0].room.epoch, previous + 1)
+  assert.equal(declarations()[0].room.enc, 1)
+  assert.ok(declarations()[0].room.rckWrap === existing.rckWrap && declarations()[0].room.ackFp === existing.ackFp)
+  bridge.handle(registered(previous))
+  assert.equal(results().length, 0)
+  assert.equal(bridge.keyState.stage, "declare")
+  bridge.handle(registered(previous + 1))
+  assert.equal(bridge.keyState.stage, "ready")
+  assert.equal(declarations().length, 1)
+  assert.equal(results().length, 1)
+  const result = JSON.parse(ext.decryptTextCt(rck, results()[0].data.ct))
+  assert.ok(result.data.ok && result.binding === command.args.binding)
+})
+
+test("a branch change probes again if any part of its verified registration has changed", t => {
+  for (const changed of ["socket", "access", "account-key", "room-key", "room-id", "history", "pending"]) {
+    const { bridge, sent, existing, room } = confirmedClaim(t)
+    if (changed === "socket") bridge.ws = { ...bridge.ws }
+    if (changed === "access") bridge.shareGeneration = 88
+    if (changed === "account-key") bridge.ackReportedFp = "unverified"
+    if (changed === "room-key") bridge.roomKeyCache.set(room, { ...existing })
+    if (changed === "room-id") bridge.roomId = "other"
+    if (changed === "history") bridge.relayEncRooms.delete(room)
+    if (changed === "pending") bridge.migrationPending = { roomId: room }
+    bridge.bumpEpoch("test")
+    const claim = sent.find(f => f.type === "room_register")
+    assert.equal(bridge.keyState.stage, "probe", changed)
+    assert.ok(claim && !claim.room.enc && !claim.room.rckWrap && !claim.room.ackFp)
+    assert.equal(bridge.confirmedRoom, null)
+  }
 })

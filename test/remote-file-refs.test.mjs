@@ -305,6 +305,7 @@ describe("extension + attach.cjs: cwd suffix lookup and device-level get_file fo
       keyFilePath: save("custom.identity"), envFile: save("private.profile"),
     }
     const blocked = [
+      ".custom.identity.tmp-private", ".private.profile.tmp-private", ".pi-remote-device.key.json.tmp-001",
       "custom.identity", "private.profile", ".env", ".env.local", ".env.production", ".npmrc",
       ".ssh/id_ed25519", ".aws/credentials", ".git/config", "relay/config.json", "data/rooms/notes.txt",
       "custom-profile/auth.json", "custom-profile/settings.json", "custom-profile/models.json", "custom-profile/mcp.json",

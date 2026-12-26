@@ -5,28 +5,49 @@ const path = require("node:path");
 const { WebSocket } = require("ws");
 const { check, TeamError, secretHash, opaqueId, issue, digest } = require("./access");
 const { privateDir, syncFolder } = require("./database");
-const { sharedFiles, snapshotName, FILE_LIMIT } = require("./projects");
+const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } = require("./projects");
 const { serverOrigin } = require("./server");
 const { preparePi } = require("./pi");
 const { operations, routePath } = require("./protocol/contract.mjs");
-const { failure, limits, reply, workerUsage } = require("./protocol/models.mjs");
+const { failure, hasTeamCredential, limits, reply, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
 
 function samePath(a, b, platform = process.platform) {
   return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-function readPrivate(file, limit = 8192) {
-  const stat = fs.lstatSync(file);
-  check(stat.isFile() && stat.nlink === 1 && stat.size <= limit && (process.platform === "win32" ||
-    (stat.uid === process.getuid() && !(stat.mode & 0o077))), "private_file_required");
-  return fs.readFileSync(file, "utf8").trim();
+// Open the selected regular file once. Refuse a changed path, growth after
+// the size check or an edit during the read. Never stream an unbounded file.
+function readSelected(file, limit, secret = false) {
+  const options = { bigint: true };
+  const stat = fs.lstatSync(file, options);
+  check(stat.isFile() && stat.nlink === 1n && stat.size <= limit, secret ? "private_file_required" : "file_type");
+  if (secret) check(process.platform === "win32" || (stat.uid === BigInt(process.getuid()) && !(stat.mode & 0o077n)), "private_file_required");
+  const same = next => next.isFile() && next.dev === stat.dev && next.ino === stat.ino && next.nlink === 1n &&
+    next.size === stat.size && next.ctimeNs === stat.ctimeNs && next.mtimeNs === stat.mtimeNs;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    check(same(fs.fstatSync(fd, options)), "file_changed");
+    const data = Buffer.allocUnsafe(Number(stat.size) + 1);
+    let used = 0;
+    while (used < data.length) {
+      const read = fs.readSync(fd, data, used, data.length - used);
+      if (!read) break;
+      used += read;
+    }
+    check(used === Number(stat.size) && same(fs.fstatSync(fd, options)) && same(fs.lstatSync(file, options)), "file_changed");
+    return data.subarray(0, used);
+  } finally { fs.closeSync(fd); }
 }
 
-function collect(root, selections) {
+function readPrivate(file, limit = 8192) {
+  return readSelected(file, limit, true).toString("utf8").trim();
+}
+
+function collect(root, selections, privateRoot) {
   check(fs.lstatSync(root).isDirectory(), "invalid_root");
   const folder = fs.realpathSync(root);
-  check(selections.length <= 16, "file_limit");
+  check(selections.length <= limits.files, "file_limit");
   return sharedFiles(selections.map(file => {
     check(!path.isAbsolute(file) && !file.includes(":"), "file_name");
     const parts = file.split(/[\\/]/);
@@ -37,29 +58,45 @@ function collect(root, selections) {
       check(!fs.lstatSync(current).isSymbolicLink(), "file_name");
     }
     const name = snapshotName(parts.at(-1));
-    const stat = fs.lstatSync(current);
-    check(stat.isFile() && stat.nlink === 1 && stat.size <= FILE_LIMIT && samePath(fs.realpathSync(current), current), "file_type");
-    const bytes = fs.readFileSync(current);
+    if (privateRoot) {
+      const relative = path.relative(privateRoot, current);
+      check(relative.startsWith(".." + path.sep) || path.isAbsolute(relative), "private_content");
+    }
+    check(samePath(fs.realpathSync(current), current), "file_type");
+    const bytes = readSelected(current, FILE_LIMIT);
+    check(samePath(fs.realpathSync(current), current), "file_changed");
     let content;
-    try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
     catch { throw new TeamError("file_type"); }
     return { name, content };
   }));
 }
 
-async function contact(base, operation, body) {
+async function contact(base, operation, body, host) {
   const spec = operations[operation];
-  check(spec.body.is(body ?? null), "invalid_host");
-  const res = await fetch(base + routePath(operation, {}), {
+  check((spec.surface === "host") === !!host && spec.body.is(body ?? null), "invalid_host");
+  const params = host ? { projectId: host.project } : {};
+  const res = await fetch(base + routePath(operation, params), {
     method: spec.method, redirect: "error", signal: AbortSignal.timeout(15000),
-    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    headers: {
+      ...(host ? { Authorization: "Bearer " + host.key } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
   });
   check(/^application\/json(?:\s*;|$)/i.test(res.headers.get("content-type") || ""), "wrong_team");
   const response = await res.json();
-  if (!res.ok && failure.is(response) && ["bad_invite","slow_down","bad_key"].includes(response.error.code)) {
-    throw new TeamError(response.error.code);
+  if (!res.ok && failure.is(response) && (host || ["bad_invite","slow_down","bad_key"].includes(response.error.code))) {
+    throw new TeamError(response.error.code, res.status);
   }
-  check(res.ok && spec.success.is(response), "registration_failed");
+  check(res.ok && spec.success.is(response), host ? "invalid_host" : "registration_failed");
+  if (host) {
+    const { project, files } = response.data;
+    check(project.id === host.project && response.requestId === res.headers.get("x-request-id") &&
+      new Set(files.map(file => file.name)).size === files.length &&
+      new Set(files.map(file => file.id)).size === files.length &&
+      files.reduce((sum, file) => sum + file.bytes, 0) <= limits.snapshotBytes, "invalid_host");
+  }
   return response.data;
 }
 
@@ -106,7 +143,7 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   }
   const inspected = await contact(base, "inspectHost", { code });
   const project = { ...inspected.project, operator: inspected.operator };
-  const files = collect(root, share);
+  const files = collect(root, share, folder);
   const grant = grantOwner ? { name: project.operator, bits: 127 } : undefined;
   // The private staging-file fingerprint stays stable across software upgrades.
   const fingerprint = digest(JSON.stringify({ project: project.id, code, approval, files, grant }));
@@ -189,12 +226,72 @@ function runTurn(run, job, send, settle, log) {
   return { controller, work };
 }
 
-function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
+function readHost(dir) {
+  check(fs.existsSync(dir), "invalid_host");
   const folder = privateDir(dir);
   const config = JSON.parse(readPrivate(path.join(folder, "host.json")));
   const base = serverOrigin(config.server);
   check(/^[a-f0-9]{32}$/.test(config.team) && /^[a-f0-9]{32}$/.test(config.project) &&
     secretHash("host", config.team, config.key), "invalid_host");
+  return { folder, config, base };
+}
+
+// The host chooses every path. No server field is ever used as a local
+// filename. Previews and console output contain metadata only.
+async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly = false, confirm }) {
+  check(dir && (clear ? !root && !share.length : !!root === !!share.length), "usage");
+  const { folder, config, base } = readHost(dir);
+  const { team } = await contact(base, "service");
+  check(team.id === config.team, "wrong_team");
+  const inspect = () => contact(base, "hostSnapshots", undefined, config);
+  const current = await inspect();
+  const { project, snapshotRevision } = current;
+  const label = name => hasTeamCredential(name) ? "[redacted]" : name;
+  const summary = (status, inventory) => ({
+    status, server: base, team: label(team.name), project: label(project.name), device: label(project.device),
+    id: project.id, projectRevision: project.revision, snapshotRevision: inventory.snapshotRevision,
+    files: inventory.files.map(({ name, bytes }) => ({ name: label(name), bytes })),
+  });
+  if (!clear && !share.length) return summary("listed", current);
+  const read = () => clear ? [] : collect(root, share, folder);
+  const files = read();
+  const desired = files.map(snapshotInfo);
+  const changes = snapshotChanges(current.files, desired);
+  if (!changes.changed) return summary("unchanged", current);
+
+  // A non-interactive approval is tied to this exact before/after image.
+  // A new file, content edit, different server or concurrent publisher
+  // requires the operator to review the changes again.
+  const fingerprints = desired.map(file => [file.name, file.sha256]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const plan = {
+    ...summary("preview", { snapshotRevision, files: desired }),
+    added: changes.added, updated: changes.updated, removed: changes.removed.map(label), kept: changes.kept,
+    confirmation: digest(JSON.stringify([base, team.id, project.id, project.revision, snapshotRevision, fingerprints])),
+  };
+  if (checkOnly) return plan;
+  check(typeof confirm === "function" && await confirm(plan), "not_confirmed");
+  const latest = readHost(folder);
+  check(latest.base === base && latest.config.key === config.key && latest.config.project === config.project, "invalid_host");
+  check(!snapshotChanges(desired, read().map(snapshotInfo)).changed, "file_changed");
+  const matches = result => result.project.revision === project.revision && !snapshotChanges(result.files, desired).changed;
+  try {
+    const result = await contact(base, "publishSnapshots", { projectRevision: project.revision, snapshotRevision, files }, config);
+    check(matches(result) && result.snapshotRevision !== snapshotRevision, "invalid_host");
+    return summary(result.changed ? "updated" : "unchanged", result);
+  } catch (error) {
+    if (error instanceof TeamError && ["bad_key", "conflict", "private_content", "slow_down", "forbidden"].includes(error.code)) throw error;
+    // Verify the postcondition after a lost receipt. Never blind-write over
+    // a newer selection, even if the first response was malformed.
+    try {
+      const saved = await inspect();
+      if (saved.snapshotRevision !== snapshotRevision && matches(saved)) return summary("confirmed", saved);
+    } catch { /* The operator must inspect again on a healthy connection. */ }
+    throw new TeamError("snapshot_uncertain");
+  }
+}
+
+function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
+  const { folder, config, base } = readHost(dir);
   const run = execute || preparePi(folder, model);
   // A second worker process must never displace an existing claimant.
   const instanceId = opaqueId();
@@ -297,4 +394,4 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
   };
 }
 
-module.exports = { startHost, enrollHost, readPrivate, collect, samePath };
+module.exports = { startHost, enrollHost, updateSnapshots, readPrivate, collect, samePath };

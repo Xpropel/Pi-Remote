@@ -20,9 +20,14 @@ const usage = `Pi Remote · private team
                           [--share RELATIVE_FILE ...] [--require-approval] [--grant-owner]
                           [--confirm PROJECT_ID]
   npm run team -- host    --host-dir DIR [--model PROVIDER/ID] [--check]
+  npm run team -- snapshots --host-dir DIR
+  npm run team -- snapshots --host-dir DIR --root FOLDER --share RELATIVE_FILE [--share ...]
+                             [--check | --confirm CHANGE_ID]
+  npm run team -- snapshots --host-dir DIR --clear [--check | --confirm CHANGE_ID]
 
 Use --data DIR to override ~/.pi-remote-team for server commands.
 --grant-owner grants all project permissions and names the requesting administrator as project owner.
+Snapshots replace the whole shared file list. Review --check before using --confirm.
 Use a separate host directory and Pi profile for every project. See DOC/90-private-team-mode.md.`;
 
 const allowed = {
@@ -33,6 +38,7 @@ const allowed = {
   restore: "data admin out from",
   enroll: "server code-file root host-dir share require-approval grant-owner confirm",
   host: "host-dir model check",
+  snapshots: "host-dir root share clear check confirm",
 };
 
 function options(command, args) {
@@ -40,7 +46,7 @@ function options(command, args) {
   const names = allowed[command].split(" ");
   try {
     const { values } = parseArgs({ args, allowNegative: true, options: Object.fromEntries(names.map(name => [name, {
-      type: ["require-approval","grant-owner","check","trust-proxy"].includes(name) ? "boolean" : "string",
+      type: ["require-approval","grant-owner","check","trust-proxy","clear"].includes(name) ? "boolean" : "string",
       multiple: ["share","allow-origin"].includes(name),
     }])) });
     check(Object.values(values).every(v => v !== ""), "usage");
@@ -117,6 +123,26 @@ async function main([command, ...args]) {
       },
     });
     console.log("Enrolled. Configure the dedicated Pi profile in " + JSON.stringify(details.agent) + " before starting the host.");
+    return;
+  }
+  if (command === "snapshots") {
+    check(o["host-dir"] && !(o.confirm && o.check) && (!o.confirm || o.clear || o.share?.length), "usage");
+    const { updateSnapshots } = require("../team/host");
+    const result = await updateSnapshots({
+      dir: o["host-dir"], root: o.root, share: o.share, clear: o.clear, checkOnly: o.check,
+      async confirm(plan) {
+        if (o.confirm) {
+          check(o.confirm === plan.confirmation, "stale_snapshot_plan");
+          return true;
+        }
+        check(process.stdin.isTTY && process.stdout.isTTY, "snapshot_confirmation_required");
+        console.log(JSON.stringify(plan, null, 2));
+        const prompt = createInterface({ input: process.stdin, output: process.stdout });
+        try { return (await prompt.question("Replace the entire shared file list as shown? Type yes to confirm. ")).trim() === "yes"; }
+        finally { prompt.close(); }
+      },
+    });
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === "host") {
@@ -218,6 +244,17 @@ if (require.main === module) {
       enrollment_pending: "Keep the private host directory. Run the same enroll command again to confirm the result.",
       host_dir_in_use: "Use the original enrollment settings to resume, or choose a new empty host directory.",
       bad_invite: "Check the code. If this device lost its credentials, ask the administrator to replace the host.",
+      private_content: "Remove team credentials and private key material from shared text, labels and files.",
+      snapshot_confirmation_required: "Use --check to review the list, then pass its confirmation value with --confirm.",
+      stale_snapshot_plan: "The selection changed or the confirmation is wrong. Review a new --check before publishing.",
+      snapshot_uncertain: "The server may have saved the update. Inspect the current snapshots before retrying.",
+      conflict: "The shared files changed. Review a new --check before publishing.",
+      file_changed: "A selected file changed. Review the current contents and repeat the operation.",
+      file_type: "Select a regular UTF-8 file up to 96 KiB without links.",
+      file_name: "Use unique relative filenames without hidden files, links or credential filenames.",
+      file_limit: "Share up to 16 files of 96 KiB each and 384 KiB in total.",
+      invalid_host: "Check the private host directory and the identity of the selected project.",
+      bad_key: "This host is no longer authorized. Check its enrollment with the administrator.",
     };
     console.error("Team setup failed · " + code + (help[code] ? "\n" + help[code] : ""));
     process.exitCode = 1;

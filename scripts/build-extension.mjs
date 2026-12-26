@@ -44,9 +44,15 @@ export const MANIFEST = [
   "bridge-dialog.ts",
   "bridge-crypto.ts",
   "bridge-manifest.ts",
+  "message-preview.ts",
+  "message-view.ts",
+  "room-history.ts",
+  "branch-history.ts",
   "bridge-sync.ts",
   "bridge-queue.ts",
   "room-commands.ts",
+  "live-preview.ts",
+  "live-usage.ts",
   "bridge-commands.ts",
   "bridge-sessions.ts",
   "bridge-transport.ts",
@@ -388,7 +394,9 @@ function main() {
     .replace('import { editProfileFiles, readProfileDocument } from "./config-io";', 'const { editProfileFiles, readProfileDocument } = require("./config-io.cjs");')
     .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
     .replace(/^export (function|const) /gm, "$1 ");
+  const preview = fs.readFileSync(path.join(SRC_DIR, "message-preview.ts"), "utf8").replace(/\r\n/g, "\n");
   const copies = [
+    [path.join(ROOT, "ui/src/relay/messagePreview.generated.ts"), "// Generated from extension/src/message-preview.ts. Run npm run build:extension.\n" + preview],
     [path.join(ROOT, "deploy/lib/account-keys.cjs"), "// Generated from extension/src/account-keys.ts. Run npm run build:extension.\n" +
       '"use strict";\n' + accounts + "\nmodule.exports = { readIdentityDocument, contentKeyFingerprint, heldContentKey, heldPrevContentKey, planContentKeyInstall, installContentKeyInKeyFile, wrapAckGrant, unwrapAckGrant, storeAckInKeyFile, storeRoomKeyInKeyFile, acceptAccountGrant, answerAccountRequest, observeIdentityFile };\n"],
     [path.join(ROOT, "deploy/lib/read-file.cjs"), "// Generated from extension/src/read-file.ts. Run npm run build:extension.\n" +

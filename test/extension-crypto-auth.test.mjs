@@ -689,3 +689,43 @@ test("Phase 2 ack_report: never emitted on token-authed connections or without a
   b2.reportAckFp()
   assert.equal(sent2.length, 0)
 })
+
+test("a reconnect re-reads account custody and never reports or serves an ACK removed while offline", t => {
+  const accountId = "admin"
+  const mine = makeKeyData("held-locally")
+  const ack = () => crypto.randomBytes(32).toString("base64")
+  const before = ack()
+  const after = ack()
+  const { file, key } = loadOk({ ...mine.data, contentKeys: { admin: before } }, "offline-change.key.json")
+  const bridge = new ext.Bridge()
+  t.after(() => bridge.clearTimers())
+  const sent = []
+  bridge.send = frame => { sent.push(frame); return true }
+  bridge.deviceKey = key
+  const login = () => bridge.handle({
+    type: "auth_result", proto: 5, boot: "a1b2c3d4e5f6", accountId, ok: true,
+    caps: ["crypto.auth", "crypto.content"], auth: "key", deviceId: key.deviceId,
+  })
+  login()
+  assert.equal(sent.at(-1).type, "ack_report")
+  bridge.ensureRoomKey("prior-room")
+  bridge.socketGone()
+  fs.writeFileSync(file, JSON.stringify(mine.data))
+  sent.length = 0
+  login()
+  assert.deepEqual(sent.map(x => x.type), ["content_key_request"])
+  assert.ok(!bridge.accountAck() && !bridge.roomKeyCache.size)
+  bridge.socketGone()
+  fs.writeFileSync(file, JSON.stringify({ ...mine.data, contentKeys: { admin: after } }))
+  sent.length = 0
+  login()
+  assert.deepEqual(sent.map(x => x.type), ["ack_report"])
+  assert.ok(bridge.accountAck()?.equals(Buffer.from(after, "base64")))
+  bridge.socketGone()
+  fs.writeFileSync(file, JSON.stringify(makeKeyData(key.deviceId).data))
+  sent.length = 0
+  login()
+  assert.equal(bridge.authFailed, true)
+  assert.equal(bridge.authed, false)
+  assert.equal(sent.length, 0)
+})

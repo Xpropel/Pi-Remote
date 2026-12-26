@@ -1,3 +1,5 @@
+import { readBranchHistory } from "./branch-history";
+import { liveMessageCount, liveContextUsage, liveSessionUsage, requestLiveUsage } from "./live-usage";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_UNSUPPORTED, RemoteError, platformId, remoteErrorCode } from "./constants";
@@ -196,7 +198,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "get_scoped_models": return bridge.cmdGetScopedModels();
     case "get_last_assistant_text": return bridge.cmdGetLastAssistantText();
     case "get_context_usage":
-      return bridge.ctx && typeof bridge.ctx.getContextUsage === "function" ? bridge.ctx.getContextUsage() : null;
+      return liveContextUsage(bridge);
     case "prompt": return bridge.cmdSendLike("prompt", args);
     case "steer": return bridge.cmdSendLike("steer", args);
     case "follow_up": return bridge.cmdSendLike("follow_up", args);
@@ -251,7 +253,7 @@ export function bridgeCmdGetState(bridge: any) {
   // messageCount / pendingMessageCount: official get_state fields (rpc-commands.md §get_state)
   let messageCount: number | null = null;
   try {
-    if (sm && typeof sm.getBranch === "function") messageCount = extractMessages(sm.getBranch() || []).length;
+    messageCount = liveMessageCount(bridge, sm);
   } catch {}
   let pendingMessageCount: number | null = null;
   try {
@@ -335,6 +337,8 @@ export function bridgeCmdGetMessages(bridge: any, args?: any) {
 /** Raw entry stream. Supports since (official cursor) and limit (tail N items); images are degraded as usual
  *  because a single raw base64 image can blow the frame limit. */
 export function bridgeCmdGetEntries(bridge: any, args: any) {
+  if (args?.view === "history") return readBranchHistory(bridge, args);
+  if (args?.view !== undefined || args?.beforeEntryId !== undefined || args?.head !== undefined) throw new RemoteError("bad_args");
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const leafId = sm && typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
   if (!sm || typeof sm.getEntries !== "function") return { entries: [], leafId };
@@ -753,109 +757,18 @@ export function bridgeSafeRead<T>(bridge: any, fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
-/** Cumulative usage/cost/context — matches official pi accounting (session-format.md UsageEntry/
- *  CompactionEntry/BranchSummaryEntry + rpc-commands.md §get_session_stats):
- *   1) any message with usage (assistant + toolResult for nested tool calls)
- *   2) usage entries (cache_warm and other non-message usage, split by kind)
- *   3) compaction / branch_summary entry usage (summary generation cost)
- *   4) contextUsage from official ctx.getContextUsage() (same estimate as compaction threshold and footer) */
+/** The terminal footer and the details dialog use the same confirmed
+ * Pi accounting sample, including cache and summary entries. */
 export function bridgeBuildUsage(bridge: any) {
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  const entries = sm && typeof sm.getEntries === "function" ? sm.getEntries() || [] : [];
-  const u: any = {
-    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    cost: 0,
-    usageByKind: {} as Record<string, any>,
-    costByModel: {} as Record<string, number>,
-  };
-  const add = (x: any) => {
-    if (!x || typeof x !== "object") return;
-    u.tokens.input += Number(x.input) || 0;
-    u.tokens.output += Number(x.output) || 0;
-    u.tokens.cacheRead += Number(x.cacheRead) || 0;
-    u.tokens.cacheWrite += Number(x.cacheWrite) || 0;
-    u.tokens.total += Number(x.totalTokens) || 0;
-    u.cost += Number((x.cost && x.cost.total) || 0) || 0;
-  };
-  const byKind = (kind: any, x: any) => {
-    const k = String(kind || "unknown");
-    const slot = u.usageByKind[k] || (u.usageByKind[k] = { count: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 });
-    slot.count += 1;
-    slot.tokens.input += Number(x.input) || 0;
-    slot.tokens.output += Number(x.output) || 0;
-    slot.tokens.cacheRead += Number(x.cacheRead) || 0;
-    slot.tokens.cacheWrite += Number(x.cacheWrite) || 0;
-    slot.tokens.total += Number(x.totalTokens) || 0;
-    slot.cost += Number((x.cost && x.cost.total) || 0) || 0;
-  };
-  const byModel = (provider: any, model: any, x: any) => {
-    const key = String(provider || "?") + "/" + String(model || "?");
-    u.costByModel[key] = (u.costByModel[key] || 0) + (Number((x && x.cost && x.cost.total) || 0) || 0);
-  };
-  for (const e of entries) {
-    if (!e || typeof e !== "object") continue;
-    if (e.type === "message" && e.message) {
-      const m = e.message;
-      if (m.usage) { add(m.usage); byModel(m.provider || e.provider, m.model, m.usage); }
-    } else if (e.type === "usage" && e.usage) {
-      add(e.usage); byKind(e.kind, e.usage); byModel(e.provider, e.model, e.usage);
-    } else if ((e.type === "compaction" || e.type === "branch_summary") && e.usage) {
-      add(e.usage); byKind(e.type, e.usage);
-    }
-  }
-  if (bridge.ctx && typeof bridge.ctx.getContextUsage === "function") {
-    try { const cu = bridge.ctx.getContextUsage(); if (cu) u.contextUsage = cu; } catch {}
-  }
-  return u;
+  return liveSessionUsage(bridge, false);
 }
 
-/** Push live usage frame (server version of terminal footer: cumulative tokens/cost/cache/context).
- *  Dedupe: skip sending when payload matches the previous emit (e.g. agent_settled right after message_end). */
 export function bridgePushUsage(bridge: any, _reason?: string) {
-  if (!bridge.roomId) return;
-  // Usage frames are business traffic: nothing leaves before
-  // auth_result ok (onAuthSuccess re-pushes with a cleared dedupe
-  // payload, so the current totals still go out right after auth).
-  if (!bridge.authed) return;
-  // A message_end is waiting for its image address: defer usage until after that frame flushes to preserve order.
-  if (bridge.pendingImageAddress) {
-    bridge.pendingImageAddress.afterUsage = true;
-    return;
-  }
-  try {
-    const usage = bridge.buildUsage();
-    const payload = JSON.stringify(usage);
-    if (payload === bridge._lastUsagePayload) return;
-    // Do not record payload if send failed (offline/backpressure), otherwise the change would be lost forever
-    if (bridge.send({ type: "usage", room: bridge.roomId, usage })) bridge._lastUsagePayload = payload;
-  } catch (e: any) {
-    log("Usage push failed:", e?.message);
-  }
+  requestLiveUsage(bridge);
 }
 
 export function bridgeCmdGetSessionStats(bridge: any) {
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  const entries = sm && typeof sm.getEntries === "function" ? sm.getEntries() || [] : [];
-  const st: any = {
-    sessionFile: sm && sm.sessionFile ? sm.sessionFile : null,
-    sessionId: sm && sm.sessionId ? sm.sessionId : null,
-    userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0,
-  };
-  for (const e of entries) {
-    if (!e || typeof e !== "object") continue;
-    if (e.type === "message" && e.message) {
-      const m = e.message;
-      st.totalMessages++;
-      if (m.role === "user") st.userMessages++;
-      else if (m.role === "assistant") {
-        st.assistantMessages++;
-        if (Array.isArray(m.content)) for (const b of m.content) if (b && b.type === "toolCall") st.toolCalls++;
-      } else if (m.role === "toolResult") st.toolResults++;
-    }
-  }
-  // Usage/cost/context/breakdowns match the live usage_state frame (buildUsage)
-  Object.assign(st, bridge.buildUsage());
-  return st;
+  return liveSessionUsage(bridge, true);
 }
 
 /** Current session cwd: prefer sessionManager (getCwd / cwd), then bindSession's recorded value.

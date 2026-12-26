@@ -39,6 +39,7 @@ async function boot(overrides = {}) {
 function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
+  const taken = new WeakSet();
   const waiters = [];
   ws.on("error", () => {});
   ws.on("message", (data) => {
@@ -46,12 +47,12 @@ function client(port) {
     try {
       msg = JSON.parse(data.toString("utf8"));
     } catch {
-      msg = { __raw: data.toString("utf8") };
+      msg = { type: "malformed" };
     }
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
-      msg.__taken = true;
+      taken.add(msg);
       waiters.splice(waiters.indexOf(w), 1);
       clearTimeout(w.timer);
       w.resolve(msg);
@@ -69,9 +70,9 @@ function client(port) {
       ws.send(JSON.stringify(obj));
     },
     wait(pred, ms = 3000, what = "frame") {
-      const hit = frames.find((f) => !f.__taken && pred(f));
+      const hit = frames.find((f) => !taken.has(f) && pred(f));
       if (hit) {
-        hit.__taken = true;
+        taken.add(hit);
         return Promise.resolve(hit);
       }
       return new Promise((resolve, reject) => {
@@ -80,7 +81,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`timeout waiting for ${what}; got: ${frames.map((f) => f.__raw || f.type).join(",")}`));
+            reject(new Error(`timeout waiting for ${what}; got: ${frames.slice(-20).map(f => f.type).join(",")}`));
           }, ms),
         };
         w.timer.unref();

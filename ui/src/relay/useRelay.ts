@@ -152,25 +152,11 @@ import {
   type OutboxEntry,
 } from "@/pi/model/outbox"
 import { emptySync, eventStep, snapshotStep, type SyncState } from "./sync"
-import {
-  chainInWindow,
-  slicePageBefore,
-  HISTORY_PAGE_MESSAGES,
-  HISTORY_WINDOW_MAX,
-  HISTORY_WINDOW_START,
-  type ChainEntry,
-  type EntriesResult,
-} from "./history"
-import {
-  HISTORY_CACHE_FETCH_MARGIN,
-  historyCacheCovers,
-  historyWindowFrom,
-  mergeHistoryWindow,
-  type HistoryCache,
-} from "./historyCache"
+import { readBranchPage, type HistoryCursor } from "./branchPages.ts"
 import {
   acceptSocketFrame,
   backfillInfoOf,
+  historyDroppedOf,
   type AgentMessage,
   type AssistantEvent,
   type SendImage,
@@ -234,8 +220,6 @@ import {
   toolExecutionEndPatch,
 } from "./relayFrameParsers"
 import {
-  discoverHistoryAnchor,
-  fetchHistoryWindow,
   handleAuthChallengeFrame,
   handleContentKeyGrantFrame,
   handleContentKeyRequestFrame,
@@ -404,14 +388,18 @@ export function useRelay(landing?: RelayLanding) {
     lastAdded: 0,
   })
   const historyRef = useRef(history)
-  /** Backfill cursor: earliest merged branch entry (entryId + flat index; index only increases). Initial cursor found by fingerprint match. */
-  const historyCursorRef = useRef<{ entryId: string; index: number } | null>(null)
+  const historyCursorRef = useRef<HistoryCursor | null>(null)
   /** Backfill in-flight guard: rapid clicks send only one batch (double guard with status=loading). */
   const historyFlightRef = useRef(false)
   /** Full snapshot generation: new snapshot invalidates any in-flight backfill (transcript was replaced). */
   const historyGenRef = useRef(0)
-  /** Client window cache for history backfill (UI relay M-5): reused across pages by entryId/index, cleared on room switch / full snapshot. */
-  const historyCacheRef = useRef<HistoryCache | null>(null)
+  const historySeen = useRef({ dropped: 0, loads: 0 })
+  const resetHistoryRead = useCallback(() => {
+    historyGenRef.current++
+    historyFlightRef.current = false
+    historyCursorRef.current = null
+    historySeen.current = { dropped: 0, loads: 0 }
+  }, [])
   const applyHistory = (patch: Partial<typeof history>) => {
     const next = { ...historyRef.current, ...patch }
     historyRef.current = next
@@ -1024,21 +1012,22 @@ export function useRelay(landing?: RelayLanding) {
     if (roomId && outboxOf(outboxRef.current, roomId).some((entry) => entry.cid === cid)) return
     directAwaitingRef.current.set(cid, Date.now())
   }, [outboxRef])
-  /**
-   * Backfill seam (B-6): if subsequent trim evicts already-backfilled pages from the head (transcript trimmed grows),
-   * the cursor points past the head into missing items -- invalidate cursor and reset status to `more`:
-   * next click re-aligns fingerprints from current head, pulling back the evicted section first without silent holes.
-   * In-flight backfill is invalidated via generation bump (built against old head).
-   */
-  const historyTrimmedSeenRef = useRef(0)
+  // The local memory limit also applies to a complete snapshot. Expose a
+  // way to recover earlier messages even if the server did not omit any.
   useEffect(() => {
-    const trimmed = backfillInfoOf(transcript).trimmed
-    if (trimmed === historyTrimmedSeenRef.current) return
-    historyTrimmedSeenRef.current = trimmed
-    if (!historyCursorRef.current) return
+    const dropped = historyDroppedOf(transcript)
+    const previous = historySeen.current
+    const { loads, room } = historyRef.current
+    if (dropped === previous.dropped && loads === previous.loads) return
+    historySeen.current = { dropped, loads }
+    if (dropped <= previous.dropped || !room || room !== roomRef.current) return
+    // Repeating a prepend which just evicted its own rows cannot make
+    // progress. Keep the newest view and explain where the rest lives.
+    const full = loads > previous.loads && backfillInfoOf(transcript).trimmed > 0
     historyCursorRef.current = null
     historyGenRef.current += 1
-    if (historyRef.current.room) applyHistory({ status: "more", error: "" })
+    historyFlightRef.current = false
+    applyHistory({ status: full ? "done" : "more", truncated: true, error: "", limit: full ? "window" : undefined })
   }, [transcript])
 
   /**
@@ -1108,9 +1097,12 @@ export function useRelay(landing?: RelayLanding) {
         turnErrorRef.current = false
       }
       switch (event.type) {
-        case "live_preview":
-          dispatch({ type: "message-preview", message: (event.message || {}) as AgentMessage })
+        case "live_preview": {
+          const resume = event.resume === true
+          if (resume && (!turnActiveRef.current || stopRequestedRef.current)) break
+          dispatch({ type: "message-preview", message: (event.message || {}) as AgentMessage, ...(resume && { resume: true }) })
           break
+        }
         case "message_start": {
           const started = (event.message || {}) as AgentMessage
           // Only assistant message_start opens a live bubble (transcript ignores non-assistant);
@@ -1540,8 +1532,7 @@ export function useRelay(landing?: RelayLanding) {
     }
     pendingResyncRef.current = null
     resyncAtRef.current = 0
-    // Backfill window cache follows room lifecycle (UI relay M-5): invalid after switch/clear.
-    historyCacheRef.current = null
+    resetHistoryRead()
     // Clear unloaded-selection sentinel: public roomId points to it, though relay has no such room
     lazySessionRef.current = null
     setLazySessionState(null)
@@ -1578,7 +1569,7 @@ export function useRelay(landing?: RelayLanding) {
     lastMessageStartsRef.current = []
     lastQueueSyncRef.current.clear()
     resetSendState()
-  }, [traffic, clearRetryFallback, draftHydratedRef, setDraftOwner, persistDraftNow, resetModelState, resetSendState, resetTerminals, resetTurn, retractNoticeStack, resetRoomSwitch, noteFileCapped])
+  }, [resetHistoryRead, traffic, clearRetryFallback, draftHydratedRef, setDraftOwner, persistDraftNow, resetModelState, resetSendState, resetTerminals, resetTurn, retractNoticeStack, resetRoomSwitch, noteFileCapped])
 
   const connect = useCallback(() => {
     const attempt = ++endpointProbeRef.current
@@ -1823,11 +1814,8 @@ export function useRelay(landing?: RelayLanding) {
         noteFileCapped(roomRef.current, msg.fileCapped === true)
         // History backfill (R2-5): full snapshot replaces generation; reset cursor and entry state (bump gen to void in-flight backfill);
         // show "Load earlier" only when truncated, hide when history is complete.
-        historyGenRef.current += 1
-        historyCursorRef.current = null
-        // Full replacement: cached windows may belong to another branch, invalidate (UI relay M-5).
-        historyCacheRef.current = null
-        applyHistory({ room: roomRef.current || "", status: msg.truncated === true ? "more" : "done", error: "", truncated: msg.truncated === true, historyIncomplete: msg.historyIncomplete === true, limit, lastAdded: 0 })
+        resetHistoryRead()
+        applyHistory({ room: roomRef.current || "", status: msg.truncated === true ? "more" : "done", error: "", truncated: msg.truncated === true, historyIncomplete: msg.historyIncomplete === true, limit, loads: 0, lastAdded: 0 })
       } else {
         dispatch({ type: "append", messages })
         // Incremental snapshots may bring tool blocks from disconnect window: merge with arrived end metadata once transcript lands.
@@ -1917,11 +1905,16 @@ export function useRelay(landing?: RelayLanding) {
     }
 
     /** Enc snapshot: decrypt the whole list under the room key, then run the shared snapshot bookkeeping. */
+    const snapshotOwners = new WeakMap<object, () => boolean>()
     const processEncSnapshot = async (msg: Record<string, unknown>): Promise<void> => {
       const roomId = typeof msg.room === "string" ? msg.room : roomRef.current
       if (!roomId) return
       const owner = roomCryptoEntryOf(roomId)
-      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId)
+      const selected = snapshotOwners.get(msg)
+      const wrap = owner.keyInfo
+      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId) && owner.keyInfo === wrap &&
+        roomRef.current === roomId && (!selected || selected())
+      if (!current()) return
       const key = await awaitRoomKey(roomId, false)
       if (!current()) return
       if (!key && owner.status === "waiting-ack") {
@@ -1931,8 +1924,8 @@ export function useRelay(landing?: RelayLanding) {
       }
       if (key) drainDeferredCrypto(roomId)
       const raw = Array.isArray(msg.messages) ? msg.messages : []
-      const { messages, failures } = await decryptSnapshotMessages(key, raw)
-      if (!current()) return
+      const { messages, failures, cancelled } = await decryptSnapshotMessages(key, raw, undefined, current)
+      if (cancelled || !current()) return
       noteDecryptFailures(roomId, failures)
       wakeRoomKeyWaiters(roomId)
       if (roomRef.current !== roomId) return
@@ -1940,12 +1933,15 @@ export function useRelay(landing?: RelayLanding) {
     }
 
     /** Enc room_event: decrypt message / E2EE shell_output / dialog payloads on the per-room chain. */
+    const previewOwners = new WeakMap<object, () => boolean>()
     const processEncRoomEvent = async (msg: Record<string, unknown>): Promise<void> => {
       const roomId = typeof msg.room === "string" ? msg.room : roomRef.current
       if (!roomId) return
       const rawEvent = isRecord(msg.event) ? msg.event : {}
       const owner = roomCryptoEntryOf(roomId)
-      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId)
+      const resume = previewOwners.get(msg)
+      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId) && (!resume || resume())
+      if (!current()) return
       const key = await awaitRoomKey(roomId, true)
       if (!current()) return
       if (!key && owner.status === "waiting-ack" && !isKeylessDeliveryReceipt(rawEvent)) {
@@ -1953,7 +1949,7 @@ export function useRelay(landing?: RelayLanding) {
         return
       }
       if (key) drainDeferredCrypto(roomId)
-      const shellDec = await decryptShellOutputEvent(key, rawEvent)
+      const shellDec = await decryptShellOutputEvent(key, roomId, rawEvent)
       if (!current()) return
       noteDecryptFailures(roomId, shellDec.failures)
       if (shellDec.drop) return
@@ -2046,9 +2042,6 @@ export function useRelay(landing?: RelayLanding) {
       socketRoomRef.current = null
       waitingForRoom = ""
       lastStatePullRef.current = { room: "", at: 0 }
-      historyGenRef.current++
-      historyFlightRef.current = false
-      historyCursorRef.current = null
       clearRoom()
       setDraft("")
       clearPendingImages()
@@ -2923,6 +2916,7 @@ export function useRelay(landing?: RelayLanding) {
         // plaintext rooms run the identical bookkeeping synchronously.
         const frameRoom = typeof msg.room === "string" ? msg.room : roomRef.current
         if (frameRoom && frameNeedsCrypto(frameRoom, msg)) {
+          snapshotOwners.set(msg, captureDraft().active)
           enqueueRoomCryptoTask(frameRoom, () => processEncSnapshot(msg))
           return
         }
@@ -2931,6 +2925,13 @@ export function useRelay(landing?: RelayLanding) {
       }
       if (type === "room_event") {
         const frameRoom = typeof msg.room === "string" ? msg.room : roomRef.current
+        if (isRecord(msg.event) && msg.event.type === "live_preview" && msg.event.resume === true) {
+          // An on-demand preview has no storage cursor. Reject cleartext,
+          // another editor and replies that outlive a navigation cycle.
+          if (!frameRoom || msg.room !== roomRef.current || msg.seq !== undefined || msg.rev !== undefined ||
+              !roomCryptoRef.current.get(frameRoom)?.enc || !isContentEnvelope(msg.event.message)) return
+          previewOwners.set(msg, captureDraft().active)
+        }
         if (frameRoom && frameNeedsCrypto(frameRoom, msg)) {
           enqueueRoomCryptoTask(frameRoom, () => processEncRoomEvent(msg))
           return
@@ -3015,8 +3016,8 @@ export function useRelay(landing?: RelayLanding) {
   }, [
     dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectActions,
-    clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
-    preview, noteCleanup, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
+    resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
+    preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
     noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,
   ])
 
@@ -3127,15 +3128,14 @@ export function useRelay(landing?: RelayLanding) {
       }
       dispatch({ type: "reset" })
       syncRef.current = emptySync(id)
-      // Room switch: backfill window cache applied only to previous room (UI relay M-5).
-      historyCacheRef.current = null
+      resetHistoryRead()
     }
     resyncAtRef.current = Date.now()
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
       subscribeSocket(ws, id, resume)
     }
-  }, [subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
+  }, [resetHistoryRead, subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
 
   useEffect(() => {
     subscribeRef.current = subscribe
@@ -3322,10 +3322,9 @@ export function useRelay(landing?: RelayLanding) {
     setNotice(null)
     lastRoomRef.current = ""
     setDraft("")
-    // Session archive cache / backfill window / draft baseline belong to this login: clear on logout (UI relay M-4)
+    // Session archive cache / draft baseline belong to this login: clear on logout (UI relay M-4)
     archivesRef.current.clear()
     setArchiveTick((n) => n + 1)
-    historyCacheRef.current = null
     clearTabDrafts()
     clearDraftImages()
     resetDraftBaseline()
@@ -4199,115 +4198,44 @@ export function useRelay(landing?: RelayLanding) {
     wsRef, authModeRef, authedRef, serverRef, identityCoreRef, onlineRef, captureDraft, runCommand, runDeviceCommand,
   })
 
-  /**
-   * History backfill (R2-5 / P3-7): page older entries along active branch and prepend to transcript.
-   * Cursor alignment (history.ts header): get_entries `since` goes forward only and cannot page backward,
-   * so uses limit tail window + parentId branch chain + fingerprint anchor; zero protocol / extension / relay changes.
-   * Client window cache (UI relay M-5): reuses downloaded entries by entryId/index for zero-request paging when covered;
-   * fetches an extra margin ahead on miss so "Load earlier" stops re-downloading all prior entries.
-   * Deduped in flight; full snapshot voids in-flight result; prepends head only without reordering live tail messages.
-   * Returns true when page merged (parts expands render window and anchors scroll).
-   */
+  // Read a bounded page from the current branch of the selected Pi.
   const loadEarlierHistory = useCallback(async (): Promise<boolean> => {
     const room = roomRef.current
     if (!room || historyFlightRef.current) return false
     const hs = historyRef.current
     if (hs.room !== room || (hs.status !== "more" && hs.status !== "error")) return false
-    historyFlightRef.current = true
-    const gen = historyGenRef.current
-    applyHistory({ status: "loading", error: "" })
-    const alive = () => roomRef.current === room && historyGenRef.current === gen
-    /** Client window cache: scoped to active room; cleared elsewhere on room switch / full snapshot. */
-    let cache: HistoryCache | null = historyCacheRef.current && historyCacheRef.current.room === room ? historyCacheRef.current : null
-    const remember = (page: EntriesResult) => {
-      cache = mergeHistoryWindow(cache, room, page)
-      historyCacheRef.current = cache
-    }
-    try {
-      const fetchWindow = (limit: number) => fetchHistoryWindow(runCommand, limit)
-
-      let cursor = historyCursorRef.current
-      let chain: ChainEntry[] | null = null
-
-      if (!cursor) {
-        const discovered = await discoverHistoryAnchor({
-          items: transcriptRef.current.items,
-          alive,
-          fetchWindow,
-          remember,
-        })
-        if (!discovered) return false
-        cursor = discovered.cursor
-        chain = discovered.chain
-      }
-
-      // Slice by cursor; widen window and retry if no visible entries emerge, until found, root reached, or cap hit
-      let window = HISTORY_WINDOW_START
-      let cacheRetried = false
-      for (let round = 0; round < 7; round += 1) {
-        if (!chain) {
-          const fromIndex = Math.max(0, cursor.index - window)
-          // Fast path: cache covers target start -> slice locally with zero network requests.
-          let win = historyCacheCovers(cache, fromIndex) ? historyWindowFrom(cache, fromIndex) : null
-          if (!win) {
-            // Fetch only the uncached range, keeping an extra margin ahead so subsequent pages hit cache.
-            const targetStart = Math.max(0, fromIndex - HISTORY_CACHE_FETCH_MARGIN)
-            const knownTotal = cache?.total ?? 0
-            const first = await fetchWindow(Math.max(1, knownTotal - targetStart))
-            if (!alive()) return false
-            remember(first)
-            // Session grew while in flight (total increased): limit based on old total may miss target start, fetch again using new total.
-            if (cache && cache.startIndex > targetStart && cache.total > knownTotal) {
-              const grown = await fetchWindow(Math.max(1, cache.total - targetStart))
-              if (!alive()) return false
-              remember(grown)
-            }
-            win = historyWindowFrom(cache, historyCacheCovers(cache, targetStart) ? fromIndex : targetStart)
-          }
-          if (!win) throw new RelayError("bad_args", t("Failed to read the history window. Reopen the session and try again."))
-          chain = chainInWindow(win, cursor.entryId)
-          if (!chain.length) {
-            if (cache && !cacheRetried) {
-              // Cache may reflect a rewritten branch (or shrank past size cap): drop cache and retry from network once.
-              cacheRetried = true
-              cache = null
-              historyCacheRef.current = null
-              continue
-            }
-            throw new RelayError("bad_args", t("History cursor is invalid (the session may have been rewritten). Reopen the session and try again."))
-          }
-        }
-        const slice = slicePageBefore(chain, cursor.entryId, HISTORY_PAGE_MESSAGES)
-        if (slice.messages.length) {
-          dispatch({ type: "prepend", messages: slice.messages })
-          if (slice.oldest) historyCursorRef.current = { entryId: slice.oldest.id, index: slice.oldest.index }
-          const cur = historyRef.current
-          applyHistory({ status: slice.reachedRoot ? "done" : "more", error: "", truncated: true, limit: undefined, loads: cur.loads + 1, lastAdded: slice.messages.length })
-          return true
-        }
-        if (slice.reachedRoot) {
-          applyHistory({ status: "done", error: "", truncated: true })
-          return false
-        }
-        chain = null
-        window *= 2
-        if (window > HISTORY_WINDOW_MAX) {
-          // Still empty at window cap: do not pretend we hit root; keep cursor, data, and "Load earlier" button for retry
-          applyHistory({ status: "more", error: "", truncated: true })
-          return false
-        }
-      }
-      applyHistory({ status: "more", error: "", truncated: true })
+    if (hs.limit === "stale") {
+      resync(false)
       return false
+    }
+    historyFlightRef.current = true
+    const gen = ++historyGenRef.current
+    const owner = draftOwnerRef.current
+    applyHistory({ status: "loading", error: "" })
+    const alive = () => roomRef.current === room && historyGenRef.current === gen && draftOwnerRef.current === owner
+    try {
+      const page = await readBranchPage(room, transcriptRef.current.items, historyCursorRef.current, runCommand)
+      if (!alive()) return false
+      if (!page.messages.length) {
+        applyHistory({ status: "done", error: "", truncated: true, limit: undefined })
+        return false
+      }
+      historyCursorRef.current = page.cursor
+      dispatch({ type: "prepend", messages: page.messages })
+      applyHistory({ status: page.cursor ? "more" : "done", error: "", truncated: true, limit: undefined,
+        loads: historyRef.current.loads + 1, lastAdded: page.messages.length })
+      return true
     } catch (error) {
       if (alive()) {
-        applyHistory({ status: "error", error: error instanceof Error ? error.message : t("Failed to load earlier history"), truncated: true })
+        const code = errorCode(error)
+        const limit = code === "stale_cursor" ? "stale" : code === "payload_too_large" ? "window" : undefined
+        applyHistory({ status: "error", error: error instanceof Error ? error.message : t("Failed to load earlier history"), truncated: true, limit })
       }
       return false
     } finally {
-      historyFlightRef.current = false
+      if (historyGenRef.current === gen) historyFlightRef.current = false
     }
-  }, [dispatch, runCommand])
+  }, [dispatch, draftOwnerRef, resync, runCommand])
 
   /**
    * get_host_diag (P1 §11): host version / attach / recent error / log tail; passthrough only, no client defaults.
@@ -4930,10 +4858,7 @@ export function useRelay(landing?: RelayLanding) {
     runCommand,
     subscribeShellEvents,
     /** E2EE PTY shell crypto helpers (optional on Relay type so dev fixtures stay compatible). */
-    ...({ encryptShellInput, decryptShellText } as {
-      encryptShellInput?: (roomId: string, data: string) => Promise<string | null>
-      decryptShellText?: (roomId: string, ct: string) => Promise<string | null>
-    }),
+    ...({ encryptShellInput, decryptShellText } as Partial<ReturnType<typeof useRelayShellCrypto>>),
     /** Multi-server relay switching (optional on Relay type for Android App & custom Web endpoints). */
     ...({
       relayUrl: targetUrl,

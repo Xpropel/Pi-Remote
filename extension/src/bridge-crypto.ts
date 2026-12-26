@@ -1,3 +1,4 @@
+import { fitsHistoryBody, historyExcerpt, historyMessage } from "./message-view";
 import * as crypto from "node:crypto";
 import { acceptAccountGrant, answerAccountRequest, observeIdentityFile, refreshAccountSlots } from "./account-keys";
 import { PROTOCOL, remoteErrorCode, validCid } from "./constants";
@@ -30,7 +31,18 @@ export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
       bridgeRefreshAccount(bridge);
     });
   }
-  const ack = heldContentKey(key, accountId);
+  // Directory watches end with the socket. A sibling Pi or attach may
+  // have rotated, removed or restored the key while this session was
+  // offline. Confirm the latest disk slot before claiming custody.
+  let ack;
+  try {
+    ack = key.filePath ? refreshAccountSlots(key, accountId) : heldContentKey(key, accountId);
+  } catch {
+    bridge.authFailed = true;
+    log("The current identity could not be confirmed. Check the Pi profile and reconnect.");
+    bridge.suspendConnection();
+    return;
+  }
   if (ack) {
     if (msg.ackFp && msg.ackFp !== contentKeyFingerprint(ack)) bridge.noteKeyMismatch("The current device reports a different key");
     bridge.reportAckFp();
@@ -332,6 +344,7 @@ export function bridgeConfirmKeyRoom(bridge: any, msg: any): boolean {
       return false;
     }
     state.stage = "ready";
+    state.active = { socket: bridge.ws, ack: bridge.ackReportedFp, key: new WeakRef(entry), access: bridge.shareGeneration || 0 };
     return true;
   }
   if (msg.historyIncomplete || !Number.isSafeInteger(msg.msgCount) || msg.msgCount < 0 || state.stage === "declare") {
@@ -562,7 +575,17 @@ function encryptedToolFrame(rck: Buffer, event: any) {
   const out: any = { type, toolCallId, toolName, parentToolCallId,
     ...eventCounters(event, ["isError", "exit_code", "wall_time_seconds"]) };
   if (event.termStatus === "timeout" || event.termStatus === "aborted") out.termStatus = event.termStatus;
-  const envelope = (value: any) => ({ enc: 1, ct: encryptTextCt(rck, JSON.stringify(shrinkImagesWithBudget(value))) });
+  let budget = Number(PROTOCOL.limits.roomCommandBytes);
+  const envelope = (value: any) => {
+    let payload = shrinkImagesWithBudget(value);
+    if (!fitsHistoryBody(payload, budget)) {
+      out.omitted = true;
+      payload = value === event.args ? {} : { content: [{ type: "text", text: "…" }], truncated: true };
+    }
+    const json = JSON.stringify(payload);
+    budget -= Buffer.byteLength(json);
+    return { enc: 1, ct: encryptTextCt(rck, json) };
+  };
   if (event.args && typeof event.args === "object" && !Array.isArray(event.args)) out.args = envelope(event.args);
   if (type === "tool_execution_start") return out;
   const field = type === "tool_execution_update" ? "partialResult" : "result";
@@ -590,10 +613,9 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
     case "message_start":
     case "message_end": {
       if (!ev.message || typeof ev.message !== "object") return null;
-      const shrunk = shrinkImagesWithBudget(ev.message);
-      const env = sealBody(rck, shrunk);
-      if (ev.type === "message_end" && shrunk && shrunk.role === "user") {
-        const echoH = bridge.consumeRemoteEcho(shrunk);
+      const env = sealBody(rck, historyMessage(ev.message));
+      if (ev.type === "message_end" && ev.message.role === "user") {
+        const echoH = bridge.consumeRemoteEcho(ev.message);
         if (echoH) env.echoH = echoH;
       }
       return { type: ev.type, message: env };
@@ -609,6 +631,7 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
       if (a && typeof a.type === "string") {
         const next: any = { type: a.type };
         if (Number.isSafeInteger(a.contentIndex)) next.contentIndex = a.contentIndex;
+        if (typeof a.id === "string") next.id = a.id;
         if (typeof a.toolCallId === "string") next.toolCallId = a.toolCallId;
         if (typeof a.toolName === "string") next.toolName = a.toolName;
         if (["stop", "length", "toolUse", "aborted", "error"].includes(a.reason)) next.reason = a.reason;
@@ -626,7 +649,7 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
         }
         out.assistantMessageEvent = next;
       }
-      if (ev.message && typeof ev.message === "object") out.message = sealBody(rck, shrinkImagesWithBudget(ev.message));
+      if (ev.message && typeof ev.message === "object") out.message = sealBody(rck, historyMessage(ev.message));
       return out;
     }
     case "tool_execution_start":
@@ -642,7 +665,8 @@ export function bridgeEncryptEventForRoom(bridge: any, ev: any): any {
     case "bash_execution_update": {
       const delta = typeof ev.delta === "string" ? ev.delta : ev.output;
       if (typeof delta !== "string") return null;
-      return { type: ev.type, id: ev.id, enc: 1, delta: encryptTextCt(rck, delta) };
+      const text = delta.length * 3 > PROTOCOL.limits.roomCommandBytes && Buffer.byteLength(delta) > PROTOCOL.limits.roomCommandBytes ? historyExcerpt(delta) : delta;
+      return { type: ev.type, id: ev.id, enc: 1, delta: encryptTextCt(rck, text) };
     }
     case "user_bash":
       return { type: "user_bash", enc: 1 };

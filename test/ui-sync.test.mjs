@@ -928,8 +928,12 @@ test("slash commands match only at start of entire input, not trailing lines", (
 test("fork backfill: fills empty draft directly; appends on new line with hint when non-empty", () => {
   assert.equal(FORK_BACKFILL_COPY, "This message has been moved back to the input box; edit and send it to continue from a new branch")
   assert.equal(FORK_APPEND_HINT, "Existing draft; added on a new line at the end")
-  assert.deepEqual(mergeForkDraft("", "  forked message  "), { text: "forked message", appended: false })
-  assert.deepEqual(mergeForkDraft("   \n ", "forked message"), { text: "forked message", appended: false }, "whitespace draft counts as empty")
+  assert.deepEqual(mergeForkDraft("", "  forked message  "), { text: "  forked message  ", appended: false })
+  assert.deepEqual(mergeForkDraft("   \n ", "forked message"), { text: "   \n \nforked message", appended: true })
+  const source = "    selected line\n\n"
+  assert.deepEqual(mergeForkDraft("", source), { text: source, appended: false })
+  assert.deepEqual(mergeForkDraft("New draft", source), { text: "New draft\n" + source, appended: true })
+  assert.deepEqual(mergeForkDraft("New draft\n" + source, source), { text: "New draft\n" + source, appended: false })
   assert.deepEqual(mergeForkDraft("draft in progress", "forked message"), { text: "draft in progress\nforked message", appended: true })
   assert.deepEqual(mergeForkDraft("ends with newline\n", "forked message"), { text: "ends with newline\nforked message", appended: true }, "avoids extra blank line")
   assert.deepEqual(mergeForkDraft("keep draft", "   "), { text: "keep draft", appended: false }, "empty backfill leaves draft intact")

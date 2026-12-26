@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { makeWebEncoding } = require("./webEncoding");
 const PROTOCOL = require("./protocol.json");
 const { log } = require("./util");
 const { RELAY_VERSION } = require("./wire");
@@ -99,6 +100,7 @@ function missingSecurityHeaders(response, defaults) {
 const SECURITY_HEADERS = Object.freeze(buildSecurityHeaders());
 
 function makeServeWeb(webRoot, options = {}) {
+  const serveEncoded = makeWebEncoding();
   const indexFile = webRoot ? path.join(webRoot, "index.html") : "";
   let cachedCsp = { key: "", headers: buildSecurityHeaders(options) };
   const currentSecurityHeaders = () => {
@@ -106,7 +108,7 @@ function makeServeWeb(webRoot, options = {}) {
     if (!indexFile) return cachedCsp.headers;
     try {
       const stat = fs.statSync(indexFile);
-      const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+      const key = `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
       if (cachedCsp.key !== key) {
         const scriptHashes = readInlineScriptHashes(webRoot);
         cachedCsp = { key, headers: buildSecurityHeaders({ ...options, scriptHashes }) };
@@ -201,6 +203,7 @@ function makeServeWeb(webRoot, options = {}) {
             "Cache-Control": cacheable ? "public, max-age=31536000, immutable" : "no-cache",
             ...missingSecurityHeaders(response, currentSecurityHeaders()),
           };
+          if (serveEncoded(request, response, realFile, fileStat, headers, sendStatus)) return;
           if (request.method === "HEAD") {
             response.writeHead(200, { ...headers, "Content-Length": fileStat.size });
             response.end();

@@ -6,6 +6,7 @@ import {
   type Self, type TeamClient, type TeamProblem, type Ticket,
 } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
+import { sharedInput } from "./sharedInput"
 import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
 import { ProjectAccess } from "./ProjectAccess"
 import { Invitation } from "./Invitation"
@@ -258,7 +259,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   }, [])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy || conflict || unavailable || (edit && !edited)) return
+    if (busy || conflict || unavailable || error?.privateText || (edit && !edited)) return
     if (edit && !review) { setReview(true); return }
     if (proofRequired && !proof.trim()) return
     setBusy(true)
@@ -301,11 +302,11 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         {project && <strong><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></strong>}
         {project && <small className="pt-request-id">{t("Project ID")} <code>{project.id}</code></small>}
         {registration && <label className="pt-field">{t("Device name")}
-          <input value={device} onChange={e => setDevice(e.target.value)} maxLength={64} required />
+          <input value={device} {...sharedInput(setDevice, setError)} maxLength={64} required />
         </label>}
         {registration && (
           <label className="pt-field">{t("Project name")}
-            <input value={name} onChange={e => setName(e.target.value)} maxLength={64} required />
+            <input value={name} {...sharedInput(setName, setError)} maxLength={64} required />
           </label>
         )}
         {scope && !review && (
@@ -407,7 +408,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <button type="button" className="pt-action" disabled={busy} onClick={() => {
             if (review && !conflict) { setReview(false); setProof(""); setError(undefined) } else close()
           }}>{review && !conflict ? t("Back") : t("Cancel")}</button>
-          <button type="submit" className="pt-action primary" disabled={busy || conflict || unavailable || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
+          <button type="submit" className="pt-action primary" disabled={busy || conflict || unavailable || error?.privateText || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
             {busy ? t("Saving…") : edit ? review ? t("Apply changes") : t("Review changes") : title}
           </button>
         </div>
@@ -420,6 +421,9 @@ const auditLabels: Record<string, string> = {
   prepare_join: t("Member key prepared"), revoke_login: t("Device signed out"),
   initialize: t("Team created"), login: t("Signed in"), logout: t("Signed out"), join: t("Key claimed"),
   invite_grant: t("Project access included in invitation"),
+  resubmit: t("Request resubmitted"),
+  private_content: t("Request blocked because it contained a team key or code."),
+  publish_files: t("Shared files updated"),
   invite: t("Member invited"), permissions: t("Permissions changed"), disable: t("Member disabled"),
   assign_owner: t("Project owner assigned"), clear_owner: t("Project owner cleared"),
   reset_key: t("Login key reset"), recovery: t("Administrator recovered"), restore: t("Backup restored"),

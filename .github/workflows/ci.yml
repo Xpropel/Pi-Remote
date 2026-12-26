@@ -60,7 +60,7 @@ jobs:
 
       - name: Typecheck and build UI
         working-directory: ui
-        run: npx tsc -b && npm run build
+        run: npm run build
 
       - name: Run i18n locale regression tests (zh_CN & en_US)
         if: runner.os != 'Windows'
@@ -71,6 +71,12 @@ jobs:
 
       - name: Run full test suite
         run: npm test
+
+      - name: Smoke-test personal and team archives without development dependencies
+        if: runner.os == 'Linux'
+        run: |
+          npm run package:release
+          node --no-experimental-strip-types test/labs/release.mjs
 
   docker:
     name: Docker image build & hygiene

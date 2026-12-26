@@ -365,6 +365,20 @@ test("image budget: oversized and over-total images are placeholdered inside the
 
 /* ---------- 5) crypto_required: never fall back to plaintext ---------- */
 
+test("a known private room without a key suppresses status text as well as messages", () => {
+  const { bridge, sent, roomId } = readyBridge()
+  bridge.relayEncRooms.add(roomId)
+  bridge.deviceKey = null
+  for (const event of [
+    { type: "ext_status", statuses: { secret: "private" }, widgets: [] },
+    { type: "auto_retry_start", errorMessage: "private" },
+    { type: "agent_state", agents: [{ name: "private" }] },
+    { type: "ext_notify", message: "private" },
+    { type: "session_before_compact", customInstructions: "private" },
+  ]) bridge.sendEvent(event, true)
+  assert.equal(sent.length, 0)
+})
+
 test("crypto_required: withhold bodies, private dialogs and snapshots", () => {
   const { bridge, sent } = readyBridge()
   bridge.handle({ type: "error", code: "crypto_required", message: "room requires crypto.content" })

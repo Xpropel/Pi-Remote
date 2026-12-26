@@ -1,6 +1,8 @@
 "use strict";
 const { isSessionFileData, isSessionFileFrame, isRoomSwitch } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
+const { contentGrant } = require("./settings");
+const { validCiphertext } = require("../protectedPayload");
 const { normPath } = require("../devices");
 
 // Require the exact visible file version that was selected. Neither a
@@ -49,12 +51,13 @@ function sealedOnly(scope, device, row) {
     scope.config.cryptoPlaintextRooms === "deny" || scope.store.encInfo(row.id);
 }
 
-function exportSession(scope, { op, params }, reader) {
+function exportSession(scope, socket, { op, params }, reader) {
   const { accountId, host } = scope;
   const device = host.select(accountId, params.deviceId);
   const row = selected(scope, params);
   const { deviceId, clearedAt, accessRevision, ...fields } = params;
   const sealed = !!params.binding;
+  const verify = sealed ? contentGrant(socket, device) : null;
   if (!sealed && sealedOnly(scope, device, row)) throw new ReadFailure("crypto_required");
   const args = { ...fields, op, format: fields.format || "text" };
   host.request({
@@ -66,7 +69,8 @@ function exportSession(scope, { op, params }, reader) {
     if (typeof data.text === "string") {
       if (sealed || sealedOnly(scope, device, latest)) throw new ReadFailure("crypto_required");
       if (data.chars !== data.text.length || data.bytes !== Buffer.byteLength(data.text)) return null;
-    } else if (!sealed) return null;
+    } else if (!sealed || !validCiphertext(data.text.ct, 2 * 1024 * 1024)) return null;
+    verify?.();
     return data;
   });
 }

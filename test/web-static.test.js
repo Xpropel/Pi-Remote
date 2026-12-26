@@ -29,14 +29,14 @@ function write(rel, content) {
 }
 
 /** Send raw path directly (http.request skips path normalization so server new URL + decodeURIComponent is tested) */
-function request(pathname, method = "GET") {
+function request(pathname, method = "GET", headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port, path: pathname, method, agent: false, headers: { Connection: "close" } },
+      { host: "127.0.0.1", port, path: pathname, method, agent: false, headers: { Connection: "close", ...headers } },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
-        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, bytes: Buffer.concat(chunks), body: Buffer.concat(chunks).toString("utf8") }));
       },
     );
     req.on("error", reject);
@@ -289,4 +289,92 @@ test("static files are streamed instead of buffered via fs.readFile", async (t) 
   assert.equal(r.body, "console.log(2);\n");
   const underRoot = readFile.mock.calls.filter((c) => String(c.arguments[0] || "").startsWith(webRoot));
   assert.deepEqual(underRoot, [], "static assets should be streamed with createReadStream");
+});
+
+test("application assets negotiate an available coding without applying it to other responses", async () => {
+  const { brotliDecompressSync, gunzipSync } = require("node:zlib");
+  const data = "export const name = 'Pi-Remote';\n".repeat(256);
+  const name = "assets/messages-a0b1c2d3.js";
+  write(name, data);
+  for (const [accept, expected] of [
+    ["gzip", "gzip"], ["gzip, br", "br"], ["Br;q=0.3, gzip;q=0.4", "gzip"],
+    ["br; q=0, *;q=0.5", "gzip"], ["gzip;q=0,br;q=0", null],
+    ["GZIP;q=0.1, identity;q=0.5", null], ["gzip;q=2", null], ["deflate", null], ["", null],
+  ]) {
+    const r = await request("/" + name, "GET", { "Accept-Encoding": accept });
+    assert.equal(r.status, 200, accept);
+    assert.equal(r.headers["content-encoding"], expected || undefined);
+    assert.equal(r.headers.vary, "Accept-Encoding");
+    assert.match(r.headers["cache-control"], /immutable/);
+    assert.match(r.headers["content-security-policy"], /default-src/);
+    if (expected) {
+      assert.equal(Number(r.headers["content-length"]), r.bytes.length);
+      assert.ok(r.bytes.length < data.length / 2);
+      assert.equal((expected === "br" ? brotliDecompressSync : gunzipSync)(r.bytes).toString(), data);
+    } else assert.equal(r.body, data);
+  }
+  for (const accept of ["identity;q=0, *;q=0", "identity;q=0, deflate", "br;q=0, gzip;q=0, *;q=0"]) {
+    assert.equal((await request("/" + name, "GET", { "Accept-Encoding": accept })).status, 406);
+  }
+  write("assets/font-unitabc0.woff2", data);
+  write("assets/oversized-unitabc0.js", "x".repeat(1024 * 1024 + 1));
+  write("data-private.json", data);
+  for (const path of ["/healthz", "/assets/font-unitabc0.woff2", "/data-private.json",
+    "/assets/oversized-unitabc0.js", "/assets/plain.js", "/missing.txt"]) {
+    const r = await request(path, "GET", { "Accept-Encoding": "br, gzip" });
+    assert.equal(r.headers["content-encoding"], undefined, path);
+  }
+});
+
+test("revalidate static files across representations and re-check the source on every deployment", async () => {
+  const { gunzipSync } = require("node:zlib");
+  const data = "body { color: navy; }\n".repeat(129);
+  const name = "assets/updated-123abc45.css";
+  const file = write(name, data);
+  const headers = { "Accept-Encoding": "gzip" };
+  const get = extra => request("/" + name, "GET", { ...headers, ...extra });
+  const uncached = await request("/" + name, "HEAD", headers);
+  assert.equal(uncached.status, 200);
+  assert.equal(uncached.headers["content-encoding"], "gzip");
+  assert.equal(uncached.headers["content-length"], undefined);
+  const first = await get();
+  const tag = first.headers.etag;
+  assert.ok(tag.startsWith('W/"'));
+  assert.equal(first.headers.etag, uncached.headers.etag);
+  const cached = await request("/" + name, "HEAD", headers);
+  assert.equal(Number(cached.headers["content-length"]), first.bytes.length);
+  assert.equal(cached.body, "");
+  for (const condition of [tag, tag.slice(2), "*", '"other", ' + tag]) {
+    const validated = await get({ "If-None-Match": condition, "Accept-Encoding": "br" });
+    assert.equal(validated.status, 304);
+    assert.equal(validated.body, "");
+    assert.equal(validated.headers.vary, "Accept-Encoding");
+    assert.equal(validated.headers.etag, tag);
+    assert.equal(validated.headers["x-content-type-options"], "nosniff");
+  }
+  const previous = fs.statSync(file);
+  const changed = data.replaceAll("navy", "blue");
+  const replacement = write("assets/updated-new.css", changed);
+  fs.utimesSync(replacement, previous.atime, previous.mtime);
+  fs.renameSync(replacement, file);
+  const next = await get({ "If-None-Match": tag });
+  assert.equal(next.status, 200);
+  assert.notEqual(next.headers.etag, tag);
+  assert.equal(gunzipSync(next.bytes).toString(), changed);
+  fs.unlinkSync(file);
+  assert.equal((await get()).status, 404, "a cached copy must not survive removal");
+});
+
+test("concurrent cold requests share one compression job per representation", async t => {
+  const { brotliDecompressSync } = require("node:zlib");
+  const data = "let screen = 'mobile';\n".repeat(22000);
+  const file = write("assets/lazy-bbbbbbbb.js", data);
+  const open = t.mock.method(fs.promises, "open");
+  const results = await Promise.all(Array.from({ length: 14 }, () =>
+    request("/assets/lazy-bbbbbbbb.js", "GET", { "Accept-Encoding": "br" })));
+  for (const result of results) {
+    assert.equal(result.status, 200);
+    assert.equal(brotliDecompressSync(result.bytes).toString(), data);
+  }
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === fs.realpathSync(file)).length, 1);
 });

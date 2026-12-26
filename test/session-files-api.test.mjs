@@ -229,24 +229,13 @@ test("unloaded session export is complete, scoped, cancellable and protected aga
   assert.ok(!JSON.stringify(b.messages).includes("Private details"))
 })
 
-test("an export that requires protection never dispatches a plaintext request or falls back on a plaintext result", async t => {
-  const { a, nextFile, respond, pc } = await app(t, {}, { requiresSealedContent: true })
+test("a token connection cannot authorize an export with a guessed binding", async t => {
+  const { a, pc } = await app(t, {}, { requiresSealedContent: true })
   const op = "sessions.export"
   assert.equal((await a.request(op, base)).error.code, "crypto_required")
-  assert.equal(pc.messages.some(file), false)
   const params = { ...base, format: "jsonl", binding: randomUUID().replaceAll("-", "") }
-  const first = a.request(op, params)
-  const job = await nextFile()
-  assert.equal(job.binding, params.binding)
-  const data = { ...ref(base), format: "jsonl", text: "private", chars: 7, bytes: 7 }
-  respond(job, { ok: true, data })
-  const denied = await first
-  assert.equal(denied.error.code, "crypto_required")
-  assert.doesNotMatch(JSON.stringify(denied), /private/)
-  const retry = a.call(op, params)
-  const opaque = { ...data, text: { enc: 1, ct: "opaque" } }
-  respond(await nextFile(), { ok: true, data: opaque })
-  assert.deepEqual(await retry, opaque)
+  assert.equal((await a.request(op, params)).error.code, "crypto_required")
+  assert.equal(pc.messages.some(file), false)
 })
 
 test("an offline computer never falls back to a live room with a similar workspace", async t => {

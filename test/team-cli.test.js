@@ -9,6 +9,7 @@ const { once } = require("node:events");
 const { fixture, service, cleanup } = require("./helpers/team");
 const { openTeam } = require("../team/database");
 const { TeamStore } = require("../team/jobs");
+const { collect, enrollHost, updateSnapshots } = require("../team/host");
 
 const cli = path.resolve(__dirname, "../deploy/team.cjs");
 function run(home, args, expected = 0, preload) {
@@ -248,4 +249,139 @@ test("a hard CLI process stop interrupts one dispatch, preserves queued work and
     assert.equal(db.one("SELECT count(*) AS n FROM files").n, 0);
     assert.equal(db.one("SELECT count(*) AS n FROM projects WHERE owner IS NOT NULL").n, 0);
   } finally { db.close(); }
+});
+
+async function device(t) {
+  const f = await service(t);
+  const dir = path.join(f.root, "host");
+  const root = path.join(f.root, "docs");
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "Readme.md"), "Private fixture body one");
+  fs.writeFileSync(path.join(root, "Old.txt"), "Old note");
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), device: "Desk", name: "Guides" });
+  await enrollHost({
+    dir, root, server: f.base, code: ticket.code, share: ["Readme.md", "Old.txt"], grantOwner: true, confirm: () => true,
+  });
+  return { f, p: ticket, dir, root };
+}
+
+async function snapshotCommand(home, dir, args, expected = 0) {
+  const proc = spawn(process.execPath, ["--no-experimental-strip-types", cli, "snapshots", "--host-dir", dir, ...args], {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, stdio: ["ignore", "pipe", "pipe"], timeout: 15000,
+  });
+  let output = "", errors = "";
+  proc.stdout.on("data", value => { output += value; });
+  proc.stderr.on("data", value => { errors += value; });
+  const [code] = await once(proc, "close");
+  assert.equal(/pt[miehs]1\.[a-f0-9]{32}\.|Private fixture body/i.test(output + errors), false, "unsafe CLI output");
+  assert.equal(code, expected);
+  return expected ? errors : JSON.parse(output);
+}
+
+test("snapshot CLI defaults to inspection and binds noninteractive approval to the reviewed local content and complete set", async t => {
+  const { f, p, dir, root } = await device(t);
+  const run = (args, expected) => snapshotCommand(f.root, dir, args, expected);
+  const original = await run([]);
+  assert.equal(original.status, "listed");
+  assert.equal(original.files.length, 2);
+  assert.equal(original.files.some(row => row.sha256 || row.content), false);
+  fs.writeFileSync(path.join(root, "Readme.md"), "Private fixture body two");
+  fs.writeFileSync(path.join(root, "New.txt"), "\ufeff清单\n");
+  const args = ["--root", root, "--share", "Readme.md", "--share", "New.txt"];
+  assert.match(await run(["--root", root], 1), /usage/);
+  assert.match(await run([...args, "--clear"], 1), /usage/);
+  assert.match(await run([...args, "--confirm", p.id, "--check"], 1), /usage/);
+  assert.match(await run(args, 1), /snapshot_confirmation_required/);
+  const plan = await run([...args, "--check"]);
+  assert.equal(plan.status, "preview");
+  assert.deepEqual(plan.added, ["New.txt"]);
+  assert.deepEqual(plan.updated, ["Readme.md"]);
+  assert.deepEqual(plan.removed, ["Old.txt"]);
+  assert.equal(plan.files.find(row => row.name === "New.txt").bytes, Buffer.byteLength("\ufeff清单\n"));
+  assert.match(await run([...args, "--confirm", p.id], 1), /stale_snapshot_plan/);
+  fs.writeFileSync(path.join(root, "Readme.md"), "Private fixture body six");
+  assert.match(await run([...args, "--confirm", plan.confirmation], 1), /stale_snapshot_plan/);
+  assert.deepEqual(await run([]), original);
+  const next = await run([...args, "--check"]);
+  assert.notEqual(next.confirmation, plan.confirmation);
+  const result = await run([...args, "--confirm", next.confirmation]);
+  assert.equal(result.status, "updated");
+  assert.notEqual(result.snapshotRevision, original.snapshotRevision);
+  assert.equal((await run([...args, "--confirm", next.confirmation])).status, "unchanged");
+  const current = await f.owner.call("projects/" + p.id);
+  const id = current.files.find(row => row.name === "New.txt").id;
+  assert.equal((await f.owner.call("projects/" + p.id + "/files/" + id)).content, "\ufeff清单\n");
+  const clear = await run(["--clear", "--check"]);
+  assert.equal(clear.removed.length, 2);
+  assert.match(await run(["--clear", "--confirm", next.confirmation], 1), /stale_snapshot_plan/);
+  const empty = await run(["--clear", "--confirm", clear.confirmation]);
+  assert.deepEqual(empty.files, []);
+  assert.equal(empty.projectRevision, original.projectRevision);
+  assert.deepEqual((await f.owner.call("projects/" + p.id)).files, []);
+  assert.equal(fs.existsSync(path.join(root, "New.txt")), true);
+});
+
+test("local confirmation never publishes different bytes or follows a changed file, profile file or link", async t => {
+  const { f, p, dir, root } = await device(t);
+  const original = await f.owner.call("projects/" + p.id);
+  const source = path.join(root, "Readme.md");
+  const settings = { dir, root, share: ["Readme.md"] };
+  await assert.rejects(updateSnapshots({ ...settings, confirm() {
+    fs.writeFileSync(source, "The draft changed while reading the plan");
+    return true;
+  } }), { code: "file_changed" });
+  const note = path.join(dir, "pi", "Local.md");
+  fs.writeFileSync(note, "Local configuration");
+  await assert.rejects(updateSnapshots({ dir, root: f.root, share: ["host/pi/Local.md"], checkOnly: true }), { code: "private_content" });
+  if (process.platform !== "win32") {
+    fs.symlinkSync(source, path.join(root, "link.md"));
+    await assert.rejects(updateSnapshots({ dir, root, share: ["link.md"], checkOnly: true }), { code: "file_name" });
+  }
+  fs.linkSync(source, path.join(root, "second.md"));
+  assert.throws(() => collect(root, ["Readme.md"]), { code: "file_type" });
+  fs.unlinkSync(path.join(root, "second.md"));
+  const open = fs.openSync;
+  let swapped = false;
+  const mock = t.mock.method(fs, "openSync", (file, ...rest) => {
+    if (file === source && !swapped) {
+      swapped = true;
+      fs.renameSync(source, path.join(root, "prior.md"));
+      fs.writeFileSync(source, "Other bytes");
+    }
+    return open(file, ...rest);
+  });
+  try { assert.throws(() => collect(root, ["Readme.md"]), { code: "file_changed" }); }
+  finally { mock.mock.restore(); }
+  assert(swapped);
+  assert.deepEqual((await f.owner.call("projects/" + p.id)).files, original.files);
+});
+
+test("a dropped publication receipt is checked by reading the inventory and never by a blind second upload", async t => {
+  const { f, p, dir, root } = await device(t);
+  const request = globalThis.fetch;
+  let commit = true, uploads = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options?.method !== "PUT") return request(url, options);
+    uploads++;
+    if (commit) {
+      const res = await request(url, options);
+      await res.arrayBuffer();
+    }
+    throw new TypeError("Connection lost");
+  });
+  const settings = { dir, root, share: ["Readme.md"], confirm: () => true };
+  const result = await updateSnapshots(settings);
+  assert.equal(result.status, "confirmed");
+  assert.equal(uploads, 1);
+  assert.equal((await updateSnapshots(settings)).status, "unchanged");
+  assert.equal(uploads, 1);
+  commit = false;
+  fs.writeFileSync(path.join(root, "Readme.md"), "Another edit");
+  await assert.rejects(updateSnapshots(settings), { code: "snapshot_uncertain" });
+  assert.equal(uploads, 2);
+  const saved = await f.owner.call("projects/" + p.id);
+  const current = await f.owner.call("projects/" + p.id + "/files/" + saved.files[0].id);
+  assert.equal(current.content === "Private fixture body one", true);
+  const audit = await f.owner.call("admin/audit");
+  assert.equal(audit.items.filter(row => row.action === "publish_files").length, 1);
 });

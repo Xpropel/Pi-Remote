@@ -6,10 +6,11 @@ import { LoginSession } from "../ui/src/relay/loginSession.ts"
 import { adminTokenReady } from "../ui/src/relay/devices.ts"
 import { parseRelayInput, saveServerProfile } from "../ui/src/relay/relayEndpoint.ts"
 import { changeRelayAddress } from "../ui/src/relay/loginForm.ts"
-import { adjust, enterTeam, has, rights, TeamClient, TeamError, teamOrigin } from "../ui/src/pi/team/api.ts"
+import { adjust, enterTeam, has, rejectedWrite, rights, TeamClient, TeamError, teamOrigin } from "../ui/src/pi/team/api.ts"
 import access from "../team/access.js"
 import { appendProgress, TeamPreview } from "../ui/src/pi/team/stream.ts"
-import { plainParagraph, replySections } from "../ui/src/pi/team/sections.ts"
+import { plainParagraph, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
+import { addEarlierPage, fillInterval, holdPage, visibleRows } from "../ui/src/pi/team/reading.ts"
 
 test("the private team address uses HTTPS except for explicit local HTTP, and accepts the team landing link", () => {
   for (const [input, expected] of [
@@ -161,15 +162,18 @@ test("history keeps a boundary row after exactly one page and leaves larger gaps
   const second = await history(first)
   assert.equal(second.messages.length, 41)
   assert.equal(second.messages[0], first.messages.at(-1))
+  assert.equal(second.predecessor, first.messages.at(-2).seq)
   assert(second.more)
   assert.equal(await history(second), second)
   running = access.opaqueId()
   const changed = await history(second)
   assert.equal(changed.running, running)
+  assert.equal(changed.predecessor, second.predecessor)
   end = 242
   const gap = await history(changed)
   assert.equal(gap.messages[0].seq, 164)
   assert.equal(gap.messages.length, 40)
+  assert.equal(gap.predecessor, undefined)
   assert(gap.more)
   assert.deepEqual(calls, [0, 80, 160, 160, 160])
 })
@@ -303,6 +307,8 @@ test("runtime validation refuses wrong identities, impossible grants, mixed page
   payload = { ...transcript, thread: { ...thread, projectId: wrong } }
   await assert.rejects(client.history(thread.id, undefined, signal, p.id), invalid)
   await assert.rejects(client.earlier(thread.id, 4, signal, p.id), invalid)
+  payload = { ...payload, items: [message(3)] }
+  await assert.rejects(client.following(thread.id, 2, signal, p.id), invalid)
 })
 
 test("a successful decision must match operation, task, action and revision in its receipt", async t => {
@@ -539,4 +545,113 @@ test("an invitation response must identify the intended recipient and all select
     response = { ...data, ...changed }
     await assert.rejects(send, error => error instanceof TeamError && error.message === "invalid_response")
   }
+})
+
+test("an edited request holds one earlier draft with its exact schedule and operation until a deliberate settlement", () => {
+  const client = new TeamClient("https://team.example", "one", "session", member, true)
+  const drafts = client.drafts
+  const key = thread.id, project = thread.projectId
+  const base = { message: "Unsent", scheduled: true, due: "2034-11-01T01:30", occurrence: "selected", operationId: "old", submittedDue: 71674 }
+  drafts.put(project, 1, key, { ...base, busy: true })
+  const item = { threadId: key, id: access.opaqueId(), revision: 2, due: 1234, state: "rejected", own: true }
+  assert.equal(drafts.revise(project, 1, item, "Rejected"), "busy")
+  drafts.settle(key, "old", false)
+  assert.equal(drafts.revise(project, 2, item, "Rejected"), "stale")
+  assert.equal(drafts.revise(project, 1, { ...item, state: "running" }, "Running"), "stale")
+  assert.equal(drafts.revise(project, 1, { ...item, own: false }, "Somebody else"), "stale")
+  assert.equal(drafts.revise(project, 1, item, "Rejected"), "ready")
+  assert.deepEqual(drafts.get(key), {
+    scheduled: false, due: "", message: "Rejected",
+    retry: { taskId: item.id, taskRevision: 2, held: true, wasScheduled: true, mayHaveRun: false },
+  })
+  drafts.put(project, 1, key, { ...drafts.get(key), message: "" })
+  assert.equal(drafts.get(key).retry.held, true)
+  drafts.put(project, 1, key, { ...drafts.get(key), message: "Edited" })
+  assert.equal(drafts.revise(project, 1, item, "Original"), "ready")
+  assert.equal(drafts.get(key).message, "Edited")
+  assert.equal(drafts.revise(project, 1, { ...item, id: access.opaqueId() }, "Second"), "other")
+  drafts.cancelRevision(key, "other")
+  assert.equal(drafts.get(key).message, "Edited")
+  drafts.cancelRevision(key, item.id)
+  assert.deepEqual(drafts.get(key), { ...base, busy: false })
+  drafts.revise(project, 1, item, "Original")
+  drafts.put(project, 1, key, { ...drafts.get(key), operationId: "new", busy: true })
+  drafts.cancelRevision(key, item.id)
+  assert.equal(drafts.get(key).operationId, "new")
+  drafts.settle(key, "old", true)
+  assert.equal(drafts.get(key).operationId, "new")
+  drafts.settle(key, "new", false)
+  assert.equal(drafts.get(key).operationId, "new")
+  drafts.settle(key, "new", true)
+  assert.deepEqual(drafts.get(key), { ...base, busy: false, review: true })
+  drafts.revise(project, 1, item, "Draft")
+  drafts.prune(() => false)
+  drafts.cancelRevision(key, item.id)
+  assert.equal(drafts.get(key).message, "")
+  client.close(false)
+})
+
+test("only definitive rejections free a draft to use a new operation ID", () => {
+  for (const err of [new TypeError(), new TeamError("invalid_response"), new TeamError("slow_down", 429, true),
+    new TeamError("unavailable", 503), new TeamError("invalid", 408)]) assert.equal(rejectedWrite(err), false)
+  for (const err of [new TeamError("invalid"), new TeamError("past_due", 400), new TeamError("queue_full", 409)]) {
+    assert.equal(rejectedWrite(err), true)
+  }
+})
+
+test("the team client catches a key in shared text before any request, including truncated name fields", async t => {
+  let posts = 0
+  const origin = await endpoint(t, (_req, send) => {
+    posts++
+    send(400, { code: "invalid", retryable: false })
+  })
+  const client = clientAt(t, origin)
+  const marker = "pts1." + "a".repeat(32) + "."
+  const body = { operationId: access.opaqueId(), projectRevision: 1 }
+  const guard = { version: 1, proof: key }
+  for (const [operation, params, content] of [
+    ["createThread", { projectId: thread.projectId }, { ...body, title: marker }],
+    ["submitTask", { threadId: thread.id }, { ...body, message: "Before\n" + marker + "x".repeat(43) }],
+    ["decideTask", { taskId: access.opaqueId() }, { ...body, taskRevision: 1, action: "reject", rejectionReason: marker }],
+    ["invite", {}, { ...guard, name: marker }],
+    ["registerProject", {}, { ...guard, name: "Lab", device: marker.toUpperCase() }],
+  ]) {
+    await assert.rejects(client.write(operation, params, content),
+      error => error instanceof TeamError && error.message === "private_content" && rejectedWrite(error))
+  }
+  assert.equal(posts, 0)
+  await assert.rejects(client.write("invite", {}, { ...guard, name: "Test" }), error => error.message === "invalid")
+  assert.equal(posts, 1)
+})
+
+test("a reading window holds one page while a sparse live transcript rolls over for thousands of turns", () => {
+  const all = Array.from({ length: 12000 }, (_, i) => message(1 + i * 17))
+  const page = (start, end) => ({
+    messages: all.slice(start, end), more: start > 0, thread, running: null, predecessor: all[start - 1]?.seq,
+  })
+  const initial = page(40, 80)
+  const held = holdPage(initial)
+  assert.equal(holdPage(page(0, 0)), undefined)
+  assert.equal(visibleRows(undefined, initial).recent, initial.messages)
+  assert.equal(visibleRows(held, initial).recent.length, 0)
+  for (let i = 41; i <= all.length - 40; i++) {
+    const tail = page(i, i + 40)
+    const rows = visibleRows(held, tail)
+    assert.equal(rows.first, initial.messages)
+    assert.equal(rows.earlier, true)
+    assert.equal(rows.gap, i > 80)
+    assert.equal(rows.recent.length, Math.min(40, i - 40))
+    assert.equal(rows.recent.at(-1), tail.messages.at(-1))
+    assert(rows.first.at(-1).seq < rows.recent[0].seq)
+  }
+  const prior = addEarlierPage(held, page(0, 40))
+  assert.equal(prior.more, false)
+  const latest = page(160, 200)
+  const extended = fillInterval(prior, all.slice(80, 120), all[199].seq)
+  assert.equal(visibleRows(extended, latest).gap, true)
+  const closed = fillInterval(extended, all.slice(120, 165), all[159].seq)
+  const joined = visibleRows(closed, latest)
+  assert.equal(joined.gap, false)
+  assert.deepEqual([...joined.first, ...joined.recent], all.slice(0, 200))
+  assert.equal(fillInterval(closed, all.slice(160, 165), all[159].seq), closed)
 })

@@ -1,12 +1,11 @@
 import { messageBytes, validReply } from "./contract.ts"
 import { TeamDrafts } from "./drafts.ts"
 import { getLanguage, t } from "../../i18n/index.ts"
-import { hasTeamCredential } from "../../relay/credentials.ts"
 import {
-  operations, routePath, type Body, type Mutation, type Operation, type Params, type Query,
+  operations, routePath, type Body, type MemberOperation, type Mutation, type Operation, type Params, type Query,
   type ReadOperation, type Result,
 } from "./generated/contract.ts"
-import { failure, id, limits, type Member, type Messages } from "./generated/models.ts"
+import { failure, hasTeamCredential, id, limits, sharedTextFields, type Member, type Messages } from "./generated/models.ts"
 import { viewerHello } from "./generated/events.ts"
 
 export { adjust, has, rights, type Right, type Member, type Entry, type Granted, type CurrentProject, type Device,
@@ -18,10 +17,11 @@ export type Self = Result<"me">
 export type SessionRef = Pick<Result<"createThread">, "id" | "title">
 export type History = {
   thread: Messages["thread"]; messages: Messages["items"]; more: boolean; running: string | null
+  predecessor?: number
 }
 export type Resource<T> = { key: string; read: (signal: AbortSignal, previous?: T) => Promise<T> }
-export type ViewerMutation = Exclude<Mutation, "login" | "join" | "logout" | "inspectHost" | "enrollHost" | "confirmHost">
-type ViewerRead = Exclude<ReadOperation, "service">
+export type ViewerMutation = Exclude<Extract<Mutation, MemberOperation>, "logout">
+type ViewerRead = Extract<ReadOperation, MemberOperation>
 
 // A team profile contains only an address. Never restore a credential on a
 // shared phone or let a pasted link introduce a path, query or user info.
@@ -106,14 +106,20 @@ export function describe(err: unknown): string {
       const next = new Date(Date.now() + err.retryAfterMs).toLocaleTimeString(getLanguage())
       return t("Too many requests") + " · " + t("Retry") + " " + next
     }
+    case "private_content": return t("Remove team keys and codes before sharing this text.")
     case "prerequisite":
-    case "private_content":
     case "invalid": return t("Check the fields and try again.")
     default: return t("Cannot reach the team service. Check the address, certificate and network.")
   }
 }
 
-export type TeamProblem = { message: string; requestId?: string }
+export type TeamProblem = { message: string; requestId?: string; privateText?: true }
+// Only a definitive rejection releases an operation ID for editing.
+// Timeouts, rate limits and malformed receipts cannot rule out a commit.
+export function rejectedWrite(err: unknown) {
+  return err instanceof TeamError && ((err.status === 0 && err.message === "invalid") ||
+    (err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429 && !err.retryable))
+}
 export function problemOf(err: unknown): TeamProblem {
   return {
     message: describe(err),
@@ -127,6 +133,11 @@ async function request<K extends Operation>(
   signal: AbortSignal, identity: Identity = {}, token?: string, keepalive = false,
 ): Promise<Result<K>> {
   const spec = operations[operation]
+  const input = body as Record<string, unknown> | undefined
+  if (input && sharedTextFields.some(field => {
+    const text = input[field]
+    return typeof text === "string" && hasTeamCredential(text)
+  })) throw new TeamError("private_content", 400)
   if (!spec.body.is(body ?? null)) throw new TeamError("invalid")
   const res = await fetch(origin + routePath(operation, params, query), {
     method: spec.method, signal, keepalive, redirect: "error", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
@@ -276,12 +287,20 @@ export class TeamClient {
       start--
     }
     if (start > 0) start--
-    return { ...page, more: previous.more || start > 0, messages: start ? joined.slice(start) : joined }
+    // Sequence numbers are shared by all sessions. Carry only the last
+    // dropped sequence so a sparse but contiguous pair of pages can join.
+    const predecessor = start ? joined[start - 1].seq : previous.predecessor
+    return { ...page, more: previous.more || start > 0, messages: start ? joined.slice(start) : joined, predecessor }
   }
   async earlier(threadId: string, before: number, signal: AbortSignal, projectId: string): Promise<History> {
     const page = await this.read("messages", { threadId }, { before: String(before) }, signal)
     if (page.thread.projectId !== projectId) throw new TeamError("invalid_response")
     return { thread: page.thread, messages: page.items, running: page.running, more: !!page.page.next }
+  }
+  async following(threadId: string, after: number, signal: AbortSignal, projectId: string): Promise<History["messages"]> {
+    const page = await this.read("messages", { threadId }, { after: String(after) }, signal)
+    if (page.thread.projectId !== projectId) throw new TeamError("invalid_response")
+    return page.items
   }
   authorize(ws: WebSocket, hello: unknown) {
     if (!this.active || !viewerHello.is(hello) || hello.teamId !== this.team) return ws.close(4001)

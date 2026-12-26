@@ -3,6 +3,7 @@
 const http = require("node:http");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const livePreview = require("./livePreview");
 const { WebSocketServer } = require("ws");
 const { MessageDispatch } = require("./messageDispatch");
 const { cleanCid } = require("./store");
@@ -310,7 +311,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     sendCachedTaskList(socket, room, config);
     sendCachedAgentState(socket, room, config);
     // Replay assistant draft only on full snapshot (before tool execution catch-up)
-    if (!delta) sendCachedAssistant(socket, room, config, store, false, presence);
+    if (room.contentKeyHost) livePreview.request(socket, room, config);
+    else if (!delta) sendCachedAssistant(socket, room, config, store, false, presence);
     sendCachedTools(socket, room, config, false, presence);
     sendCachedToolEnds(socket, room, config);
     sendCachedAutoRetry(socket, room, config);
@@ -468,7 +470,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const scope = extra.dedupeScope || JSON.stringify(["room", room?.accountId || viewerAccount(), room?.deviceId || "", room?.id || ""]);
     // File reads have their own cache with edit invalidation. Do not
     // save either plaintext or sealed payloads in the command ledger.
-    const dedupeKey = !extra.fileGrant && typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
+    const dedupeKey = !extra.fileGrant && !extra.protection?.terminal && typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
       ? dedupeKeyOf(scope, cmdName, commandArgs, frame.dedupeKey)
       : null;
     const ackExtra = { room: room && room.id, deviceId: extra.deviceId };
@@ -867,8 +869,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       // or trigger get_state and the other subscribe side effects again.
       const repair = hasCap(socket, "viewer.live-replay") ? (room, streams) => {
         if (socket._room !== room || !room.viewers.has(socket) || !room.online) return;
-        if (store.encInfo?.(room.id)) return;
-        if (streams.has("message_update")) sendCachedAssistant(socket, room, config, store, true);
+        if (streams.has("message_update")) {
+          if (room.contentKeyHost) livePreview.request(socket, room, config);
+          else sendCachedAssistant(socket, room, config, store, true);
+        }
         if (streams.has("tool_execution_update")) sendCachedTools(socket, room, config, true);
       } : undefined;
       installViewerFlow(socket, config, viewerBudget, repair);
@@ -879,7 +883,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       if (!room) return;
       socket._viewerFlow?.leave();
       socket._room = null;
+      socket._terminal = null;
       room.viewers.delete(socket);
+      livePreview.leave(socket, room);
       stopResend(room);
       if (!room.viewers.size && !room.online) store.releaseCache?.(room.id);
       pushDialogGate(room, config);
@@ -1251,7 +1257,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                     sendCachedRemoteQueue(socket, room, config);
                     sendCachedTaskList(socket, room, config);
                     sendCachedAgentState(socket, room, config);
-                    // Skip in-progress assistant draft and tool args on incremental `since` sync
+                    if (room.contentKeyHost) livePreview.request(socket, room, config);
+                    // Plain drafts already exist at the incremental subscriber.
                     sendCachedTools(socket, room, config);
                     sendCachedToolEnds(socket, room, config);
                     sendCachedAutoRetry(socket, room, config);
@@ -1996,9 +2003,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           case "content_key_request":
           case "content_key_grant":
-          case "ack_report":
+          case "ack_report": {
+            const waiting = frame.type === "ack_report" && !socket._state.ackFp;
             relayContext.contentKeys.handle(socket, frame);
+            if (waiting && socket._state.ackFp && socket._room) livePreview.request(socket, socket._room, config);
             break;
+          }
           case "ping":
             send(socket, { type: "pong", rosterRev: socket._rosterRev }, config);
             break;

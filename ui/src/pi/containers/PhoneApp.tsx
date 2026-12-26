@@ -40,7 +40,7 @@ import { LinkStatusContainer } from "./LinkStatusContainer"
 import { NewSessionContainer, resetNewSessionSelection } from "./NewSessionContainer"
 import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
-import { PaneContainer } from "./PaneContainer"
+import { PaneContainer, shellAvailable } from "./PaneContainer"
 import { A_SESSION_INFO, SessionInfoSheet, useSessionHead } from "./SessionInfoContainer"
 import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
@@ -122,8 +122,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
   const items = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   if (ui.sheet?.id !== A_PHONE_PANE_SHEET) return null
-  const currentRoom = relay.rooms.find((r) => r.id === relay.roomId)
-  const roomEncrypted = currentRoom?.enc === true || relay.roomCryptoStatus != null
+  const showShell = shellAvailable(relay)
   const runningTerminals = relay.terminalItems.filter((t) => t.state === "running").length
   const selectPane = (kind: "shell" | "terminal" | "changes" | "file") => {
     act.closeSheet()
@@ -138,7 +137,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
       }}
     >
       <MenuSurface kind="static" aria-label={__piT("Panels & tools")} className="w-full bg-transparent p-0 shadow-none">
-        {!roomEncrypted && (
+        {showShell && (
           <MenuItem
             tabIndex={0}
             icon={<Terminal />}
@@ -150,7 +149,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
           </MenuItem>
         )}
         <MenuItem
-          tabIndex={roomEncrypted ? 0 : undefined}
+          tabIndex={showShell ? undefined : 0}
           icon={<SquareTerminal />}
           detail={runningTerminals > 0 ? tpl`${runningTerminals} running` : undefined}
           onSelect={() => selectPane("terminal")}
@@ -274,7 +273,9 @@ function CursorMobileShell({
     else openPiDialog(p, overlay)
   }
   const showPaneTrigger = page === "chat" && bootReady && !!roomId && !isStatic
-  // Chat area reuses PiPhonePage (single scroll container [data-pi-scroller], stick-to-bottom, keyboard inset, dock height cap, bottom safe area); top bar comes from MobileNavShell
+  // PiTranscript owns the live scroller. The generic page resize observer
+  // would otherwise pull keyboard, screen reader and find-in-page users
+  // back to the bottom whenever a streamed or deferred section grows.
   const chatBody =
     page === "chat" ? (
       <PiPhonePage
@@ -292,7 +293,7 @@ function CursorMobileShell({
           </div>
         }
         keyboardOpen={p.keyboardOpen}
-        scrollTop="bottom"
+        scrollTop={isStatic ? "bottom" : undefined}
       >
         <TranscriptContainer key={p.relay.historyEpoch} {...p} extras={extras} />
       </PiPhonePage>

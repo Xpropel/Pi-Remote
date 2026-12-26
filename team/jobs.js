@@ -6,7 +6,7 @@ const { check, exact, text, requestId, opaqueId, permits, digest, matches } = re
 
 const { page } = require("./pages");
 const { recordUsage } = require("./usage");
-const { limits, prompt, reply } = require("./protocol/models.mjs");
+const { hasTeamCredential, historyStates, limits, prompt, reply, retrySource } = require("./protocol/models.mjs");
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
 
 function sliceUtf8Start(str, maxBytes) {
@@ -81,13 +81,22 @@ class TeamStore extends Projects {
   }
 
   submit(actor, threadId, body, outcome = {}) {
-    exact(body, ["message","operationId","due","projectRevision"]);
+    exact(body, ["message","operationId","due","projectRevision","retryOf"]);
     const due = body.due ?? null;
     check(due === null || (Number.isSafeInteger(due) && due > 0 && due <= 8640000000000000));
     requestId(body.operationId);
-    check(prompt.is(body.message) && body.message.trim(), "bad_message");
-    const message = body.message.trim();
-    const fingerprint = digest(JSON.stringify([threadId, message, due]));
+    check(prompt.is(body.message), "bad_message");
+    check(!hasTeamCredential(body.message), "private_content");
+    const retry = body.retryOf;
+    check(retry === undefined || retrySource.is(retry));
+    // Leading indentation, Markdown line breaks and a final newline can
+    // all change meaning. Validate nonblank text without rewriting it.
+    const message = body.message;
+    // An explicit revision is a new user intent. A transport retry of that
+    // intent must retain the same source, content, schedule and operation ID.
+    const intent = [threadId, message, due];
+    if (retry) intent.push(retry.taskId, retry.taskRevision);
+    const fingerprint = digest(JSON.stringify(intent));
     return this.db.write(() => {
       const { project } = this.thread(actor, threadId, due ? "schedule" : "prompt");
       this.checkRevision(project, body.projectRevision);
@@ -98,6 +107,12 @@ class TeamStore extends Projects {
         check(prior.fingerprint === fingerprint && prior.member_rev === actor.revision && prior.project_rev === project.revision, "conflict", 409);
         outcome.replayed = true;
         return { id: prior.id, state: prior.state, revision: prior.revision };
+      }
+      if (retry) {
+        const source = this.db.one(`SELECT state,revision FROM jobs WHERE id=? AND thread=? AND project=? AND project_rev=?
+          AND member=? AND member_rev=?`, retry.taskId, threadId, project.id, project.revision, actor.id, actor.revision);
+        check(source, "missing", 404);
+        check(source.revision === retry.taskRevision && historyStates.includes(source.state), "conflict", 409);
       }
       const now = Date.now();
       check(!due || due > now, "past_due");
@@ -111,6 +126,10 @@ class TeamStore extends Projects {
       this.db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,due,created,state,review_id,updated)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, body.operationId, fingerprint, actor.id, actor.revision,
         project.id, project.revision, threadId, message, due, now, state, reviewId, now);
+      if (retry) {
+        this.db.run("UPDATE jobs SET state='dismissed',issue=NULL,prompt='',rejection_reason=NULL WHERE id=?", retry.taskId);
+        this.db.audit(actor.id, "resubmit", retry.taskId);
+      }
       this.db.audit(actor.id, due ? "schedule" : "queue", id);
       return { id, state, revision: 1 };
     });
@@ -200,7 +219,6 @@ class TeamStore extends Projects {
     if (body.rejectionReason !== undefined) {
       check(body.action === "reject");
       rejection = text(body.rejectionReason, limits.rejectionUnits);
-      check(!/pt[miehs]1\.[a-f0-9]{32}\./i.test(rejection), "private_content");
     }
     // Only the requester may read the reason. Keep a digest for replay
     // checks after dismissal removes the plaintext.
@@ -312,11 +330,27 @@ class TeamStore extends Projects {
         outcome.changedJob = { project: job.project, member: job.member, state: job.state };
         return null;
       }
+      // Pre-upgrade queues may already contain pasted credentials. Keep
+      // such a request available for its author to edit or dismiss, and
+      // never dispatch it or add it to the shared conversation.
+      if (hasTeamCredential(job.prompt)) {
+        this.db.run("UPDATE jobs SET state='failed' WHERE id=?", jobId);
+        this.db.audit(null, "private_content", jobId);
+        outcome.changedJob = { project: job.project, member: job.member, state: job.state };
+        return null;
+      }
       if (this.db.one("SELECT 1 FROM jobs WHERE project=? AND state='running'", host.id)) return null;
       const author = this.db.one("SELECT name FROM members WHERE id=?", job.member);
       const history = [];
+      const answered = new Set();
       let size = 0;
-      for (const row of this.db.iterate("SELECT role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
+      // A dispatched prompt remains visible in the shared transcript even
+      // after cancellation or revocation. Never send that instruction to Pi
+      // a second time as context unless its reply was actually committed.
+      for (const row of this.db.iterate("SELECT job,role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
+        if (hasTeamCredential(row.body)) continue;
+        if (row.role === "assistant") answered.add(row.job);
+        else if (!answered.has(row.job)) continue;
         const rowBytes = Buffer.byteLength(row.body);
         if (size + rowBytes > CONTEXT_BYTES) {
           if (history.length === 0) {
@@ -325,7 +359,7 @@ class TeamStore extends Projects {
           break;
         }
         size += rowBytes;
-        history.push(row);
+        history.push({ role: row.role, body: row.body });
       }
       this.db.run("UPDATE jobs SET state='running',dispatched=? WHERE id=?", now, jobId);
       this.db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'user',?,?,?)",

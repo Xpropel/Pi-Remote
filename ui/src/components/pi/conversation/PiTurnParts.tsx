@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
+import { t } from "@/i18n"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { usePiStatic } from "@/components/pi/shared/layers"
@@ -211,7 +212,9 @@ export function PiUserTurn({
       </span>
     ) : null
   let status: ReactNode = null
-  if (item.failed && item.deliveryUnknown) {
+  if (item.truncated) {
+    status = <PreviewNotice />
+  } else if (item.failed && item.deliveryUnknown) {
     status = <PiDeliveryReview key={item.cid ?? item.key} onSend={retry ? () => retry(item) : undefined} />
   } else if (item.failed) {
     status = (
@@ -279,6 +282,17 @@ export function PiUserTurn({
         <div className="mb-(--cw-space-3) flex justify-end px-1 text-(length:--cw-text-sm) leading-(--cw-leading-sm)">{status}</div>
       )}
     </div>
+  )
+}
+
+/** Kept outside the excerpt so it can never become part of a retry or quotation. */
+export function PreviewNotice({ live }: { live?: boolean }) {
+  return (
+    <span data-pi-part="partial-message" className={T_SECONDARY}>
+      {live
+        ? t("This live preview is shortened. The latest text will keep appearing here.")
+        : t("Only part of this message is shown. Open the original in Pi on your computer.")}
+    </span>
   )
 }
 

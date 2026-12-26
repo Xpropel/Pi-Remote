@@ -6,7 +6,7 @@ import {
   BASE, VERSION, auditEntry, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
-  initialGrants, usageReport, usageScope,
+  hasTeamCredential, initialGrants, retrySource, sharedFiles, snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mjs"
 
 const noQuery = object({})
@@ -32,15 +32,15 @@ const policy = model("Policy", object({ requireAdminProof: bool }))
 const access = model("ProjectAccess", object({ project: currentProject, files: array(snapshot, limits.files) }))
 const tasks = model("Tasks", object({ projectId: id, ...collection(taskItem), total: integer() }))
 
-function read                                                (path   , surface         , data           , query            ) {
+function read                                                                   (path   , surface   , data           , query            ) {
   return {
     method: "GET"         , path, surface, data, query: (query ?? noQuery)             ,
     body: literal(null), durable: false         ,
     success: object({ ok: literal(true), requestId: id, data }),
   }
 }
-function action                                                                                     (
-  method   , path   , surface         , body           , data           , durable    ,
+function action                                                                                                        (
+  method   , path   , surface   , body           , data           , durable    ,
 ) {
   const common = { ok: literal(true), requestId: id, data }
   return {
@@ -83,7 +83,7 @@ export const operations = {
   })),
   taskPrompt: read("tasks/{taskId}/prompt", "member", taskPrompt, object({ revision: sequence })),
   submitTask: action("POST", "threads/{threadId}/tasks", "member", object({
-    ...write, message: prompt, due: optional(nullable(timestamp)),
+    ...write, message: prompt, due: optional(nullable(timestamp)), retryOf: optional(retrySource),
   }), taskResult, true),
   decideTask: action("POST", "tasks/{taskId}/decisions", "member", union(
     object({ ...transition, action: choice("cancel", "dismiss") }),
@@ -125,11 +125,15 @@ export const operations = {
     object({ project, operator: name })),
   enrollHost: action("POST", "hosts/enrollments", "operator", object({
     projectId: id, code: credential, approval: bool, hostKey: credential,
-    files: array(object({ name: fileName, content: fileContent }), limits.files),
+    files: sharedFiles,
     grantOwner: bool,
   }), object({ project })),
   confirmHost: action("POST", "hosts/confirmations", "operator", object({ projectId: id, key: credential }),
     object({ projectId: id })),
+  hostSnapshots: read("hosts/{projectId}/snapshots", "host", snapshotInventory),
+  publishSnapshots: action("PUT", "hosts/{projectId}/snapshots", "host", object({
+    projectRevision: revision, snapshotRevision: id, files: sharedFiles,
+  }), snapshotPublication),
 }
 
 export const directions = ["after", "before", "since"]
@@ -139,7 +143,7 @@ export function validQuery(route           , query                        ) {
   if (directions.filter(key => Object.hasOwn(query, key)).length > 1) return false
   if ((route === "messages" || route === "taskPrompt") &&
     Object.values(query).some(value => !Number.isSafeInteger(Number(value)))) return false
-  return q === undefined || (q.trim().length > 0 && !/pt[miehs]1\.[a-f0-9]{32}\./i.test(q))
+  return q === undefined || (q.trim().length > 0 && !hasTeamCredential(q))
 }
 
 export function routePath                     (

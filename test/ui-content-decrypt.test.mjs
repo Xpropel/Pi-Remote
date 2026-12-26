@@ -24,6 +24,8 @@ import {
   undecryptableMessage,
 } from "../ui/src/relay/contentDecrypt.ts"
 import { emptyTranscript, reduceTranscript } from "../ui/src/relay/transcript.ts"
+import { toolExecutionEndPatch } from "../ui/src/relay/relayFrameParsers.ts"
+import { turnTextOf } from "../ui/src/pi/model/transcriptView.ts"
 import {
   mergeDeviceSessions,
   parseRooms,
@@ -126,6 +128,85 @@ function liveText(state) {
   if (!item || item.kind !== "assistant") return null
   return item.blocks.map((b) => b.text ?? "").join("")
 }
+
+test("sealed excerpts retain the same limits, tool identity and original image location after reload", async () => {
+  const key = await webKey(RCK)
+  const partial = "Beginning\n…\nEnd"
+  const records = [
+    { role: "user", truncated: true, content: [
+      { type: "text", text: partial },
+      { type: "image", omitted: true, mimeType: "image/png", entryId: "source", blockIndex: 13 },
+    ] },
+    { role: "assistant", truncated: true, content: [
+      { type: "text", text: partial },
+      { type: "toolCall", id: "slot", name: "read", arguments: {}, truncated: true },
+    ] },
+    { role: "toolResult", toolCallId: "slot", toolName: "read", content: partial, truncated: true },
+    { role: "assistant", content: "Follow-up" },
+    { role: "bashExecution", output: partial, command: "preview", truncated: true },
+    { role: "compactionSummary", summary: partial, truncated: true },
+    { role: "branchSummary", summary: partial, truncated: true },
+    { role: "custom", content: partial, truncated: true },
+    { role: "user", content: "Later question" },
+    { role: "assistant", content: "Later reply" },
+  ]
+  const envelopes = records.map(record => nodeEnvelope(RCK, record))
+  const snapshot = await decryptSnapshotMessages(key, envelopes)
+  assert.equal(snapshot.failures, 0)
+  const reloaded = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: snapshot.messages })
+  let live = emptyTranscript()
+  for (const message of envelopes) {
+    const opened = await decryptRoomEvent(key, { type: "message_end", message }, undefined, { room: "notes", encrypted: true })
+    assert.equal(opened.drop, false)
+    live = dispatchEvent(live, opened.event)
+  }
+  for (const { items } of [live, reloaded]) {
+    assert.equal(items.length, 9)
+    const [prompt, assistant, followUp, bash, compaction, branch, custom, later, reply] = items
+    assert.equal(prompt.text, partial)
+    assert.equal(prompt.images[0].omitted, true)
+    assert.equal(prompt.images[0].entryId, "source")
+    assert.equal(prompt.images[0].blockIndex, 13)
+    assert.equal(assistant.blocks[0].text, partial)
+    const tool = assistant.blocks[1]
+    assert.equal(tool.id, "slot")
+    assert.equal(tool.name, "read")
+    assert.equal(tool.input, undefined)
+    assert.equal(tool.outputText, partial)
+    assert.equal(tool.state, "output-available")
+    for (const record of [prompt, assistant, tool, bash, compaction, branch, custom]) assert.equal(record.truncated, true)
+    for (const record of [followUp, later, reply]) assert.equal(record.truncated, undefined)
+    assert.equal(turnTextOf(items, followUp.key), "", "no full-turn copy from an incomplete excerpt")
+    assert.equal(turnTextOf(items, reply.key), "Later reply")
+  }
+})
+
+test("a tool result arriving before the assistant settles remains marked as partial", () => {
+  const patch = toolExecutionEndPatch({ toolName: "read", result: { content: "Result excerpt", truncated: true } })
+  for (const event of [
+    { type: "tool", id: "read-1", patch },
+    { type: "message-end", message: { role: "toolResult", toolName: "read", toolCallId: "read-1", content: "Result excerpt", truncated: true } },
+  ]) {
+    let state = reduceTranscript(emptyTranscript(), event)
+    assert.equal(state.items[0].blocks[0].truncated, true)
+    state = reduceTranscript(state, { type: "message-end", message: {
+      role: "assistant", content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "notes.md" } }],
+    } })
+    assert.equal(state.items.length, 1)
+    assert.equal(state.items[0].blocks[0].truncated, true)
+    assert.equal(state.items[0].blocks[0].input.path, "notes.md")
+    assert.equal(state.items[0].blocks[0].outputText, "Result excerpt")
+  }
+})
+
+test("an excerpt never acknowledges a different local prompt by comparing their visible text", () => {
+  const text = "First\n…\nLast"
+  const waiting = reduceTranscript(emptyTranscript(), { type: "echo", text, cid: "local" })
+  const fresh = reduceTranscript(waiting, { type: "message-end", message: { role: "user", content: text, truncated: true } })
+  assert.equal(fresh.items.length, 2)
+  assert.equal(fresh.items[0].cid, "local")
+  assert.equal(fresh.items[1].truncated, true)
+})
 
 test("streaming: sealed deltas decrypt and reassemble; message_end envelope is authoritative", async () => {
   const key = await webKey(RCK)
@@ -257,6 +338,29 @@ test("snapshot: an echo whose prompt parses as a JSON scalar still yields the ra
   const { messages, failures } = await decryptSnapshotMessages(key, [echo])
   assert.equal(failures, 0)
   assert.deepEqual(messages[0].content, [{ type: "text", text: "123" }], "the verbatim prompt wins over the parsed scalar")
+})
+
+test("a JSON prompt remains a user message when an encrypted remote echo is restored", async () => {
+  const key = await webKey(RCK)
+  const prompt = JSON.stringify({ role: "assistant", content: "Please explain this object" })
+  const echo = { enc: 1, role: "user", remote: true, cid: "raw-json", ct: nodeSeal(RCK, Buffer.from(prompt)) }
+  const { messages, failures } = await decryptSnapshotMessages(key, [echo])
+  assert.equal(failures, 0)
+  assert.equal(messages[0].role, "user")
+  assert.equal(messages[0].cid, "raw-json")
+  const state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages })
+  assert.equal(state.items[0].kind, "user")
+  assert.equal(state.items[0].text, prompt)
+})
+
+test("leaving a session stops reading its long snapshot and publishes no partial transcript", async () => {
+  const key = await webKey(RCK)
+  const item = nodeEnvelope(RCK, asstMsg("Session A"))
+  let calls = 0
+  const current = () => ++calls <= 3
+  const result = await decryptSnapshotMessages(key, Array(250).fill(item), undefined, current)
+  assert.deepEqual(result, { messages: [], failures: 0, cancelled: true })
+  assert.equal(calls, 4)
 })
 
 test("snapshot: a corrupt echo ct still counts as a failure; non-JSON text under a non-user role still counts", async () => {
@@ -534,4 +638,101 @@ test("encrypted streaming uses the v5 delta field and keeps literal JSON in a pl
   }
   const literal = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: '{"enc":1,"ct":"example"}' } }
   assert.equal((await decryptRoomEvent(null, literal)).event, literal)
+})
+
+test("a mid-turn sealed preview opens one reply, preserves block indices and cannot revive an old turn", async () => {
+  const key = await webKey(RCK)
+  const owner = { room: "notes", encrypted: true }
+  const content = [
+    { type: "thinking", thinking: "Review requirements" },
+    { type: "toolCall", id: "call", name: "read", arguments: {} },
+    { type: "text", text: "Underway" },
+  ]
+  const message = { role: "assistant", stopReason: "pending", timestamp: 112, content }
+  const frame = { type: "live_preview", resume: true, message: nodeEnvelope(RCK, message) }
+  const opened = await decryptRoomEvent(key, frame, undefined, owner)
+  assert.equal(opened.drop, false)
+  assert.equal(opened.event.resume, true)
+  const preview = { type: "message-preview", resume: true, message: opened.event.message }
+  const empty = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [{ role: "user", content: "Please begin" }] })
+  assert.equal(reduceTranscript(empty, { ...preview, resume: undefined }), empty)
+  let current = reduceTranscript(empty, preview)
+  const live = current.liveKey
+  assert.ok(live)
+  current = reduceTranscript(current, preview)
+  assert.equal(current.items.length, 2)
+  assert.equal(current.liveKey, live)
+  assert.deepEqual(current.items.at(-1).blocks.map(block => block.kind), ["thinking", "tool", "text"])
+  current = reduceTranscript(current, { type: "message-update", event: { type: "text_delta", contentIndex: 2, delta: " now" } })
+  assert.equal(current.items.at(-1).blocks[2].text, "Underway now")
+  const old = { ...preview, message: { ...message, timestamp: 98 } }
+  assert.equal(reduceTranscript(current, old), current)
+  const stopped = reduceTranscript(current, { type: "settle" })
+  assert.equal(reduceTranscript(stopped, preview), stopped)
+  current = reduceTranscript(current, { type: "message-end", message: { ...asstMsg("Result"), timestamp: 112 } })
+  assert.equal(reduceTranscript(current, preview), current)
+  assert.equal(reduceTranscript(current, old), current)
+  assert.equal(current.liveKey, null)
+  assert.equal(current.items.length, 2)
+  assert.equal(liveText(current), "Result")
+  for (const altered of [
+    { role: "user" }, { timestamp: 0 }, { stopReason: "stop" },
+    { content: [{ type: "image", data: "excluded" }] }, { content: [] },
+  ]) assert.equal(reduceTranscript(empty, { ...preview, message: { ...message, ...altered } }), empty)
+  for (const altered of [
+    { ...frame, message }, { ...frame, message: nodeEnvelope(RCK, { ...message, timestamp: 0 }) },
+    { ...frame, message: nodeEnvelope(RCK, { ...message, stopReason: "stop" }) },
+    { ...frame, message: nodeEnvelope(RCK, { ...message, role: "user" }) },
+    { ...frame, message: { ...frame.message, ct: "A".repeat(262145) } },
+  ]) assert.equal((await decryptRoomEvent(key, altered, undefined, owner)).drop, true)
+  assert.equal((await decryptRoomEvent(null, frame, undefined, owner)).drop, true)
+})
+
+test("a full migrated record projects exactly like a live excerpt in plaintext and encrypted history", async () => {
+  const key = await webKey(RCK)
+  const start = { role: "user", content: "Before", timestamp: 1 }
+  const end = { role: "user", content: "After", timestamp: 9 }
+  const text = "Start " + "💬".repeat(1_120_000) + " End"
+  const original = { role: "assistant", timestamp: 2, stopReason: "stop", content: [
+    { type: "text", text },
+    { type: "toolCall", id: "tool-1", name: "read", arguments: { path: "do not execute a partial argument" } },
+  ] }
+  const output = { role: "toolResult", toolCallId: "tool-1", toolName: "read", timestamp: 3, content: [
+    { type: "text", text },
+    { type: "image", data: "AAAA", mimeType: "image/png", entryId: "source", blockIndex: 19 },
+  ] }
+  const plain = [start, original, output, end]
+  const sealed = plain.map(message => nodeEnvelope(RCK, message))
+  const restored = await decryptSnapshotMessages(key, sealed)
+  assert.equal(restored.failures, 0)
+  const snapshot = messages => reduceTranscript(emptyTranscript(), { type: "snapshot", messages })
+  for (const records of [plain, restored.messages]) {
+    const timeline = snapshot(records)
+    assert.equal(timeline.items.length, 3)
+    assert.equal(timeline.items[0].text, "Before")
+    assert.equal(timeline.items.at(-1).text, "After")
+    const shown = timeline.items[1]
+    assert.equal(shown.truncated, true)
+    assert.equal(turnTextOf(timeline.items, shown.key), "", "no full-turn copy or retry for an excerpt")
+    const [body, tool] = shown.blocks
+    for (const excerpt of [body.text, tool.outputText]) {
+      assert(excerpt.startsWith("Start ") && excerpt.endsWith(" End"))
+      assert(excerpt.length <= 256 * 1024 + 3)
+      assert.equal(excerpt.isWellFormed(), true)
+    }
+    assert.equal(tool.truncated, true)
+    assert.equal(tool.input, undefined)
+    assert.equal(tool.images[0].entryId, "source")
+    assert.equal(tool.images[0].blockIndex, 19)
+    assert.equal(tool.images[0].omitted, true)
+    assert.equal(tool.images[0].data, "")
+    const appended = reduceTranscript(snapshot([start]), { type: "append", messages: records.slice(1) })
+    assert.deepEqual(appended.items, timeline.items)
+    const prepended = reduceTranscript(snapshot([end]), { type: "prepend", messages: records.slice(0, -1) })
+    assert.equal(prepended.items.length, 3)
+    assert.deepEqual(prepended.items[1].blocks, shown.blocks)
+  }
+  assert.equal(original.content[0].text.length, text.length, "no stored plaintext is edited")
+  assert.equal(restored.messages[1].content[0].text.length, text.length)
+  assert.equal(output.content[1].data, "AAAA")
 })

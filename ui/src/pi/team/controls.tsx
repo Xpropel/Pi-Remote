@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Check, Copy, Eye, EyeOff, Search, X } from "lucide-react"
 import { nativeCopyText } from "@/platform/android"
 import { t } from "@/i18n/index"
-import { hasTeamCredential } from "@/relay/credentials"
+import { hasTeamCredential } from "./generated/models"
 import type { TeamProblem } from "./api"
 
 export function Problem({ problem }: { problem: TeamProblem }) {

@@ -89,7 +89,7 @@ export interface HistoryState {
   error: string
   truncated: boolean
   historyIncomplete?: boolean
-  limit?: "recent" | "empty"
+  limit?: "recent" | "empty" | "window" | "stale"
   loads: number
   lastAdded: number
 }

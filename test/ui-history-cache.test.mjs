@@ -1,163 +1,129 @@
-// UI/relay medium-5: history backfill window cache (pure functions, offline).
-// Goal: reuse overlapping tail entries by entryId/index; zero-request paging when covered;
-// fetch only on miss with forward margin; rebuild on branch switch, truncation, or room switch.
+// Active history reads walk the selected branch through exclusive, validated
+// anchors. The client retains the cursor rather than a second copy of the tree.
 import test from "node:test"
 import assert from "node:assert/strict"
-import { chainInWindow, slicePageBefore } from "../ui/src/relay/history.ts"
-import {
-  HISTORY_CACHE_FETCH_MARGIN,
-  HISTORY_CACHE_MAX_ENTRIES,
-  createHistoryCache,
-  historyCacheCovers,
-  historyCacheHas,
-  historyWindowFrom,
-  mergeHistoryWindow,
-} from "../ui/src/relay/historyCache.ts"
+import { anchorHints, parseBranchPage, readBranchPage } from "../ui/src/relay/branchPages.ts"
+import { emptyTranscript, reduceTranscript } from "../ui/src/relay/transcript.ts"
+import { HISTORY_PAGE_MESSAGES } from "../ui/src/relay/history.ts"
 
-/** Linear session chain e0 -> e1 -> ... -> e(n-1) (alternating user/assistant, all visible). */
-function chainOf(n) {
-  const entries = []
-  for (let i = 0; i < n; i += 1) {
-    entries.push({
-      id: `e${i}`,
-      parentId: i ? `e${i - 1}` : null,
-      type: "message",
-      timestamp: 1700000000000 + i * 1000,
-      message: { role: i % 2 === 0 ? "user" : "assistant", content: [{ type: "text", text: `m${i}` }], timestamp: 1700000000000 + i * 1000 },
-    })
+const sessionId = "review"
+const cursor = { entryId: "current", parentId: "result" }
+const prompt = (timestamp, content = "The same request") => ({ role: "user", content, timestamp })
+const transcript = messages => reduceTranscript(emptyTranscript(), { type: "snapshot", messages })
+const message = (id, parentId, data) => ({ type: "message", id, parentId, message: data })
+const page = () => ({
+  view: "history", sessionId, beforeEntryId: "current", anchorParentId: "result",
+  reachedRoot: false, limited: true, oldestEntryId: "older",
+  entries: [
+    message("older", "previous", prompt(1)),
+    message("call", "older", { role: "assistant", content: [{ type: "toolCall", id: "read", name: "read", arguments: { path: "notes.md" } }] }),
+    { type: "meta", id: "marker", parentId: "call" },
+    message("result", "marker", { role: "toolResult", toolName: "read", toolCallId: "read", content: "Read result" }),
+  ],
+})
+
+test("initial hints distinguish repeated messages by timestamp and cap visible text", () => {
+  const { items } = transcript(Array.from({ length: 30 }, (_, i) => prompt(i + 1, "Repeated  \n" + "🙂".repeat(200))))
+  const head = anchorHints(items)
+  assert.equal(head.length, 10)
+  assert.deepEqual(head.map(item => item.timestamp), Array.from({ length: 10 }, (_, i) => i + 1))
+  assert.equal(head[0].text.length, 80)
+  assert.equal(head[0].text, head.at(-1).text)
+  assert.equal(head[0].text.includes("\n"), false)
+})
+
+test("live and pending messages never become prompts in history matching", () => {
+  const initial = transcript([prompt(undefined, "first")])
+  const echo = reduceTranscript(initial, { type: "echo", text: "Unsent draft", cid: "q1" })
+  const items = [initial.items[0]]
+  const live = { kind: "assistant", key: "a", blocks: [{ kind: "text", text: "Unfinished" }], live: true }
+  const expected = [{ kind: "user", text: "first" }]
+  assert.deepEqual(anchorHints([...items, live]), expected)
+  assert.deepEqual(anchorHints(echo.items), expected)
+  assert.throws(() => anchorHints([live]), { code: "stale_cursor" })
+})
+
+test("one history call per page, no repeated body hint after the initial read", async () => {
+  const { items } = transcript([prompt(17)])
+  const calls = []
+  const read = async (command, params) => {
+    calls.push({ command, params })
+    if (calls.length === 1) return page()
+    return {
+      ...page(), beforeEntryId: "older", anchorParentId: "previous", oldestEntryId: "previous",
+      entries: [message("previous", null, prompt(3, "At root"))], reachedRoot: true, limited: false,
+    }
   }
-  return entries
+  const one = await readBranchPage(sessionId, items, null, read)
+  assert.deepEqual(one.cursor, { entryId: "older", parentId: "previous" })
+  const two = await readBranchPage(sessionId, items, one.cursor, read)
+  assert.equal(two.cursor, null)
+  assert.deepEqual(calls, [
+    { command: "get_entries", params: { view: "history", sessionId, limit: 60, head: anchorHints(items) } },
+    { command: "get_entries", params: { view: "history", sessionId, limit: 60, beforeEntryId: "older" } },
+  ])
+})
+
+test("metadata links the branch but only visible messages reach the transcript", () => {
+  const result = parseBranchPage(page(), sessionId, cursor)
+  assert.equal(result.messages.length, 3)
+  const { items } = transcript(result.messages)
+  assert.equal(items.length, 2)
+  const tool = items[1].blocks[0]
+  assert.equal(tool.name, "read")
+  assert.equal(tool.input.path, "notes.md")
+  assert.equal(tool.outputText, "Read result")
+})
+
+test("an empty result is valid only at the verified start of the branch", () => {
+  const root = { ...page(), reachedRoot: true, limited: false, entries: [], oldestEntryId: null, anchorParentId: null }
+  assert.deepEqual(parseBranchPage(root, sessionId, null), { messages: [], cursor: null })
+  for (const patch of [{ reachedRoot: false, limited: true }, { oldestEntryId: "older" }, { limited: true }]) {
+    assert.throws(() => parseBranchPage({ ...root, ...patch }, sessionId, null), { code: "stale_cursor" })
+  }
+})
+
+for (const [reason, mutate] of [
+  ["another session", data => { data.sessionId = "other" }],
+  ["a different anchor", data => { data.beforeEntryId = "changed" }],
+  ["a moved parent", data => { data.anchorParentId = "moved" }],
+  ["a stale first entry", data => { data.oldestEntryId = "call" }],
+  ["a malformed id", data => { data.entries[2].id = ""; data.entries[3].parentId = "" }],
+  ["a missing link", data => { data.entries.splice(2, 1) }],
+  ["a duplicate", data => { data.entries[2].id = "older"; data.entries[3].parentId = "older" }],
+  ["a cycle at the first row", data => { data.entries[0].parentId = "result" }],
+  ["the cursor inside its own page", data => { data.entries[1].id = "current"; data.entries[2].parentId = "current" }],
+  ["the wrong metadata projection", data => { data.entries[2].data = "outside this view" }],
+  ["a hidden custom message", data => { data.entries[1].message = { role: "custom", display: false } }],
+  ["an orphan result", data => { data.entries[0].message = { role: "toolResult" } }],
+  ["an incomplete response", data => { delete data.limited }],
+  ["a wrong view", data => { data.view = "all" }],
+]) {
+  test("reject " + reason + " without partially appending anything", () => {
+    const value = page()
+    mutate(value)
+    assert.throws(() => parseBranchPage(value, sessionId, cursor), { code: "stale_cursor" })
+  })
 }
 
-const all = chainOf(30)
-const tailWindow = (from, total = all.length) => ({ entries: all.slice(from), total, leafId: `e${total - 1}` })
-
-test("merge tail window: overlapping entries reuse cached objects; startIndex derived from total", () => {
-  let cache = createHistoryCache("room-1")
-  cache = mergeHistoryWindow(cache, "room-1", tailWindow(20))
-  assert.equal(cache.total, 30)
-  assert.equal(cache.startIndex, 20)
-  assert.deepEqual(cache.entries.map((entry) => entry.id), all.slice(20).map((entry) => entry.id))
-  assert.equal(historyCacheCovers(cache, 25), true)
-  assert.equal(historyCacheCovers(cache, 12), false)
-  assert.equal(historyCacheHas(cache, "e21"), true)
-  assert.equal(historyCacheHas(cache, "e2"), false)
-
-  const firstTail = cache.entries.map((entry) => entry) // reference snapshot
-  cache = mergeHistoryWindow(cache, "room-1", tailWindow(0))
-  assert.equal(cache.startIndex, 0)
-  // Overlapping range (20..29) must reuse identical object references
-  for (let i = 0; i < 10; i += 1) assert.equal(cache.entries[20 + i], firstTail[i], `e${20 + i} should reuse cached object`)
-  assert.deepEqual(historyWindowFrom(cache, 12)?.entries.map((entry) => entry.id), all.slice(12).map((entry) => entry.id))
+test("the count limit applies to visible entries while preserving a complete tool group", () => {
+  const entries = Array.from({ length: HISTORY_PAGE_MESSAGES }, (_, i) => message("m" + i, i ? "m" + (i - 1) : null, prompt(i + 1)))
+  entries.at(-1).message = { role: "assistant", content: [{ type: "toolCall", name: "read", id: "t", arguments: {} }] }
+  entries.push(message("result", entries.at(-1).id, { role: "toolResult", toolCallId: "t", content: "ok" }))
+  const full = { ...page(), oldestEntryId: "m0", entries, reachedRoot: true, limited: false }
+  assert.equal(parseBranchPage(full, sessionId, cursor).messages.length, HISTORY_PAGE_MESSAGES + 1)
+  entries.at(-1).message = prompt(200, "extra")
+  assert.throws(() => parseBranchPage(full, sessionId, cursor), { code: "stale_cursor" })
 })
 
-test("fetch only missing window: after keeping forward margin, subsequent pages hit cache", () => {
-  let cache = createHistoryCache("room-1")
-  cache = mergeHistoryWindow(cache, "room-1", tailWindow(0))
-  // Scaled-down paging simulation: once covered, every page hits cache
-  assert.equal(historyCacheCovers(cache, 0), true)
-  let cursor = 24
-  for (let page = 0; page < 3; page += 1) {
-    const fromIndex = Math.max(0, cursor - 4) // 4 entries per page
-    const win = historyCacheCovers(cache, fromIndex) ? historyWindowFrom(cache, fromIndex) : null
-    assert.ok(win, `page ${page + 1} must hit cache (no get_entries request)`)
-    const chain = chainInWindow(win, `e${cursor}`)
-    const slice = slicePageBefore(chain, `e${cursor}`, 2)
-    assert.ok(slice.messages.length > 0)
-    cursor = slice.oldest.index
+test("stale and incomplete reads never trigger a second, broader request", async () => {
+  for (const response of [null, { entries: [], total: 0 }, Error("offline")]) {
+    let calls = 0
+    await assert.rejects(readBranchPage(sessionId, [], cursor, async () => {
+      calls++
+      if (response instanceof Error) throw response
+      return response
+    }))
+    assert.equal(calls, 1)
   }
-  assert.equal(HISTORY_CACHE_FETCH_MARGIN, 384)
-})
-
-test("total growth (leafId advances): appends when seam parentId matches and reuses overlapping entries", () => {
-  let cache = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", tailWindow(20)) // [20..29], total 30
-  const oldTail = cache.entries.slice()
-  const grown = chainOf(40)
-  cache = mergeHistoryWindow(cache, "room-1", { entries: grown.slice(25), total: 40, leafId: "e39" })
-  assert.equal(cache.total, 40)
-  assert.equal(cache.startIndex, 20, "new window overlaps old cache contiguously across 20..39")
-  assert.equal(cache.leafId, "e39", "advancing leafId is not a reason to rebuild")
-  assert.deepEqual(cache.entries.map((entry) => entry.id), grown.slice(20).map((entry) => entry.id))
-  // Overlapping range (20..29) reuses old objects even when leafId advances
-  for (let i = 0; i < 10; i += 1) assert.equal(cache.entries[i], oldTail[i], `e${20 + i} should reuse cached object`)
-})
-
-test("cache miss refetches using updated total when first limit based on old total fell short", () => {
-  let cache = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", tailWindow(20)) // [20..29], total 30
-  const grown = chainOf(40)
-  const targetStart = 5
-  const knownTotal = cache.total
-  const limit1 = knownTotal - targetStart // 25
-  // First fetch: tail of 25 out of 40 -> [15..39], startIndex 15 > targetStart
-  cache = mergeHistoryWindow(cache, "room-1", { entries: grown.slice(grown.length - limit1), total: 40, leafId: "e39" })
-  assert.equal(cache.startIndex, 15)
-  assert.equal(historyCacheCovers(cache, targetStart), false)
-  // Second fetch: useRelay sees startIndex > targetStart and total grew -> requests using new total 40
-  const limit2 = cache.total - targetStart // 35
-  cache = mergeHistoryWindow(cache, "room-1", { entries: grown.slice(grown.length - limit2), total: 40, leafId: "e39" })
-  assert.equal(cache.startIndex, targetStart)
-  assert.equal(historyCacheCovers(cache, targetStart), true)
-})
-
-test("cap trimming: keeps only newest tail segment when exceeding max; older history stays refetchable", () => {
-  const cache = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", tailWindow(0), 8)
-  assert.equal(cache.entries.length, 8)
-  assert.equal(cache.startIndex, all.length - 8)
-  assert.equal(historyCacheCovers(cache, 10), false)
-  assert.equal(historyCacheCovers(cache, 25), true)
-  assert.equal(HISTORY_CACHE_MAX_ENTRIES, 16384)
-})
-
-test("rebuild conditions: branch rewrite (seam mismatch), total shrink, and room switch never splice stale entries", () => {
-  const base = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", tailWindow(10))
-  const branch = mergeHistoryWindow(base, "room-1", { entries: [all[2], all[3]], total: 12, leafId: "other" })
-  assert.equal(branch.leafId, "other")
-  assert.equal(branch.startIndex, 10, "branch switch trusts only the new window")
-  assert.deepEqual(branch.entries.map((entry) => entry.id), ["e2", "e3"])
-
-  const shrunk = mergeHistoryWindow(base, "room-1", { entries: all.slice(0, 5), total: 5, leafId: base.leafId })
-  assert.equal(shrunk.total, 5)
-  assert.equal(shrunk.startIndex, 0)
-  assert.equal(shrunk.entries.length, 5)
-
-  const otherRoom = mergeHistoryWindow(base, "room-2", tailWindow(20))
-  assert.equal(otherRoom.room, "room-2")
-  assert.equal(otherRoom.startIndex, 20)
-  assert.equal(historyCacheCovers(otherRoom, 10), false)
-
-  // Non-overlapping append: first parentId must match last cached entry or rebuild as new branch
-  const forked = mergeHistoryWindow(base, "room-1", {
-    entries: [
-      { id: "x0", parentId: "elsewhere", type: "message", message: { role: "user", content: [] } },
-      { id: "x1", parentId: "x0", type: "message", message: { role: "assistant", content: [] } },
-    ],
-    total: 32,
-    leafId: "x1",
-  })
-  assert.equal(forked.startIndex, 30)
-  assert.deepEqual(forked.entries.map((entry) => entry.id), ["x0", "x1"])
-})
-
-test("empty response / empty chain: valid empty window without throwing or fabricating entries", () => {
-  const empty = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", { entries: [], total: 0, leafId: null })
-  assert.equal(empty.total, 0)
-  assert.equal(empty.startIndex, 0)
-  assert.deepEqual(empty.entries, [])
-  assert.equal(historyWindowFrom(empty, 0), null)
-  assert.equal(historyCacheCovers(empty, 0), false)
-  // Empty tail with total > 0 (server returned total only): produces no fake entries
-  const headless = mergeHistoryWindow(empty, "room-1", { entries: [], total: 12, leafId: "e11" })
-  assert.equal(headless.total, 12)
-  assert.deepEqual(headless.entries, [])
-  assert.equal(historyWindowFrom(headless, 0), null)
-})
-
-test("paging semantics match legacy behavior: sliced cached window matches direct full-tail slice", () => {
-  const full = { entries: all, total: all.length, leafId: "e29" }
-  const direct = slicePageBefore(chainInWindow(full, "e20"), "e20", 6)
-  const cache = mergeHistoryWindow(createHistoryCache("room-1"), "room-1", tailWindow(14))
-  const cached = slicePageBefore(chainInWindow(historyWindowFrom(cache, 14), "e20"), "e20", 6)
-  assert.deepEqual(cached.messages, direct.messages)
-  assert.equal(cached.oldest.id, direct.oldest.id)
-  assert.equal(cached.itemCount, direct.itemCount)
 })

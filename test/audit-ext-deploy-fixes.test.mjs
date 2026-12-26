@@ -374,8 +374,10 @@ test("H-13 & M-16: live PTY handles >8KB paste without deadlock, tracks monotoni
     assert.equal(opened.seq, 0)
     assert.equal(opened.reused, false)
 
+    let inputSeq = 0
+    const nextInput = () => ({ shellId: opened.shellId, inputId: opened.inputId, seq: ++inputSeq })
     // Write a marker and wait for output + monotonic seq
-    bridge.cmdShellInput({ shellId: opened.shellId, data: "printf 'PTY_%s_OK\\n' SEQ\n" })
+    bridge.cmdShellInput({ ...nextInput(), data: "printf 'PTY_%s_OK\\n' SEQ\n" })
     await waitFor(() => allOut().includes("PTY_SEQ_OK"), 4000, "PTY echo output")
     const seqs = sent.filter((f) => f.event?.type === "shell_output").map((f) => f.event.seq)
     assert.ok(seqs.length >= 1)
@@ -392,16 +394,16 @@ test("H-13 & M-16: live PTY handles >8KB paste without deadlock, tracks monotoni
     // Use %s format so the echoed command line never matches the runtime sentinel.
     const pastePayload = "A".repeat(8192)
     bridge.cmdShellInput({
-      shellId: opened.shellId,
+      ...nextInput(),
       data: "stty -icanon -echo; printf 'READY_%s_PASTE\\n' FOR; n=$(dd bs=1 count=8192 2>/dev/null | wc -c | tr -d ' '); stty icanon echo; printf 'PASTE_GOT=%s_DONE\\n' \"$n\"\n",
     })
     await waitFor(() => allOut().includes("READY_FOR_PASTE"), 4000, "shell ready for raw paste")
-    bridge.cmdShellInput({ shellId: opened.shellId, data: pastePayload })
+    bridge.cmdShellInput({ ...nextInput(), data: pastePayload })
     await waitFor(() => allOut().includes("PASTE_GOT=8192_DONE"), 5000, "8192-byte PTY paste completes without deadlock")
 
     // Test orphan cleanup: spawn a background child (`sleep 60`), record its PID, closeActiveShell, verify child dies!
     const pidFile = path.join(TMP, "pty-child.pid")
-    bridge.cmdShellInput({ shellId: opened.shellId, data: `sleep 60 & echo $! > "${pidFile}"; echo PID_WRITTEN\n` })
+    bridge.cmdShellInput({ ...nextInput(), data: `sleep 60 & echo $! > "${pidFile}"; echo PID_WRITTEN\n` })
     await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim(), 4000, "child pid file")
     const childPid = Number(fs.readFileSync(pidFile, "utf8").trim())
     assert.ok(Number.isInteger(childPid) && childPid > 0)
@@ -447,12 +449,13 @@ test("M-9: encrypted syncSnapshot aligns oversized-image messages via shrinkImag
     ],
   })
   bridge.mirror = () => [bigMsg, nextMsg]
-  bridge.syncSnapshot({ msgCount: 1, firstH: sealedBig.h, lastH: sealedBig.h, tailHs: [sealedBig.h] })
+  bridge.syncSnapshot({ rev: "3d7ce49a1f2b", msgCount: 1, firstH: sealedBig.h, lastH: sealedBig.h, tailHs: [sealedBig.h] })
 
   const snap = sent.find((f) => f.type === "snapshot")
   assert.ok(snap)
   assert.equal(snap.mode, "append", "must align and append only the new message instead of full realign")
   assert.equal(snap.messages.length, 1)
+  assert.deepEqual(snap.base, { count: 1, hash: sealedBig.h, rev: "3d7ce49a1f2b" })
   bridge.clearTimers()
 })
 

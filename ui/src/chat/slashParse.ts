@@ -34,10 +34,12 @@ export const FORK_APPEND_HINT = t("Existing draft; added on a new line at the en
  */
 export function mergeForkDraft(current: string, incoming: string): { text: string; appended: boolean } {
   const draft = typeof current === "string" ? current : ""
-  const text = typeof incoming === "string" ? incoming.trim() : ""
-  if (!text) return { text: draft, appended: false }
-  if (!draft.trim()) return { text, appended: false }
-  if (draft.trim() === text || draft.trimEnd().endsWith("\n" + text)) return { text: draft, appended: false }
+  // Preserve indentation, intentional trailing newlines and any text the
+  // user typed while the new branch was being prepared.
+  const text = typeof incoming === "string" ? incoming : ""
+  if (!text.trim()) return { text: draft, appended: false }
+  if (!draft) return { text, appended: false }
+  if (draft === text || draft.endsWith("\n" + text)) return { text: draft, appended: false }
   return { text: draft + (draft.endsWith("\n") ? "" : "\n") + text, appended: true }
 }
 

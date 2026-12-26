@@ -143,7 +143,7 @@ async function service(t, setup = fixture(t), options = {}) {
     const ready = await wait("ready");
     return { ws, ready, closed, send, wait, watch, frames };
   }
-  return { ...setup, base, api, owner, app, anonymous, login, member, project, enroll, connect };
+  return { ...setup, base, api, owner, app, anonymous, login, member, project, enroll, connect, asHost: client };
 }
 
 module.exports = { service, fixture, cleanup };

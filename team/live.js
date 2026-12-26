@@ -327,6 +327,7 @@ class TeamLive {
       const tasks = audience.member === actor.id || !!audience.members?.has(actor.id) ||
         Boolean(audience.review && permits(actor.bits, "approve"));
       if (resource === "tasks" && !tasks) return;
+      if (resource === "files" && !permits(actor.bits, "files")) return;
       const frame = { type: "change", resource, projectId };
       if (resource === "messages" || resource === "removed") {
         frame.threadId = audience.thread;
@@ -335,7 +336,7 @@ class TeamLive {
       if (resource === "removed" && peer.thread === audience.thread) peer.thread = peer.cursor = null;
       event(peer, frame);
     });
-    if (admin) this.admin(resource === "threads" ? "audit" : "directory");
+    if (admin) this.admin(resource === "threads" || resource === "files" ? "audit" : "directory");
   }
 
   // Keep at most one UTF-8 preview per running worker, never per viewer.

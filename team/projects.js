@@ -3,7 +3,7 @@ const { Membership, projectInfo, grantedProject } = require("./members");
 const { check, exact, requestId, text, opaqueId, digest, secretHash } = require("./access");
 
 const { page, search } = require("./pages");
-const { limits } = require("./protocol/models.mjs");
+const { hasTeamCredential, id, limits } = require("./protocol/models.mjs");
 
 const FILE_LIMIT = limits.fileBytes;
 const TOTAL_LIMIT = limits.snapshotBytes;
@@ -25,12 +25,32 @@ function sharedFiles(files) {
     check(!names.has(name), "file_name");
     names.add(name);
     check(typeof f.content === "string" && !f.content.includes("\0"), "file_type");
-    check(!/-----BEGIN [\w ]*PRIVATE KEY-----|pt[miehs]1\.[a-f0-9]{32}\./i.test(f.content), "private_content");
+    check(!/-----BEGIN [\w ]*PRIVATE KEY-----/i.test(f.content) && !hasTeamCredential(f.content), "private_content");
     const size = Buffer.byteLength(f.content);
     bytes += size;
     check(size <= FILE_LIMIT && bytes <= TOTAL_LIMIT, "file_limit");
     return { name, content: f.content };
   });
+}
+
+function snapshotInfo({ name, content }) {
+  return { name, bytes: Buffer.byteLength(content), sha256: digest(content) };
+}
+
+// The local confirmation and the atomic server change use the same definition
+// of a replacement. Ordering alone is never a reason to rotate a file ID.
+function snapshotChanges(current, proposed, same = (a, b) => a.bytes === b.bytes && a.sha256 === b.sha256) {
+  const existing = new Map(current.map(file => [file.name, file]));
+  const added = [], updated = [], kept = [];
+  for (const file of proposed) {
+    const prior = existing.get(file.name);
+    if (!prior) added.push(file.name);
+    else if (!same(prior, file)) updated.push(file.name);
+    else kept.push(file.name);
+    existing.delete(file.name);
+  }
+  const removed = [...existing.keys()];
+  return { added, updated, removed, kept, changed: added.length + updated.length + removed.length > 0 };
 }
 
 class Projects extends Membership {
@@ -172,6 +192,61 @@ class Projects extends Membership {
   validHost(host) {
     return !!this.db.one("SELECT 1 FROM projects WHERE id=? AND active=1 AND revision=? AND host_hash=?", host.id, host.revision, host.hash);
   }
+  snapshotRevision(host) {
+    // Each published set has a durable audit record in the same transaction.
+    // Its server-generated request ID distinguishes even two empty sets
+    // separated by a publication. Older databases may lack request IDs.
+    const last = this.db.one(`SELECT seq,request_id FROM audit WHERE target=?
+      AND action IN ('enroll','publish_files') ORDER BY seq DESC LIMIT 1`, host.id);
+    return last?.request_id ?? digest(JSON.stringify([host.id, host.revision, last?.seq ?? 0])).slice(0, 32);
+  }
+  snapshotRows(host) {
+    check(this.validHost(host), "bad_key", 401);
+    return this.db.all("SELECT id,name,content FROM files WHERE project=? ORDER BY name", host.id);
+  }
+  hostSnapshots(host) {
+    const rows = this.snapshotRows(host);
+    return {
+      project: projectInfo(host), snapshotRevision: this.snapshotRevision(host),
+      files: rows.map(row => ({ id: row.id, ...snapshotInfo(row) })),
+    };
+  }
+  publishSnapshots(host, body, outcome = {}) {
+    exact(body, ["projectRevision", "snapshotRevision", "files"]);
+    check(id.is(body.snapshotRevision));
+    const files = sharedFiles(body.files);
+    return this.db.write(() => {
+      const current = this.snapshotRows(host);
+      this.checkRevision(host, body.projectRevision);
+      // Both sets are available locally. Compare the exact strings and hash
+      // just the final inventory, once. No extra read of the content blobs.
+      const change = snapshotChanges(current, files, (a, b) => a.content === b.content);
+      let published = current;
+      if (!change.changed) {
+        // Repeating a PUT after a lost response confirms the exact state
+        // without touching grants, file IDs, audit history or subscriptions.
+        outcome.unchanged = true;
+      } else {
+        check(body.snapshotRevision === this.snapshotRevision(host), "conflict", 409);
+        for (const name of [...change.removed, ...change.updated]) {
+          this.db.run("DELETE FROM files WHERE project=? AND name=?", host.id, name);
+        }
+        const kept = new Set(change.kept);
+        for (const file of files) {
+          if (!kept.has(file.name)) this.db.run("INSERT INTO files(id,project,name,content) VALUES(?,?,?,?)",
+            opaqueId(), host.id, file.name, file.content);
+        }
+        this.db.audit(null, "publish_files", host.id);
+        const content = new Map(files.map(file => [file.name, file.content]));
+        published = this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", host.id)
+          .map(file => ({ ...file, content: content.get(file.name) }));
+      }
+      return {
+        project: projectInfo(host), snapshotRevision: this.snapshotRevision(host), changed: change.changed,
+        files: published.map(row => ({ id: row.id, ...snapshotInfo(row) })),
+      };
+    });
+  }
   details(actor, id) {
     const p = this.project(actor, id);
     const files = p.bits & 8 ? this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", id) : [];
@@ -258,4 +333,4 @@ class Projects extends Membership {
     });
   }
 }
-module.exports = { Projects, sharedFiles, snapshotName, FILE_LIMIT, TOTAL_LIMIT };
+module.exports = { Projects, sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT, TOTAL_LIMIT };

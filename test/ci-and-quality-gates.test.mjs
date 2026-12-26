@@ -44,6 +44,9 @@ test("scripts/build-extension.mjs --check verifies extension/pi-remote-sync.ts m
 
 test(".github/workflows/ci.yml covers OS matrix, quality checks, UI build, i18n, and Docker hygiene", () => {
   const yml = fs.readFileSync(path.join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+  const ui = JSON.parse(fs.readFileSync(path.join(ROOT, "ui/package.json"), "utf8"));
+  assert.match(ui.scripts.build, /\btsc -b\s*&&\s*vite build\b/, "the UI build includes a typecheck");
+  assert.match(yml, /working-directory: ui\s+run: npm run build\b/);
   for (const expected of [
     "ubuntu-latest",
     "macos-latest",
@@ -52,7 +55,9 @@ test(".github/workflows/ci.yml covers OS matrix, quality checks, UI build, i18n,
     "npm run check:extension",
     "npm run check:tests",
     "npm run check:js",
-    "npx tsc -b && npm run build",
+    "npm run build",
+    "npm run package:release",
+    "node --no-experimental-strip-types test/labs/release.mjs",
     "LC_ALL=zh_CN.UTF-8",
     "npm test",
     "deploy/docker/Dockerfile",
@@ -61,4 +66,15 @@ test(".github/workflows/ci.yml covers OS matrix, quality checks, UI build, i18n,
   ]) {
     assert.ok(yml.includes(expected), `ci.yml must include ${expected}`);
   }
+});
+
+test("the release workflow starts both packaged services before uploading any ZIPs", () => {
+  const yml = fs.readFileSync(path.join(ROOT, ".github", "workflows", "release.yml"), "utf8");
+  const position = [
+    "npm run package:release",
+    "node --no-experimental-strip-types test/labs/release.mjs",
+    "name: Upload package artifacts",
+  ].map(step => yml.indexOf(step));
+  assert.ok(position[0] >= 0 && position[1] > position[0] && position[2] > position[1]);
+  assert.doesNotMatch(yml.slice(0, position[2]), /\bzip -[a-z]*r/, "never recursively package a runtime directory");
 });

@@ -35,6 +35,7 @@ inbox.js
 index.js
 lan.js
 liveDraft.js
+livePreview.js
 local.js
 manifestBatch.js
 messageDispatch.js
@@ -74,10 +75,12 @@ store/pressure.js
 store/recovery.js
 store/removal.js
 store/reverse.js
+store/searchPrivacy.js
 store/tail.js
 store/writes.js
 stt.js
 tailscale.js
+terminal.js
 transcriptTarget.js
 turn.js
 usage.js
@@ -86,4 +89,5 @@ viewer.js
 viewerAuth.js
 viewerFlow.js
 web.js
+webEncoding.js
 wire.js

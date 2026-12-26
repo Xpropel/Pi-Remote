@@ -115,13 +115,13 @@ class ViewerQueries {
       }
       switch (frame.op) {
         case "sessions.export":
-          return exportSession(scope, frame, this._reader(frame));
+          return exportSession(scope, socket, frame, this._reader(frame));
         case "sessions.rename":
         case "sessions.fork":
         case "sessions.delete":
           return editSession(scope, socket, frame, this._reader(frame));
         case "sessions.searchContent":
-          return searchContent(scope, frame.params, this._reader(frame));
+          return searchContent(scope, socket, frame.params, this._reader(frame));
         case "mcp.servers":
         case "mcp.update":
           return mcpRequest(scope, socket, frame, this._reader(frame));

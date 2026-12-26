@@ -83,7 +83,8 @@ function object<F extends Fields>(fields: F, extensions = false) {
 
 export const DATA_PROTOCOL = 5 as const
 export const DATA_LIMITS = {
-  roomCommandBytes: 8388608, roomCommandCtMax: 11534336,
+  roomCommandBytes: 8388608, roomCommandCtMax: 11534336, livePreviewCtMax: 262144,
+  shellInputChars: 65536, shellPacketCtMax: 1048576,
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
   modelImport: 200, modelPage: 100, modelBytes: 262144,

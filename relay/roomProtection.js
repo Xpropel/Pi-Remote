@@ -4,6 +4,7 @@ const { cleanEncMeta, sameEncMeta, isEnvelope, remoteEnvelopeOf, cleanEchoH } = 
 const { hasCap } = require("./wire");
 const { validCiphertext } = require("./protectedPayload");
 const { limits } = require("./protocol.json");
+const { checkShellOutput } = require("./terminal");
 
 function declaration(value) {
   if (!value?.enc) return null;
@@ -25,6 +26,7 @@ function registration(socket, claim, store) {
   const meta = declaration(claim);
   if ((claim.enc && !meta) || (meta && !hasCap(socket, "crypto.content"))) return null;
   if (!keyed && !meta) return { sealing: false };
+  if (keyed && meta && !/^[A-Za-z0-9+/]{80}$/.test(meta.rckWrap)) return null;
   const info = store.info(claim.id);
   const prior = info.enc ? store.encInfo(claim.id) : null;
   if (meta && prior && !sameEncMeta(prior, meta)) return null;
@@ -77,6 +79,8 @@ function sealedEvent(event) {
       return !event.title;
     case "ext_notify":
       return !event.message;
+    case "shell_output":
+      return checkShellOutput(event);
     case "bash_execution_update":
       return event.enc === 1 && validCiphertext(event.delta, limits.roomCommandCtMax) &&
         Object.keys(event).every(key => key === "type" || key === "id" || key === "enc" || key === "delta");

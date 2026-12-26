@@ -1,6 +1,7 @@
 "use strict";
 /** local channel (7001): host extension and attach window */
 const crypto = require("node:crypto");
+const livePreview = require("./livePreview");
 const { WebSocketServer } = require("ws");
 const { rememberAssistantStart, rememberAssistantDelta } = require("./liveDraft");
 const { openCatalog } = require("./catalog");
@@ -12,6 +13,7 @@ const { protectedFile, fileReply } = require("./fileProtection");
 const { cleanCid } = require("./store");
 const { sameEncMeta } = require("./store/codec");
 const roomProtection = require("./roomProtection");
+const { validBinding } = require("./protectedPayload");
 const { commandReply } = require("./commandProtection");
 const PROTOCOL = require("./protocol.json");
 const { safeId, safeEqual, log, keyFingerprint } = require("./util");
@@ -662,6 +664,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
    *  Keeps assistantDraft/runningTools so reconnects can replay in-progress output. */
   const broadcastClearedSessionState = (room, { settled = false } = {}) => {
     if (!room) return;
+    livePreview.reset(room);
     const sendEvent = (event) => broadcast(room.viewers, { type: "room_event", room: room.id, event }, config);
     sendEvent({ type: "queue_update", steering: [], followUp: [] });
     if (room.remoteQueue?.enc !== 1 && !room.contentKeyHost) sendEvent({ type: "remote_queue_state", rev: 0, items: [] });
@@ -1094,10 +1097,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   const requireCrypto = (socket, room) => {
     send(socket, { ...errorFrame("crypto_required", undefined, { room }), retryable: false }, config);
   };
-  const registered = (socket, room) => {
+  const registered = (socket, room, requestId) => {
     const info = store.info(room.id);
     // An indexing placeholder looks like an empty plaintext generation.
     // Never invite an encrypted seed until the real anchor is known.
+    if (requestId && info.indexing) {
+      // Never acknowledge an append against placeholder anchors. The
+      // ordinary registration will send a fresh anchor after indexing.
+      return send(socket, errorFrame("busy", null, { room: room.id, id: requestId }), config);
+    }
     if (info.indexing && hasCap(socket, "crypto.content")) {
       if (socket._pendingAnchor === room) return;
       socket._pendingAnchor = room;
@@ -1111,6 +1119,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const meta = info.enc && hasCap(socket, "crypto.content") ? store.encInfo(room.id) : null;
     send(socket, {
       type: "room_registered", room: room.id, epoch: room.pendingEpoch ?? room.epoch,
+      ...(requestId && { requestId }),
       rev: info.rev, seq: info.seq, msgCount: info.msgCount, firstHash: info.firstHash,
       lastHash: info.lastHash, tailHashes: store.tailHashes(room.id), enc: info.enc || 0,
       ...(meta && { keyInfo: { ackFp: meta.ackFp || null, rckWrap: meta.rckWrap || null } }),
@@ -1215,7 +1224,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         // Replay latest task list and subagent state on both full and delta snapshots
         sendCachedTaskList(viewerSocket, room, config);
         sendCachedAgentState(viewerSocket, room, config);
-        if (full) sendCachedAssistant(viewerSocket, room, config, store, false, presence);
+        if (room.contentKeyHost && full) livePreview.request(viewerSocket, room, config);
+        else if (full) sendCachedAssistant(viewerSocket, room, config, store, false, presence);
         sendCachedTools(viewerSocket, room, config, false, presence);
         sendCachedToolEnds(viewerSocket, room, config);
         sendCachedAutoRetry(viewerSocket, room, config);
@@ -1719,6 +1729,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // A host replacement can occur without an offline roster.
             // A fresh, public tag invalidates browser-side acknowledgments.
             if (room.local !== socket || !room.hostRevision) room.hostRevision = crypto.randomBytes(8).toString("hex");
+            livePreview.reset(room);
             room.local = socket;
             room.lastLocal = socket;
             const wasOnline = room.online;
@@ -1793,6 +1804,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const room = ownRoom(socket, frame);
             if (!room || !frame.event || typeof frame.event !== "object") return;
             const type = String(frame.event.type || "");
+            // Only the relay can synthesize a preview for an explicit
+            // set of subscribers. A broadcast cannot substitute for it.
+            if (type === "live_preview") return;
             // Phase 3 gates (design sections 5/7):
             // - An enc room only accepts traffic from crypto.content connections;
             //   anything else is rejected per write with a crypto_required
@@ -1813,6 +1827,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 return;
               }
               if (!roomProtection.sealedEvent(frame.event)) return requireCrypto(socket, room.id);
+              if (room.contentKeyHost) livePreview.observe(room, frame.event);
             } else {
               if ((type === "message_end" || type === "remote_message" || type === "tool_execution_end") &&
                   ((config && config.cryptoPlaintextRooms) || "allow") !== "allow") {
@@ -1952,7 +1967,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           case "snapshot": {
             const room = ownRoom(socket, frame);
             if (!room) return;
-            const messages = Array.isArray(frame.messages) ? frame.messages : [];
+            const messages = frame.messages;
             const snapEncMeta = store.encInfo(room.id);
             const meta = roomProtection.declaration(frame);
             const declaresEnc = !!frame.enc;
@@ -1967,11 +1982,27 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               send(socket, errorFrame("unsupported", "Plaintext room writes are disabled", { room: room.id }), config);
               return;
             }
+            const reject = code => send(socket, errorFrame(code, null, { room: room.id }), config);
+            if (!Array.isArray(messages) || messages.some(message =>
+                !message || typeof message.role !== "string" || !message.role || message.role === "system") ||
+                (frame.mode !== undefined && frame.mode !== "append") ||
+                (frame.truncated !== undefined && typeof frame.truncated !== "boolean") ||
+                (frame.dropped !== undefined && (!Number.isSafeInteger(frame.dropped) || frame.dropped < 0))) {
+              return reject("bad_args");
+            }
+            const partial = frame.truncated === true || frame.dropped > 0;
+            if (partial && frame.migration) {
+              return send(socket, { type: "migration_result", room: room.id, ok: false, reason: "history_incomplete" }, config);
+            }
+            if (partial && (!frame.truncated || frame.mode === "append" || !messages.length ||
+                store.indexing(room.id))) return reject("history_conflict");
+            if (frame.mode === "append" && (frame.migration || !frame.base?.rev ||
+                frame.base.rev !== store.info(room.id).rev)) return reject("history_conflict");
             // Install migration metadata and records together, only
             // after verifying the trailer. Never reinterpret a retry as
             // a declaration, even when the previous write failed.
             if (frame.migration) {
-              if (!meta || (room.contentKeyHost &&
+              if (!meta || (room.contentKeyHost && !/^[A-Za-z0-9+/]{80}$/.test(meta.rckWrap)) || (room.contentKeyHost &&
                   (!relayContext.contentKeys.current(socket) || state.ackFp !== meta.ackFp))) {
                 return requireCrypto(socket, room.id);
               }
@@ -2006,33 +2037,36 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // append mode with empty messages remains a no-op.
             if (frame.mode !== "append" && !messages.length) {
               const info = store.info(room.id);
-              if (info.indexing || info.indexFailed) return;
-              if (!info.msgCount) {
-                // Remember the explicit empty answer for this writer. A
-                // subsequent subscriber need not ask again, even after
-                // the short-lived serialized snapshot is evicted.
-                room.confirmedEmpty = true;
-                rooms.invalidate(room.id);
-                cancelResend(room);
-                const emptyEncMeta = store.encInfo(room.id);
-                const emptyEncFields = emptyEncMeta ? { enc: 1, keyInfo: { ackFp: emptyEncMeta.ackFp || null, rckWrap: emptyEncMeta.rckWrap || null } } : {};
-                // E1: even an authoritative empty snapshot carries finals.
-                broadcast(snapViewers(room), snapshotFrame(room, snapshotBodyWithFinalFrames(snapshotBodyFrom({ rev: info.rev, seq: info.seq, truncated: false, items: [], ...emptyEncFields }), room)), config);
-                log("empty snapshot: host confirmed session has no messages yet", room.id);
-                return;
+              if (info.indexing || info.indexFailed || info.msgCount) return reject("history_conflict");
+              // Remember the explicit empty answer for this writer. A
+              // subsequent subscriber need not ask again, even after
+              // the short-lived serialized snapshot is evicted.
+              room.confirmedEmpty = true;
+              if (room.contentKeyHost && room.resendWaiters?.length) {
+                for (const viewer of room.resendWaiters) livePreview.request(viewer, room, config);
               }
+              rooms.invalidate(room.id);
+              cancelResend(room);
+              const emptyEncMeta = store.encInfo(room.id);
+              const emptyEncFields = emptyEncMeta ? { enc: 1, keyInfo: { ackFp: emptyEncMeta.ackFp || null, rckWrap: emptyEncMeta.rckWrap || null } } : {};
+              // E1: even an authoritative empty snapshot carries finals.
+              broadcast(snapViewers(room), snapshotFrame(room, snapshotBodyWithFinalFrames(snapshotBodyFrom({ rev: info.rev, seq: info.seq, truncated: false, items: [], ...emptyEncFields }), room)), config);
+              log("empty snapshot: host confirmed session has no messages yet", room.id);
+              return;
             }
             let storeResult;
             try {
               if (frame.mode === "append") {
                 storeResult = store.appendMessages(room.id, frame.base, messages);
                 if (!storeResult.ok) {
+                  if (storeResult.reason === "history_conflict") return reject("history_conflict");
                   log("append snapshot anchor mismatch; requesting full snapshot:", room.id, storeResult.reason);
                   send(socket, { type: "snapshot_request", room: room.id, reason: storeResult.reason }, config);
                   return;
                 }
               } else {
-                storeResult = store.seedOrMerge(room.id, messages, { truncated: frame.truncated === true, keepLive: true });
+                storeResult = store.seedOrMerge(room.id, messages, { truncated: partial, keepLive: true });
+                if (storeResult.reason === "history_conflict") return reject("history_conflict");
               }
             } catch (storeError) {
               log("store seed error:", storeError.message);
@@ -2045,11 +2079,17 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             publishSnapshot(room, storeResult);
             break;
           }
+          case "live_preview_result":
+            livePreview.receive(socket, ownRoom(socket, frame), frame, config);
+            break;
           case "sync": {
             // Lightweight sync probe: reply with stored anchor without modifying registration or broadcasting room_list
             const room = ownRoom(socket, frame);
             if (!room) return;
-            registered(socket, room);
+            if (frame.requestId !== undefined && !validBinding(frame.requestId)) {
+              return send(socket, errorFrame("bad_args", null, { room: room.id }), config);
+            }
+            registered(socket, room, frame.requestId);
             break;
           }
           case "state": {
@@ -2057,6 +2097,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (!room) return;
             const wasBusy = room.busy;
             room.busy = !!frame.busy;
+            if (room.contentKeyHost && !room.busy) livePreview.reset(room, false);
             const stateFrame = { type: "room_state", room: room.id, busy: room.busy };
             if (room.turnStopped) stateFrame.turnStopped = true;
             broadcast(room.viewers, stateFrame, config);

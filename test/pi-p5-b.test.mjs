@@ -179,6 +179,8 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     assert.equal(historyTopLineOf(h("loading"), "r-s6").spinner, true)
     assert.deepEqual(historyTopLineOf(h("done"), "r-s6"), { text: "Reached the beginning of the session" })
     assert.equal(historyTopLineOf(h("done", false), "r-s6"), null)
+    assert.equal(historyTopLineOf({ ...h("error"), limit: "stale" }, "r-s6").actionText, "Refresh")
+    assert.equal(historyTopLineOf({ ...h("error"), limit: "window" }, "r-s6").action, undefined)
     assert.equal(historyTopLineOf(h("error"), "r-s1"), null)
   })
   test("archiveTopLinesOf shows local archive note + omitted count, or unloaded placeholder", () => {

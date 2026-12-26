@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { AgentProse } from "@/components/kit/stream/AgentProse"
-import { PiProse } from "@/components/pi/conversation/PiProse"
-import { plainParagraph, replySections } from "./sections"
+import { PiProse, PlainReplyTable } from "@/components/pi/conversation/PiProse"
+import { plainParagraph, plainTableRows, replySections } from "./replySections"
 
 type Watcher = (visible: boolean) => void
 type Group = { observer: IntersectionObserver; watchers: Map<Element, Watcher> }
@@ -33,7 +33,14 @@ function observe(root: HTMLElement, target: HTMLElement, watch: Watcher) {
 }
 
 type Anchor = { root: HTMLElement; height: number; above: boolean; end: boolean; scroll: number }
-const Section = memo(function Section({ text, eager, live }: { text: string; eager: boolean; live: boolean }) {
+interface SectionProps {
+  text: string
+  eager: boolean
+  live: boolean
+  scrollRoot: string
+}
+
+const Section = memo(function Section({ text, eager, live, scrollRoot }: SectionProps) {
   const node = useRef<HTMLDivElement>(null)
   const [ready, setReady] = useState(typeof IntersectionObserver === "undefined")
   const anchor = useRef<Anchor | undefined>(undefined)
@@ -41,7 +48,7 @@ const Section = memo(function Section({ text, eager, live }: { text: string; eag
   useEffect(() => {
     const target = node.current
     if (rich || !target) return
-    const root = target.closest<HTMLElement>(".pt-transcript")
+    const root = target.closest<HTMLElement>(scrollRoot)
     if (!root) { setReady(true); return }
     let frame: number | undefined
     const show = () => {
@@ -53,6 +60,12 @@ const Section = memo(function Section({ text, eager, live }: { text: string; eag
       const selection = document.getSelection()
       if (selection && !selection.isCollapsed && selection.containsNode(target, true)) {
         document.addEventListener("selectionchange", show, { once: true })
+        return
+      }
+      // A pinned transcript already follows appends and reflow. Repositioning
+      // it twice can look like a deliberate scroll away from the newest text.
+      if (target.closest('[data-pi-stick="bottom"]')) {
+        setReady(true)
         return
       }
       anchor.current = {
@@ -70,7 +83,7 @@ const Section = memo(function Section({ text, eager, live }: { text: string; eag
       document.removeEventListener("selectionchange", show)
       if (frame !== undefined) cancelAnimationFrame(frame)
     }
-  }, [rich])
+  }, [rich, scrollRoot])
   useLayoutEffect(() => {
     const old = anchor.current
     if (!rich || !old || !node.current) return
@@ -80,21 +93,47 @@ const Section = memo(function Section({ text, eager, live }: { text: string; eag
     if (old.end) root.scrollTop = root.scrollHeight
     else if (old.above) root.scrollTop += node.current.offsetHeight - old.height
   }, [rich])
+  const table = rich && plainTableRows(text)
   const plain = rich && plainParagraph(text)
   const active = live && (!text.endsWith("\n\n") || /^ {0,3}(?:\x60{3,}|~{3,})/m.test(text))
   return (
-    <div className="pt-section" ref={node}>
-      {!rich ? <div className="pt-source" style={{ containIntrinsicBlockSize: "auto " + (text.length * 0.62) + "px" }}>{text}</div>
-        : plain ? <AgentProse data-pi-part="prose"><p>{plain}</p></AgentProse>
-          : <PiProse markdown={text} streaming={active} />}
+    <div className="pi-reply-section" ref={node}>
+      {!rich ? (
+        <div className="pi-reply-source" style={{ containIntrinsicBlockSize: "auto " + (text.length * 0.62) + "px" }}>{text}</div>
+      ) : table ? (
+        <PlainReplyTable rows={table} />
+      ) : plain ? (
+        <AgentProse data-pi-part="prose"><p>{plain}</p></AgentProse>
+      ) : (
+        <PiProse markdown={text} streaming={active} />
+      )}
     </div>
   )
 })
 
-export const TeamReply = memo(function TeamReply({ text, streaming }: { text: string; streaming: boolean }) {
+interface PiReplyProps {
+  text: string
+  streaming: boolean
+  /** The nearest containing transcript scroller. Personal layouts share this default. */
+  scrollRoot?: string
+}
+
+/**
+ * Keep completed sections mounted while tokens arrive at the tail. A reply
+ * can arrive in one frame on history load, account key recovery or resume.
+ * Parse the last visible section immediately and upgrade earlier sections
+ * as they approach the viewport, without dropping text from the document.
+ */
+export const PiReply = memo(function PiReply({ text, streaming, scrollRoot = "[data-pi-scroller], [data-cw-scroller]" }: PiReplyProps) {
   const sections = replySections(text)
   const eager = sections.at(-1)!.length < 720 ? 2 : 1
   return sections.map((part, index) => (
-    <Section key={index} text={part} eager={index >= sections.length - eager} live={streaming && index === sections.length - 1} />
+    <Section
+      key={index}
+      text={part}
+      scrollRoot={scrollRoot}
+      eager={index >= sections.length - eager}
+      live={streaming && index === sections.length - 1}
+    />
   ))
 })

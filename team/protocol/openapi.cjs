@@ -1,7 +1,7 @@
 "use strict";
 // No files or credentials are required to export the public contract.
 const { operations, directions } = require("./contract.mjs");
-const { BASE, failure, id, limits, rights, required, permissionTemplates, credentialKinds } = require("./models.mjs");
+const { BASE, failure, id, limits, rights, required, permissionTemplates, credentialKinds, credentialMarker, sharedTextFields } = require("./models.mjs");
 const { components } = require("./schema.mjs");
 const { sockets } = require("./events.mjs");
 
@@ -23,7 +23,7 @@ for (const [operationId, route] of Object.entries(operations)) {
   resource[route.method.toLowerCase()] = {
     operationId, parameters,
     tags: [route.surface],
-    security: ["member", "admin"].includes(route.surface) ? [{ session: [] }] : [],
+    security: ["member", "admin"].includes(route.surface) ? [{ session: [] }] : route.surface === "host" ? [{ host: [] }] : [],
     ...(route.method === "GET" ? {} : { requestBody: { required: true, content: content(route.body.json) } }),
     responses: {
       200: { description: "Success", headers: requestHeaders, content: content(route.success.json) },
@@ -36,6 +36,7 @@ for (const [operationId, route] of Object.entries(operations)) {
       },
     },
     "x-replayable": route.durable,
+    ...(route.method === "PUT" ? { "x-idempotent": true } : {}),
     ...(exclusive.length > 1 ? { "x-exclusive-query": exclusive } : {}),
     ...(route.surface === "admin" && route.method !== "GET" || ["deleteThread", "revokeLogin"].includes(operationId)
       ? { "x-member-proof": ["replaceHost", "revokeLogin"].includes(operationId) ? "always" : "policy" } : {}),
@@ -51,11 +52,18 @@ const openapi = {
   },
   paths,
   components: {
-    securitySchemes: { session: { type: "http", scheme: "bearer" } },
+    securitySchemes: {
+      session: { type: "http", scheme: "bearer" },
+      host: { type: "http", scheme: "bearer", description: "Current local host key for the named project" },
+    },
     schemas: components,
   },
   "x-limits": limits,
   "x-credentialKinds": credentialKinds,
+  "x-privateText": {
+    pattern: credentialMarker.source, flags: credentialMarker.flags,
+    query: ["q"], body: sharedTextFields, snapshot: ["name", "content"],
+  },
   "x-rights": rights,
   "x-requiredMasks": required,
   "x-permissionTemplates": permissionTemplates,

@@ -5,15 +5,16 @@ import { FileTypeIcon } from "@/components/kit/diff/FileTypeIcon"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "@/components/pi/conversation/actions"
 import { parseFileTarget } from "@/shell/filePreview"
-import { problemOf, type TeamProblem, has, type CurrentProject, type SessionRef, type Snapshot as FileItem, type TeamClient } from "./api"
+import { problemOf, rejectedWrite, type TeamProblem, has, type CurrentProject, type SessionRef, type Snapshot as FileItem, type TeamClient } from "./api"
 import { Dialog, Problem } from "./controls"
+import { sharedInput } from "./sharedInput"
 import { Tasks } from "./Tasks"
 import { Usage } from "./Usage"
 import { Conversation } from "./Conversation"
 import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
-type FilePreview = { kind: "file"; file: string; line?: number; endLine?: number }
+type FilePreview = { kind: "file"; file: FileItem; line?: number; endLine?: number }
 type FilePanel =
   | FilePreview
   | { kind: "ambiguous"; name: string; files: FileItem[]; line?: number; endLine?: number }
@@ -44,12 +45,14 @@ function pushFile(map: Map<string, FileItem[]>, key: string, file: FileItem) {
 }
 
 type Props = {
-  client: TeamClient; project: CurrentProject; channel: Channel; phone: boolean; files: FileItem[]
+  client: TeamClient; project: CurrentProject; channel: Channel; phone: boolean; files?: FileItem[]; filesError?: string
   inbox: boolean; clearInbox: () => void
   thread?: SessionRef; select: (session?: SessionRef) => void
 }
 
-export function ProjectView({ client, project, channel, phone, thread, select, files, inbox, clearInbox }: Props) {
+const noFiles: FileItem[] = []
+
+export function ProjectView({ client, project, channel, phone, thread, select, files: manifest, filesError, inbox, clearInbox }: Props) {
   const projectId = project.id
   const submit = useViewAction(client)
   const pager = usePager()
@@ -64,8 +67,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   const [title, setTitle] = useState("")
   const [failure, setFailure] = useState<TeamProblem>()
   const [busy, setBusy] = useState(false)
-  const preview = useTeamData(client, typeof panel === "object" && panel.kind === "file" ?
-    client.resource("file", { projectId, fileId: panel.file }) : undefined, channel.connection)
+  const files = manifest ?? noFiles
   // A model cannot supply a path to the host. Only a name or relative path whose
   // basename uniquely matches this project's current snapshot list resolves to a
   // server-issued file ID; traversal and absolute paths are always rejected.
@@ -103,7 +105,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
         const ref = parseFileTarget(target)
         if (!ref) { show({ kind: "missing", name: target }); return }
         const match = resolve(ref.path)
-        if (match.kind === "match") show({ kind: "file", file: match.file.id, line: ref.line, endLine: ref.endLine })
+        if (match.kind === "match") show({ kind: "file", file: match.file, line: ref.line, endLine: ref.endLine })
         else if (match.kind === "ambiguous") show({ kind: "ambiguous", name: ref.path, files: match.files, line: ref.line, endLine: ref.endLine })
         else show({ kind: "missing", name: ref.path })
       },
@@ -114,23 +116,27 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   // An uncertain response leaves the request attached to this dialog.
   // Submitting an unchanged title retries the original creation.
   const creation = useRef<{ title: string; operationId: string } | null>(null)
+  const [uncertain, setUncertain] = useState(false)
   const close = () => {
     if (inbox) clearInbox()
-    creation.current = null; show(undefined); setTitle(""); setFailure(undefined)
+    creation.current = null; setUncertain(false); show(undefined); setTitle(""); setFailure(undefined)
   }
   const create = async (event: FormEvent) => {
     event.preventDefault()
-    if (!title.trim() || busy) return
+    if (!title.trim() || busy || failure?.privateText) return
     setBusy(true)
     try {
-      const name = title.trim()
-      if (creation.current?.title !== name) creation.current = { title: name, operationId: crypto.randomUUID() }
+      creation.current ??= { title: title.trim().normalize("NFC"), operationId: crypto.randomUUID() }
       const item = await submit("createThread", { projectId }, { ...creation.current, projectRevision: project.revision })
       close()
       pager.reset()
       channel.changed(project.id, "threads")
       select(item)
-    } catch (err) { setFailure(problemOf(err)) }
+    } catch (err) {
+      if (rejectedWrite(err)) creation.current = null
+      setUncertain(!!creation.current)
+      setFailure(problemOf(err))
+    }
     finally { setBusy(false) }
   }
   const work = (
@@ -181,7 +187,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
               <div className="pt-stack compact">
                 <h3>{t("Shared files")}</h3>
                 {files.map(file => (
-                  <button className="pt-nav" key={file.id} onClick={() => show({ kind: "file", file: file.id })}>
+                  <button className="pt-nav" key={file.id} onClick={() => show({ kind: "file", file })}>
                     <FileTypeIcon kind={fileKindOf(file.name)} /><span>{file.name}</span>
                   </button>
                 ))}
@@ -206,18 +212,20 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
       {panel === "create" && (
         <Dialog title={t("New session")} close={close} busy={busy}>
           <form className="pt-stack" onSubmit={e => void create(e)}>
-            <label className="pt-field">{t("Session title")}<input autoFocus value={title} disabled={busy} maxLength={120} required onChange={e => setTitle(e.target.value)} /></label>
+            <label className="pt-field">{t("Session title")}<input autoFocus value={title} disabled={busy} readOnly={uncertain}
+              maxLength={120} required {...sharedInput(setTitle, setFailure)} /></label>
             <p>{t("Everyone with access to this project can read this conversation.")}</p>
             {failure && <Problem problem={failure} />}
-            <button type="submit" className="pt-action primary" disabled={!title.trim() || busy}>{t("Create session")}</button>
+            {uncertain && <p>{t("Retry will submit this request only if the server hasn’t already accepted it.")}</p>}
+            <button type="submit" className="pt-action primary" disabled={!title.trim() || busy || failure?.privateText}>
+              {uncertain ? t("Retry") : t("Create session")}
+            </button>
           </form>
         </Dialog>
       )}
       {typeof panel === "object" && panel.kind === "file" && (
-        <Dialog title={preview.data?.name || t("Shared files")} close={close}>
-          {preview.error && <p role="alert">{preview.error}</p>}
-          {preview.data && <Snapshot preview={panel} content={preview.data.content} />}
-        </Dialog>
+        <SnapshotDialog client={client} projectId={projectId} channel={channel} selected={panel}
+          files={manifest} error={filesError} open={file => show({ kind: "file", file })} close={close} />
       )}
       {typeof panel === "object" && panel.kind === "ambiguous" && (() => {
         const current = panel.files.filter(item => files.some(file => file.id === item.id))
@@ -231,7 +239,7 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
                   <div className="pt-stack compact">
                     {current.map(file => (
                       <button key={file.id} type="button" className="pt-nav"
-                        onClick={() => show({ kind: "file", file: file.id, line: panel.line, endLine: panel.endLine })}>
+                        onClick={() => show({ kind: "file", file, line: panel.line, endLine: panel.endLine })}>
                         <FileTypeIcon kind={fileKindOf(file.name)} /><span>{file.name}</span>
                       </button>
                     ))}
@@ -270,6 +278,45 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
       )}
     </main>
   )
+}
+
+// A file ID identifies immutable bytes. Hide the old body on invalidation,
+// abort its read and require a new click before showing a same-name update.
+function SnapshotDialog({ client, projectId, channel, selected, files, error, open, close }: {
+  client: TeamClient; projectId: string; channel: Channel; selected: FilePreview
+  files?: FileItem[]; error?: string; open: (file: FileItem) => void; close: () => void
+}) {
+  const current = files?.find(file => file.id === selected.file.id && file.name === selected.file.name)
+  const preview = useTeamData(client, current ? client.resource("file", { projectId, fileId: current.id }) : undefined,
+    channel.connection, { connection: channel.files })
+  const content = () => {
+    const issue = error || preview.error || (channel.disconnected && t("Connection lost. Reconnecting to your team…"))
+    if (issue) return (
+      <div className="pt-stack">
+        <p role="alert">{issue}</p>
+        <button type="button" className="pt-action" onClick={channel.retry}>{t("Retry")}</button>
+      </div>
+    )
+    if (files && !current) {
+      const updated = files.find(file => file.name === selected.file.name)
+      if (!updated) return <p role="status">{t("This file is no longer shared.")}</p>
+      return (
+        <div className="pt-stack">
+          <div className="pt-stack compact">
+            <strong><bdi>{updated.name}</bdi></strong>
+            <p role="status">{t("This file has changed since you opened it.")}</p>
+          </div>
+          <button type="button" className="pt-action primary" onClick={() => open(updated)}>
+            {t("Open updated file")}
+          </button>
+        </div>
+      )
+    }
+    if (!current || !preview.data) return <p role="status">{t("Loading…")}</p>
+    if (preview.data.name !== current.name) return <p role="alert">{t("The team service returned invalid data. Try again.")}</p>
+    return <Snapshot preview={selected} content={preview.data.content} />
+  }
+  return <Dialog title={current?.name ?? t("Shared files")} close={close}>{content()}</Dialog>
 }
 
 function Snapshot({ preview, content }: { preview: FilePreview; content: string }) {

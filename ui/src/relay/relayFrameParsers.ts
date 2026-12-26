@@ -26,7 +26,6 @@ import { isRecord, resultText } from "./relayHelpers.ts"
 import { DEFERRED_EVENT_CAP, type RoomCryptoEntry } from "./relayTypes.ts"
 import type { ArchiveMessage, ArchiveSession } from "./sessionArchive.ts"
 import { imagesOf } from "./transcript.ts"
-import { isEncryptedShellOutputEvent } from "./shellCrypto.ts"
 
 /** Does this streaming event carry a sealed CONTENT envelope (message body material)?
  *  Only these prove the room body itself is encrypted. */
@@ -34,7 +33,9 @@ export function eventHasContentEnvelope(event: Record<string, unknown>): boolean
   if (event.enc === 1 && (event.type === "remote_message" || event.type === "remote_queue_state" || event.type === "bash_execution_update")) return true
   if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return true
   if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return true
-  if (isEncryptedShellOutputEvent(event)) return true
+  // Detection must also catch malformed envelopes. Only the ordered
+  // decrypt path validates the shell ID and sequence and can drop them.
+  if (event.type === "shell_output" && (event.enc !== undefined || event.ct !== undefined)) return true
   const inner = event.assistantMessageEvent
   if (isRecord(inner) && inner.enc === 1) return true
   return false
@@ -339,6 +340,7 @@ export function normalizeExtNotifyLevel(level: unknown): "warning" | "error" | "
 /** Build the transcript patch for a `tool_execution_end` event. */
 export function toolExecutionEndPatch(event: Record<string, unknown>) {
   return {
+    ...(isRecord(event.result) && event.result.truncated === true && { truncated: true as const }),
     name: String(event.toolName || ""),
     outputText: resultText(event.result),
     state: (event.isError ? "output-error" : "output-available") as "output-error" | "output-available",

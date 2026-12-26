@@ -1320,15 +1320,17 @@ test("content search routes only to the registered computer without persisting k
   await ext.type("room_registered");
   await v.type("roster", (f) => (f.devices || []).some((d) => d.id === DEV && d.online === true));
 
-  await publisher(win, DEV).publish([{ id: "body-1", fileRevision: "body-1", path: "/s/body.jsonl", name: "Gem session" }]);
+  const source = "D:\\sessions\\body.jsonl";
+  const cwd = "D:\\work\\b";
+  await publisher(win, DEV).publish([{ id: "body-1", fileRevision: "body-1", path: source, cwd, name: "Gem session" }]);
   const SNIPPET = "This amethyst has great clarity";
   v.send({ type: "query", id: "bs1", op: "sessions.searchContent", params: { deviceId: DEV, query: "amethyst", accessRevision: await grantFor(v, DEV) } });
   const forwarded = await win.type("content_search");
   assert.deepEqual(forwarded.files, [{ id: "body-1", fileRevision: "body-1", clearedAt: 0 }]);
   assert.equal(forwarded.query, "amethyst");
   const data = {
-    results: [{ session: "/s/body.jsonl", id: "body-1", fileRevision: "body-1", clearedAt: 0,
-      title: "Gem session", cwd: "/work/b", mtime: 42, matchCount: 1, snippets: [{ text: SNIPPET, entryId: "a1" }] }],
+    results: [{ session: source, id: "body-1", fileRevision: "body-1", clearedAt: 0,
+      title: "Gem session", cwd, mtime: 42, matchCount: 1, snippets: [{ text: SNIPPET, entryId: "a1" }] }],
     scannedFiles: 1, skippedFiles: 0, partialFiles: 0,
   };
   win.send({ type: "content_result", deviceId: DEV, requestId: forwarded.requestId, ok: true, data });

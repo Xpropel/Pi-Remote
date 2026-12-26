@@ -173,15 +173,15 @@ test("session archive LRU cache: evicts oldest, touch refreshes position, overwr
   assert.equal(map.has("dev\\ns9"), true)
 })
 
-test("wiring: session_archive uses LRU/touch/clear; history window cache invalidated on snapshot/room change", () => {
+test("wiring: session_archive uses LRU/touch/clear; branch reads invalidated on snapshot/room change", () => {
   const relay = relaySource()
   assert.match(relay, /rememberSessionArchive\(archivesRef\.current/, "writes go through LRU")
   assert.match(relay, /touchSessionArchive\(archivesRef\.current/, "reads refresh LRU position")
   assert.match(relay, /archivesRef\.current\.clear\(\)/, "logout clears archive cache")
-  assert.match(relay, /historyCacheRef\.current = null/, "snapshot/room switch invalidates history cache")
-  assert.match(relay, /mergeHistoryWindow\(cache, room, page\)/)
-  assert.match(relay, /historyCacheCovers\(cache, fromIndex\) \? historyWindowFrom\(cache, fromIndex\) : null/, "cached page avoids extra request")
-  assert.doesNotMatch(relay, /fetchWindow\(probe\.total - cursor\.index \+ window\)/, "legacy full-refetch path removed")
+  assert.match(relay, /historyCursorRef\.current = null/, "reset drops the previous branch cursor")
+  assert.ok((relay.match(/resetHistoryRead\(\)/g) || []).length >= 3, "clear, select and full snapshot invalidate the previous read")
+  assert.match(relay, /await readBranchPage\(room, transcriptRef\.current\.items, historyCursorRef\.current, runCommand\)/)
+  assert.doesNotMatch(relay, /historyCacheRef|fetchHistoryWindow|discoverHistoryAnchor/, "no expanding reads or duplicate entry caches")
 })
 
 test("crypto gate order: snapshot keyInfo recorded before enc early return", () => {

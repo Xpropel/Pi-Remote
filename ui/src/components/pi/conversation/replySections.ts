@@ -1,0 +1,77 @@
+// Split large replies only between complete top-level blocks. Avoid any
+// split at a possible reference definition or HTML block because those can
+// affect a distant paragraph. Lists, quotes, indents and fences stay intact.
+const TARGET = 1280
+const MAX_PLAIN_COLUMNS = 64
+export const REPLY_SECTION_THRESHOLD = TARGET * 3
+const OPEN = /^ {0,3}(\x60{3,}|~{3,})(.*)$/
+const CLOSE = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/
+const CONTINUATION = /^(?:\s|>|(?:[-+*]|\d{1,9}[.)])(?:\s|$))/
+
+export function replySections(text: string): string[] {
+  if (text.length <= REPLY_SECTION_THRESHOLD || /\]:|\r(?!\n)|^ {0,3}</m.test(text)) return [text]
+  let start = 0, at = 0
+  let blank = false, fence = ""
+  const sections: string[] = []
+  while (at < text.length) {
+    const newline = text.indexOf("\n", at)
+    const end = newline < 0 ? text.length : newline
+    const line = text.slice(at, text[end - 1] === "\r" ? end - 1 : end)
+    if (fence) {
+      const close = CLOSE.exec(line)?.[1]
+      if (close && fence[0] === close[0] && close.length >= fence.length) fence = ""
+    } else if (/^[ \t]*$/.test(line)) {
+      blank = true
+    } else {
+      const marker = OPEN.exec(line)
+      if (marker && (marker[1][0] === "~" || !marker[2].includes("\x60"))) fence = marker[1]
+      if (blank && at && (at - start >= TARGET || line.length >= TARGET || fence || line[0] === "|") && !CONTINUATION.test(line)) {
+        sections.push(text.slice(start, at))
+        start = at
+      }
+      blank = false
+    }
+    at = end + 1
+  }
+  sections.push(text.slice(start))
+  return sections
+}
+
+// Plain single paragraphs need no Markdown or file-link parsing. Separate
+// text nodes at spaces and CJK punctuation so appending to the last one
+// does not replace 100+ KiB of laid-out text. Keep one paragraph so find
+// and selection work across the joins, including unspaced CJK prose.
+export function plainParagraph(text: string): string[] | null {
+  if (text.length < TARGET || /^(?:\s|[-+=]|\d{1,9}[.)]\s)/.test(text)) return null
+  const value = text.trimEnd()
+  if (/[\r\n\x60\\<>[\]#_*~|&@/]|\.\S/.test(value)) return null
+  const parts = []
+  const boundary = / |[。！？，、；](?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu
+  let at = 0
+  for (;;) {
+    boundary.lastIndex = at + 1024
+    if (!boundary.test(value)) break
+    parts.push(value.slice(at, boundary.lastIndex))
+    at = boundary.lastIndex
+  }
+  parts.push(value.slice(at))
+  return parts
+}
+
+// A complete rectangular table of unformatted cells needs no inline parser.
+// Reject escapes, links, entities, alignment and continuation rows. Leave
+// incomplete rows to the streaming parser so cell boundaries stay accurate.
+export function plainTableRows(text: string): string[] | null {
+  if (text.length < TARGET || text[0] !== "|") return null
+  if (/[\x60\\<>[\]#_*~&@/]|\bwww\.|\r(?!\n)|[^\S \r\n]/i.test(text) || text.includes("\0")) return null
+  const rows = text.trimEnd().split(/\r?\n/)
+  if (rows.length < 8 || !/^\|(?: *-{3,} *\|)+$/.test(rows[1])) return null
+  // Count the two outer pipes and at most one unexpected cell. A malformed
+  // row of only pipes must not allocate an array proportional to its length.
+  const columns = rows[1].split("|", MAX_PLAIN_COLUMNS + 3).length - 2
+  if (columns < 1 || columns > MAX_PLAIN_COLUMNS) return null
+  for (const row of rows) {
+    if (row[0] !== "|" || !row.endsWith("|") || row.split("|", columns + 3).length !== columns + 2) return null
+  }
+  return rows
+}

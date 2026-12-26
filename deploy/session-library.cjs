@@ -276,12 +276,21 @@ function readArchive(file, options = {}) {
   return stream.collect(archiveSteps(file, options));
 }
 
-function readLibraryMetadata(file, current) {
-  return stream.collectAsync(archiveSteps(file, { requireHeader: true, metadataOnly: true }), current);
+function readLibraryMetadata(file, current, index) {
+  return stream.collectAsync(archiveSteps(file, { requireHeader: true, metadataOnly: true, index }), current);
 }
 
-function readLibraryPreview(file, current) {
-  return stream.collectAsync(archiveSteps(file, { requireHeader: true }), current);
+function readLibraryPreview(file, current, index) {
+  return stream.collectAsync(archiveSteps(file, { requireHeader: true, index }), current);
+}
+
+function readFirstExcerpt(file, stat, entry) {
+  const fd = stream.open(file, stat);
+  try {
+    const excerpt = clipPreview(textOf(stream.readEntry(fd, entry, true).message).trim(), 80);
+    stream.check(fd, stat);
+    return excerpt;
+  } finally { fs.closeSync(fd); }
 }
 
 function* archiveSteps(file, options) {
@@ -290,7 +299,7 @@ function* archiveSteps(file, options) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
   const parsed = stat.size > stream.LARGE
-    ? yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage })
+    ? yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage, index: options.index })
     : parseSessionRaw(yield* stream.contents(file, stat), { strict: false });
   const { header, entries, byId, leafId, name } = parsed;
   if (options.requireHeader && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
@@ -307,7 +316,9 @@ function* archiveSteps(file, options) {
     const text = parsed.streamed ? "" : clipPreview(textOf(entry.message).trim(), perMessage);
     const length = parsed.streamed ? entry.chars : text.length;
     if (!length) continue;
-    if (role === "user" && !firstMessage) firstMessage = parsed.streamed ? entry.summary : clipPreview(text, 80);
+    if (role === "user" && !firstMessage) {
+      firstMessage = parsed.streamed ? entry.summary || readFirstExcerpt(file, stat, entry) : clipPreview(text, 80);
+    }
     messageCount++;
     if (!options.metadataOnly) messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
   }
@@ -328,8 +339,8 @@ function* archiveSteps(file, options) {
     ...(lastModel ? { lastModel } : {}),
     ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
-  // Metadata walks use only the branch index and its first message.
-  // A large session needs a second disk pass only for an actual preview.
+  // A cached index can reread the first user record for the excerpt.
+  // Read the remaining selected records only for an actual preview.
   if (options.metadataOnly) return JSON.parse(JSON.stringify(metadata));
   let used = 0;
   let start = messages.length;
@@ -345,7 +356,7 @@ function* archiveSteps(file, options) {
     if (fd !== null) stream.check(fd, stat);
     for (let n = start; n < messages.length; n++) {
       const { id, role, entry, text } = messages[n];
-      const body = fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry).message).trim(), perMessage);
+      const body = fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry, true).message).trim(), perMessage);
       const timestamp = parseTimestampMs(entry.timestamp);
       kept.push({ id, role, text: body, ...(timestamp !== undefined && { timestamp }) });
       if (fd !== null) yield;

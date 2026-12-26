@@ -1870,7 +1870,9 @@
 :root[data-pi-platform="android"] .pm-mobile-shell > .pm-topbar[data-pi-topbar="phone-chat"]::after {
   content: none;
 }
-:root[data-pi-platform="android"] .pm-mobile-shell:has(.pm-session-host > [data-pi-page="chat"] > [data-pi-phone-body]:not(:first-child)) > .pm-topbar[data-pi-topbar="phone-chat"] {
+/* Keep every step inside :has() a direct child. A descendant search here
+   invalidates the entire mobile shell for each streamed transcript node. */
+:root[data-pi-platform="android"] .pm-mobile-shell:has(> .pm-session-host > [data-pi-page="chat"] > [data-pi-phone-body]:not(:first-child)) > .pm-topbar[data-pi-topbar="phone-chat"] {
   background: var(--pm-ambient-bg);
 }
 :root[data-pi-platform="android"] .pm-topbar[data-variant="chat"] .pm-topbar-heading {

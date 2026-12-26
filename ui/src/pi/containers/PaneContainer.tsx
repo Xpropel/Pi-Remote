@@ -42,7 +42,7 @@ export function PaneContainer(props: PiContainerProps) {
   const phone = variant === "phone"
   const view: PiPaneKind = ui.pane ?? "changes"
   const roomEncrypted = isRoomEncrypted(relay)
-  const showShell = !roomEncrypted || relay.roomCryptoStatus === "ready"
+  const showShell = shellAvailable(relay)
   const now = useNow(1000)
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const unloaded = !sessionLoaded(relay)
@@ -241,6 +241,11 @@ export function PaneContainer(props: PiContainerProps) {
 
 const EMPTY_ITEMS: Item[] = []
 
+export function shellAvailable(relay: PiContainerProps["relay"]): boolean {
+  const current = relay.rooms.find(room => room.id === relay.roomId)
+  return !!current && (isRoomEncrypted(relay) ? relay.roomCryptoStatus === "ready" : current.enc === false)
+}
+
 function isRoomEncrypted(relay: PiContainerProps["relay"]): boolean {
   const room = relay.rooms.find((r) => r.id === relay.roomId)
   return room?.enc === true || relay.roomCryptoStatus != null
@@ -253,7 +258,7 @@ export function PaneRailContainer(props: PiContainerProps) {
   const [changesCache] = useState(createChangesCache)
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const hasChanges = changes != null && changes.files.length > 0
-  const showShell = !isRoomEncrypted(relay) || relay.roomCryptoStatus === "ready"
+  const showShell = shellAvailable(relay)
   const terminalRunning =
     relay.authed &&
     relay.browserOnline &&

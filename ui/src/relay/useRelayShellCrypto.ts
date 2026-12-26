@@ -2,7 +2,7 @@
  * React hook + re-exports for end-to-end encrypted interactive PTY shells.
  */
 import { useCallback } from "react"
-import { decryptCtText, sealCtText } from "./contentDecrypt.ts"
+import { decryptShellOpenBuffer, sealShellInputArgs, type ShellInputPart, type ShellOpenBufferLike } from "./shellCrypto.ts"
 
 export {
   createOrderedShellChain,
@@ -21,24 +21,14 @@ export {
  */
 export function useRelayShellCrypto(resolveRoomKey: (roomId: string) => Promise<CryptoKey | null>) {
   const encryptShellInput = useCallback(
-    async (roomId: string, data: string): Promise<string | null> => {
-      if (!roomId) return null
-      const key = await resolveRoomKey(roomId)
-      if (!key) return null
-      return sealCtText(key, data)
-    },
+    async (roomId: string, part: ShellInputPart, data: string) =>
+      sealShellInputArgs(await resolveRoomKey(roomId), roomId, part, data),
     [resolveRoomKey],
   )
-
   const decryptShellText = useCallback(
-    async (roomId: string, ct: string): Promise<string | null> => {
-      if (!roomId || !ct) return null
-      const key = await resolveRoomKey(roomId)
-      if (!key) return null
-      return decryptCtText(key, ct)
-    },
+    async (roomId: string, res: ShellOpenBufferLike) =>
+      decryptShellOpenBuffer(await resolveRoomKey(roomId), roomId, res),
     [resolveRoomKey],
   )
-
   return { encryptShellInput, decryptShellText }
 }

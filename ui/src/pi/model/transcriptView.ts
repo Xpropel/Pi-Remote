@@ -283,7 +283,7 @@ export function observeThinking(clock: PiThinkingClock, items: readonly Item[], 
 /* ---------------- Top-of-stream row (D02 backfill, local record for unloaded sessions) ---------------- */
 
 /** Shape of relay.history (history state in useRelay) */
-export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" }
+export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" | "window" | "stale" }
 
 export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity" | "retry-preview"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
 
@@ -294,6 +294,11 @@ export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identi
 export function historyTopLineOf(history: HistoryLike | null | undefined, roomId: string | null | undefined): PiTopLine | null {
   if (!history || !roomId || history.room !== roomId) return null
   if (history.limit === "empty") return { text: incompleteHistoryText({ transportLimited: true }, 0), tone: "error" }
+  if (history.limit === "stale") return {
+    text: __piT("Earlier messages no longer match this session. Refresh the session to continue."),
+    action: "load-earlier", actionText: __piT("Refresh"), tone: "error",
+  }
+  if (history.limit === "window") return { text: __piT("This view has reached its size limit. Open the session in Pi to read earlier messages.") }
   switch (history.status) {
     case "more":
       return { text: history.limit === "recent" ? incompleteHistoryText({ transportLimited: true }, 1) : __piT("Earlier messages haven't loaded yet"), action: "load-earlier", actionText: __piT("Load") }
@@ -368,6 +373,7 @@ export function turnTextOf(items: readonly Item[], itemKey: string): string {
   for (let i = range[0]; i < range[1]; i++) {
     const it = items[i]
     if (it.kind !== "assistant") continue
+    if (it.truncated) return ""
     const text = assistantMarkdown(it.blocks)
     if (text.trim()) parts.push(text.trim())
   }

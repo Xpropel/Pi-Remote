@@ -850,3 +850,39 @@ test("a requester losing access, a removed thread or a replaced worker clears pe
     for (const id of ids) assert.equal(db.one("SELECT rejection_reason FROM jobs WHERE id=?", id).rejection_reason, null);
   } finally { db.close(); }
 });
+
+test("team keys and truncated key prefixes cannot enter new shared labels, prompts or snapshots", async t => {
+  const f = await service(t);
+  const p = await f.project("Clean");
+  const thread = await f.owner.start(p.id, { title: "Discussion" });
+  const registration = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Docs", device: "Demo" });
+  const guard = await f.owner.guard();
+  for (const kind of ["ptm1", "pts1", "pth1", "pte1", "pti1"]) {
+    const marker = kind + "." + "0".repeat(32) + ".";
+    const sample = marker + "x".repeat(43);
+    const shortened = marker + "x".repeat(21);
+    for (const outcome of [
+      await f.owner.start(p.id, { title: "Draft " + sample }, 400),
+      await f.owner.submit(thread.id, { message: "Before\n" + sample + "\nAfter" }, 400),
+      await f.owner.submit(thread.id, { message: "A".repeat(2000) + shortened.toUpperCase() }, 400),
+      await f.owner.call("admin/projects", { ...guard, name: shortened, device: "Sample" }, 400),
+      await f.owner.call("admin/projects", { ...guard, name: "Sample", device: shortened }, 400),
+      await f.owner.call("admin/invitations", { ...guard, name: shortened }, 400),
+    ]) assert.equal(outcome.code, "private_content");
+    for (const file of [{ name: sample + ".md", content: "Notes" }, { name: "readme.md", content: "Note " + sample }]) {
+      const result = await f.anonymous("hosts/enrollments", {
+        code: registration.code, projectId: registration.id, hostKey: issue("host", f.first.id),
+        files: [file], approval: false, grantOwner: true,
+      }, 400);
+      assert.equal(result.code, "private_content");
+    }
+  }
+  assert.equal((await f.owner.guard()).version, guard.version);
+  assert.equal((await f.owner.summary(p.id)).total, 0);
+  assert.equal((await f.owner.call("projects/" + p.id + "/threads")).items.length, 1);
+  const audit = await f.owner.call("admin/audit");
+  assert.equal(audit.items.some(row => JSON.stringify(row).includes("0".repeat(32))), false);
+  await f.enroll({ code: registration.code, projectId: registration.id, approval: false, grantOwner: true });
+  await f.owner.submit(thread.id, { message: "Describe the ptm1 credential format without examples" });
+  assert.equal((await f.owner.summary(p.id)).total, 1);
+});

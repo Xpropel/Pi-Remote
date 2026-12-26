@@ -1,4 +1,5 @@
 import type { PromptSelection } from "./initialPrompt.ts"
+import { previewHistoryMessage } from "./messagePreview.generated.ts"
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -83,6 +84,8 @@ export type Block =
   | { kind: "thinking"; text: string }
   | {
       kind: "tool"
+      /** Remote preview. Never interpret clipped arguments as a complete command. */
+      truncated?: true
       id: string
       name: string
       argsText: string
@@ -198,6 +201,7 @@ export type SendStatus = "sending" | "awaiting" | "echoed" | "delivered"
 
 export type UserItem = {
   kind: "user"
+  truncated?: true
   key: string
   text: string
   images: ImagePart[]
@@ -223,6 +227,9 @@ export type Item =
   | UserItem
   | {
       kind: "assistant"
+      truncated?: true
+      /** A result arrived before its assistant message. Merge by id within this turn. */
+      standaloneTool?: true
       key: string
       blocks: Block[]
       model?: string
@@ -238,9 +245,9 @@ export type Item =
       durationMs?: number
       timestamp?: number
     }
-  | { kind: "summary"; key: string; title: string; text: string; timestamp?: number }
-  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number }
-  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number }
+  | { kind: "summary"; key: string; title: string; text: string; timestamp?: number; truncated?: true }
+  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number; truncated?: true }
+  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number; truncated?: true }
 
 export type ItemGroupRole = "user" | "assistant" | "system"
 
@@ -336,6 +343,8 @@ export function formatDivider(timestamp: number, now = Date.now()): string {
 
 export type AgentMessage = {
   role?: string
+  /** Individual message preview, independent of history pagination. */
+  truncated?: boolean
   content?: unknown
   model?: string
   usage?: Usage
@@ -357,6 +366,7 @@ export type AgentMessage = {
 }
 
 type ToolPatch = {
+  truncated?: true
   name?: string
   input?: Record<string, unknown>
   argsText?: string
@@ -391,11 +401,11 @@ const stateBytes = new WeakMap<Transcript, number>()
  * from the head by trimTranscript. prepend increments head, trim decreases head and increases trimmed;
  * useRelay watches trimmed growth to invalidate the cursor past that segment and re-fetch cleanly without silent gaps.
  */
-type BackfillMark = { head: number; trimmed: number }
+type BackfillMark = { head: number; trimmed: number; dropped: number }
 const stateBackfill = new WeakMap<Transcript, BackfillMark>()
 
 function backfillOf(state: Transcript): BackfillMark {
-  return stateBackfill.get(state) ?? { head: 0, trimmed: 0 }
+  return stateBackfill.get(state) ?? { head: 0, trimmed: 0, dropped: 0 }
 }
 
 function setBackfill(state: Transcript, mark: BackfillMark): void {
@@ -403,8 +413,14 @@ function setBackfill(state: Transcript, mark: BackfillMark): void {
 }
 
 /** Read-only backfill ledger accessor (for useRelay trim seam and tests): head = current leading backfilled count, trimmed = cumulative trimmed count. */
-export function backfillInfoOf(state: Transcript): BackfillMark {
-  return { ...backfillOf(state) }
+export function backfillInfoOf(state: Transcript): Pick<BackfillMark, "head" | "trimmed"> {
+  const { head, trimmed } = backfillOf(state)
+  return { head, trimmed }
+}
+
+/** Includes entries evicted on the initial snapshot and during ordinary appends. */
+export function historyDroppedOf(state: Transcript): number {
+  return backfillOf(state).dropped
 }
 
 export const emptyTranscript = (): Transcript => {
@@ -416,7 +432,7 @@ export const emptyTranscript = (): Transcript => {
     pendingTools: {},
   }
   stateBytes.set(state, 0)
-  setBackfill(state, { head: 0, trimmed: 0 })
+  setBackfill(state, { head: 0, trimmed: 0, dropped: 0 })
   return state
 }
 
@@ -429,7 +445,7 @@ export type AssistantEvent = {
   /** Some relay/event sources put the tool id in toolCallId (toolcall_delta often carries only contentIndex) */
   toolCallId?: string
   toolName?: string
-  toolCall?: { id?: string; name?: string; arguments?: unknown }
+  toolCall?: { id?: string; name?: string; arguments?: unknown; truncated?: boolean }
   error?: string
   reason?: string
 }
@@ -439,9 +455,9 @@ export type TranscriptAction =
   | { type: "snapshot"; messages: AgentMessage[] }
   /** Incremental snapshot (reconnect / extension tail catch-up): append settled messages in order */
   | { type: "append"; messages: AgentMessage[] }
-  /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/history.ts */
+  /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/branchPages.ts */
   | { type: "prepend"; messages: AgentMessage[] }
-  | { type: "message-preview"; message: AgentMessage }
+  | { type: "message-preview"; message: AgentMessage; resume?: true }
   | { type: "message-start"; message: AgentMessage }
   | { type: "message-update"; event: AssistantEvent }
   /** useRelay batches streaming events within 50ms so items is copied once instead of per delta */
@@ -485,6 +501,12 @@ const ECHO_WINDOW = 50
  */
 export const TRANSCRIPT_MAX_ITEMS = 10_000
 export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024
+
+// message_end is authoritative. One long draft must never evict the rest
+// of the conversation before the computer can send that final message.
+export const LIVE_TEXT_MAX_CHARS = 512 * 1024
+const LIVE_HEAD = 192 * 1024
+const LIVE_TAIL = 64 * 1024
 /*
  * Extra headroom for backfill (prepend) (UI perf M-4): each "Load earlier" click prepends a page,
  * and prepend skips the normal trim (which would immediately drop what was just loaded). Without a hard ceiling,
@@ -872,12 +894,43 @@ function draftOf(state: Transcript): Draft {
   return d
 }
 
+function textBoundary(text: string, index: number, direction: 1 | -1) {
+  if (index <= 0) return 0
+  if (index >= text.length) return text.length
+  const code = text.charCodeAt(index)
+  return code >= 0xdc00 && code <= 0xdfff ? index + direction : index
+}
+
+/** Preserve each slot, including empty ones, for later contentIndex updates.
+ * Trim across the whole draft so many medium blocks cannot evade the cap. */
+function boundDraft(item: Item): Item {
+  if (item.kind !== "assistant" || !item.live) return item
+  let size = 0
+  for (const block of item.blocks) if (block.kind !== "tool") size += block.text.length
+  if (size <= LIVE_TEXT_MAX_CHARS) return item
+  const tail = size - LIVE_TAIL
+  let offset = 0
+  const blocks = item.blocks.map(block => {
+    if (block.kind === "tool") return block
+    const start = offset
+    offset += block.text.length
+    if (offset <= LIVE_HEAD || start >= tail) return block
+    const first = textBoundary(block.text, LIVE_HEAD - start, -1)
+    const last = textBoundary(block.text, tail - start, 1)
+    const marker = start <= LIVE_HEAD ? "\n…\n" : ""
+    return { ...block, text: block.text.slice(0, first) + marker + block.text.slice(last) }
+  })
+  return { ...item, blocks, truncated: true }
+}
+
 function addItem(d: Draft, item: Item): void {
+  item = boundDraft(item)
   d.items.push(item)
   setEstimatedBytes(d, estimatedBytesOf(d) + estimateItemBytes(item))
 }
 
 function setItem(d: Draft, at: number, item: Item): void {
+  item = boundDraft(item)
   const previous: Item | undefined = d.items[at]
   d.items[at] = item
   setEstimatedBytes(d, estimatedBytesOf(d) - (previous ? estimateItemBytes(previous) : 0) + estimateItemBytes(item))
@@ -949,10 +1002,8 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   // Backfill ledger: record how many removed leading items belonged to backfill pages (round 2 review B-6)
   // so useRelay invalidates the cursor past that segment and keeps it re-fetchable with no silent gap.
   const mark = backfillOf(d)
-  if (mark.head > 0) {
-    const eaten = Math.min(remove, mark.head)
-    if (eaten > 0) setBackfill(d, { head: mark.head - eaten, trimmed: mark.trimmed + eaten })
-  }
+  const eaten = Math.min(remove, mark.head)
+  setBackfill(d, { head: mark.head - eaten, trimmed: mark.trimmed + eaten, dropped: mark.dropped + remove })
 }
 
 /** Scan all items from the tail for a cid (long-queued messages may have been pushed behind dozens of tool cards) */
@@ -966,6 +1017,14 @@ function indexOfCid(items: Item[], cid: string): number {
 
 function echoedStatus(item: UserItem): SendStatus {
   return item.status === "delivered" ? "delivered" : "echoed"
+}
+
+function liveBlock(block: unknown): boolean {
+  if (!isRecord(block)) return false
+  if (block.type === "text") return typeof block.text === "string"
+  if (block.type === "thinking") return block.redacted === true || typeof block.thinking === "string"
+  return block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string" &&
+    (block.arguments === undefined || isRecord(block.arguments))
 }
 
 /** Assistant content -> renderable blocks; scans at most SNAPSHOT_CONTENT_BLOCKS_MAX blocks. */
@@ -982,12 +1041,14 @@ function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>)
     } else if (raw.type === "toolCall") {
       const id = typeof raw.id === "string" ? raw.id : ""
       const saved = id ? pending[id] : undefined
-      const input = isRecord(raw.arguments) ? raw.arguments : saved?.input
+      const clipped = raw.truncated === true
+      const input = clipped ? undefined : isRecord(raw.arguments) ? raw.arguments : saved?.input
       blocks.push({
         kind: "tool",
+        ...((clipped || saved?.truncated) && { truncated: true }),
         id,
         name: (typeof raw.name === "string" && raw.name) || saved?.name || "",
-        argsText: saved?.argsText || "",
+        argsText: clipped ? "" : saved?.argsText || "",
         input,
         outputText: saved?.outputText || "",
         images: saved?.images,
@@ -1007,11 +1068,47 @@ function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>)
   return blocks
 }
 
+function previewOnly(message: AgentMessage) {
+  if (message.truncated === true) return true
+  const blocks = message.content
+  if (!Array.isArray(blocks) || blocks.length <= SNAPSHOT_IMAGES_MAX) return false
+  if (blocks.length > SNAPSHOT_CONTENT_BLOCKS_MAX) return true
+  let images = 0
+  return blocks.some(block => isRecord(block) && block.type === "image" && ++images > SNAPSHOT_IMAGES_MAX)
+}
+
+/** Tool execution and the assistant's committed message can arrive in either order. */
+function takeStandaloneTools(d: Draft, content: unknown) {
+  if (!Array.isArray(content)) return
+  let ids: Set<string> | undefined
+  for (let i = 0; i < Math.min(content.length, SNAPSHOT_CONTENT_BLOCKS_MAX); i++) {
+    const block = content[i]
+    if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string" && block.id) {
+      ids ??= new Set()
+      ids.add(block.id)
+    }
+  }
+  if (!ids) return
+  const found: [string, ToolPatch][] = []
+  const stop = Math.max(backfillOf(d).head, d.items.length - ECHO_WINDOW)
+  for (let i = d.items.length - 1; i >= stop && ids.size; i--) {
+    const item = d.items[i]
+    if (item.kind === "user") break
+    if (item.kind !== "assistant" || !item.standaloneTool) continue
+    const block = item.blocks[0]
+    if (block?.kind !== "tool" || !ids.delete(block.id)) continue
+    found.push([block.id, block])
+    removeItemAt(d, i)
+  }
+  if (found.length) d.pendingTools = { ...d.pendingTools, ...Object.fromEntries(found) }
+}
+
 function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage, key: string, live: boolean): Item {
   const timestamp = stampOf(message.timestamp)
   const durationMs = durationOf(message.durationMs)
   return {
     kind: "assistant",
+    ...(previewOnly(message) && { truncated: true }),
     key,
     blocks: blocksFromContent(message.content, pending),
     model: typeof message.model === "string" ? message.model : undefined,
@@ -1027,17 +1124,24 @@ function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage
   }
 }
 
-function appendSettled(d: Draft, message: AgentMessage): void {
-  if (!message || message.role === "system") return
-  if (message.role === "custom" && message.display === false) return
+function appendSettled(d: Draft, source: AgentMessage): void {
+  if (!source || source.role === "system") return
+  if (source.role === "custom" && source.display === false) return
+  // Stored records (including decrypted migrations) can contain the full
+  // original. Project before adding their bytes to the reading window so
+  // one oversized response cannot evict itself or its neighbors. Pending
+  // drafts have their own slot-preserving limit for indexed live updates.
+  const message: AgentMessage = source.role === "assistant" && source.stopReason === "pending"
+    ? source : previewHistoryMessage(source)
   const items = d.items
+  const preview = message.role !== "assistant" && previewOnly(message) ? { truncated: true as const } : undefined
   if (message.role === "user") {
     const raw = textOf(message.content)
     const text = raw.trim()
     const images = imagesOf(message.content)
     const timestamp = stampOf(message.timestamp)
-    let remote = message.remote === true
-    const cid = remote && typeof message.cid === "string" ? message.cid : ""
+    let remote = source.remote === true
+    const cid = remote && typeof source.cid === "string" ? source.cid : ""
     if (cid) {
       // Unreplaced remote echo stored in relay (v4 with cid): merge into matching optimistic bubble,
       // or insert as echoed bubble until pi's user message replaces it
@@ -1047,14 +1151,16 @@ function appendSettled(d: Draft, message: AgentMessage): void {
         setItem(d, at, { ...item, remote: true, failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item), timestamp: item.timestamp ?? timestamp })
         return
       }
-      addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp })
+      addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp, ...preview })
       return
     }
     // pi's user message replaces a matching optimistic bubble FIFO (excluding failed ones, DOC/71 §3).
     // Check `echo !== undefined` instead of truthiness: image-only bubbles have echo === "" and would otherwise never be replaced
     for (let k = Math.max(0, items.length - ECHO_WINDOW); k < items.length; k += 1) {
       const item = items[k]
-      if (item.kind === "user" && item.echo !== undefined && !item.failed && item.echo.trim() === text) {
+      // An excerpt can resemble another user's complete prompt. Only an
+      // explicit client id above may identify it with a local bubble.
+      if (!preview && item.kind === "user" && !item.truncated && item.echo !== undefined && !item.failed && item.echo.trim() === text) {
         if (item.remote) remote = true
         removeItemAt(d, k)
         break
@@ -1065,6 +1171,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     if (
       last &&
       last.kind === "user" &&
+      !last.truncated && !preview &&
       !last.echo &&
       last.images.length === 0 &&
       images.length === 0 &&
@@ -1074,10 +1181,11 @@ function appendSettled(d: Draft, message: AgentMessage): void {
       setItem(d, items.length - 1, { kind: "user", key: last.key, text: raw || last.text, images, remote: true, timestamp: timestamp ?? last.timestamp })
       return
     }
-    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || undefined, timestamp })
+    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || undefined, timestamp, ...preview })
     return
   }
   if (message.role === "assistant") {
+    takeStandaloneTools(d, message.content)
     const at = indexOfKey(items, d.liveKey)
     d.liveKey = null
     if (at >= 0) {
@@ -1091,6 +1199,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     const outputText = textOf(message.content)
     const display = toolDisplayFieldsOf(message, outputText)
     patchTool(d, message.toolCallId || "", {
+      ...preview,
       name: message.toolName,
       outputText,
       images: imagesOf(message.content),
@@ -1118,15 +1227,16 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     const at = d.bashKey ? indexOfKey(items, d.bashKey) : -1
     d.bashKey = null
     if (at >= 0 && items[at].kind === "bash") {
-      setItem(d, at, { kind: "bash", key: items[at].key, command, output, label, timestamp: items[at].timestamp ?? stampOf(message.timestamp) })
+      setItem(d, at, { kind: "bash", key: items[at].key, command, output, label, timestamp: items[at].timestamp ?? stampOf(message.timestamp), ...preview })
       return
     }
-    addItem(d, { kind: "bash", key: issueKey(d, "b"), command, output, label, timestamp: stampOf(message.timestamp) })
+    addItem(d, { kind: "bash", key: issueKey(d, "b"), command, output, label, timestamp: stampOf(message.timestamp), ...preview })
     return
   }
   if (message.role === "branchSummary" || message.role === "compactionSummary") {
     addItem(d, {
       kind: "summary",
+      ...preview,
       key: issueKey(d, "s"),
       title: message.role === "compactionSummary" ? t("Earlier conversation collapsed") : t("Branch summary"),
       text: message.summary || "",
@@ -1137,6 +1247,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   if (message.role === "custom") {
     addItem(d, {
       kind: "custom",
+      ...preview,
       key: issueKey(d, "c"),
       label: message.customType === "remote-bash" ? t("Command output") : message.customType || "custom",
       text: textOf(message.content),
@@ -1146,7 +1257,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   }
   const text = textOf(message.content) || message.summary || ""
   if (!text) return
-  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp) })
+  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp), ...preview })
 }
 
 function patchTool(d: Draft, id: string, patch: ToolPatch): void {
@@ -1158,6 +1269,7 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
       blocks: [
         {
           kind: "tool",
+          ...(patch.truncated && { truncated: true }),
           id: "",
           name: patch.name || "",
           argsText: patch.argsText || "",
@@ -1194,6 +1306,7 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
     const blocks = item.blocks.slice()
     blocks[b] = {
       ...block,
+      ...(patch.truncated && { truncated: true }),
       name: patch.name || block.name,
       argsText: patch.argsText ?? block.argsText,
       input: patch.input ?? block.input,
@@ -1216,10 +1329,12 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
   const saved = d.pendingTools[id]
   addItem(d, {
     kind: "assistant",
+    standaloneTool: true,
     key: issueKey(d, "t"),
     blocks: [
       {
         kind: "tool",
+        ...(saved.truncated && { truncated: true }),
         id,
         name: saved.name || "",
         argsText: saved.argsText || "",
@@ -1274,7 +1389,11 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
   const item = at >= 0 ? d.items[at] : undefined
   if (!item || item.kind !== "assistant") return false
   const idx = typeof event.contentIndex === "number" ? event.contentIndex : 0
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= SNAPSHOT_CONTENT_BLOCKS_MAX) return false
   const blocks = item.blocks.slice()
+  // A viewer may join after an earlier block was emitted. Never create a
+  // sparse array of missing blocks that the renderer cannot traverse.
+  while (blocks.length < idx) blocks.push({ kind: "text", text: "" })
   const current = blocks[idx]
   if (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end") {
     const prev = current?.kind === "text" ? current.text : ""
@@ -1294,6 +1413,7 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
     const saved = id ? d.pendingTools[id] : undefined
     blocks[idx] = {
       kind: "tool",
+      ...(saved?.truncated && { truncated: true }),
       id,
       name: event.toolName || saved?.name || "",
       argsText: saved?.argsText || "",
@@ -1316,8 +1436,11 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
     const tool = index >= 0 ? blocks[index] : undefined
     // No match (start not arrived / contentIndex mismatch / block finalized): drop this frame
     if (!tool || tool.kind !== "tool") return false
+    if (tool.truncated) return false
     const argsText = tool.argsText + (event.delta || "")
-    blocks[index] = { ...tool, argsText, state: tool.state === "output-available" || tool.state === "output-error" ? tool.state : "input-streaming" }
+    blocks[index] = argsText.length > LIVE_TEXT_MAX_CHARS
+      ? { ...tool, truncated: true, argsText: "", input: undefined }
+      : { ...tool, argsText, state: tool.state === "output-available" || tool.state === "output-error" ? tool.state : "input-streaming" }
   } else if (event.type === "toolcall_end" && event.toolCall) {
     const id = event.toolCall.id || ""
     const input = isRecord(event.toolCall.arguments) ? event.toolCall.arguments : undefined
@@ -1328,7 +1451,8 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
         ...target,
         id: id || target.id,
         name: event.toolCall.name || target.name,
-        input: input || target.input,
+        input: event.toolCall.truncated ? undefined : input || target.input,
+        ...(event.toolCall.truncated && { truncated: true, argsText: "" }),
         state: target.state === "output-available" || target.state === "output-error" ? target.state : "input-available",
       }
     }
@@ -1404,8 +1528,8 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       for (const message of action.messages) appendSettled(d, message)
       // Room switch / reconnect = fresh session: clear pendingTools so old entries never accumulate
       d.pendingTools = {}
-      // Trim first, then detect tail pending bubble; trimming always keeps the last item so live isn't dropped
-      trimTranscript(d)
+      // Bound a pending draft before enforcing the history limit. A single
+      // large in-progress reply must not discard the previous turns.
       // Subscribing/reconnecting mid-generation: pi's in-memory branch includes a stopReason:"pending" assistant message
       // (docs/message-types.md: partial streaming message not yet written to JSONL). Mark it live so subsequent
       // message_update deltas stream instead of dropping and message_end won't duplicate the bubble.
@@ -1414,6 +1538,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         setItem(d, d.items.length - 1, { ...last, live: true })
         d.liveKey = last.key
       }
+      trimTranscript(d)
       return d
     }
     case "append": {
@@ -1443,7 +1568,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       d.bashKey = bashKey
       // Backfill ledger: record prepended items on head count for trim reconciliation (B-6)
       const mark = backfillOf(d)
-      setBackfill(d, { head: mark.head + pageItems.length, trimmed: mark.trimmed })
+      setBackfill(d, { ...mark, head: mark.head + pageItems.length })
       // Byte count updated incrementally during addItem/setItem (no full rescan needed, UI perf M-4).
       // Skip regular trim so explicitly loaded pages aren't dropped immediately, but enforce the higher backfill cap
       // (UI perf M-4) so repeated "Load earlier" clicks evict from head and invalidate cursors cleanly.
@@ -1468,14 +1593,33 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return d
     }
     case "message-preview": {
-      if (!state.liveKey || action.message.role !== "assistant") return state
+      const { message, resume } = action
+      if (message.role !== "assistant") return state
+      const timestamp = stampOf(message.timestamp)
+      if (resume) {
+        // Keep content indices stable across thinking, text and tool
+        // deltas. Skipping an unknown slot would shift all later writes.
+        if (message.stopReason !== "pending" || !timestamp || !Array.isArray(message.content) ||
+            !message.content.length || message.content.length > SNAPSHOT_CONTENT_BLOCKS_MAX ||
+            !message.content.every(liveBlock)) return state
+        if (!state.liveKey) {
+          // A final frame can arrive before a delayed preview. Include
+          // tool-using replies and local stops in the completion fence.
+          for (let i = state.items.length - 1; i >= 0; i--) {
+            const item = state.items[i]
+            if (item.kind === "assistant" && item.timestamp !== undefined && item.timestamp >= timestamp) return state
+          }
+          return reduceTranscript(state, { type: "message-start", message })
+        }
+      }
+      if (!state.liveKey) return state
       const at = indexOfKey(state.items, state.liveKey)
       const item = state.items[at]
       if (item?.kind !== "assistant" || !item.live) return state
-      const timestamp = stampOf(action.message.timestamp)
-      if (timestamp !== undefined && item.timestamp !== undefined && item.timestamp !== timestamp) return state
+      if ((resume || (timestamp !== undefined && item.timestamp !== undefined)) && item.timestamp !== timestamp) return state
       const d = draftOf(state)
-      setItem(d, at, { ...item, blocks: blocksFromContent(action.message.content, d.pendingTools) })
+      setItem(d, at, { ...item, blocks: blocksFromContent(message.content, d.pendingTools) })
+      trimTranscript(d)
       return d
     }
     case "message-start": {

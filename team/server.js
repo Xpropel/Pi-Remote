@@ -332,17 +332,17 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
           });
           return res.end();
         }
-        check(["GET","POST","PATCH","DELETE"].includes(req.method), "method", 405);
+        check(["GET","POST","PUT","PATCH","DELETE"].includes(req.method), "method", 405);
         if (req.method === "GET" && url.pathname === BASE + "openapi.json") {
           check(!url.searchParams.size);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
           return res.end(apiDescription);
         }
         Object.assign(context, resolve(req.method, url));
-        if (context.spec.surface === "auth" || context.spec.surface === "operator") {
+        if (["auth", "operator", "host"].includes(context.spec.surface)) {
           check(!limiter.blocked("login", address), "slow_down", 429);
         }
-        const limit = context.operation === "enrollHost" ? 2400 * 1024 : 200 * 1024;
+        const limit = ["enrollHost", "publishSnapshots"].includes(context.operation) ? 2400 * 1024 : 200 * 1024;
         context.body = req.method === "GET" ? null : await readBody(req, limit);
         check(!closing, "unavailable", 503);
         reply(res, 200, db.withinRequest(context.requestId, () => execute(context, req, limiter)));
@@ -358,7 +358,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         }
         if (!res.headersSent && !res.destroyed) {
           const limited = error.status === 429;
-          const retryable = limited || (error.status === 503 && (req.method === "GET" || !!context.spec?.durable));
+          const retryable = limited || (error.status === 503 && (req.method === "GET" || req.method === "PUT" || !!context.spec?.durable));
           const problem = { code: error.code, retryable };
           if (limited) {
             problem.retryAfterMs = context.actor ? limiter.remaining("admin", context.actor.id) : limiter.remaining("login", address);

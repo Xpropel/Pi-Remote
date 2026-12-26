@@ -1,14 +1,14 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Check, X } from "lucide-react"
 import { t } from "@/i18n/index"
-import { hasTeamCredential } from "@/relay/credentials"
 import {
-  describe, problemOf, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
+  describe, has, problemOf, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
   type TaskSummary, type TeamClient, type TeamProblem,
 } from "./api"
 import { Problem } from "./controls"
+import { sharedInput } from "./sharedInput"
 import type { Result } from "./generated/contract"
-import { limits } from "./generated/models"
+import { hasTeamCredential, limits } from "./generated/models"
 import { taskIssues, taskNames } from "./labels"
 import { usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
@@ -130,15 +130,17 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
 }) {
   const [busy, setBusy] = useState(false)
   const [reason, explain] = useState<string | null>(detail?.explain ? "" : null)
+  const [confirming, confirmDismissal] = useState(false)
   const [problem, setProblem] = useState<TeamProblem>()
   const write = useViewAction(client)
   const long = item.promptBytes > limits.taskPreviewBytes
   const separate = long || item.preview.split(/\r\n|[\r\n\u2028\u2029]/, 9).length > 8
   const complete = detail?.prompt
   const waiting = (separate || !!detail) && !complete
+  const sensitive = hasTeamCredential(complete?.prompt ?? item.preview)
   const needsPrompt = waiting && !item.own
   const decide = async (action: Decision) => {
-    if (busy || needsPrompt || !current) return
+    if (busy || needsPrompt || !current || problem?.privateText || (sensitive && action === "approve")) return
     if (reason !== null && (action !== "reject" || !reason.trim())) return
     setBusy(true)
     setProblem(undefined)
@@ -151,6 +153,7 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
         ...(complete?.reviewId ? { reviewId: complete.reviewId } : {}),
         ...(reason ? { rejectionReason: reason.trim() } : {}),
       })
+      if (action === "dismiss") client.drafts.cancelRevision(item.threadId, item.id)
       refresh()
       completed?.()
     } catch (err) {
@@ -160,15 +163,24 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
   }
   const pending = active(item)
   const time = pending && item.due ? item.due : item.updated ?? item.created
+  const showThread = () => open({ id: item.threadId, title: item.title })
+  const edit = () => {
+    if (busy || !current || waiting || pending || !has(project.bits, "prompt")) return
+    const status = client.drafts.revise(project.id, project.revision, item, complete?.prompt ?? item.preview)
+    if (status === "ready") showThread()
+    else setProblem({ message: status === "busy" ? t("Request in progress") : status === "other"
+      ? t("Finish editing the other request in this session first.")
+      : t("This request changed. Open Tasks to check its current status.") })
+  }
   return (
     <div className="pt-task pt-stack compact">
       <div className="pt-row">
         <strong><bdi>{item.title}</bdi> · <bdi>{item.author}</bdi></strong>
-        <button type="button" className="pt-link pt-open-thread" disabled={busy}
-          onClick={() => open({ id: item.threadId, title: item.title })}>{t("Open session")}</button>
+        <button type="button" className="pt-link pt-open-thread" disabled={busy} onClick={showThread}>{t("Open session")}</button>
       </div>
       <small>{taskNames[item.state]} · <time dateTime={new Date(time).toISOString()}>{new Date(time).toLocaleString()}</time></small>
       {item.issue && <small>{taskIssues[item.issue]}</small>}
+      {sensitive && <small className="pt-error">{t("Remove team keys and codes before sharing this text.")}</small>}
       <p data-preview={separate && !complete || undefined} data-full={!!complete || undefined}>
         {complete?.prompt ?? item.preview + (long ? "…" : "")}
       </p>
@@ -192,24 +204,40 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
           <label className="pt-field">
             {t("Rejection reason")}
             <input type="text" value={reason} autoComplete="off" disabled={busy} maxLength={limits.rejectionUnits}
-              onChange={event => explain(hasTeamCredential(event.target.value) ? "" : event.target.value)} />
+              {...sharedInput(explain, setProblem)} />
           </label>
           <small>{t("The requester will see this reason until they dismiss the task.")}</small>
-          <button className="pt-link pt-note-toggle" disabled={busy} onClick={() => explain(null)}>{t("Discard reason")}</button>
+          <button className="pt-link pt-note-toggle" disabled={busy} onClick={() => {
+            explain(null)
+            setProblem(undefined)
+          }}>{t("Discard reason")}</button>
         </div>
       ) : !needsPrompt && (
         <button className="pt-link pt-note-toggle" disabled={busy || !current}
           onClick={() => detail ? explain("") : show?.(true)}>{t("Add a reason")}</button>
       ))}
       {problem && <Problem problem={problem} />}
-      <div className="pt-row">
-        {item.own ? (
-          <button className="pt-link" disabled={busy || !current} onClick={() => void decide(pending ? "cancel" : "dismiss")}>{pending ? t("Cancel") : t("Dismiss")}</button>
+      {confirming && <small>{t("Remove this task, its saved request and any rejection reason from your history?")}</small>}
+      <div className="pt-row pt-task-actions">
+        {item.own ? pending ? (
+          <button className="pt-link" disabled={busy || !current} onClick={() => void decide("cancel")}>{t("Cancel")}</button>
+        ) : confirming ? (
+          <>
+            <button className="pt-link" disabled={busy} onClick={() => confirmDismissal(false)}>{t("Cancel")}</button>
+            <button className="pt-action destructive" disabled={busy || !current} onClick={() => void decide("dismiss")}>{t("Dismiss")}</button>
+          </>
         ) : (
           <>
-            <button className="pt-action" disabled={busy || !current || needsPrompt || (reason !== null && !reason.trim())}
+            <button className="pt-link" disabled={busy || !current} onClick={() => confirmDismissal(true)}>{t("Dismiss")}</button>
+            {has(project.bits, "prompt") && !waiting && (
+              <button className="pt-action" disabled={busy || !current} onClick={edit}>{t("Edit request")}</button>
+            )}
+          </>
+        ) : (
+          <>
+            <button className="pt-action" disabled={busy || !current || needsPrompt || problem?.privateText || (reason !== null && !reason.trim())}
               onClick={() => void decide("reject")}><X size={16} />{t("Reject")}</button>
-            <button className="pt-action primary" disabled={busy || !current || needsPrompt || reason !== null}
+            <button className="pt-action primary" disabled={busy || !current || needsPrompt || sensitive || reason !== null}
               onClick={() => void decide("approve")}><Check size={16} />{t("Approve")}</button>
           </>
         )}

@@ -201,13 +201,13 @@ test("extension append snapshot: broadcasts delta when anchor matches, requests 
   const seeded = await v.type("snapshot");
   assert.equal(seeded.messages.length, 2);
 
-  c.send({ type: "snapshot", room: ROOM, mode: "append", base: { count: 2, hash: hashOf(asst("a1", 2)) }, messages: [user("u2", 3)] });
+  c.send({ type: "snapshot", room: ROOM, mode: "append", base: { rev: seeded.rev, count: 2, hash: hashOf(asst("a1", 2)) }, messages: [user("u2", 3)] });
   const delta = await v.type("snapshot");
   assert.equal(delta.delta, true);
   assert.equal(delta.baseSeq, seeded.seq);
   assert.deepEqual(delta.messages.map((m) => m.content[0].text), ["u2"]);
 
-  c.send({ type: "snapshot", room: ROOM, mode: "append", base: { count: 3, hash: "bogus" }, messages: [user("u3", 4)] });
+  c.send({ type: "snapshot", room: ROOM, mode: "append", base: { rev: seeded.rev, count: 3, hash: "bogus" }, messages: [user("u3", 4)] });
   const req = await c.type("snapshot_request");
   assert.equal(req.room, ROOM);
 });
@@ -3583,4 +3583,53 @@ test("queue replay shrinks UTF-8 previews, keeps all pending IDs, marks truncati
   assert.deepEqual(replay.map(i=>i.id),items.map(i=>i.id));
   assert(replay.every(i=>i.truncated===true&&i.textLen===text.length&&i.textHash==="11aaff32"&&i.text.isWellFormed()));
   assert(items.every(i=>i.text===text&&!i.truncated));
+});
+
+test("a partial snapshot cannot confirm empty, replace history, or mix into an append acknowledgement", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const { c } = await local(relay);
+  t.after(() => c.close());
+  const send = frame => c.send({ type: "snapshot", room: ROOM, ...frame });
+  const rejected = async (frame, code) => {
+    send(frame);
+    const rejection = await c.type("error", f => f.room === ROOM);
+    assert.equal(rejection.code, code);
+    assert.equal(rejection.retryable, undefined);
+  };
+  await rejected({ truncated: true, dropped: 3, messages: [] }, "history_conflict");
+  assert.notEqual(relay.rooms.peek(ROOM).confirmedEmpty, true);
+  for (const malformed of [{}, { messages: 1 }, { messages: [null] },
+    { mode: "overlap", messages: [] }, { truncated: "false", messages: [] },
+    { dropped: -2, messages: [user("unsafe")] }, { messages: [{ role: "system" }] }]) {
+    await rejected(malformed, "bad_args");
+  }
+  const first = [user("one", 1), asst("two", 2)];
+  send({ messages: first });
+  c.send({ type: "sync", room: ROOM, requestId: "a".repeat(32) });
+  const initial = await c.type("room_registered");
+  assert.equal(initial.requestId, "a".repeat(32));
+  assert.equal(initial.msgCount, 2);
+  const base = { rev: initial.rev, count: 2, hash: initial.lastHash };
+  const later = [user("must not replace the original", 6)];
+  for (const frame of [
+    { messages: [] }, { truncated: true, dropped: 5, messages: later },
+    { dropped: 5, messages: later }, { truncated: true, mode: "append", base, messages: later },
+  ]) await rejected(frame, "history_conflict");
+  c.send({ type: "sync", room: ROOM, requestId: "not a stream identifier" });
+  assert.equal((await c.type("error")).code, "bad_args");
+  send({ mode: "append", base, messages: [user("three", 3)] });
+  for (const requestId of ["b".repeat(32), "c".repeat(32), undefined]) {
+    c.send({ type: "sync", room: ROOM, requestId });
+    const receipt = await c.type("room_registered");
+    assert.equal(receipt.requestId, requestId);
+    assert.equal(receipt.rev, initial.rev);
+    assert.equal(receipt.msgCount, 3);
+  }
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+  v.send({ type: "subscribe", room: ROOM });
+  const snap = await v.type("snapshot");
+  assert.deepEqual(snap.messages.map(m => m.content[0].text), ["one", "two", "three"]);
+  assert.equal(c.frames.filter(f => f.type === "snapshot_request").length, 0);
 });

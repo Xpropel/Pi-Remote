@@ -6,12 +6,50 @@ import fs from "node:fs"
 import path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { stableChunksOf } from "../ui/src/components/pi/conversation/streamChunks.ts"
+import { plainParagraph, plainTableRows, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
 import { splitStreamingMarkdown } from "../ui/src/components/ui/streaming-markdown-core.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 /** marked is installed only under ui/ (not at repo root); load its ESM entry directly from ui/node_modules */
 const { marked } = await import(pathToFileURL(path.join(ROOT, "ui/node_modules/marked/lib/marked.esm.js")).href)
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
+
+test("incremental text keeps CJK punctuation, joined emoji and combining marks intact", () => {
+  const text = "普通的说明，更新了说明。👩🏻‍💻é".repeat(1250)
+  const chunks = plainParagraph(text)
+  assert(chunks.length > 2)
+  assert.equal(chunks.join(""), text)
+  assert(chunks.slice(0, -1).every(chunk => chunk.endsWith("，")))
+  assert.deepEqual(plainParagraph("零💬".repeat(1800)), ["零💬".repeat(1800)])
+})
+
+test("long plain tables keep one accessible header and every GFM cell including empty values", () => {
+  const lines = ["| Revision | Result | Amount |", "| --- | --- | --- |"]
+  for (let i = 0; i < 220; i++) lines.push("| " + i + " | " + (i % 2 ? "已检查 💬" : "") + " | 21.70 |")
+  for (const newline of ["\n", "\r\n"]) {
+    const raw = lines.join(newline)
+    const text = ["### Report", raw, "All done"].join(newline.repeat(2))
+    const sections = replySections(text)
+    assert.equal(sections.join(""), text)
+    const body = sections.find(section => section.startsWith("| Revision"))
+    const table = marked.lexer(body)[0]
+    assert.equal(table.type, "table")
+    const parsed = plainTableRows(body)
+    assert.deepEqual(parsed, lines)
+    assert.deepEqual(
+      parsed.filter((_, i) => i !== 1).map(line => line.slice(1, -1).split("|").map(v => v.trim())),
+      [table.header, ...table.rows].map(row => row.map(cell => cell.text)),
+    )
+    for (const token of ["**done**", "[a](b)", "www.example.org", "a@b.c", "A &amp; B", "<b>x</b>", "a\\|b", "a\tb", "a\0b", "a\u00a0b"]) {
+      assert.equal(plainTableRows(raw.replace("Result", token)), null)
+    }
+    assert.equal(plainTableRows(raw.replace("---", "---:")), null)
+    assert.equal(plainTableRows(raw.slice(0, -1)), null)
+    assert.equal(plainTableRows(raw + newline + "| extra |"), null)
+    assert.equal(plainTableRows(raw + newline + "|".repeat(100_000)), null)
+  }
+})
+
 /** Strip /* *\/ and // comments without touching "https://" inside strings */
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
 

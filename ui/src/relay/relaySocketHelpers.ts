@@ -1,24 +1,12 @@
 /**
- * Socket frame helper functions and history-window runners extracted from
+ * Socket frame helpers extracted from
  * `useRelay.ts` to keep the main hook focused on state wiring.
  */
 import type { MutableRefObject } from "react"
-import { RelayError, errorCode } from "./devices.ts"
-import {
-  HISTORY_DISCOVERY_START,
-  chainInWindow,
-  entryIdOf,
-  findAnchor,
-  headFingerprints,
-  parseEntriesResult,
-  windowStartOf,
-  type ChainEntry,
-  type EntriesResult,
-} from "./history.ts"
+import { RelayError } from "./devices.ts"
 import { authResponseFrame, contentKeyGrantFrame } from "./protocol.ts"
 import { parseContentKeyGrantMsg, parseContentKeyRequestMsg } from "./relayFrameParsers.ts"
 import type { Notice, ViewerListWaiter } from "./relayTypes.ts"
-import type { Transcript } from "./transcript.ts"
 import type { ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
@@ -175,52 +163,4 @@ export function handleViewerListFrame(
   window.clearTimeout(waiter.timer)
   if (Array.isArray(msg.viewers)) waiter.resolve(msg.viewers)
   else waiter.reject(new RelayError("invalid_response", t("Incomplete server response. Please try again.")))
-}
-
-/** Fetch one `get_entries` window, halving `limit` up to 3 times on `payload_too_large`. */
-export async function fetchHistoryWindow(
-  runCommand: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
-  limit: number,
-): Promise<EntriesResult> {
-  let lim = Math.max(1, Math.floor(limit))
-  for (let tries = 0; ; tries += 1) {
-    try {
-      const data = await runCommand("get_entries", { limit: lim })
-      const parsed = parseEntriesResult(data)
-      if (!parsed) throw new RelayError("bad_args", t("get_entries response has an unexpected shape; unable to fetch missing entries"))
-      return parsed
-    } catch (error) {
-      if (errorCode(error) === "payload_too_large" && lim > 64 && tries < 3) {
-        lim = Math.floor(lim / 2)
-        continue
-      }
-      throw error
-    }
-  }
-}
-
-/** Locate the initial history cursor by fingerprinting the current transcript head against expanding windows. */
-export async function discoverHistoryAnchor(args: {
-  items: Transcript["items"]
-  alive: () => boolean
-  fetchWindow: (limit: number) => Promise<EntriesResult>
-  remember: (page: EntriesResult) => void
-}): Promise<{ cursor: { entryId: string; index: number }; chain: ChainEntry[] } | null> {
-  const head = headFingerprints(args.items)
-  if (!head.length) throw new RelayError("bad_args", t("No historical entries available to align with the current transcript"))
-  let limit = HISTORY_DISCOVERY_START
-  for (let round = 0; round < 6; round += 1) {
-    const page = await args.fetchWindow(limit)
-    if (!args.alive()) return null
-    args.remember(page)
-    const tail = page.entries[page.entries.length - 1]
-    const seg = chainInWindow(page, page.leafId || entryIdOf(tail))
-    const hit = findAnchor(seg, head)
-    if (hit) return { cursor: { entryId: hit.id, index: hit.index }, chain: seg }
-    if (windowStartOf(page) <= 0) {
-      throw new RelayError("bad_args", t("Transcript entries don't align with local session entries (possibly due to a recent branch switch). Reopen the session and try again"))
-    }
-    limit *= 2
-  }
-  throw new RelayError("bad_args", t("History is too long to locate the loaded beginning for now. Reopen the session and try again."))
 }

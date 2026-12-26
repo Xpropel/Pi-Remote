@@ -202,6 +202,12 @@ test("stage3-relay store: migration verify-pass / verify-fail / live-writer", as
   assert.equal(s.info("rm").enc, 0);
   let snap = s.snapshot("rm", { limit: 100, maxBytes: 1024 * 1024 });
   assert.equal(snap.items.length, 2, "plaintext generation intact after failed migration");
+  // A self-consistent trailer describing only the last message cannot
+  // remove the unconverted prefix or advance encryption metadata.
+  const before = s.info("rm");
+  res = s.migrateRoom("rm", envs.slice(-1), { msgCount: 1, lastHash: trailer.lastHash }, ENC_META, {});
+  assert.deepEqual(res, { ok: false, reason: "history_incomplete" });
+  assert.deepEqual(s.info("rm"), before);
   // Verified trailer: plaintext generation deleted, enc generation seeded.
   res = s.migrateRoom("rm", envs, trailer, ENC_META, {});
   assert.equal(res.ok, true, JSON.stringify(res));

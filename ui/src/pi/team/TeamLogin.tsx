@@ -7,6 +7,7 @@ import { ModePicker } from "./ModeGate"
 import { isTeamPage } from "./mode"
 import { addressFromTeamPage, describe, enterTeam, savedTeams, saveTeam, TeamClient, teamOrigin } from "./api"
 import { KeyField } from "./controls"
+import { sharedInput } from "./sharedInput"
 
 export function TeamLogin({ initial, notice, onLogin }: {
   initial: string; notice: string; onLogin: (client: TeamClient) => void
@@ -110,7 +111,8 @@ export function TeamLogin({ initial, notice, onLogin }: {
                 : <small>{t("Enter an IP address or domain with an optional port. Use HTTPS outside localhost.")}</small>}
             </div>
             {join && <label className="pt-field">{t("Invited name")}
-              <input value={name} onChange={e => setName(e.target.value)} autoComplete="off" maxLength={64} required />
+              <input value={name} {...sharedInput(setName, issue => setError(issue?.message ?? ""))}
+                autoComplete="off" maxLength={64} required />
             </label>}
             <KeyField key={(join ? "join" : "login") + origin} label={join ? t("Invitation code") : t("Member login key")}
               value={secret} onChange={value => { setSecret(value); setError("") }} />

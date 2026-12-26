@@ -1,13 +1,15 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
-import { ArrowUp, Clock3, Trash2 } from "lucide-react"
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
+import { ArrowDownToLine, ArrowUp, Clock3, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
+import { PiReply } from "@/components/pi/conversation/PiReply"
 import { t } from "@/i18n/index"
-import { limits } from "./generated/models"
+import { hasTeamCredential, historyStates, prompt } from "./generated/models"
 import { localScheduleTimes, utcOffset } from "@/relay/schedule"
-import { problemOf, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
+import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
+import { sharedInput } from "./sharedInput"
 import { taskNames } from "./labels"
-import { TeamReply } from "./TeamReply"
+import { addEarlierPage, fillInterval, holdPage, visibleRows, type ReadingWindow } from "./reading"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type Props = {
@@ -44,22 +46,25 @@ export function Conversation({ client, project, channel, session, tasks, work, c
       close()
     } catch (err) { setFailure(problemOf(err)); setProof(""); setBusy(false) }
   }
+  const header = (jump?: ReactNode) => (
+    <div className="pt-row pt-chat-title">
+      <div className="pt-identity">
+        <strong title={session.title}>{session.title}</strong>
+        <small>{project.device} · {project.name}</small>
+      </div>
+      {jump}
+      {work}
+      {has(project.bits, "delete") && (
+        <button className="pt-icon" aria-label={t("Delete session")} onClick={() => setConfirm(true)}><Trash2 size={17} /></button>
+      )}
+    </div>
+  )
   return (
     <section className="pt-conversation">
-      <div className="pt-row pt-chat-title">
-        <div className="pt-identity">
-          <strong>{session.title}</strong>
-          <small>{project.device} · {project.name}</small>
-        </div>
-        {work}
-        {has(project.bits, "delete") && (
-          <button className="pt-icon" aria-label={t("Delete session")} onClick={() => setConfirm(true)}><Trash2 size={17} /></button>
-        )}
-      </div>
-      {data ? <Transcript client={client} path={path} data={data} channel={channel} readError={error} />
-        : error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button> : <div />}
+      {data ? <Transcript client={client} path={path} data={data} channel={channel} readError={error} header={header} />
+        : <>{header()}{error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button> : <div />}</>}
       {has(project.bits, "prompt") ? (
-        <Composer client={client} project={project} path={path} tasks={tasks} refresh={() => channel.changed(project.id, "tasks")}
+        <Composer client={client} channel={channel} project={project} path={path} tasks={tasks}
           cutoff={!data?.running && data?.messages.at(-1)?.stopReason === "length"} />
       ) : <div className="pt-readonly">{t("Read only. Ask an administrator for permission to send messages.")}</div>}
       {confirm && (
@@ -78,58 +83,12 @@ export function Conversation({ client, project, channel, session, tasks, work, c
 }
 
 type Msg = History["messages"][number]
-type Paging = { previous: Msg[]; bridged: Msg[]; gap: boolean; hasEarlier?: boolean }
-const PROMPT_BYTES = limits.promptBytes
-const encoder = new TextEncoder()
-
-function mergeMessages(a: Msg[], b: Msg[]): Msg[] {
-  if (!a.length) return b
-  if (!b.length) return a
-  const map = new Map<number, Msg>()
-  for (const m of a) map.set(m.seq, m)
-  for (const m of b) map.set(m.seq, m)
-  return [...map.values()].sort((x, y) => x.seq - y.seq)
-}
-
-function reconcilePaging(state: Paging, prior: History, data: History, following: boolean): Paging {
-  if (prior === data) return state
-  if (!data.more) return state.previous.length || state.bridged.length || state.gap || state.hasEarlier !== false
-    ? { previous: [], bridged: [], gap: false, hasEarlier: false } : state
-  const newFirst = data.messages[0]?.seq
-  if (newFirst === undefined) return state
-  if (!state.gap) {
-    const priorLast = prior.messages.at(-1)?.seq
-    if (priorLast === undefined) return state
-    // Keep passive live viewing bounded. Explicitly paged or scrolled-back
-    // history stays in place, with any missing interval marked below.
-    if (!state.previous.length && following) {
-      return state.hasEarlier === undefined ? state : { ...state, hasEarlier: undefined }
-    }
-    if (newFirst <= priorLast) {
-      const moved = prior.messages.filter(m => m.seq < newFirst)
-      return moved.length ? { ...state, previous: mergeMessages(state.previous, moved) } : state
-    }
-    return {
-      previous: mergeMessages(state.previous, prior.messages),
-      bridged: [],
-      gap: true,
-      hasEarlier: state.hasEarlier ?? prior.more,
-    }
-  }
-  const prevLast = state.previous.at(-1)?.seq
-  if (prevLast === undefined) return { ...state, bridged: [], gap: false }
-  if (newFirst <= prevLast) return { ...state, bridged: [], gap: false }
-  const tail = mergeMessages(state.bridged, prior.messages)
-  const tailLast = tail.at(-1)?.seq
-  if (tailLast !== undefined && newFirst <= tailLast) {
-    return { ...state, bridged: tail.filter(m => m.seq < newFirst) }
-  }
-  return state.bridged.length ? { ...state, bridged: [] } : state
-}
+const nearEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 56
+const messageNode = (root: HTMLElement, seq: number) => root.querySelector<HTMLElement>('article[data-team-message="' + seq + '"]')
 
 const UserMessage = memo(function UserMessage({ item }: { item: Msg }) {
   return (
-    <article data-sender="user">
+    <article data-sender="user" data-team-message={item.seq}>
       <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
       <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
     </article>
@@ -159,19 +118,22 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick }
   const text = item?.body ?? (stream?.id === taskId ? stream.text : "")
   useLayoutEffect(() => { if (!item) stick() }, [item, stick, text])
   return (
-    <article data-sender="assistant" data-reconnecting={disconnected || undefined}>
+    <article data-sender="assistant" data-team-message={item?.seq} data-reconnecting={disconnected || undefined}>
       {item ? <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
         : <small>Pi · {disconnected ? t("Reconnecting…") : t("Running")}</small>}
-      <TeamReply text={text} streaming={!item} />
+      <PiReply text={text} streaming={!item} scrollRoot=".pt-transcript" />
       {item?.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )
 })
 
-function Transcript({ client, path, data, channel, readError }: {
+function Transcript({ client, path, data, channel, readError, header }: {
   client: TeamClient; path: string; data: History; channel: Channel; readError?: string
+  header: (jump?: ReactNode) => ReactNode
 }) {
-  const [paging, setPaging] = useState<Paging>({ previous: [], bridged: [], gap: false })
+  const [held, hold] = useState<ReadingWindow>()
+  const gapLabel = useId()
+  const [away, setAway] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<TeamProblem>()
   const list = useRef<HTMLDivElement>(null)
@@ -180,132 +142,206 @@ function Transcript({ client, path, data, channel, readError }: {
   const follow = useRef(true)
   const followedAt = useRef(0)
   const last = useRef(data)
-  const top = useRef<number | null>(null)
+  const anchor = useRef<{ node: HTMLElement; top: number } | null>(null)
   const { preview } = channel
-  // Reconcile tail updates without silently dropping messages when >=40 arrive.
-  useEffect(() => {
+  const pause = useCallback(() => {
+    if (!follow.current) return
+    follow.current = false
+    setAway(true)
+    const current = last.current
+    hold(previous => previous ?? holdPage(current))
+  }, [])
+  useLayoutEffect(() => {
+    const saved = anchor.current
+    const root = list.current
+    if (!saved || !root) return
+    anchor.current = null
+    if (root.contains(saved.node)) {
+      root.scrollTop += saved.node.getBoundingClientRect().top - saved.top
+      followedAt.current = root.scrollTop
+    }
+  }, [held])
+  const stick = useCallback(() => {
+    const el = list.current
+    if (!el) return
+    if (follow.current) {
+      // Find-in-page can move the viewport and expand a deferred block
+      // before the scroll event reaches React. Respect the actual movement
+      // even when a ResizeObserver or new token arrives in that same frame.
+      if (el.scrollTop < followedAt.current - 2 && !nearEnd(el)) pause()
+      else el.scrollTop = el.scrollHeight
+    }
+    followedAt.current = el.scrollTop
+  }, [pause])
+  useLayoutEffect(stick, [held, data, stick])
+  useLayoutEffect(() => {
     const prior = last.current
     last.current = data
     if (prior === data) return
     if (prior.running && data.running !== prior.running && preview.get()?.id === prior.running) preview.clear()
-    setPaging(old => reconcilePaging(old, prior, data, follow.current))
   }, [data, preview])
-  const stick = useCallback(() => {
-    const el = list.current
-    if (!el) return
-    if (top.current != null) {
-      el.scrollTop = el.scrollHeight - top.current
-      top.current = null
-    } else if (follow.current) el.scrollTop = el.scrollHeight
-    followedAt.current = el.scrollTop
-  }, [])
-  useLayoutEffect(stick, [paging, data, stick])
   useLayoutEffect(() => {
     const viewport = list.current
     const body = viewport?.firstElementChild
     if (!viewport || !body || typeof ResizeObserver === "undefined") return
-    // A delayed block layout or the mobile keyboard can resize the content
-    // after the original commit. Never pull a reader back from older text.
-    const observer = new ResizeObserver(() => { if (follow.current) stick() })
+    // Find-in-page can select deferred text before neighboring sections
+    // have their final height. Keep that one hit visible while they settle,
+    // without forcing the browser to lay out every offscreen paragraph.
+    let hit: Range | undefined
+    let frame: number | undefined
+    const release = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      frame = undefined
+      hit = undefined
+    }
+    const reveal = () => {
+      if (!hit || hit.collapsed || !hit.startContainer.isConnected || !document.getSelection()?.rangeCount) return
+      const rect = hit.getBoundingClientRect()
+      const area = viewport.getBoundingClientRect()
+      const margin = Math.min(area.height * .26, 140)
+      if (rect.height > area.height - 2 * margin) return
+      if (rect.top < area.top + margin || rect.bottom > area.bottom - margin) {
+        viewport.scrollTop += rect.top - area.top - area.height / 2
+      }
+    }
+    const selected = () => {
+      release()
+      const selection = document.getSelection()
+      if (!selection?.rangeCount || selection.isCollapsed || selection.anchorNode !== selection.focusNode ||
+        !viewport.contains(selection.anchorNode) || !selection.anchorNode?.parentElement?.closest(".pi-reply-source")) return
+      hit = selection.getRangeAt(0)
+      pause()
+      frame = requestAnimationFrame(reveal)
+    }
+    const observer = new ResizeObserver(() => {
+      if (hit) reveal()
+      else if (follow.current) stick()
+    })
     observer.observe(body)
     observer.observe(viewport)
-    return () => observer.disconnect()
-  }, [stick])
-  const load = async (before: number, apply: (old: Paging, page: History) => Paging) => {
-    if (request.current) return
+    document.addEventListener("selectionchange", selected)
+    document.addEventListener("keydown", release)
+    const gestures = ["wheel", "touchstart", "pointerdown"]
+    for (const event of gestures) viewport.addEventListener(event, release, { passive: true })
+    return () => {
+      release()
+      observer.disconnect()
+      document.removeEventListener("selectionchange", selected)
+      document.removeEventListener("keydown", release)
+      for (const event of gestures) viewport.removeEventListener(event, release)
+    }
+  }, [pause, stick])
+
+  const rows = visibleRows(held, data)
+  const remember = (node: HTMLElement | null | undefined) => {
+    if (node) anchor.current = { node, top: node.getBoundingClientRect().top }
+  }
+  const jumpToLatest = () => {
+    const el = list.current
+    if (!el) return
+    const selection = document.getSelection()
+    if (selection && el.contains(selection.anchorNode)) selection.removeAllRanges()
+    request.current?.abort()
+    request.current = null
+    anchor.current = null
+    setLoading(false)
+    setError(undefined)
+    follow.current = true
+    setAway(false)
+    hold(undefined)
+    el.scrollTop = el.scrollHeight
+    followedAt.current = el.scrollTop
+  }
+  const load = async (direction: "earlier" | "gap") => {
+    const base = held ?? holdPage(data)
+    if (!base || request.current) return
     const controller = request.current = new AbortController()
+    pause()
     setLoading(true)
     try {
-      const page = await client.earlier(path, before, controller.signal, data.thread.projectId)
-      if (controller.signal.aborted) return
-      const el = list.current
-      if (el) top.current = el.scrollHeight - el.scrollTop
-      setPaging(old => apply(old, page))
+      const first = base.messages[0].seq
+      let next: ReadingWindow
+      if (direction === "earlier") {
+        const page = await client.earlier(path, first, controller.signal, data.thread.projectId)
+        if (controller.signal.aborted) return
+        next = addEarlierPage(base, page)
+        if (list.current) remember(messageNode(list.current, first))
+      } else {
+        const after = base.messages.at(-1)!.seq
+        const page = await client.following(path, after, controller.signal, data.thread.projectId)
+        if (controller.signal.aborted) return
+        next = fillInterval(base, page, data.messages.at(-1)!.seq)
+        if (next === base) throw new TeamError("invalid_response")
+        const root = list.current
+        const live = last.current.messages.find(row => row.seq > after)
+        if (root && live) {
+          const node = messageNode(root, live.seq)
+          if (node && node.getBoundingClientRect().top < root.getBoundingClientRect().top) remember(node)
+        }
+      }
+      hold(next)
       setError(undefined)
     } catch (err) {
       if (!controller.signal.aborted) setError(problemOf(err))
     } finally {
-      request.current = null
+      if (request.current === controller) request.current = null
       if (!controller.signal.aborted) setLoading(false)
     }
   }
-  const earlier = async () => {
-    const first = paging.previous[0] || data.messages[0]
-    if (!first) return
-    await load(first.seq, (old, page) => {
-      const latest = last.current
-      const latestFirst = latest.messages[0]?.seq
-      const gapOpened = !old.previous.length && latest.more && latestFirst !== undefined && first.seq < latestFirst
-      return {
-        ...old,
-        previous: mergeMessages(page.messages, old.previous),
-        gap: old.gap || gapOpened,
-        hasEarlier: page.more,
-      }
-    })
-  }
-  const loadGap = async () => {
-    const before = (paging.bridged[0] ?? data.messages[0])?.seq
-    if (before === undefined) return
-    await load(before, (old, page) => {
-      if (!old.gap) return old
-      const prevLast = old.previous.at(-1)?.seq
-      const currentGapBefore = (old.bridged[0] ?? last.current.messages[0])?.seq
-      if (prevLast === undefined || currentGapBefore === undefined) return { ...old, bridged: [], gap: false }
-      const nextFirst = page.messages[0]?.seq
-      const reached = !page.more || nextFirst === undefined || nextFirst <= prevLast
-      if (before !== currentGapBefore) {
-        if (before < currentGapBefore && reached && page.messages.length) {
-          return { ...old, previous: mergeMessages(old.previous, page.messages) }
-        }
-        return old
-      }
-      if (reached) {
-        return {
-          previous: mergeMessages(mergeMessages(old.previous, page.messages), old.bridged),
-          bridged: [],
-          gap: false,
-          hasEarlier: old.hasEarlier,
-        }
-      }
-      return { ...old, bridged: mergeMessages(page.messages, old.bridged) }
-    })
-  }
-  const tailRows = paging.gap ? mergeMessages(paging.bridged, data.messages) : []
-  const rows = paging.gap ? paging.previous : mergeMessages(paging.previous, data.messages)
   const renderRow = (item: Msg) => item.role === "user" ? <UserMessage key={item.seq} item={item} />
     : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick} />
-  const timeline = (paging.gap ? tailRows : rows).map(renderRow)
+  // A single keyed list keeps mounted Markdown, code folding and native
+  // selection intact when a gap opens or closes between the two regions.
+  const timeline = rows.first.map(renderRow)
+  if (rows.gap) timeline.push(
+    <div key="gap" className="pt-gap" role="status">
+      <small id={gapLabel}>{t("Earlier messages haven't loaded yet")}</small>
+      <button type="button" className="pt-link" aria-describedby={gapLabel} onClick={() => void load("gap")} disabled={loading}>
+        {loading ? t("Loading earlier messages…") : t("Load")}
+      </button>
+    </div>,
+  )
+  timeline.push(...rows.recent.map(renderRow))
   if (data.running) timeline.push(
     <Reply key={data.running} taskId={data.running} preview={preview} disconnected={channel.disconnected} stick={stick} />,
   )
   return (
-    <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
-      const el = event.currentTarget
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < 56) {
-        follow.current = true
-        followedAt.current = el.scrollTop
-      } else if (el.scrollTop < followedAt.current - 2) follow.current = false
-    }} onClickCapture={event => {
-      if (event.target instanceof Element && event.target.closest('button[aria-expanded="false"]')) follow.current = false
-    }}>
-      <div className="pt-thread">
-        {(paging.hasEarlier ?? data.more) && <button className="pt-link" onClick={() => void earlier()} disabled={loading}>{t("Earlier messages")}</button>}
-        {error && <Problem problem={error} />}
-        {!rows.length && !tailRows.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
-        {paging.gap && rows.map(renderRow)}
-        {paging.gap && (
-          <div className="pt-gap" role="status">
-            <small>{t("Earlier messages haven't loaded yet")}</small>
-            <button type="button" className="pt-link" onClick={() => void loadGap()} disabled={loading}>
-              {loading ? t("Loading earlier messages…") : t("Load")}
-            </button>
-          </div>
-        )}
-        {timeline}
-        {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
+    <>
+      {header(away && (
+        <button type="button" className="pt-link pt-latest" onClick={jumpToLatest}
+          aria-label={t("Jump to latest")} title={t("Jump to latest")}>
+          <ArrowDownToLine size={19} /><span>{t("Jump to latest")}</span>
+        </button>
+      ))}
+      <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
+        const el = event.currentTarget
+        if (nearEnd(el)) {
+          if (held && !request.current) hold(undefined)
+          if (!follow.current) setAway(false)
+          follow.current = true
+          followedAt.current = el.scrollTop
+        } else if (el.scrollTop < followedAt.current - 2) pause()
+        if (!follow.current && held && rows.recent.length && !request.current) {
+          // The reader has scrolled beyond the retained page. Keep the new
+          // reading position instead, leaving older messages pageable.
+          const next = messageNode(el, rows.recent[0].seq)
+          if (next && next.getBoundingClientRect().top < el.getBoundingClientRect().top) {
+            remember(next)
+            hold(holdPage(data))
+          }
+        }
+      }} onClickCapture={event => {
+        if (event.target instanceof Element && event.target.closest('button[aria-expanded="false"]')) pause()
+      }}>
+        <div className="pt-thread">
+          {rows.earlier && <button className="pt-link" onClick={() => void load("earlier")} disabled={loading}>{t("Earlier messages")}</button>}
+          {error && <Problem problem={error} />}
+          {!timeline.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
+          {timeline}
+          {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
+        </div>
       </div>
-    </div>
+    </>
   )
 }
 
@@ -316,25 +352,84 @@ function scheduleError(times: number[], selected: number | undefined, now = Date
   return ""
 }
 
-function Composer({ client, path, project, tasks, refresh, cutoff }: {
-  client: TeamClient; path: string; project: CurrentProject; tasks: TaskStatus[]; refresh: () => void; cutoff: boolean
+function fitInput(el: HTMLTextAreaElement) {
+  el.style.height = "auto"
+  el.style.height = el.value ? el.scrollHeight + "px" : ""
+}
+
+function Unconfirmed({ discard }: { discard: () => void }) {
+  const [confirm, setConfirm] = useState(false)
+  return (
+    <div className="pt-revision">
+      <small role="status">{confirm ? t("Discard this local draft? A request that reached the server can still run.")
+        : t("Retry will submit this request only if the server hasn’t already accepted it.")}</small>
+      {confirm ? (
+        <div className="pt-row">
+          <button type="button" className="pt-link" onClick={() => setConfirm(false)}>{t("Cancel")}</button>
+          <button type="button" className="pt-action destructive" onClick={discard}>{t("Discard")}</button>
+        </div>
+      ) : <button type="button" className="pt-link" onClick={() => setConfirm(true)}>{t("Discard")}</button>}
+    </div>
+  )
+}
+
+function Composer({ client, channel, path, project, tasks, cutoff }: {
+  client: TeamClient; channel: Channel; path: string; project: CurrentProject; tasks: TaskStatus[]; cutoff: boolean
 }) {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
-  const { message, scheduled, due, busy, occurrence = "" } = draft
+  const { message, scheduled, due, busy, occurrence = "", retry, review } = draft
+  const ready = channel.connected && channel.threadReady
+  // A lost response can leave the source dismissed. In that case an
+  // unchanged operation ID is the only way to recover its receipt safely.
+  const uncertain = !!draft.operationId && !busy
+  const status = useTeamData(client, retry && !draft.operationId && ready
+    ? client.resource("task", { taskId: retry.taskId }) : undefined, channel.tasks)
+  const row = status.data
+  const matched = !!retry && row?.threadId === path && row.projectId === project.id &&
+    row.revision === retry.taskRevision && historyStates.some(state => state === row.state)
+  const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.tasks)))
   const times = scheduled && due ? localScheduleTimes(due) : []
   const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
-  const [error, setError] = useState<TeamProblem>()
+  const [issue, report] = useState<{ source?: string; problem: TeamProblem }>()
+  const error = issue?.source === retry?.taskId ? issue?.problem : undefined
+  const setError = (problem?: TeamProblem) => report(problem && { source: retry?.taskId, problem })
   const input = useRef<HTMLTextAreaElement>(null)
+  const sensitive = !!retry && hasTeamCredential(message)
+  const canSend = !busy && !review && !!message.trim() && authorized && !sensitive && !error?.privateText
+  const info = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = info.current
+    if (!el) return
+    if (!scheduled && !error && !review && !uncertain) { el.scrollTop = 0; return }
+    // Editing can shrink the visible viewport separately from the page.
+    // Bring the active date or validation message back above the editor.
+    const reveal = () => { el.scrollTop = el.scrollHeight }
+    reveal()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(reveal)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [scheduled, error, retry?.taskId, review, uncertain])
+  useLayoutEffect(() => {
+    const el = input.current
+    if (!el) return
+    fitInput(el)
+    if (retry?.taskId) {
+      el.setSelectionRange(0, 0)
+      el.scrollTop = 0
+    }
+  }, [path, retry?.taskId])
   const change = (patch: Partial<typeof draft>) => {
+    if (busy || uncertain || drafts.get(path) !== draft) return
     setError(undefined)
-    drafts.put(project.id, project.revision, path, { ...draft, ...patch, operationId: undefined, submittedDue: undefined })
+    drafts.put(project.id, project.revision, path, { ...draft, ...patch, review: undefined, operationId: undefined, submittedDue: undefined })
   }
+  const messageInput = sharedInput(value => change({ message: value }), setError)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    const trimmed = message.trim()
-    if (drafts.get(path).busy || !trimmed) return
-    if (encoder.encode(trimmed).byteLength > PROMPT_BYTES) {
+    if (drafts.get(path) !== draft || !canSend) return
+    if (!prompt.is(message)) {
       setError({ message: t("Enter a message of up to 32 KB.") })
       return
     }
@@ -349,42 +444,59 @@ function Composer({ client, path, project, tasks, refresh, cutoff }: {
     setError(undefined)
     try {
       await client.write("submitTask", { threadId: path }, {
-        projectRevision: project.revision, operationId, message: trimmed, due: date,
+        projectRevision: project.revision, operationId, message, due: date,
+        ...(retry ? { retryOf: { taskId: retry.taskId, taskRevision: retry.taskRevision } } : {}),
       })
       drafts.settle(path, operationId, true)
-      refresh()
-      if (input.current) input.current.style.height = ""
+      channel.changed(project.id, "tasks")
+      if (input.current && !drafts.get(path).message) input.current.style.height = ""
     } catch (err) {
-      drafts.settle(path, operationId, false)
+      drafts.settle(path, operationId, false, rejectedWrite(err))
       setError(problemOf(err))
     }
   }
   return (
     <form className="pt-compose" onSubmit={e => void submit(e)}>
-      <div className="pt-compose-hints">
-        {cutoff && !message && !scheduled && !tasks.some(task => ["queued", "approval", "running"].includes(task.state)) && (
-          <button type="button" className="pt-link" disabled={busy} onClick={() => {
-            change({ message: t("Continue the previous answer from where it stopped.") })
-            input.current?.focus()
-          }}>{t("Continue")}</button>
+      <div ref={info} className="pt-compose-info">
+        {retry && !uncertain && (
+          <div className="pt-revision">
+            <div className="pt-row">
+              <strong>{t("Editing a previous request")}</strong>
+              <button type="button" disabled={busy} className="pt-link" onClick={() => {
+                setError(undefined)
+                drafts.cancelRevision(path, retry.taskId)
+              }}>{t("Cancel editing")}</button>
+            </div>
+            {status.error ? <button type="button" className="pt-link" onClick={channel.refresh}>{status.error} · {t("Retry")}</button>
+              : row && !matched ? <small className="pt-error" role="alert">{t("This request changed. Open Tasks to check its current status.")}</small>
+                : !busy && !authorized && <small>{t("Loading…")}</small>}
+            {retry.mayHaveRun && <small>{t("The worker may already have received this message. Check the conversation before sending again.")}</small>}
+            {retry.wasScheduled && !scheduled && <small>{t("The old schedule was cleared. Choose a new time or send now.")}</small>}
+            {retry.held && <small>{t("Your earlier draft will return after you send or cancel.")}</small>}
+          </div>
         )}
-        {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
-        {project.approval && <small role="status">{project.reviewerAvailable === false
-          ? t("No other member can approve your messages. Ask an administrator to assign another reviewer.")
-          : t("Another member must approve each message.")}</small>}
-        {tasks.length > 0 && <small role="status">{taskNames[tasks[0].state]} · {t("Tasks")} {tasks.length}</small>}
-        {error && <Problem problem={error} />}
-      </div>
-      <div className="pt-compose-box">
+        <div className="pt-compose-hints">
+          {cutoff && !retry && !message && !scheduled && !tasks.some(task => ["queued", "approval", "running"].includes(task.state)) && (
+            <button type="button" className="pt-link" disabled={busy} onClick={() => {
+              change({ message: t("Continue the previous answer from where it stopped.") })
+              input.current?.focus()
+            }}>{t("Continue")}</button>
+          )}
+          {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
+          {project.approval && <small role="status">{project.reviewerAvailable === false
+            ? t("No other member can approve your messages. Ask an administrator to assign another reviewer.")
+            : t("Another member must approve each message.")}</small>}
+          {tasks.length > 0 && <small role="status">{taskNames[tasks[0].state]} · {t("Tasks")} {tasks.length}</small>}
+        </div>
         {scheduled && (
           <div className="pt-field">
             <label className="pt-field">{t("Send at local time")}
-              <input type="datetime-local" required value={due} disabled={busy}
+              <input type="datetime-local" required value={due} disabled={busy || uncertain}
                 onChange={e => change({ due: e.target.value, occurrence: "" })} />
             </label>
             <small>{Intl.DateTimeFormat().resolvedOptions().timeZone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
             {times.length > 1 && (
-              <select aria-label={t("UTC offset")} value={occurrence} disabled={busy}
+              <select aria-label={t("UTC offset")} value={occurrence} disabled={busy || uncertain}
                 onChange={event => change({ occurrence: event.currentTarget.value })}>
                 <option value="">{t("UTC offset")}</option>
                 {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
@@ -392,24 +504,56 @@ function Composer({ client, path, project, tasks, refresh, cutoff }: {
             )}
           </div>
         )}
+        {error && <Problem problem={error} />}
+        {sensitive && !error?.privateText && (
+          <small className="pt-error" role="alert">{t("Remove team keys and codes before sharing this text.")}</small>
+        )}
+        {error?.privateText && (
+          <button type="button" className="pt-link" onClick={() => setError(undefined)}>{t("Dismiss")}</button>
+        )}
+        {review ? (
+          <div className="pt-revision">
+            <div className="pt-row">
+              <strong role="status">{t("Previous draft restored")}</strong>
+              <button type="button" className="pt-link" onClick={() => {
+                if (drafts.get(path) !== draft) return
+                drafts.put(project.id, project.revision, path, { ...draft, review: undefined })
+                input.current?.focus()
+              }}>{t("Resume draft")}</button>
+            </div>
+          </div>
+        ) : uncertain && (
+          <Unconfirmed key={draft.operationId} discard={() => {
+            if (drafts.get(path) !== draft) return
+            setError(undefined)
+            if (retry) drafts.cancelRevision(path, retry.taskId)
+            else {
+              drafts.put(project.id, project.revision, path, { message: "", due: "", scheduled: false })
+              if (input.current) input.current.style.height = ""
+            }
+          }} />
+        )}
+      </div>
+      <div className="pt-compose-box">
         <div className="pt-compose-row">
           {has(project.bits, "schedule") && (
             <button type="button" className="pt-icon" aria-pressed={scheduled} aria-label={t("Schedule message")}
-              onClick={() => change({ scheduled: !scheduled })} disabled={busy}><Clock3 size={18} /></button>
+              onClick={() => change({ scheduled: !scheduled })} disabled={busy || uncertain}><Clock3 size={18} /></button>
           )}
-          <textarea rows={1} ref={input} aria-label={t("Message")} placeholder={t("Message Pi")} readOnly={busy} value={message}
-            onChange={e => {
-              change({ message: e.target.value })
-              e.target.style.height = "auto"
-              e.target.style.height = e.target.scrollHeight + "px"
+          <textarea rows={1} ref={input} aria-label={t("Message")} placeholder={t("Message Pi")} readOnly={busy || uncertain} value={message}
+            onPaste={messageInput.onPaste}
+            onChange={event => {
+              if (messageInput.onChange(event)) fitInput(event.currentTarget)
             }}
             onKeyDown={e => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && window.matchMedia("(pointer:fine)").matches) {
+              if (!retry && !review && !uncertain && e.key === "Enter" && !e.shiftKey &&
+                !e.nativeEvent.isComposing && window.matchMedia("(pointer:fine)").matches) {
                 e.preventDefault()
                 e.currentTarget.form?.requestSubmit()
               }
             }} />
-          <button className="pt-send" type="submit" aria-label={scheduled ? t("Schedule") : t("Send")} disabled={busy || !message.trim()}>
+          <button className="pt-send" type="submit" aria-label={uncertain ? t("Retry") : scheduled ? t("Schedule") : retry ? t("Send again") : t("Send")}
+            disabled={!canSend}>
             <ArrowUp size={19} strokeWidth={2.4} />
           </button>
         </div>

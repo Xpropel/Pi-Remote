@@ -64,6 +64,98 @@ async function personal(page: Page, native: boolean, content: string | Record<st
 }
 
 for (const layout of ["desktop", "Android"] as const) {
+  test(layout + " labels excerpts and keeps incomplete commands and citations inert", async ({ page }) => {
+    const phone = layout === "Android"
+    await page.setViewportSize(phone ? { width: 320, height: 720 } : { width: 1440, height: 900 })
+    const reads = await personal(page, phone, [
+      { role: "user", truncated: true, content: "Beginning\n…\nEnd" },
+      { role: "assistant", truncated: true, content: [
+        { type: "text", text: "[Missing … context](private.md)" },
+        { type: "toolCall", id: "slot", name: "read", arguments: {}, truncated: true },
+      ] },
+      { role: "toolResult", toolCallId: "slot", toolName: "read", content: "Some output\n…\nThe end", truncated: true },
+      { role: "assistant", content: "After the excerpt" },
+      { role: "bashExecution", truncated: true, command: "Incomplete … command", output: "Some lines" },
+      { role: "user", content: "Later question" },
+      { role: "assistant", content: "Later reply" },
+    ].map((item, i) => ({ ...item, timestamp: Date.now() + i })))
+    const notes = page.locator('[data-pi-part="partial-message"]')
+    await expect(notes).toHaveCount(3)
+    await expect(notes.first()).toContainText("Open the original in Pi on your computer")
+    await expect(page.getByText("[Missing … context](private.md)", { exact: true })).toBeAttached()
+    await expect(page.locator("[data-pi-citation-pill]")).toHaveCount(0)
+    await expect(page.locator('[data-pi-part="terminal-card"]')).toHaveCount(0)
+    const copy = '[data-cw-id="pi-reply-copy"]'
+    const turn = page.locator('[data-pi-part="turn"]')
+    await expect(turn.filter({ hasText: "After the excerpt" }).locator(copy)).toBeHidden()
+    await expect(turn.filter({ hasText: "Later reply" }).locator(copy)).toBeVisible()
+    const tool = page.locator('[data-pi-part="partial-tool"]')
+    await expect(tool).toHaveCount(1)
+    await tool.getByRole("button", { name: /Partial tool details/ }).click()
+    await expect(tool).toContainText("The end")
+    expect(reads).toEqual([])
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  })
+
+  test(layout + " supports cross-node find, exact selection and unwrapped minified code", async ({ page }) => {
+    const phone = layout === "Android"
+    await page.setViewportSize(phone ? { width: 320, height: 700 } : { width: 1440, height: 900 })
+    const text = "前".repeat(1024) + "，唯一目标" + "汉字。保留原文💬👩🏻‍💻".repeat(720)
+    const line = "const report = check(cache.latest(), nextValue)".repeat(1600)
+    await personal(page, phone, [text, "```js\n" + line + "\n```"].join("\n\n"))
+    const code = page.locator('[data-pi-part="code-block"] code')
+    await expect(code).toHaveText(line)
+    expect(await code.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
+    const para = page.locator("p").filter({ hasText: "唯一目标" })
+    await expect(para).toHaveCount(1)
+    const result = await para.evaluate((el, text) => {
+      const selection = getSelection()!
+      selection.selectAllChildren(el)
+      const exact = selection.toString() === text && el.textContent === text
+      selection.removeAllRanges()
+      const browser = window as Window & { find: (s: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean }
+      const found = browser.find("前，唯一目标", true, false, true)
+      return { exact, found, selected: selection.toString(), fits: document.documentElement.scrollWidth <= innerWidth }
+    }, text)
+    expect(result).toEqual({ exact: true, found: true, selected: "前，唯一目标", fits: true })
+  })
+
+  test(layout + " keeps long tables accessible and opens a file from the correct earlier turn", async ({ page }) => {
+    const phone = layout === "Android"
+    await page.setViewportSize(phone ? { width: 360, height: 800 } : { width: 1440, height: 900 })
+    const remote: string[] = []
+    await page.route("https://example.invalid/**", route => {
+      remote.push("unexpected image request")
+      return route.abort()
+    })
+    const rows = Array.from({ length: 288 }, (_, i) =>
+      "| " + i + " | " + (i === 272 ? "index.ts" : "更新完成") + " | Report | 25.67 |")
+    const table = ["| Revision | Result | Entry | Cost |", "| --- | --- | --- | --- |", ...rows].join("\n")
+    const content = "# Previous review\n\n" + table + "\n\n![Review diagram](https://example.invalid/review.png)"
+    const ref = (dir: string) => [
+      { role: "assistant", content: [{ type: "toolCall", id: dir, name: "read", arguments: { path: dir + "/index.ts" } }] },
+      { role: "toolResult", toolCallId: dir, toolName: "read", content: [{ type: "text", text: dir }] },
+    ]
+    const reads = await personal(page, phone, [
+      ...ref("alpha"), { role: "assistant", content },
+      { role: "user", content: "Inspect a different file" },
+      ...ref("beta"), { role: "assistant", content: "Review done." },
+    ].map((item, i) => ({ ...item, timestamp: Date.now() + i })))
+    const report = page.getByRole("table")
+    await expect(report).toHaveCount(1)
+    await expect(report.getByRole("columnheader")).toHaveText(["Revision", "Result", "Entry", "Cost"])
+    await expect(report.locator("tbody tr")).toHaveCount(rows.length)
+    await expect(report.locator("tbody tr").last()).toContainText("287")
+    await expect(page.getByText("Review diagram", { exact: true })).toBeAttached()
+    expect(remote).toEqual([])
+    expect(reads).toEqual([])
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    const file = report.getByRole("link", { name: "index.ts", exact: true })
+    await file.focus()
+    await file.press("Enter")
+    await expect.poll(() => reads).toEqual(["alpha/index.ts"])
+  })
+
   for (const ambiguous of [false, true]) {
     test(layout + " file links stay with their source turn" + (ambiguous ? " and offer a choice for duplicate paths" : ""), async ({ page }) => {
       const phone = layout === "Android"

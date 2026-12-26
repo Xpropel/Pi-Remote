@@ -1,6 +1,7 @@
 "use strict";
 /** Rooms: in-memory room registry, list broadcasts, resend fallback, image downsizing, and local socket ownership */
 const crypto = require("node:crypto");
+const livePreview = require("./livePreview");
 const { SessionChanges } = require("./sessionChanges");
 const { RosterPublisher } = require("./roster");
 const { turnTransition } = require("./turn");
@@ -27,6 +28,7 @@ function cancelResend(room) {
 function disposeRoom(room) {
   if (!room) return;
   cancelResend(room);
+  livePreview.reset(room);
   releaseSnapshot(room);
 }
 
@@ -717,7 +719,8 @@ function restartResend(config, transcriptStore, room) {
       sendCachedTaskList(viewer, room, config);
       sendCachedAgentState(viewer, room, config);
       sendCachedRemoteQueue(viewer, room, config);
-      sendCachedAssistant(viewer, room, config, transcriptStore);
+      if (room.contentKeyHost) livePreview.request(viewer, room, config);
+      else sendCachedAssistant(viewer, room, config, transcriptStore);
       sendCachedTools(viewer, room, config);
       sendCachedToolEnds(viewer, room, config);
       sendCachedAutoRetry(viewer, room, config);
@@ -2109,6 +2112,7 @@ function clearSessionState(room, { keepSchedules = false } = {}) {
   if (!keepSchedules && room._scheduleRef && typeof room._scheduleRef.engine.retireRoom === "function") {
     try { room._scheduleRef.engine.retireRoom(room.id); } catch {}
   }
+  livePreview.reset(room);
   const hadTurnEnd = !!room.lastTurnEnd;
   room.queue = null;
   room.compaction = null;

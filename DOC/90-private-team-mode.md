@@ -6,6 +6,8 @@ One private group can share a set of projects. Everyone uses the same web or mob
 
 Use this only with a trusted server operator, administrators and device owners. Team messages, queued text and shared file snapshots are readable on the team server. HTTPS protects transport. Personal encrypted rooms remain in the personal service. Keep sensitive or end-to-end encrypted work there.
 
+Put member keys and codes only in the designated fields. The app blocks recognizable team credentials in shared text and keeps the previous message draft if you paste one by mistake. Check the draft before sending. Other secrets can still be shared accidentally. If you exposed a key, ask an administrator to reset it immediately.
+
 ## Sign in as a member
 
 1. Open **Team** on the sign-in screen. If already in a personal account, use **Settings → General → Switch server** to return to sign-in. The web page served by the team server opens in Team mode.
@@ -63,9 +65,25 @@ npm run team -- enroll --server https://group.example.net \
 ```
 
 - `--grant-owner` designates the **requesting administrator** as contact and gives that member all seven rights on this project. Omit it to start with no grants. If you are the only administrator you cannot grant yourself access in the editor. The local device owner can grant it at enrollment.
-- `--share README.md` optionally shares that text file as a snapshot. Repeat for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. This is not a secret scanner. Changes after enrollment do not update the snapshots.
+- `--share README.md` optionally shares that text file as a snapshot. Repeat for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. Check files manually for other sensitive information. Local edits stay private until you publish an update.
 - Add `--require-approval` to require a different authorized reviewer for every message, including scheduled ones. Have at least two members with the right grants before enabling it.
 - If a code is lost or expires, choose **New enrollment code**. In a noninteractive setup `--confirm PROJECT_ID` must match the verified registration. Delete the spent code file after enrollment.
+
+### Update shared files on the enrolled device
+
+The device owner can update the shared snapshots while Pi is running. Members keep their permissions and sessions. Running work and scheduled messages continue. The server cannot browse the device or request a local file.
+
+Use the existing host directory. First inspect what is shared. Then preview the complete replacement list, including any files you want to keep.
+
+```sh
+npm --silent run team -- snapshots --host-dir "$HOME/team-hosts/atlas"
+npm --silent run team -- snapshots --host-dir "$HOME/team-hosts/atlas" \
+  --root "$HOME/work/atlas" --share README.md --share docs/plan.txt --check
+```
+
+**Omitted files will stop being shared.** Check `added`, `updated`, `removed` and `kept`. To approve, repeat the second command without `--check` and confirm in the terminal. For a noninteractive run, replace `--check` with `--confirm CHANGE_ID`, using the exact `confirmation` value shown in the preview. If anything has changed, review a new preview.
+
+To withdraw all snapshots, use `snapshots --host-dir "$HOME/team-hosts/atlas" --clear --check`, then confirm the removal the same way. The local files stay in place. If the result is uncertain, run the inspection command again. Members with an open file can select **Open updated file** when its contents change. Prior copies cannot be recalled.
 
 ### Recover an interrupted enrollment
 
@@ -123,11 +141,14 @@ The server asks for the acting member’s own key to confirm administrative writ
 ### During a conversation
 
 - Use **Older** and **Newer** to browse the project's sessions. Your selected conversation and unsent draft stay open as you page through the list. Returning to the list restores your previous position when possible. **Earlier messages** loads older parts of a long conversation.
+- Reading an earlier reply holds your place as new messages arrive. If a gap appears, choose **Load** to continue reading in order, or **Jump to latest** to return to live output. Browser search covers the loaded messages. Older pages remain available after you move on.
 - If the live reply is interrupted, the app marks the gap and checks the saved conversation again. A missing fragment can change the meaning of a sentence. Check the completed reply before acting on it.
-- After a connection error, retry creation in the same dialog with the original title. The server returns the original session. Opening a fresh dialog can still create a separate session with the same title.
+- If the app cannot confirm a submission, choose **Retry** to send the exact same request. The server creates the message or session only if it hasn't already done so. For session creation, stay in the same dialog. A fresh dialog can create a separate session with the same title. **Discard** removes only the local draft. Check **Tasks** to cancel any accepted work.
 - In **Tasks**, switch between **My tasks**, **Reviews** and **History** when several sections have work. Each has its own total and **Older** and **Newer** controls. Use **View full request** before deciding on a long prompt. **Open session** shows the shared context. Changing an approver's permissions refreshes affected team members' open task lists.
 - On **Shared projects**, choose **Reviews** to find requests you can decide across all project pages. Select a project to open its review queue. If nobody else can approve your messages, ask an administrator to assign another reviewer. You can cancel a waiting message from **My tasks**.
 - Use **Add a reason** before rejecting a request to explain what needs to change. Only the requester can read the saved reason in **History**. Dismissing the task clears the reason and the retained prompt. A key or permission change for the requester also clears the reason.
+- In **History**, choose **Edit request** to revise a rejected, missed, interrupted or failed request in its original session. For a long request, choose **View full request** first. Check the conversation before resending. The worker may already have received the earlier prompt. Dispatched messages stay visible, but Pi skips unanswered requests when it reads the conversation for a later turn.
+- Choose **Send again** or set a new time. The earlier schedule is cleared. Current permissions and approval rules apply. The previous draft returns when you send successfully or **Cancel editing**. After a successful submission, edit that draft or choose **Resume draft** before sending it. The earlier task leaves your history. **Dismiss** also clears a saved request and any rejection reason after confirmation.
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
 - A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
 

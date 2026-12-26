@@ -23,6 +23,18 @@ function requireContentKey(socket, device) {
     throw new ReadFailure("crypto_required");
   }
   if (viewer.ackFp !== computer.ackFp) throw new ReadFailure("key_mismatch");
+  return viewer.ackFp;
+}
+
+// Content reads can outlive a key change on either connection. Even
+// when both have rotated together, discard a reply to the old request.
+function contentGrant(socket, device) {
+  const owner = device.conn;
+  const initial = requireContentKey(socket, device);
+  return () => {
+    if (device.conn !== owner) throw new ReadFailure("device_offline");
+    if (requireContentKey(socket, device) !== initial) throw new ReadFailure("key_mismatch");
+  };
 }
 
 function checkPage(input, data, rows) {
@@ -41,4 +53,4 @@ function publishChange({ rooms, config, accountId }, op, { deviceId, revision, w
   broadcast(peers, { type: "update", op, data }, config);
 }
 
-module.exports = { projectTarget, requireContentKey, checkPage, publishChange };
+module.exports = { projectTarget, requireContentKey, contentGrant, checkPage, publishChange };

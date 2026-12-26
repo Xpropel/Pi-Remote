@@ -94,6 +94,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const { frame: homeRef, remember: rememberProject } = useListReturn(JSON.stringify(projectQuery), !selected && !!home.data)
   const details = useTeamData(client, channel.projectReady && projectId ?
     client.resource("project", { projectId }) : undefined, channel.project, {
+      restart: channel.files,
       onData: ({ project }) => {
         client.drafts.prune((id, _thread, revision) => id !== project.id ||
           (revision === project.revision && has(project.bits, "prompt")))
@@ -115,6 +116,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   }, [needProject, projectModule])
   const ProjectView = projectModule?.ProjectView
   const project = details.data?.project
+  const files = channel.connected && !details.error && (details.generation ?? -1) >= channel.files ? details.data?.files : undefined
   const error = selfState.error || details.error || home.error
   const backRef = useRef<() => boolean>(() => false)
   const back = () => {
@@ -164,7 +166,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
           ) : t("Connecting…")}
         </div>
       ) : managing ? <Administration client={client} self={data} channel={channel} />
-        : project && ProjectView ? <ProjectView key={project.id + project.revision} client={client} project={project} files={details.data!.files}
+        : project && ProjectView ? <ProjectView key={project.id + project.revision} client={client} project={project} files={files} filesError={details.error}
             inbox={!!selected?.inbox} clearInbox={() => setProject(item => item && { ...item, inbox: false })}
             channel={channel} thread={thread} select={setThread} phone={phone} />
           : selected ? <div className="pt-empty">{error ? null : failed ? <LoadFailure /> : t("Loading…")}</div> : (
