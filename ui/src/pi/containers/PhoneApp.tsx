@@ -464,7 +464,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
       confirm: row.confirm
         ? { ...row.confirm, busy: answering === row.key, onAllow: () => answer(row, "allow"), onDeny: () => answer(row, "deny") }
         : undefined,
-      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key, row.entry.at) : undefined,
+      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key, row.entry.receiptId) : undefined,
     })),
   }))
   return (

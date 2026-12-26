@@ -1,3 +1,4 @@
+import { inboxMutation } from "./helpers/inbox.cjs"
 // R3-1 attention recovery channel cross-half integration (round 3 review A-4):
 // Previously the relay half and UI half never met in the same test. This test starts a
 // real relay, feeds its emitted room_attention frames and room_list snapshots verbatim
@@ -204,12 +205,12 @@ test("real relay frames -> UI seed merge chain: live frame / snapshot / dual-pat
   t.after(() => v2.close())
   v2.send({ type: "subscribe", room: ROOM })
   await v2.type("subscribed")
-  assert.ok(fresh.caps.includes("inbox.read"))
+  assert.ok(fresh.caps.includes("room.inbox"))
   const unread = fresh.inbox.find(entry => entry.roomId === ROOM && entry.subkind === "turn")
   assert.equal(unread.at, liveFrame.lastTurnEnd.at)
   assert.equal(relay.rooms.peek(ROOM).lastTurnEnd.at, unread.at, "subscribe alone must preserve the unread summary")
-  v2.send({ type: "inbox_dismiss", key: unread.key, seenIn: ROOM, expectedAt: unread.at, id: "visible" })
-  assert.equal((await v2.type("ack", f => f.id === "visible")).ok, true)
+  v2.send(inboxMutation(unread, "inbox.read", "visible"))
+  assert.equal((await v2.type("result", f => f.id === "visible")).ok, true)
   const clearFrame = await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null)
   const parsedClear = roomAttentionSeedOf(clearFrame.room, clearFrame.lastTurnEnd)
   assert.ok(parsedClear && parsedClear.seed === null, "null frame signals cleared state")

@@ -1,5 +1,6 @@
 "use strict";
 const fs = require("node:fs");
+const runtime = require("./extension-runtime.cjs");
 const path = require("node:path");
 const { autoProfilePath, planAutoProfile, writeAutoProfile } = require("./attach-env.cjs");
 const { readCurrent, recoverChanges, saveChanges } = require("./local-config.cjs");
@@ -8,7 +9,16 @@ const extension = profile => path.join(path.dirname(profile), "extensions", "pi-
 const journal = profile => path.join(path.dirname(profile), ".pi-remote-extension.pending");
 
 function recoverSync(profile, check = false) {
-  return recoverChanges(journal(profile), [extension(profile), profile], { check });
+  const pending = journal(profile);
+  const record = readCurrent(pending);
+  if (!record) return false;
+  const files = [extension(profile), profile];
+  // Only choose between fixed, locally derived destination lists.
+  // recoverChanges verifies the complete scope and private undo record.
+  try {
+    if (JSON.parse(record.toString("utf8")).before?.length === 3) files.unshift(runtime.runtimePath(files[0]));
+  } catch {}
+  return recoverChanges(pending, files, { check });
 }
 
 function linked(source, dest) {
@@ -25,7 +35,7 @@ function linked(source, dest) {
 
 function extensionMatches(source, dest) {
   if (linked(source, dest)) return true;
-  return !!readCurrent(dest)?.equals(fs.readFileSync(source));
+  return runtime.matches(fs.readFileSync(source), dest, readCurrent(dest));
 }
 
 function syncProfile({ root = path.resolve(__dirname, "../.."), env = process.env,
@@ -43,9 +53,18 @@ function syncProfile({ root = path.resolve(__dirname, "../.."), env = process.en
   } else {
     const prior = readCurrent(dest);
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-    saveChanges(journal(profileFile), [dest, profileFile], [prior, plan.prior], [next, plan.next]);
+    const install = runtime.plan(next, dest);
+    const files = [dest, profileFile], before = [prior, plan.prior], after = [install.entry, plan.next];
+    if (install.next) {
+      files.unshift(runtime.runtimePath(dest));
+      before.unshift(install.before);
+      after.unshift(install.next);
+    }
+    saveChanges(journal(profileFile), files, before, after);
     if (!extensionMatches(source, dest)) throw new Error("Extension verification failed. Retry after checking the installed files.");
-    if (!prior?.equals(next)) write("OK extension synced. Restart Pi to load the update.");
+    if (!prior?.equals(install.entry) || (install.next && !install.before?.equals(install.next))) {
+      write("OK extension synced. Restart Pi to load the update.");
+    }
   }
   if (process.platform !== "win32" && (fs.statSync(profileFile).mode & 0o077)) fs.chmodSync(profileFile, 0o600);
   return plan.profile;

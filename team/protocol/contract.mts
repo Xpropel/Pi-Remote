@@ -34,6 +34,7 @@ const empty = object({})
 const guard = { version: revision, proof: optional(credential) }
 const projectGuard = { ...guard, projectRevision: revision }
 const write = { operationId, projectRevision: revision }
+const submission = { ...write, message: prompt, due: optional(nullable(timestamp)) }
 const transition = { ...write, taskRevision: revision }
 const review = { ...transition, reviewId: optional(id) }
 const team = model("Team", object({ id, name }))
@@ -97,9 +98,10 @@ export const operations = {
     dispatched: nullable(timestamp), due: nullable(timestamp), updated: nullable(timestamp), issue: taskIssue,
   })),
   taskPrompt: read("tasks/{taskId}/prompt", "member", taskPrompt, object({ revision: sequence })),
-  submitTask: action("POST", "threads/{threadId}/tasks", "member", object({
-    ...write, message: prompt, due: optional(nullable(timestamp)), retryOf: optional(retrySource),
-  }), taskResult, true),
+  submitTask: action("POST", "threads/{threadId}/tasks", "member", union(
+    object({ ...submission, retryOf: optional(retrySource) }),
+    object({ ...submission, replacePending: retrySource }),
+  ), taskResult, true),
   decideTask: action("POST", "tasks/{taskId}/decisions", "member", union(
     object({ ...transition, action: choice("cancel", "dismiss") }),
     object({ ...review, action: literal("approve") }),

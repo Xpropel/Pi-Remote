@@ -47,6 +47,9 @@ public class LiveUpdateService extends Service {
     public static final String ACTION_CLEAR = "com.piremote.app.action.LIVE_CLEAR";
     public static final String ACTION_DEMO = "com.piremote.app.action.LIVE_DEMO";
 
+    static final String EXTRA_TICKET = "ticket";
+    static final LiveUpdateOrder updates = new LiveUpdateOrder();
+
     public static final String EXTRA_PHASE = "phase";
     public static final String EXTRA_CHIP = "chip";
     public static final String EXTRA_TITLE = "title";
@@ -92,18 +95,20 @@ public class LiveUpdateService extends Service {
     private long finishedAtMs = 0L;
     private boolean inForeground = false;
 
-    private final Runnable autoDismissRunnable = this::clearAndStop;
+    @Nullable private String activeTicket;
+    private final Runnable autoDismissRunnable = () -> updates.ifCurrent(activeTicket, this::clearAndStop);
 
     private final Runnable elapsedRefreshRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isActiveWorkPhase(phase)) return;
+            if (!isActiveWorkPhase(phase) || !updates.current(activeTicket)) return;
             postCurrentNotification(false);
             handler.postDelayed(this, ELAPSED_REFRESH_MS);
         }
     };
 
     private final Runnable demoThinkingRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         phase = "thinking";
         currentPhase = phase;
         chipBase = "Thinking";
@@ -123,6 +128,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoRunningRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         phase = "running";
         currentPhase = phase;
         chipBase = "Running";
@@ -146,6 +152,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoAskingRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         handler.removeCallbacks(elapsedRefreshRunnable);
         phase = "asking";
         currentPhase = phase;
@@ -166,6 +173,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoCompleteRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         handler.removeCallbacks(elapsedRefreshRunnable);
         phase = "done";
         currentPhase = phase;
@@ -234,8 +242,8 @@ public class LiveUpdateService extends Service {
     }
 
     /** Direct notification fallback if background FGS start is restricted by the OS. */
-    public static void postDirectNotification(
-        Context context,
+    static void postDirectNotification(
+        Context context, String ticket,
         @Nullable String rawPhase,
         @Nullable String rawChip,
         @Nullable String rawTitle,
@@ -252,6 +260,7 @@ public class LiveUpdateService extends Service {
         int rawTaskTotal,
         long startedAt
     ) {
+        if (updates.claim(ticket) != LiveUpdateOrder.Action.SHOW) return;
         ensureChannel(context);
         String p = sanitizePhase(rawPhase);
         if ("idle".equals(p)) {
@@ -302,15 +311,17 @@ public class LiveUpdateService extends Service {
                 /* ignore */
             }
         }
-        currentPhase = p;
-        NotificationManager nm = context.getSystemService(NotificationManager.class);
-        if (nm != null) {
-            try {
-                nm.notify(NOTIFICATION_ID, notif);
-            } catch (Throwable t) {
-                Log.w(TAG, "direct notify failed", t);
+        updates.ifCurrent(ticket, () -> {
+            currentPhase = p;
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm != null) {
+                try {
+                    nm.notify(NOTIFICATION_ID, notif);
+                } catch (Throwable t) {
+                    Log.w(TAG, "direct notify failed", t);
+                }
             }
-        }
+        });
     }
 
     public static void cancelDirect(Context context) {
@@ -343,9 +354,21 @@ public class LiveUpdateService extends Service {
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         ensureChannel(this);
         String action = intent != null ? intent.getAction() : null;
-        if (ACTION_CLEAR.equals(action)) {
-            clearAndStop();
-            return START_NOT_STICKY;
+        String ticket = intent == null || ACTION_CLEAR.equals(action) ? null : intent.getStringExtra(EXTRA_TICKET);
+        synchronized (updates) {
+            LiveUpdateOrder.Action next = updates.claim(ticket);
+            if (next == LiveUpdateOrder.Action.STOP) {
+                clearAndStop();
+                return START_NOT_STICKY;
+            }
+            if (next == LiveUpdateOrder.Action.IGNORE) {
+                // A newer intent is queued or already displayed. Leave its
+                // notification alone, including a direct fallback.
+                if (!inForeground) stopSelfResult(startId);
+                return START_NOT_STICKY;
+            }
+            activeTicket = ticket;
+            serviceRunning = true;
         }
         if (ACTION_DEMO.equals(action)) {
             handler.removeCallbacks(autoDismissRunnable);
@@ -475,6 +498,7 @@ public class LiveUpdateService extends Service {
     }
 
     private void clearAndStop() {
+        activeTicket = null;
         serviceRunning = false;
         handler.removeCallbacksAndMessages(null);
         phase = "idle";
@@ -497,7 +521,12 @@ public class LiveUpdateService extends Service {
     }
 
     private void postCurrentNotification(boolean alertIfTerminal) {
+        if (!updates.current(activeTicket)) return;
         Notification notification = buildNotification(alertIfTerminal);
+        updates.ifCurrent(activeTicket, () -> postBuiltNotification(notification));
+    }
+
+    private void postBuiltNotification(Notification notification) {
         if (Build.VERSION.SDK_INT >= 36) {
             try {
                 lastHasPromotable = notification.hasPromotableCharacteristics();

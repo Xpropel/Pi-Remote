@@ -4166,5 +4166,11 @@ export const ZH_CN: Record<string, string> = {
   "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "请打开已验证的非加密会话以启用详情。加密会话仅显示状态和进度。",
   "Privacy mode hides lock screen details.": "隐私模式下不显示锁屏详情。",
   "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "仅在本设备上模糊会话标题和摘要，隐藏通知详情。悬停或聚焦可查看标题，已打开的对话仍然可见。",
-  "Open the session to review this request.": "请打开会话查看并处理该请求。"
+  "Open the session to review this request.": "请打开会话查看并处理该请求。",
+  "Editing a pending request": "正在编辑待发请求",
+  "Replace request": "替换请求",
+  "The original can still run while you edit it.": "编辑期间，原请求仍可能开始执行。",
+  "Select edited text": "选中编辑后的文本",
+  "The replacement requires new approval.": "替换后的请求需要重新审批。",
+  "The replacement will have no scheduled time.": "替换后的请求将取消定时。"
 }

@@ -331,7 +331,23 @@ const deviceRow = object({
 const device = named("Device", codec<Value<typeof deviceRow>>({
   ...deviceRow.schema, dependentRequired: { sessionAccess: ["accessRevision"], accessRevision: ["sessionAccess"] },
 }, row => deviceRow.is(row) && Object.hasOwn(row, "sessionAccess") === Object.hasOwn(row, "accessRevision")))
-const inboxEntry = named("InboxEntry", object({ key: text(1, 1024) }, true))
+const inboxKey = text(1, 1024)
+const inboxEntry = named("InboxEntry", object({ key: inboxKey, receiptId: optional(token32) }, true))
+// Only the exact settled row that was displayed can be acknowledged.
+// Reading a visible turn has an extra live-subscription check. Neither
+// operation can forward commands to Pi or carry administrator credentials.
+const inboxTarget = {
+  ifAccountId: id, roomId: sessionId, deviceId: nullable(id), key: inboxKey,
+  expectedAt: version, ifReceiptId: token32,
+}
+const inboxChange = {
+  params: named("InboxTarget", object(inboxTarget)),
+  data: named("InboxReceipt", object({ accountId: id, roomId: sessionId, deviceId: nullable(id),
+    key: inboxKey, at: version, receiptId: token32, changed: bool })),
+}
+export function isInboxMutation(op: unknown): op is "inbox.read" | "inbox.dismiss" {
+  return op === "inbox.read" || op === "inbox.dismiss"
+}
 const rosterFields = {
   rosterRev: version, rooms: list(room), devices: list(device), inbox: list(inboxEntry),
   cleanupPending: bool, transportLimited: optional(bool),
@@ -825,6 +841,7 @@ export function isUpdateFrame(input: unknown): input is UpdateFrame {
 // A read retry or a cancelled subscription can never execute a mutation.
 const mutations = {
   ...scheduleWrites,
+  "inbox.read": inboxChange, "inbox.dismiss": inboxChange,
   "mcp.update": mcpUpdate,
   "models.update": modelsUpdate,
   "profile.update": profileUpdate, "sessions.rename": sessionRename, "sessions.fork": sessionFork,
@@ -843,7 +860,8 @@ export type MutationMap = {
   [K in MutationOp]: { params: Value<(typeof mutations)[K]["params"]>; data: Value<(typeof mutations)[K]["data"]> }
 }
 export type MutationFrame<O extends MutationOp = MutationOp> = O extends MutationOp ?
-  { type: "mutation"; id: string; op: O; idempotencyKey: string; params: MutationMap[O]["params"] } & AdminGrant : never
+  { type: "mutation"; id: string; op: O; idempotencyKey: string; params: MutationMap[O]["params"] } &
+    (O extends "inbox.read" | "inbox.dismiss" ? { adminToken?: never; adminSig?: never } : AdminGrant) : never
 export type MutationResult<O extends MutationOp = MutationOp> = O extends MutationOp ?
   { type: "result"; id: string; op: O } & ({ ok: true; data: MutationMap[O]["data"] } | { ok: false; error: QueryError }) : never
 export function isMutationOp(op: unknown): op is MutationOp {
@@ -856,7 +874,7 @@ function mutationFrames(op: MutationOp) {
   const endpoint = mutations[op]
   const intent = { type: literal("mutation"), ...target, idempotencyKey, params: endpoint.params }
   return {
-    request: oneOf(
+    request: isInboxMutation(op) ? object(intent) : oneOf(
       object({ ...intent, adminToken: optional(text(1, 4096)) }),
       object({ ...intent, ...signedAdminFields }),
     ),

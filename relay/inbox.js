@@ -6,6 +6,7 @@
 // Write failures (disk full / read-only) are logged and memory keeps serving without taking down the relay.
 "use strict";
 const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
 const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
 const path = require("node:path");
 const { safeKey } = require("./index");
@@ -73,6 +74,7 @@ function wireOf(entry) {
     subkind: entry.subkind,
     at: entry.at,
   };
+  if (entry.receiptId) wire.receiptId = entry.receiptId;
   if (entry.dialogKind) wire.dialogKind = entry.dialogKind;
   if (entry.title) wire.title = entry.title;
   if (entry.titleEnc) wire.titleEnc = entry.titleEnc;
@@ -99,6 +101,7 @@ function validLedger(data, accountId) {
     const entry = cleanEntry(raw);
     if (!entry || entry.accountId !== accountId || entry.key !== raw.key || entry.roomId !== raw.roomId ||
         keys.has(entry.key) || (raw.deviceId != null && entry.deviceId !== raw.deviceId)) return false;
+    if (raw.receiptId !== undefined && (typeof raw.receiptId !== "string" || !/^[a-f0-9]{32}$/.test(raw.receiptId))) return false;
     keys.add(entry.key);
   }
   if (data.tombs === undefined) return true;
@@ -175,6 +178,7 @@ class InboxStore {
         // Waiting entries restored after restart start unconfirmed until room replay reconciles them
         // (confirm or sweep to stale); turn entries restore as-is so unread state survives restarts (section 1.4).
         if (entry.kind === "waiting") entry._restored = true;
+        else entry.receiptId = item.receiptId ?? randomBytes(16).toString("hex");
         bucket.entries.set(entry.key, entry);
         if (retry) this._noteUpsert(entry);
       }
@@ -316,6 +320,9 @@ class InboxStore {
     const prev = bucket.entries.get(entry.key);
     if (prev && !prev._restored && sameWire(prev, entry)) return null;
     const created = !prev;
+    // Keys and timestamps can recur. Only the relay may issue the identity
+    // of a displayed reminder, and unchanged reconciliations keep it.
+    if (entry.kind !== "waiting") entry.receiptId = randomBytes(16).toString("hex");
     bucket.entries.set(entry.key, entry);
     const evicted = this._evictOverflow(bucket);
     // A new done row can itself be the first eviction candidate. Publish only
@@ -389,38 +396,22 @@ class InboxStore {
     return true;
   }
 
-  /** Guard a manual dismissal against a newer alert with the same key.
-   * In contrast to passive read receipts, acknowledge only a committed change. */
-  dismissChecked(accountId, key, expectedAt, seen = false, now = this._now()) {
-    const unsaved = { code: "server_error", error: "Could not save this change. The reminder is still here. Try again." };
+  /** Both visible reads and explicit dismissals must commit before any
+   * viewer observes a removal. Never look up an item outside its account. */
+  dismissChecked(accountId, target, seen = false, now = this._now()) {
+    const { key, expectedAt, ifReceiptId, deviceId, roomId } = target;
     const entry = this._load(accountId).entries.get(key);
-    if (this.unavailable(accountId)) return unsaved;
+    if (this.unavailable(accountId)) return { code: "inbox_save_failed" };
     if (!entry) return { absent: true };
-    if (entry.kind === "waiting") return { code: "queue_locked", error: "This item still needs a response." };
-    if (entry.at !== expectedAt) return { code: "queue_conflict", error: "This reminder has changed. Review it before clearing it." };
-    if (seen && entry.subkind !== "turn") return { code: "bad_args", error: "Invalid request" };
-    if (!this.remove(accountId, key, seen ? "resolved" : "dismissed", now, true)) return unsaved;
+    if (entry.kind === "waiting") return { code: "inbox_pending" };
+    if (entry.at !== expectedAt || entry.deviceId !== deviceId || entry.roomId !== roomId ||
+        !entry.receiptId || entry.receiptId !== ifReceiptId) return { code: "inbox_changed" };
+    if (seen && entry.subkind !== "turn") return { code: "bad_args" };
+    if (!this.remove(accountId, key, seen ? "resolved" : "dismissed", now, true)) return { code: "inbox_save_failed" };
     return { entry };
   }
 
-  /**
-   * Manual dismiss (inbox_dismiss): allowed only for done/error; waiting items are genuinely pending and
-   * must not be dismissed (section 1.3). Searches loaded accounts by key (matching room_list visibility
-   * on single-account relays). Returns the removed entry or null.
-   */
-  dismiss(key, now = this._now()) {
-    for (const accountId of this._knownAccounts()) {
-      const bucket = this._load(accountId);
-      const entry = bucket.entries.get(key);
-      if (!entry) continue;
-      if (entry.kind === "waiting") return null;
-      this.remove(accountId, key, "dismissed", now);
-      return entry;
-    }
-    return null;
-  }
-
-  /** Preload an account's persisted ledger during startup so the first room_list carries restored items. */
+  /** Load saved items before the first roster. */
   prime(accountId) {
     if (accountId) this._load(accountId);
   }

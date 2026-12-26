@@ -4166,5 +4166,11 @@ export const KO: Record<string, string> = {
   "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "세부 정보를 켜려면 확인된 비암호화 세션을 여세요. 암호화된 세션에서는 상태와 진행률만 표시됩니다.",
   "Privacy mode hides lock screen details.": "개인정보 보호 모드에서는 잠금 화면 세부 정보가 숨겨집니다.",
   "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "이 기기에서 세션 제목과 요약을 흐리게 표시하고 알림 세부 정보를 숨깁니다. 마우스를 올리거나 포커스하면 제목이 보입니다. 열린 대화는 계속 표시됩니다.",
-  "Open the session to review this request.": "세션을 열어 이 요청을 검토하세요."
+  "Open the session to review this request.": "세션을 열어 이 요청을 검토하세요.",
+  "Editing a pending request": "대기 중인 요청 편집 중",
+  "Replace request": "요청 교체",
+  "The original can still run while you edit it.": "편집하는 동안에도 원래 요청이 실행될 수 있습니다.",
+  "Select edited text": "편집한 텍스트 선택",
+  "The replacement requires new approval.": "교체한 요청은 다시 승인을 받아야 합니다.",
+  "The replacement will have no scheduled time.": "교체한 요청에는 예약 시간이 지정되지 않습니다."
 }

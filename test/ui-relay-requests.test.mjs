@@ -7,6 +7,7 @@ import { CommandChannel } from "../ui/src/relay/commands.ts"
 import { indexSessions, sessionForTarget } from "../ui/src/pi/model/sidebarSource.ts"
 import { RelayError } from "../ui/src/relay/devices.ts"
 import { RelayActions } from "../ui/src/relay/relayActions.ts"
+import { markReminder, parseInboxEntries } from "../ui/src/relay/inbox.ts"
 import { ScheduleClient } from "../ui/src/relay/data/schedules.ts"
 import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
 import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
@@ -1332,4 +1333,29 @@ test("an unrelated withdrawal or roster delta must not resurrect an earlier sche
   sync.dispose()
   client.disconnect()
   await flush()
+})
+
+test("marking a specific reminder never signs an admin intent or transmits a title", async () => {
+  const { ws, channel, client, reply } = transport()
+  let approvals = 0
+  client.connect(ws, channel, async intent => { approvals++; return { ...intent, adminToken: "unused" } })
+  const ref = { key: "turn:chat:400", roomId: "chat", deviceId: "d", accountId: owner.accountId,
+    at: 400, receiptId: "7".repeat(32) }
+  const [row] = parseInboxEntries([{ ...ref, kind: "done", subkind: "turn", title: "Sensitive note" }])
+  await rejected(markReminder(client.mutate, row, false, () => false), "session_switched")
+  assert.equal(ws.sent.length, 0)
+  for (const seen of [true, false]) {
+    const request = markReminder(client.mutate, row, seen, () => true)
+    const sent = ws.sent.at(-1)
+    assert.equal(sent.op, seen ? "inbox.read" : "inbox.dismiss")
+    assert.deepEqual(sent.params, { roomId: "chat", deviceId: "d", ifAccountId: owner.accountId,
+      key: ref.key, expectedAt: ref.at, ifReceiptId: ref.receiptId })
+    assert.ok(!("adminToken" in sent) && !("adminSig" in sent))
+    reply(sent, { changed: true, ...ref })
+    await request
+  }
+  const uncertain = markReminder(client.mutate, row, false, () => true)
+  reply(ws.sent.at(-1), { changed: true, ...ref, receiptId: "1".repeat(32) })
+  await rejected(uncertain, "result_unknown")
+  assert.equal(approvals, 0)
 })

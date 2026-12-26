@@ -12,7 +12,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const crypto = require("node:crypto");
+const { extensionMatches } = require("../lib/sync-profile.cjs");
 const { spawnSync } = require("node:child_process");
 const attach = require("../attach.cjs");
 // Display path restoration (shared with attach.cjs): used for device.sh output, hints, and allowlist paths.
@@ -123,14 +123,6 @@ function tilde(context, targetPath) {
 
 function hint(context, sub) {
   return `${tilde(context, context.deviceSh)} ${sub}`;
-}
-
-function md5File(targetPath) {
-  try {
-    return crypto.createHash("md5").update(fs.readFileSync(targetPath)).digest("hex");
-  } catch {
-    return null;
-  }
 }
 
 function nodeVersionOk(version = process.versions.node) {
@@ -325,12 +317,12 @@ function readWindow(context) {
 }
 
 function extensionState(context) {
-  const want = md5File(context.extSrc);
-  const have = md5File(context.extDst);
-  if (!want) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-push the kit)" };
-  if (!have) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
-  if (have !== want) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
-  return { synced: true, text: `Extension synced (md5 ${want.slice(0, 8)}...)` };
+  if (!fs.existsSync(context.extSrc)) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-push the kit)" };
+  if (!fs.existsSync(context.extDst)) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
+  let same = false;
+  try { same = extensionMatches(context.extSrc, context.extDst); } catch {}
+  if (!same) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
+  return { synced: true, text: "Extension synced" };
 }
 
 /** relay /healthz lives on the viewer port: replace explicit port with viewer port (default 7002), or keep same-origin for wss reverse proxies. */

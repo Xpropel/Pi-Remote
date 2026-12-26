@@ -4166,5 +4166,11 @@ export const ES: Record<string, string> = {
   "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "Abre una sesión verificada sin cifrar para activar los detalles. En las sesiones cifradas solo se muestran el estado y el progreso.",
   "Privacy mode hides lock screen details.": "El modo de privacidad oculta los detalles en la pantalla de bloqueo.",
   "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "Difumina los títulos y resúmenes de las sesiones en este dispositivo y oculta los detalles de las notificaciones. Pasa el cursor sobre un título o enfócalo para verlo. Las conversaciones abiertas siguen visibles.",
-  "Open the session to review this request.": "Abre la sesión para revisar esta solicitud."
+  "Open the session to review this request.": "Abre la sesión para revisar esta solicitud.",
+  "Editing a pending request": "Editando una solicitud pendiente",
+  "Replace request": "Reemplazar solicitud",
+  "The original can still run while you edit it.": "La solicitud original aún puede iniciarse mientras la editas.",
+  "Select edited text": "Seleccionar el texto editado",
+  "The replacement requires new approval.": "La nueva solicitud requiere otra aprobación.",
+  "The replacement will have no scheduled time.": "La nueva solicitud no tendrá una hora programada."
 }

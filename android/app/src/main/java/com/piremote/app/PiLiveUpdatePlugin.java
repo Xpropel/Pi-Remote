@@ -277,6 +277,8 @@ public class PiLiveUpdatePlugin extends Plugin {
     }
 
     private static void startLiveService(Context ctx, Intent intent) {
+        String ticket = LiveUpdateService.updates.begin();
+        intent.putExtra(LiveUpdateService.EXTRA_TICKET, ticket);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ctx.startForegroundService(intent);
@@ -292,7 +294,7 @@ public class PiLiveUpdatePlugin extends Plugin {
                 // Background FGS/service launch restricted: post promoted Live Update directly via NotificationManager
                 if (LiveUpdateService.ACTION_UPDATE.equals(intent.getAction())) {
                     LiveUpdateService.postDirectNotification(
-                        ctx,
+                        ctx, ticket,
                         intent.getStringExtra(LiveUpdateService.EXTRA_PHASE),
                         intent.getStringExtra(LiveUpdateService.EXTRA_CHIP),
                         intent.getStringExtra(LiveUpdateService.EXTRA_TITLE),
@@ -315,6 +317,9 @@ public class PiLiveUpdatePlugin extends Plugin {
     }
 
     private static void stopLiveService(Context ctx) {
+        // The first intent may still be in Android's queue. Invalidate it
+        // before checking whether there is a running service to stop.
+        LiveUpdateService.updates.clear();
         if (!LiveUpdateService.serviceRunning) {
             LiveUpdateService.cancelDirect(ctx);
             return;

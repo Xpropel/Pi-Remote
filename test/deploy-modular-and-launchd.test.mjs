@@ -97,7 +97,7 @@ test("deploy/attach.cjs size reduction, deploy/lib modules, and 100% export pari
   const pushSh = fs.readFileSync(path.join(REPO, "deploy", "linux", "push.sh"), "utf8");
   const libFiles = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).sort();
   assert.ok(libFiles.length >= 6);
-  for (const runtimeFile of ["relay/access.js", "relay/readiness.js", "relay/protocol.json", "deploy/run-pi-hidden.cjs", "deploy/lib/config-io.cjs", "deploy/lib/sync-profile.cjs", "deploy/lib/diagnostic-text.cjs"]) assert.ok(pushSh.includes(runtimeFile));
+  for (const runtimeFile of ["relay/access.js", "relay/readiness.js", "relay/protocol.json", "deploy/run-pi-hidden.cjs", "deploy/lib/config-io.cjs", "deploy/lib/sync-profile.cjs", "deploy/lib/extension-runtime.cjs", "deploy/lib/diagnostic-text.cjs"]) assert.ok(pushSh.includes(runtimeFile));
   const installerOnly = new Set([
     "personal-config.cjs", "personal-data.cjs", "personal-diagnostics.cjs", "personal-folders.cjs", "personal-move.cjs", "personal-network.cjs", "personal-runtime.cjs", "personal-web.cjs", "web-releases.cjs",
   ]);

@@ -660,6 +660,8 @@
   color: inherit;
   background: var(--cw-bg);
 }
+.pt-task p[data-checking] { min-height: var(--pt-review-height, 0px); }
+.pt-task p[data-checking] span { display: block; position: sticky; top: 68px; color: var(--pt-muted); }
 .pt-task p[data-preview] {
   display: -webkit-box;
   -webkit-line-clamp: 4;
@@ -765,5 +767,6 @@
   border-radius: 14px;
   overflow-wrap: anywhere;
 }
+.pt-compose-row .pt-replace { max-width: 42%; min-height: 44px; padding: 5px 10px; border-radius: 20px; font-size: 13px; line-height: 1.25; }
 .pt-revision .pt-link { min-height: 42px; font-size: 13px; }
 .pt-revision .pt-row .pt-link { flex-shrink: 0; max-width: 42%; }

@@ -29,7 +29,7 @@ const { checkRoom, deviceFileTarget } = require("./fileTarget");
 const { fileGrant } = require("./fileProtection");
 const { validPlainApproval, commandProtection, canDispatch, canSend: canSendProtected } = require("./commandProtection");
 const { allows } = require("./sessionAccess");
-const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
+const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
@@ -1016,26 +1016,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }, config);
             break;
           }
-          case "inbox_dismiss": {
-            // Manual inbox dismiss (design D section 1): local relay command, clears done/error only.
-            if (!hasCap(socket, "room.inbox")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.inbox capability", { id: frame.id ? String(frame.id) : null }), config);
-              return;
-            }
-            if (hasCap(socket, "inbox.dismiss")) {
-              const seen = frame.seenIn !== undefined;
-              if (seen && (!hasCap(socket, "inbox.read") || !socket._room || frame.seenIn !== socket._room.id ||
-                  frame.key !== `turn:${socket._room.id}:${frame.expectedAt}`)) {
-                send(socket, ackFrame(frame.id, false, { code: "bad_args", error: "Invalid request" }), config);
-                break;
-              }
-              const result = rooms.dismissInboxChecked(viewerAccount(), frame.key, frame.expectedAt, seen);
-              send(socket, ackFrame(frame.id, !result.error, result.error ? result : {}), config);
-              break;
-            }
-            rooms.dismissInbox(typeof frame.key === "string" ? frame.key : "");
-            break;
-          }
           case "subscribe": {
             const rid = String(frame.room || "");
             const id = typeof frame.id === "string" && frame.id.length <= 128 ? frame.id : undefined;
@@ -1114,10 +1094,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             if (socket._room && socket._room !== room) leaveRoom();
             socket._room = room;
-            // A new UI may subscribe behind the home screen or while a
-            // tab is hidden. Only legacy clients mark a turn read on join.
-            const explicitRead = hasCap(socket, "room.inbox") && hasCap(socket, "inbox.dismiss") && hasCap(socket, "inbox.read");
-            if (!explicitRead && clearRoomTurnEnd(room)) broadcastRoomAttention(rooms, room, config);
+            // A hidden tab can subscribe. Only an explicit read receipt
+            // may settle the unread turn for this account.
             const subscribedFrame = { type: "subscribed", room: room.id, online: room.online, busy: room.busy };
             if (id) subscribedFrame.id = id;
             if (room.online && room.turnStopped) subscribedFrame.turnStopped = true;

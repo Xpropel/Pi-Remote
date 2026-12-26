@@ -333,3 +333,157 @@ test("a preexisting queued key is withheld from dispatch while the author can st
   assert.equal(saved.items.length, 4);
   assert.equal(saved.items[1].body === synthetic, true);
 });
+
+const replacement = (task, message = "Updated plan") => ({
+  operationId: randomUUID(), projectRevision: 1, message, replacePending: source(task),
+});
+
+test("a member can replace an offered request once before dispatch, but cannot redirect or replace running work", async t => {
+  const profile = fixture(t);
+  const f = await service(t, profile);
+  const p = await f.project("Delivery");
+  const thread = await f.owner.start(p.id, { title: "Room" });
+  const other = await f.owner.start(p.id, { title: thread.title });
+  const author = await f.member("Writer");
+  await f.owner.edit(author.member.id, { [p.id]: 3 });
+  const writer = await f.login(author.key);
+  const original = await writer.submit(thread.id, { message: "Old draft" });
+  const worker = await f.connect(p.key, true);
+  assert.equal((await worker.wait("offer")).taskId, original.id);
+  const body = replacement(original, "  Revised 📝\n");
+  await f.owner.call(path(thread), body, 404);
+  await writer.call(path(other), body, 404);
+  await writer.call(path(thread), { ...body, due: Date.now() + 90000 }, 403);
+  await writer.call(path(thread), { ...body, retryOf: source(original) }, 400);
+  await writer.call(path(thread), { ...body, replacePending: { taskId: original.id } }, 400);
+  await writer.call(path(thread), { ...body, projectRevision: 2 }, 409);
+  assert.equal((await state(writer, original)).state, "queued");
+  const responses = await Promise.all([writer.exchange(path(thread), body), writer.exchange(path(thread), body)]);
+  assert.equal(responses.filter(r => r.receipt.replayed).length, 1);
+  const accepted = responses.find(r => !r.receipt.replayed);
+  assert.deepEqual(responses[0].data, responses[1].data);
+  assert.notEqual(accepted.data.id, original.id);
+  assert.equal((await state(writer, original)).state, "cancelled");
+  await writer.call("tasks/" + original.id + "/prompt?revision=2", undefined, 404);
+  assert.deepEqual((await writer.summary(p.id)).pending.map(row => row.id), [accepted.data.id]);
+  const plain = { ...body };
+  delete plain.replacePending;
+  await writer.call(path(thread), plain, 409);
+  await writer.call(path(thread), { ...plain, retryOf: source(original) }, 409);
+  await writer.call(path(thread), { ...body, message: "Changed" }, 409);
+  assert.deepEqual((await writer.history(thread.id)).items, []);
+  worker.send({ type: "claim", taskId: original.id });
+  assert.equal((await worker.wait("skip")).taskId, original.id);
+  const turn = await claim(worker, accepted.data);
+  assert.equal(turn.message, body.message);
+  assert.deepEqual(turn.history, []);
+  const running = await state(writer, accepted.data);
+  assert.equal(running.state, "running");
+  for (const old of [accepted.data, running]) await writer.call(path(thread), replacement(old), 409);
+  await finish(worker, accepted.data, { state: "done", text: "All done" });
+  assert.deepEqual((await writer.history(thread.id)).items.map(m => m.body), [body.message, "All done"]);
+  const audit = await f.owner.call("admin/audit?q=" + accepted.requestId);
+  assert.deepEqual(audit.items.map(a => [a.action, a.target]), [["queue", accepted.data.id], ["cancel", original.id]]);
+  await f.app.close();
+  const g = await service(t, profile);
+  const replay = await (await g.login(author.key)).exchange(path(thread), body);
+  assert.equal(replay.receipt.replayed, true);
+  assert.equal(replay.data.id, accepted.data.id);
+  assert.equal(replay.data.state, "done");
+});
+
+test("replacement of a pending or approved request requires a new review and competing edits cannot both commit", async t => {
+  const { f, p, thread, reviewer } = await approval(t);
+  const second = await f.login(f.owner.key);
+  const original = await f.owner.submit(thread.id, { message: "Previous plan ".repeat(100) });
+  const read = task => reviewer.call("tasks/" + task.id + "/prompt?revision=" + task.revision);
+  const first = await read(original);
+  const viewer = await f.connect(reviewer.session);
+  await viewer.watch(p.id);
+  const edits = ["First proposal ", "Second proposal "].map(text => replacement(original, text.repeat(80)));
+  const attempts = await Promise.all(edits.map((body, i) => post(f, i ? second : f.owner, thread, body)));
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 409]);
+  const index = attempts.findIndex(row => row.ok);
+  const next = attempts[index].data;
+  assert.equal(next.state, "approval");
+  assert.equal((await reviewer.summary(p.id)).reviews, 1);
+  await viewer.wait("change", frame => frame.resource === "tasks");
+  assert(!JSON.stringify(viewer.frames).includes("proposal"));
+  await reviewer.call("tasks/" + original.id, undefined, 404);
+  await reviewer.decide(original.id, { action: "approve", reviewId: first.reviewId }, 409);
+  await reviewer.decide(next.id, { action: "approve", reviewId: first.reviewId }, 409);
+  const current = await read(next);
+  assert.equal(current.prompt, edits[index].message);
+  assert.notEqual(current.reviewId, first.reviewId);
+  const approved = await reviewer.decide(next.id, { action: "approve", reviewId: current.reviewId });
+  await f.owner.call(path(thread), replacement(next), 409);
+  const due = Date.now() + 600000;
+  const rescheduled = await f.owner.call(path(thread), { ...replacement(approved, "Final plan"), due });
+  assert.equal(rescheduled.state, "approval");
+  assert.equal((await state(f.owner, rescheduled)).due, due);
+  assert.equal((await reviewer.summary(p.id)).reviews, 1);
+  assert.equal((await f.owner.summary(p.id)).total, 1);
+  assert.equal((await reviewer.call("projects/" + p.id + "/tasks/reviews")).items[0].preview, "Final plan");
+  assert.deepEqual((await f.owner.history(thread.id)).items, []);
+  await reviewer.decide(rescheduled.id, { action: "reject" });
+  await f.owner.call(path(thread), replacement(await state(f.owner, rescheduled)), 409);
+});
+
+test("replacement occupies the existing queue slot and rollback restores it even if the final audit fails", async t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  db.db.exec("CREATE TRIGGER no_final_audit BEFORE INSERT ON audit WHEN new.action='schedule' " +
+    "BEGIN SELECT RAISE(ABORT,'simulated write fault'); END");
+  db.close();
+  const f = await service(t, profile);
+  const p = await f.project("Full queue");
+  const thread = await f.owner.start(p.id, { title: "Room" });
+  let old;
+  for (let i = 0; i < limits.active; i++) {
+    const task = await f.owner.submit(thread.id, { message: "Request " + i });
+    old ??= task;
+  }
+  const body = replacement(old);
+  await f.owner.call(path(thread), { ...body, due: Date.now() + 60000 }, 503);
+  assert.equal((await state(f.owner, old)).revision, old.revision);
+  assert.equal((await f.owner.call("tasks/" + old.id + "/prompt?revision=1")).prompt, "Request 0");
+  await f.owner.call(path(thread), { ...body, due: Date.now() - 1000 }, 400);
+  const result = await f.owner.call(path(thread), body);
+  assert.equal(result.state, "queued");
+  const summary = await f.owner.summary(p.id);
+  assert.equal(summary.pending.length, limits.active);
+  assert(!summary.pending.some(item => item.id === old.id));
+  assert.equal((await f.owner.submit(thread.id, { message: "Extra" }, 409)).code, "queue_full");
+  await f.owner.call(path(thread), replacement(old), 409);
+});
+
+test("replacement never follows a regrant, a removed session or a new worker into another queue", async t => {
+  const f = await service(t);
+  const p = await f.project("Continuity");
+  const th = await f.owner.start(p.id, { title: "Reports" });
+  const author = await f.member("Writer");
+  const grant = bits => f.owner.edit(author.member.id, { [p.id]: bits });
+  await grant(3);
+  const oldLogin = await f.login(author.key);
+  const pending = await oldLogin.submit(th.id, { message: "Original" });
+  await grant(1);
+  await grant(3);
+  const writer = await f.login(author.key);
+  await writer.call(path(th), replacement(pending), 404);
+  const next = await writer.submit(th.id, { message: "Second" });
+  const accepted = replacement(next);
+  await writer.call(path(th), accepted);
+  await f.owner.remove(th.id);
+  await writer.call(path(th), accepted, 404);
+  const sameName = await f.owner.start(p.id, { title: th.title });
+  await writer.call(path(sameName), replacement(next), 404);
+  const oldWorker = await writer.submit(sameName.id, { message: "Third" });
+  const reset = await f.owner.call("admin/projects/" + p.id + "/replacements", {
+    ...await f.owner.guard(), projectRevision: 1,
+  });
+  await f.enroll({ projectId: p.id, code: reset.code, grantOwner: true, approval: false });
+  await grant(3);
+  const current = await f.login(author.key);
+  await current.call(path(sameName), { ...replacement(oldWorker), projectRevision: 2 }, 404);
+  assert.equal((await current.summary(p.id)).total, 0);
+});

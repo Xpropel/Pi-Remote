@@ -9,19 +9,19 @@ import { useTranscriptStick } from "./useTranscriptStick"
 export function useVisibleTurn(relay: Relay, ready: boolean): void {
   const { scrollDown } = useTranscriptStick()
   const { roomId, dismissInbox } = relay
-  const entry = ready && !relay.lazySession && !scrollDown && roomId && relay.authed && relay.serverCaps.includes("inbox.read")
+  const entry = ready && !relay.lazySession && !scrollDown && roomId && relay.authed && relay.serverCaps.includes("room.inbox")
     ? relay.inbox.find(row => row.roomId === roomId && row.subkind === "turn" && (!row.deviceId || row.deviceId === relay.selectedDeviceId))
     : undefined
   const key = entry?.key
-  const at = entry?.at
+  const receiptId = entry?.receiptId
   useEffect(() => {
-    if (!key || at === undefined) return
+    if (!key || !receiptId) return
     let timer: number | undefined
     const update = () => {
       window.clearTimeout(timer)
       if (pageAway()) return
       timer = window.setTimeout(() => {
-        if (!pageAway()) dismissInbox(key, at, roomId)
+        if (!pageAway()) dismissInbox(key, receiptId, roomId)
       }, 200)
     }
     update()
@@ -34,5 +34,5 @@ export function useVisibleTurn(relay: Relay, ready: boolean): void {
       window.removeEventListener("focus", update)
       window.removeEventListener("blur", update)
     }
-  }, [at, key, roomId, dismissInbox])
+  }, [receiptId, key, roomId, dismissInbox])
 }

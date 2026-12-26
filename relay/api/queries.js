@@ -1,7 +1,7 @@
 "use strict";
 
-const { isQueryFrame, isCancelFrame, isQueryOp, isMutationFrame, isMutationOp } = require("./contract.mjs");
-const { send } = require("../wire");
+const { isQueryFrame, isCancelFrame, isQueryOp, isMutationFrame, isMutationOp, isInboxMutation } = require("./contract.mjs");
+const { send, hasCap } = require("../wire");
 const { validReference, refuse, respond, failure, ReadFailure } = require("./replies");
 const { sessionList, lookupSession } = require("../sessionPages");
 const { scheduleRequest } = require("./schedules");
@@ -15,12 +15,27 @@ const { requestPreview, stopPreview } = require("../sessionArchive");
 const { sessionCheck } = require("./lifecycle");
 const { log } = require("../util");
 
-// One instance per authenticated connection. Never trust a caller-supplied
-// account. Only asynchronous reads hold an entry after dispatch returns.
+function markInbox(socket, rooms, accountId, { op, params }) {
+  if (!rooms.inbox || !hasCap(socket, "room.inbox")) throw new ReadFailure("unsupported");
+  const { ifAccountId, roomId, deviceId, key, expectedAt: at, ifReceiptId: receiptId } = params;
+  if (ifAccountId !== accountId) throw new ReadFailure("session_switched");
+  const seen = op === "inbox.read";
+  if (seen) {
+    const room = socket._room;
+    if (!room || room.id !== roomId || (room.deviceId || null) !== deviceId ||
+        room.accountId !== accountId || key !== `turn:${roomId}:${at}`) throw new ReadFailure("bad_args");
+  }
+  const result = rooms.dismissInbox(accountId, params, seen);
+  if (result.code) throw new ReadFailure(result.code);
+  return { accountId, roomId, deviceId, key, at, receiptId, changed: !!result.entry };
+}
+
 function needsGrant(op) {
   return op.startsWith("sessions.") || op.startsWith("mcp.") || op === "usage.get";
 }
 
+// One instance per authenticated connection. Never trust a caller-supplied
+// account. Only asynchronous reads hold an entry after dispatch returns.
 class ViewerQueries {
   constructor(socket, services) {
     this.socket = socket;
@@ -103,6 +118,11 @@ class ViewerQueries {
       return;
     }
     try {
+      // Marking a reminder read is a viewer action. The schema rejects
+      // administrator credentials and this path never reaches the host.
+      if (write && isInboxMutation(frame.op)) {
+        return respond(socket, frame, config, markInbox(socket, rooms, accountId, frame));
+      }
       if (write && config.requireAdminForCommands) {
         const code = scope.adminProblem(socket, frame);
         if (code) return refuse(socket, frame, config, code);

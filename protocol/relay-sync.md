@@ -10,6 +10,10 @@ Use one credential per connection. A viewer presents a viewer token or a registe
 
 A browser receives the initial rooms, devices, inbox and `rosterRev` in `auth_result`. Apply `update` frames with `op:"roster"` to their exact baseline. Use `roster.get` after a gap. On a changed relay `boot`, discard volatile request correlations and revalidate any saved state.
 
+Subscriptions preserve unread results. A client that displays a settled turn sends an `inbox.read` mutation.
+Explicit dismissals use `inbox.dismiss`. Both operations match the displayed receipt and account before
+publishing a roster change. See [inbox receipts](../DOC/personal-data-api.md#inbox-receipts).
+
 ## 2. Reconnect Sync (`sync.v3`)
 
 Sync operates per **room**, anchored by `{rev, seq}`:

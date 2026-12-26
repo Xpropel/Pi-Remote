@@ -7,6 +7,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | Goal | Request |
 | --- | --- |
 | Read the current roster, including devices and access revisions | `roster.get` |
+| Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
 | Read an ordered page or one session | `sessions.list`, `sessions.get` |
 | Search metadata or ask a computer for text matches | `sessions.search`, `sessions.searchContent` |
 | Check the disposition of selected IDs | `sessions.check` |
@@ -88,6 +89,27 @@ A mutation requires a unique `idempotencyKey` of 16–64 ASCII letters, digits, 
 Retry only an unchanged intent with its original key. Reusing the key for a changed edit returns `idempotency_conflict`. The relay reserves the identity before dispatch. It may replay a recent successful result. A retained `already_applied` or `result_unknown` receipt calls for reading the current state before taking another action. After a revision conflict, show the newer state and let the user review the edit. Never silently overwrite another person's changes.
 
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
+
+## Inbox receipts
+
+Negotiate `room.inbox`. A subscription can open in a background tab, so subscribing leaves reminders
+unread. Send `inbox.read` when a focused viewer shows the latest turn at the bottom of the subscribed
+conversation. Send `inbox.dismiss` for an explicit dismissal of a completed or failed item. A waiting item
+has no receipt and must be answered at its source.
+
+Copy the coordinates from the displayed inbox row. A reminder for a standalone room can have
+`deviceId:null`. Use `at` as `expectedAt` and `receiptId` as `ifReceiptId`. A replacement can reuse the
+same key and millisecond, so keeping both is important.
+
+```json
+{"type":"mutation","id":"mark1","op":"inbox.read","idempotencyKey":"eb16173ca6674a87aedfcadbf7acf14e","params":{"ifAccountId":"admin","roomId":"work","deviceId":"desk","key":"turn:work:1800000000000","expectedAt":1800000000000,"ifReceiptId":"0123456789abcdef0123456789abcdef"}}
+```
+
+These operations are available to a signed-in viewer even when host commands require an administrator.
+They reject administrator credentials. The result confirms the account, room, device, key, time and
+receipt. `changed:false` means the item was already absent. An outdated receipt fails with `inbox_changed`.
+On `inbox_save_failed` keep the reminder visible. The relay publishes the removal only after committing it.
+Use the roster for the final displayed state on all connected viewers.
 
 ## Scheduled messages
 

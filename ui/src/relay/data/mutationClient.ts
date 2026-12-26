@@ -5,7 +5,7 @@ import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { payloadLimitMessage, type CommandChannel, type SocketLike } from "../commands.ts"
 import { RelayError } from "../devices.ts"
 import {
-  isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp,
+  isInboxMutation, isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp,
 } from "./contract.generated.ts"
 
 export type Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends "schedules.create" ? string : never) => Promise<MutationMap[O]["data"]>
@@ -78,7 +78,8 @@ export class MutationClient {
 
   private async send(link: Connection, intent: MutationFrame, current?: () => boolean) {
     const { id } = intent
-    const authorized = link.authorize ? await link.authorize(intent) : intent
+    // Inbox receipts are account-local and never carry host credentials.
+    const authorized = link.authorize && !isInboxMutation(intent.op) ? await link.authorize(intent) : intent
     const write = this.pending.get(id)
     if (!write || this.connection !== link) return
     if (current && !current()) throw new RelayError("session_switched", t("The selected computer changed. Review the target before continuing."))

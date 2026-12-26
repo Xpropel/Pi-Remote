@@ -58,6 +58,7 @@ kit_files=(
   deploy/lib/window-control.cjs
   deploy/lib/local-config.cjs
   deploy/lib/sync-profile.cjs
+  deploy/lib/extension-runtime.cjs
   deploy/lib/read-file.cjs
   deploy/run-pi-hidden.cjs
   deploy/session-library.cjs

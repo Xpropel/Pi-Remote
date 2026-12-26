@@ -779,7 +779,7 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
   fs.chmodSync(path.join(dir, ".env"), 0o644);
   const r = box.run(["--server", `${me}@devbox`, "--dir", dir]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  for (const rel of ["deploy/attach.cjs", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", "deploy/lib/local-config.cjs", "deploy/lib/sync-profile.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v5.json", "package.json"]) {
+  for (const rel of ["deploy/attach.cjs", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", "deploy/lib/local-config.cjs", "deploy/lib/sync-profile.cjs", "deploy/lib/extension-runtime.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v5.json", "package.json"]) {
     assert.ok(fs.existsSync(path.join(dir, rel)), rel);
   }
   assert.ok(fs.statSync(path.join(dir, "deploy/linux/device.sh")).mode & 0o111, "preserves executable bit");
@@ -787,11 +787,12 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
   assert.equal(fs.readFileSync(path.join(dir, ".env"), "utf8"), "PI_REMOTE_DEVICE_ID=keep-me\n", "keeps server .env untouched and excludes local .env");
   assert.equal(fs.statSync(path.join(dir, ".env")).mode & 0o777, 0o600);
   assert.equal(fs.existsSync(path.join(box.remoteHome, "pi-remote-device-kit.tar")), false, "removes uploaded tarball after extraction");
-  assert.equal(
-    fs.readFileSync(path.join(box.remoteHome, ".pi/agent/extensions/pi-remote-sync.ts"), "utf8"),
-    fs.readFileSync(path.join(REPO, "extension/pi-remote-sync.ts"), "utf8"),
-    "installs extension into device user's ~/.pi/agent/extensions",
-  );
+  const installed = path.join(box.remoteHome, ".pi/agent/extensions/pi-remote-sync.ts");
+  const { extensionMatches } = require("../deploy/lib/sync-profile.cjs");
+  assert.ok(extensionMatches(path.join(REPO, "extension/pi-remote-sync.ts"), installed),
+    "installs the matching extension into the device user's Pi profile");
+  assert.deepEqual(fs.readdirSync(path.dirname(installed)).filter(file => /\.(?:ts|js)$/.test(file)),
+    ["pi-remote-sync.ts"], "ships only one extension entry");
   // Installs dependencies inside <dir>.new.<pid> staging dir before atomically swapping.
   assert.match(r.calls, /^npm ci --omit=dev .*--registry=https:\/\/registry\.npmmirror\.com @ .*pi-remote\.new\.\d+$/m);
   assert.match(r.calls, /^scp .*@devbox:pi-remote-device-kit\.tar$/m, "uploads to login user home dir instead of /tmp");

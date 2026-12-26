@@ -1115,3 +1115,41 @@ test("registration replies and single-device views are bound to the authenticate
   t.after(() => ordinary.close(false))
   await assert.rejects(ordinary.read("device", params), invalid)
 })
+
+test("pending edits preserve the exact scheduled instant and isolate an earlier draft and any uncertain receipt", () => {
+  const client = new TeamClient("https://team.example", "one", "session", member, true)
+  const drafts = client.drafts
+  const path = thread.id, project = thread.projectId
+  const previous = { message: "Private draft", scheduled: false, due: "" }
+  const item = { id: access.opaqueId(), threadId: path, own: true, state: "queued", revision: 2, due: 2_000_000_001_237 }
+  drafts.put(project, 1, path, previous)
+  assert.equal(drafts.revise(project, 1, { ...item, own: false }, "Other member"), "stale")
+  assert.equal(drafts.revise(project, 1, item, "Scheduled"), "ready")
+  assert.equal(drafts.get(path).retry.replacePending, "queued")
+  assert.equal(drafts.get(path).originalDue, item.due)
+  assert.equal(drafts.get(path).scheduled, true)
+  drafts.put(project, 1, path, { ...drafts.get(path), message: "Edited" })
+  assert.equal(drafts.revise(project, 1, { ...item, revision: 3 }, "Updated elsewhere"), "other")
+  assert.equal(drafts.get(path).message, "Edited")
+  drafts.cancelRevision(path, item.id)
+  assert.deepEqual(drafts.get(path), previous)
+  assert.equal(drafts.revise(project, 1, { ...item, state: "approval", due: null }, "Review"), "ready")
+  assert.equal(drafts.get(path).retry.replacePending, "approval")
+  drafts.put(project, 1, path, { ...drafts.get(path), busy: true, operationId: "replace" })
+  drafts.settle(path, "replace", false)
+  assert.equal(drafts.get(path).operationId, "replace")
+  assert.equal(drafts.get(path).retry.taskRevision, 2)
+  drafts.settle(path, "replace", true)
+  assert.deepEqual(drafts.get(path), { ...previous, review: true })
+  client.close(false)
+})
+
+test("a pending replacement receipt cannot name the original task as the newly created one", async t => {
+  const taskId = access.opaqueId(), operationId = access.opaqueId()
+  const origin = await endpoint(t, (_req, send) => send(200, { id: taskId, state: "queued", revision: 1 },
+    { operationId, resourceId: taskId, replayed: false }))
+  const client = clientAt(t, origin)
+  await assert.rejects(client.write("submitTask", { threadId: thread.id }, {
+    operationId, projectRevision: 1, message: "Changed", replacePending: { taskId, taskRevision: 1 },
+  }), error => error instanceof TeamError && error.message === "invalid_response")
+})

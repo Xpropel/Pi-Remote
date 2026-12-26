@@ -63,6 +63,7 @@
     "test/extension-ask-select-local.test.mjs",
     "test/extension-crypto-auth.test.mjs",
     "test/extension-crypto-content.test.mjs",
+    "test/extension-install.test.cjs",
     "test/extension-live-preview.test.mjs",
     "test/extension-live-usage.test.mjs",
     "test/extension-modular-and-e2ee-shell.test.mjs",

@@ -181,7 +181,7 @@ Generate a unique `operationId` of 16 to 90 ASCII letters, digits, underscores o
 | Operation | Additional inputs and result |
 | --- | --- |
 | `POST projects/{projectId}/threads` | Send `title`. Returns the original `id`, `projectId` and `title`. |
-| `POST threads/{threadId}/tasks` | Send `message`, optionally `due` and `retryOf`. Returns task `id`, current `state` and `revision`, including on replay. |
+| `POST threads/{threadId}/tasks` | Send `message` and optional `due`. For edits, supply either `replacePending` or `retryOf`. Returns task `id`, current `state` and `revision`, including on replay. |
 | `POST tasks/{taskId}/decisions` | Send `action` and `taskRevision`, plus `reviewId` when required. Returns the state and revision immediately after that decision, even if later transitions occurred. |
 | `DELETE threads/{threadId}` | Include `proof` when required by policy. Deletes shared messages and pending work for everyone. A replay under the same authority confirms the same deleted ID. |
 
@@ -197,13 +197,35 @@ A member may have 100 active tasks across projects. The prompt must contain a no
 
 The summary’s `total` equals the length of `pending` plus `reviews` and `history`. Task pages have their own `total`. Load only the selected section’s previews. A list item carries the prompt’s UTF-8 byte count and a preview up to 512 bytes. Before approving **or rejecting** a larger request, fetch and display the complete prompt. Verify its project, thread, revision, preview and byte count. Include its returned `reviewId` in the decision. The marker binds the full read to this reviewer, authority revision, task and task revision. A human still needs to review the text.
 
-Keep an open review attached to its task ID even if new requests push it off the current page. On task changes, check the individual task’s status. Drop the full prompt if it disappears, changes state or is no longer authorized. Re-fetch the body only on a deliberate new read.
+Keep an open review attached to its task ID even if new requests push it off the current page. On task changes, hide old previews and full text while checking the individual task’s status. Keep an unchanged task at its previous reading position. Drop the full prompt if it disappears, changes state or is no longer authorized. Re-fetch the body only on a deliberate new read.
 
 On approval projects a different authorized member decides `approve` or `reject`. Approval moves the task to `queued`. The author can `cancel` active work or `dismiss` an unresolved outcome. Cancellation while running records `interrupted` with cause `cancelled`. A stale revision fails if the task started, ended or otherwise changed. Review the latest state before acting again.
 
 Only `reject` accepts an optional `rejectionReason`. Use a single, nonempty line of at most 280 UTF-16 units with no control, formatting or team credential text. The server trims and NFC-normalizes it. A retry must have the same normalized reason. Only the requester can read it through their history page or the retained full prompt. It stays out of receipts, audit records, events, shared messages and model context. Dismissal, a change to the requester's authority, session deletion or worker replacement clears it. A decision receipt retains the digest needed to identify a replay.
 
 The service checks author, approver, project and worker revisions at dispatch and before committing output. Credential and permission changes stop affected work. Running tasks interrupted by a worker disconnect or server restart are never dispatched automatically a second time. A cancellation cannot retract a prompt already sent to a provider.
+
+### Replace a pending request
+
+In the original thread, submit the full edited message with a fresh operation ID and the observed `replacePending` reference. Only the author can replace a request still in `queued` or `approval` that has never been dispatched. Loading the editor leaves the original task active.
+
+~~~json
+{
+  "operationId": "787586dd-2971-4c22-ad31-d853fd8d93d4",
+  "projectRevision": 1,
+  "message": "Please use the updated delivery dates.",
+  "replacePending": {
+    "taskId": "00000000000000000000000000000001",
+    "taskRevision": 1
+  }
+}
+~~~
+
+The example requests immediate processing. For scheduled work, send the exact future `due` in Unix milliseconds to keep the original instant or choose a new one. Omitting `due` or sending null removes the schedule. The browser preserves the existing instant until the author changes it. The server checks scheduling rights for both the original and the replacement.
+
+The server checks the author, thread, project, current revisions and task state in one transaction. It cancels the original, clears the old private prompt and inserts a new task with a new ID. The single existing slot can be reused at the 100-task limit. A failed transaction restores the original. The new task follows normal dispatch ordering. An approval project requires a new approval even if the original had already been approved. Read the new task and obtain its own confirmation for long requests. The cancellation and submission activity entries share the request ID.
+
+A competing edit, decision or dispatch can change the revision and return 409. Keep the local edits and reload the task. If a receipt is lost, retry all original inputs, including `replacePending` and the operation ID, unchanged. Never fall back to a new submission automatically. The service rejects requests that include both `replacePending` and `retryOf`.
 
 ### Edit and submit a previous request
 

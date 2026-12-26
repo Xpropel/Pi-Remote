@@ -900,6 +900,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     roomRef,
     wsRef,
     dialogsRef,
+    inboxRef,
     schedulesRef,
     setSchedulesByRoom,
     setDialogReceipts,

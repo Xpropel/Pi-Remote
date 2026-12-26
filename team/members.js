@@ -455,8 +455,11 @@ class Membership {
     const current = this.db.one("SELECT " + workCounts + " FROM members m WHERE m.id=?", id);
     check(current.work_revision === expected.revision && current.running === expected.running &&
       current.queued === expected.queued, "conflict", 409);
-    // Capture the original audience while still inside the same transaction.
-    outcome.affected = this.db.all(`SELECT project,member,thread,state FROM jobs
+    // A reviewer can have many approvals from the same author. Preserve
+    // the original audience once per state. Only a running turn updates
+    // a transcript and needs its thread ID.
+    outcome.affected = this.db.all(`SELECT DISTINCT project,member,state,
+      CASE WHEN state='running' THEN thread END AS thread FROM jobs
       WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id);
   }
 

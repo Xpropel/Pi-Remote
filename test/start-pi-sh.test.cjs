@@ -336,37 +336,74 @@ test("attach.sh: picks latest ~/.nvm/versions/node/*/bin by semver when node is 
 const SYNC_SH = path.join(__dirname, "..", "deploy", "sync-extension.sh");
 const EXT_SRC = path.join(__dirname, "..", "extension", "pi-remote-sync.ts");
 
-test("sync-extension.sh: copies to PI_CODING_AGENT_DIR/extensions and verifies; preserves symlink to source; leaves no temp file on failure", { skip: process.platform === "win32" }, () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-syncsh-")));
-  const run = () => spawnSync("/bin/bash", [SYNC_SH], { env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") }, encoding: "utf8" });
-  const extDir = path.join(root, "agent", "extensions");
-  const dst = path.join(extDir, "pi-remote-sync.ts");
-  try {
+for (const mode of ["managed", "standalone"]) {
+  test("sync-extension.sh: " + mode + " install verifies the source, keeps links and recovers after a failed copy", {
+    skip: process.platform === "win32",
+  }, t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-syncsh-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const agent = path.join(root, "custom profile");
+    const extDir = path.join(agent, "extensions");
+    const dst = path.join(extDir, "pi-remote-sync.ts");
+    const runtime = path.join(extDir, ".pi-remote-sync.cjs");
+    const { extensionMatches } = require("../deploy/lib/sync-profile.cjs");
+    const env = { HOME: root, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent };
+    let script = SYNC_SH, source = EXT_SRC;
+    if (mode === "standalone") {
+      // Exercise the actual copy-only bundle, with no deploy/lib installer.
+      script = path.join(root, "deploy", "sync-extension.sh");
+      source = path.join(root, "extension", "pi-remote-sync.ts");
+      fs.mkdirSync(path.dirname(script));
+      fs.mkdirSync(path.dirname(source));
+      fs.copyFileSync(SYNC_SH, script);
+      fs.copyFileSync(EXT_SRC, source);
+    }
+    const run = () => spawnSync("/bin/bash", [script], { env, encoding: "utf8" });
+    const validate = () => {
+      assert.ok(extensionMatches(source, dst));
+      if (mode === "managed") {
+        const hash = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+        const bytes = fs.readFileSync(runtime);
+        const end = bytes.indexOf(10);
+        assert.equal(bytes.toString("utf8", 0, end),
+          "// Pi-Remote runtime v1 " + hash(fs.readFileSync(source)) + " " + hash(bytes.subarray(end + 1)));
+      } else assert.deepEqual(fs.readFileSync(dst), fs.readFileSync(source));
+      const expected = mode === "managed" ? [path.basename(runtime), path.basename(dst)] : [path.basename(dst)];
+      assert.deepEqual(fs.readdirSync(extDir).sort(), expected.sort());
+    };
+
     const first = run();
     assert.equal(first.status, 0, first.stderr);
     assert.match(first.stdout, /OK extension synced/);
-    assert.equal(fs.readFileSync(dst, "utf8"), fs.readFileSync(EXT_SRC, "utf8"));
-
-    fs.rmSync(dst);
-    fs.symlinkSync(EXT_SRC, dst);
+    validate();
+    const before = mode === "managed" ? fs.readFileSync(runtime) : null;
+    fs.unlinkSync(dst);
+    fs.symlinkSync(source, dst);
     const linked = run();
     assert.equal(linked.status, 0, linked.stderr);
     assert.match(linked.stdout, /already linked to source/);
-    assert.equal(fs.lstatSync(dst).isSymbolicLink(), true, "dev symlink must not be replaced by a copy");
+    assert.equal(fs.readlinkSync(dst), source);
+    assert.ok(extensionMatches(source, dst));
+    if (before) assert.deepEqual(fs.readFileSync(runtime), before);
 
-    fs.rmSync(dst);
-    fs.chmodSync(extDir, 0o555);
-    const denied = run();
-    fs.chmodSync(extDir, 0o755);
-    if (process.getuid && process.getuid() !== 0) {
-      assert.notEqual(denied.status, 0);
-      assert.deepEqual(fs.readdirSync(extDir), [], "no partial temp files left after failure");
+    fs.unlinkSync(dst);
+    if (process.getuid?.() !== 0) {
+      const remaining = fs.readdirSync(extDir);
+      fs.chmodSync(extDir, 0o555);
+      try {
+        const denied = run();
+        assert.notEqual(denied.status, 0);
+        assert.deepEqual(fs.readdirSync(extDir), remaining, "no partial copies or temporary files");
+        assert.equal(fs.existsSync(path.join(agent, ".pi-remote-extension.pending")), false);
+        if (before) assert.deepEqual(fs.readFileSync(runtime), before);
+      } finally { fs.chmodSync(extDir, 0o755); }
     }
-  } finally {
-    try { fs.chmodSync(extDir, 0o755); } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
+    const restored = run();
+    assert.equal(restored.status, 0, restored.stderr);
+    validate();
+    assert.equal(fs.existsSync(path.join(root, ".pi")), false);
+  });
+}
 
 test("managed launch keeps private credentials out of tmux argv and macOS scripts and binds the profile", { skip: process.platform === "win32" }, t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi launch ")));

@@ -62,6 +62,21 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
     lastPage.current = pager.position
     if (focus) hide.current?.focus({ preventScroll: true })
   }, [pager.position, focus, status, list])
+  // A replacement can leave the review count unchanged. Remove the
+  // previous text during revalidation, retaining its layout so unrelated
+  // activity does not move a reader through a long request.
+  useLayoutEffect(() => {
+    if (section !== "reviews" || !list.current || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (target instanceof HTMLElement && !target.hasAttribute("data-checking")) {
+          target.style.setProperty("--pt-review-height", contentRect.height + "px")
+        }
+      }
+    })
+    for (const body of list.current.querySelectorAll(".pt-task > p")) observer.observe(body)
+    return () => observer.disconnect()
+  }, [list, section, data, focus])
   // The server pages whole sections. Do not fetch other pages or imply
   // the counts below cover the entire project.
   const states = section === "active" ? activeStates : historyStates
@@ -201,7 +216,9 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
         ...(complete?.reviewId ? { reviewId: complete.reviewId } : {}),
         ...(reason ? { rejectionReason: reason.trim() } : {}),
       })
-      if (action === "dismiss") client.drafts.cancelRevision(item.threadId, item.id)
+      if (action === "dismiss" && !client.drafts.get(item.threadId).retry?.replacePending) {
+        client.drafts.cancelRevision(item.threadId, item.id)
+      }
       refresh()
       completed?.()
     } catch (err) {
@@ -210,16 +227,22 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
     } finally { setBusy(false) }
   }
   const pending = active(item)
+  const checking = !item.own && !current
   const time = pending && item.due ? item.due : item.updated ?? item.created
   const showThread = () => open({ id: item.threadId, title: item.title })
+  const editable = item.own && !waiting && item.state !== "running" && has(project.bits, "prompt") &&
+    (!pending || item.due === null || has(project.bits, "schedule"))
   const edit = () => {
-    if (busy || !current || waiting || pending || !has(project.bits, "prompt")) return
+    if (busy || !current || !editable) return
     const status = client.drafts.revise(project.id, project.revision, item, complete?.prompt ?? item.preview)
     if (status === "ready") showThread()
     else setProblem({ message: status === "limit" ? draftLimitMessage() : status === "busy" ? t("Request in progress") : status === "other"
       ? t("Finish editing the other request in this session first.")
       : t("This request changed. Open Tasks to check its current status.") })
   }
+  const editAction = editable && (
+    <button type="button" className="pt-action" disabled={busy || !current} onClick={edit}>{t("Edit request")}</button>
+  )
   return (
     <div className="pt-task pt-stack compact">
       <div className="pt-row">
@@ -228,9 +251,10 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
       </div>
       <TaskStamp state={item.state} time={time} />
       {item.issue && <small>{taskIssues[item.issue]}</small>}
-      {sensitive && <small className="pt-error">{t("Remove team keys and codes before sharing this text.")}</small>}
-      <p data-preview={separate && !complete || undefined} data-full={!!complete || undefined}>
-        {complete?.prompt ?? item.preview + (long ? "…" : "")}
+      {!checking && sensitive && <small className="pt-error">{t("Remove team keys and codes before sharing this text.")}</small>}
+      <p data-preview={!checking && separate && !complete || undefined} data-full={!checking && !!complete || undefined}
+        data-checking={checking || undefined}>
+        {checking ? <span>{t("Refreshing…")}</span> : complete?.prompt ?? item.preview + (long ? "…" : "")}
       </p>
       {waiting && (
         <div className="pt-stack compact">
@@ -238,7 +262,7 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
           {detail?.error ? (
             <button type="button" className="pt-link" onClick={detail.retry}>{detail.error} · {t("Retry")}</button>
           ) : detail ? <small>{t("Loading…")}</small>
-            : <button type="button" className="pt-link" disabled={busy} data-list-row={item.id}
+            : <button type="button" className="pt-link" disabled={busy || checking} data-list-row={item.id}
                 onClick={event => show?.(item, event.currentTarget, false)}>{t("View full request")}</button>}
         </div>
       )}
@@ -269,7 +293,10 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
       {confirming && <small>{t("Remove this task, its saved request and any rejection reason from your history?")}</small>}
       <div className="pt-row pt-task-actions">
         {item.own ? pending ? (
-          <button className="pt-link" disabled={busy || !current} onClick={() => void decide("cancel")}>{t("Cancel")}</button>
+          <>
+            <button className="pt-link" disabled={busy || !current} onClick={() => void decide("cancel")}>{t("Cancel")}</button>
+            {editAction}
+          </>
         ) : confirming ? (
           <>
             <button className="pt-link" disabled={busy} onClick={() => confirmDismissal(false)}>{t("Cancel")}</button>
@@ -278,9 +305,7 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
         ) : (
           <>
             <button className="pt-link" disabled={busy || !current} onClick={() => confirmDismissal(true)}>{t("Dismiss")}</button>
-            {has(project.bits, "prompt") && !waiting && (
-              <button className="pt-action" disabled={busy || !current} onClick={edit}>{t("Edit request")}</button>
-            )}
+            {editAction}
           </>
         ) : (
           <>

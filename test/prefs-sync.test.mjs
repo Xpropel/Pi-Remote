@@ -1,3 +1,4 @@
+import { inboxMutation } from "./helpers/inbox.cjs"
 // R4-1 cross-device preference sync: relay persistence (per-account store + LWW + monotonic rev)
 // and UI wiring in one file.
 // Relay tests run a real relay over real WS; capability advertisement is checked with the UI's authFrame.
@@ -452,7 +453,7 @@ test("viewer wires an explicit mobileNav edit only, with no account seed or reti
   assert.equal(frames.length, 1)
 })
 
-test("temporary disk failures: closing the relay retries the latest preferences and inbox dismissal", async (t) => {
+test("temporary disk failures: close retries preferences and keeps a failed dismissal visible until explicitly retried", async (t) => {
   const dir = tmpDir()
   const relay = await boot(dir)
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
@@ -469,14 +470,15 @@ test("temporary disk failures: closing the relay retries the latest preferences 
     relay.inbox.upsertScheduleError({ key, accountId: "admin", roomId: "r", at: Date.now() })
     relay.inbox.drainChanges()
     c.send(rosterQuery("visible"))
-    await c.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key))
+    const visible = await c.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key))
     const rename = fs.renameSync
     const block = t.mock.method(fs, "renameSync", (from, to) => {
       if (["inbox.json", "prefs.json"].includes(path.basename(to))) throw new Error("temporary disk failure")
       return rename(from, to)
     })
-    c.send({ type: "inbox_dismiss", key })
-    await c.type("roster", f => f.removed.includes(key))
+    const displayed = visible.inbox.find(e => e.key === key)
+    c.send(inboxMutation(displayed, "inbox.dismiss", "blocked"))
+    assert.equal((await c.type("result", frame => frame.id === "blocked")).error.code, "inbox_save_failed")
     const pending = await save("drawer")
     const repeated = await save("drawer")
     assert.equal(pending.rev, repeated.rev)
@@ -487,8 +489,11 @@ test("temporary disk failures: closing the relay retries the latest preferences 
     const reopened = await boot(dir)
     try {
       const { c: next, auth } = await viewer(reopened, caps)
+      assert.deepEqual([auth.prefs.subset.mobileNav, auth.prefs.rev, auth.inbox], ["drawer", pending.rev, [displayed]])
+      next.send(inboxMutation(displayed, "inbox.dismiss", "retry"))
+      assert.equal((await next.type("result", frame => frame.id === "retry")).data.changed, true)
+      await next.type("roster", f => f.removed.includes(key))
       next.close()
-      assert.deepEqual([auth.prefs.subset.mobileNav, auth.prefs.rev, auth.inbox], ["drawer", pending.rev, []])
       assert.equal(pending.persisted, false)
       assert.equal(repeated.persisted, false)
       const files = fs.readdirSync(path.join(dir, "accounts", safeKey("admin")))

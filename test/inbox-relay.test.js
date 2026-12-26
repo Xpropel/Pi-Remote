@@ -1,8 +1,9 @@
 // Inbox ledger relay integration tests (design D §1): real relay and two WebSocket channels —
 // cap gating (auth/room_list/inbox_update), dialog lifecycle, ui_prompt fallback yielding to
-// dialog, turn settlement with dismiss / subscribe clear, waiting rejecting dismiss, and
+// dialog, turn settlement with dismissal and explicit read receipts, waiting rejecting dismiss, and
 // restart recovery with reconciliation (stale sweep).
 "use strict";
+const { inboxMutation } = require("./helpers/inbox.cjs");
 const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -229,7 +230,7 @@ test("ui_prompt fallback: enters ledger without dialog, yields when dialog opens
   assert.deepEqual(list.inbox.filter((e) => e.subkind === "prompt"), []);
 });
 
-test("turn settlement enters ledger; waiting rejects dismiss, done allows dismiss, subscribe clears turn", async (t) => {
+test("turn settlement enters ledger; waiting rejects dismiss, done allows dismiss, a visible read clears the turn", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -238,10 +239,11 @@ test("turn settlement enters ledger; waiting rejects dismiss, done allows dismis
   t.after(() => v.close());
 
   ext.send(ev(R1, dialogOpen("dlg-2", { answerable: true })));
-  await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-2")));
-  // waiting rejects dismiss: no removed delta emitted and entry remains in snapshot
-  v.send({ type: "inbox_dismiss", key: "dialog:room-inbox-1:dlg-2" });
-  await sleep(250);
+  const opened = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-2")));
+  const waiting = opened.upserts.find(e => e.key === "dialog:room-inbox-1:dlg-2");
+  assert.equal(waiting.receiptId, undefined);
+  v.send(inboxMutation(waiting, "inbox.dismiss", "pending"));
+  assert.equal((await v.type("result", msg => msg.id === "pending")).error.code, "inbox_pending");
   assert.equal(v.frames.some((f) => f.type === "roster" && Array.isArray(f.removed) && f.removed.includes("dialog:room-inbox-1:dlg-2")), false);
   v.send(rosterQuery());
   const still = await v.type("roster", (f) => Array.isArray(f.inbox));
@@ -252,15 +254,16 @@ test("turn settlement enters ledger; waiting rejects dismiss, done allows dismis
   const turnKey = upd.upserts.find((e) => e.subkind === "turn").key;
   assert.ok(turnKey.startsWith(`turn:${R1}:`));
 
-  v.send({ type: "inbox_dismiss", key: turnKey });
+  v.send(inboxMutation(upd.upserts.find(e => e.key === turnKey)));
   await v.type("roster", inboxUpdateWith((f) => f.removed.includes(turnKey)));
 
-  // Settle another turn, then clear via subscribing to the room
+  // Subscribing does not mark a turn as read until the viewer confirms it.
   await settleTurn(ext, R1);
   const upd2 = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "turn")));
   const turnKey2 = upd2.upserts.find((e) => e.subkind === "turn").key;
   v.send({ type: "subscribe", room: R1 });
   await v.type("subscribed");
+  v.send(inboxMutation(upd2.upserts.find(e => e.key === turnKey2), "inbox.read"));
   await v.type("roster", inboxUpdateWith((f) => f.removed.includes(turnKey2)));
 });
 
@@ -343,7 +346,7 @@ test("dismissing a turn clears matching attention on peers and on a new login wi
   const update = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
   const entry = update.upserts.find(e => e.subkind === "turn");
   await peer.type("room_attention", f => f.room === R1 && f.lastTurnEnd?.at === entry.at);
-  v.send({ type: "inbox_dismiss", key: entry.key });
+  v.send(inboxMutation(entry));
   await v.type("roster", f => f.removed.includes(entry.key));
   const fresh = await viewer(relay, CAPS);
   t.after(() => fresh.v.close());
@@ -353,7 +356,7 @@ test("dismissing a turn clears matching attention on peers and on a new login wi
   await settleTurn(ext, R1);
   const next = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
   const current = next.upserts.find(e => e.subkind === "turn");
-  v.send({ type: "inbox_dismiss", key: entry.key });
+  v.send(inboxMutation(entry));
   const later = await viewer(relay, CAPS);
   t.after(() => later.v.close());
   assert.equal(later.auth.rooms.find(room => room.id === R1).lastTurnEnd.at, current.at);
@@ -365,7 +368,7 @@ test("receipts from a visible chat protect pending turns over hidden subscriptio
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
   t.after(() => ext.close());
-  const { v } = await viewer(relay, [...CAPS, "inbox.dismiss", "inbox.read"]);
+  const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
   const turn = async () => {
     await settleTurn(ext, R1);
@@ -373,8 +376,8 @@ test("receipts from a visible chat protect pending turns over hidden subscriptio
     return update.upserts.find(e => e.subkind === "turn");
   };
   const seen = async (id, row, room = R1) => {
-    v.send({ type: "inbox_dismiss", id, key: row.key, expectedAt: row.at, seenIn: room });
-    return v.type("ack", f => f.id === id);
+    v.send(inboxMutation(row, "inbox.read", id, { roomId: room }));
+    return v.type("result", f => f.id === id);
   };
   const first = await turn();
   assert.equal((await seen("before", first)).ok, false);
@@ -397,29 +400,84 @@ test("receipts from a visible chat protect pending turns over hidden subscriptio
 test("manual clear is scoped to the displayed reminder and publishes only after successful persistence", async t => {
   const relay = await boot();
   t.after(() => relay.close());
-  const { v } = await viewer(relay, [...CAPS, "inbox.dismiss"]);
+  const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
   const key = "sched:sch_inboxcheck";
   const alert = { key, roomId: R1, accountId: "admin", at: Date.now() };
   relay.inbox.upsertScheduleError(alert);
   relay.inbox.drainChanges();
   v.send(rosterQuery("visible"));
-  await v.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key));
+  const visible = await v.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key));
   const request = async (id, expectedAt) => {
-    v.send({ type: "inbox_dismiss", id, key, expectedAt });
-    return v.type("ack", frame => frame.id === id);
+    v.send(inboxMutation(visible.inbox.find(row => row.key === key), "inbox.dismiss", id, { expectedAt }));
+    return v.type("result", frame => frame.id === id);
   };
-  assert.equal((await request("old", alert.at - 1)).code, "queue_conflict");
+  assert.equal((await request("old", alert.at - 1)).error.code, "inbox_changed");
   const original = fs.renameSync;
   const badDisk = t.mock.method(fs, "renameSync", (src, dest) => {
     if (path.basename(dest) === "inbox.json") throw Object.assign(new Error("temporary failure"), { code: "EROFS" });
     return original(src, dest);
   });
-  assert.equal((await request("failed", alert.at)).code, "server_error");
+  assert.equal((await request("failed", alert.at)).error.code, "inbox_save_failed");
   assert.equal(relay.inbox.snapshot()[0].key, key);
   assert.equal(relay.inbox.drainChanges(), null);
   badDisk.mock.restore();
   assert.equal((await request("ok", alert.at)).ok, true);
   await v.type("roster", frame => frame.removed.includes(key));
   assert.deepEqual(relay.inbox.snapshot(), []);
+});
+
+test("background subscribers never consume another viewer's unread turn, regardless of extra capabilities", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const ext = await extensionRoom(relay, R1);
+  t.after(() => ext.close());
+  const { v } = await viewer(relay, CAPS);
+  t.after(() => v.close());
+  await settleTurn(ext, R1);
+  const pushed = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
+  const row = pushed.upserts.find(e => e.subkind === "turn");
+  const background = await viewer(relay, []);
+  t.after(() => background.v.close());
+  background.v.send({ type: "subscribe", room: R1 });
+  await background.v.type("subscribed");
+  assert.equal(relay.rooms.peek(R1).lastTurnEnd?.at, row.at);
+  assert.equal(relay.inbox.snapshot().some(entry => entry.key === row.key), true);
+});
+
+test("account-local reminders reject cross-copy receipts, survive timestamp reuse, and never require host authority", async t => {
+  const relay = await boot({ requireAdminForCommands: true, adminToken: require("node:crypto").randomUUID() });
+  t.after(() => relay.close());
+  const { v } = await viewer(relay, CAPS);
+  t.after(() => v.close());
+  const reminder = { key: "sched:sch_uniqueissue", roomId: R1, deviceId: "desk", at: Date.now(), title: "Initial" };
+  for (const accountId of ["second", "admin"]) relay.inbox.upsertScheduleError({ ...reminder, accountId });
+  const snapshot = account => relay.inbox.snapshot().find(row => row.accountId === account);
+  const first = snapshot("admin"), other = snapshot("second");
+  const request = async frame => {
+    v.send(frame);
+    return v.wait(message => message.id === frame.id);
+  };
+  assert.match(first.receiptId, /^[0-9a-f]{32}$/);
+  assert.notEqual(first.receiptId, other.receiptId);
+  const legacy = await request({ type: "inbox_dismiss", key: first.key, id: "missing-coordinates" });
+  assert.equal(legacy.code, "unknown_type");
+  assert.equal((await request(inboxMutation(other))).error.code, "session_switched");
+  assert.equal((await request(inboxMutation(first, "inbox.read"))).error.code, "bad_args");
+  for (const patch of [{ roomId: "wrong" }, { deviceId: null }, { ifReceiptId: other.receiptId }, { expectedAt: first.at - 1 }]) {
+    assert.equal((await request(inboxMutation(first, "inbox.dismiss", undefined, patch))).error.code, "inbox_changed");
+  }
+  assert.equal((await request({ ...inboxMutation(first), adminToken: "unexpected" })).error.code, "bad_args");
+  assert.deepEqual(snapshot("admin"), first);
+  relay.inbox.upsertScheduleError({ ...reminder, accountId: "admin", title: "Second", receiptId: first.receiptId });
+  const newer = snapshot("admin");
+  assert.notEqual(newer.receiptId, first.receiptId);
+  assert.equal(newer.at, first.at);
+  assert.equal((await request(inboxMutation(first))).error.code, "inbox_changed");
+  assert.deepEqual(snapshot("admin"), newer);
+  const saved = await request(inboxMutation(newer));
+  assert.deepEqual(saved.data, { changed: true, accountId: "admin", key: newer.key, receiptId: newer.receiptId,
+    deviceId: newer.deviceId, roomId: newer.roomId, at: newer.at });
+  assert.equal((await request(inboxMutation(newer))).data.changed, false);
+  assert.deepEqual(relay.inbox.snapshot(), [other], "a matching key in another account is untouched");
 });

@@ -43,6 +43,9 @@ for (const [operationId, route] of Object.entries(operations)) {
     ...(operationId === "device" ? {
       description: "Read one registered project as an administrator. Compare enrollmentVersion to the version of the displayed enrollment code. The returned bits apply only to the authenticated member. No credential or project contents are returned.",
     } : {}),
+    ...(operationId === "submitTask" ? {
+      description: "Submit a new task, revise a history entry with retryOf, or atomically replace your own unsent queued or approval request with replacePending. Use only one source, include its current revision and choose the due time explicitly. A replacement needs fresh approval on approval projects. Repeat identical inputs with the same operationId to recover a receipt.",
+    } : {}),
     ...(operationId === "editMember" ? {
       description: "Submit the observed memberRevision and impact. Each grant binds the projectRevision, ownerId and prior mask (before) to the desired mask (bits). Account changes also require the directory version. Any stale input rejects the whole edit. Read again before retrying.",
     } : {}),

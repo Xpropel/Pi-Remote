@@ -312,7 +312,23 @@ const deviceRow = object({
 const device = named("Device", codec                         ({
   ...deviceRow.schema, dependentRequired: { sessionAccess: ["accessRevision"], accessRevision: ["sessionAccess"] },
 }, row => deviceRow.is(row) && Object.hasOwn(row, "sessionAccess") === Object.hasOwn(row, "accessRevision")))
-const inboxEntry = named("InboxEntry", object({ key: text(1, 1024) }, true))
+const inboxKey = text(1, 1024)
+const inboxEntry = named("InboxEntry", object({ key: inboxKey, receiptId: optional(token32) }, true))
+// Only the exact settled row that was displayed can be acknowledged.
+// Reading a visible turn has an extra live-subscription check. Neither
+// operation can forward commands to Pi or carry administrator credentials.
+const inboxTarget = {
+  ifAccountId: id, roomId: sessionId, deviceId: nullable(id), key: inboxKey,
+  expectedAt: version, ifReceiptId: token32,
+}
+const inboxChange = {
+  params: named("InboxTarget", object(inboxTarget)),
+  data: named("InboxReceipt", object({ accountId: id, roomId: sessionId, deviceId: nullable(id),
+    key: inboxKey, at: version, receiptId: token32, changed: bool })),
+}
+export function isInboxMutation(op         )                                       {
+  return op === "inbox.read" || op === "inbox.dismiss"
+}
 const rosterFields = {
   rosterRev: version, rooms: list(room), devices: list(device), inbox: list(inboxEntry),
   cleanupPending: bool, transportLimited: optional(bool),
@@ -755,6 +771,7 @@ export function isUpdateFrame(input         )                       {
 // A read retry or a cancelled subscription can never execute a mutation.
 const mutations = {
   ...scheduleWrites,
+  "inbox.read": inboxChange, "inbox.dismiss": inboxChange,
   "mcp.update": mcpUpdate,
   "models.update": modelsUpdate,
   "profile.update": profileUpdate, "sessions.rename": sessionRename, "sessions.fork": sessionFork,
@@ -776,7 +793,7 @@ function mutationFrames(op            ) {
   const endpoint = mutations[op]
   const intent = { type: literal("mutation"), ...target, idempotencyKey, params: endpoint.params }
   return {
-    request: oneOf(
+    request: isInboxMutation(op) ? object(intent) : oneOf(
       object({ ...intent, adminToken: optional(text(1, 4096)) }),
       object({ ...intent, ...signedAdminFields }),
     ),

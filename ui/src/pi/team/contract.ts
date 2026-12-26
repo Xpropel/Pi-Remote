@@ -251,9 +251,11 @@ export function validReply<K extends Operation>(
     const ticket = "receipt" in value ? value.receipt : undefined
     if (!receipt.is(ticket) || !objectValue(data) ||
       ticket.operationId !== context.body?.operationId || ticket.resourceId !== data.id) return false
-    if (operation === "submitTask" && objectValue(context.body?.retryOf) && context.body.retryOf.taskId === data.id) return false
-    if (operation === "submitTask" && !ticket.replayed &&
-      (data.revision !== 1 || (data.state !== "queued" && data.state !== "approval"))) return false
+    if (operation === "submitTask") {
+      const source = context.body?.retryOf ?? context.body?.replacePending
+      if (objectValue(source) && source.taskId === data.id) return false
+      if (!ticket.replayed && (data.revision !== 1 || (data.state !== "queued" && data.state !== "approval"))) return false
+    }
   }
   const check = checks[operation] as Validate<K> | undefined
   return !check || check(value.data as Result<K>, context)

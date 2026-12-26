@@ -88,7 +88,6 @@ const {
   piBinaryProblem,
   findPiInfo,
   spawnPiCommand,
-  md5File,
 } = require("./attach-sysops.cjs");
 
 /**
@@ -208,9 +207,9 @@ async function doctorMain(args, envPath, options = {}) {
   const repoExt = path.join(ROOT, "extension", "pi-remote-sync.ts");
   if (!fs.existsSync(extFile)) add("fail", "pi extension not installed", "Run deploy/sync-extension.sh" + (platform === "win32" ? " (Windows: deploy\\sync-extension.ps1)" : ""));
   else {
-    const a = md5File(extFile);
-    const b = md5File(repoExt);
-    if (a && b && a !== b) add("warn", "Extension differs from repo", "Run deploy/sync-extension.sh before restarting pi");
+    let same = false;
+    try { same = require("./sync-profile.cjs").extensionMatches(repoExt, extFile); } catch {}
+    if (!same) add("warn", "Extension differs from repo", "Run deploy/sync-extension.sh before restarting pi");
     else add("ok", "pi extension", extFile);
   }
 

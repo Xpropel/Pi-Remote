@@ -4,7 +4,7 @@ import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
 import { t } from "@/i18n/index"
 import { hasTeamCredential, historyStates, prompt, type MessageMatch } from "./generated/models"
-import { localScheduleTimes, utcOffset } from "@/relay/schedule"
+import { localScheduleTimes, toLocalInputValue, utcOffset } from "@/relay/schedule"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
@@ -558,19 +558,23 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
 }) {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
-  const { message, scheduled, due, busy, occurrence = "", retry, review } = draft
+  const { message, scheduled, busy, retry, review, originalDue } = draft
+  const due = originalDue === undefined ? draft.due : toLocalInputValue(originalDue)
+  const occurrence = originalDue === undefined ? draft.occurrence : String(originalDue - originalDue % 60_000)
   const ready = channel.connected && channel.threadReady
-  // A lost response can leave the source dismissed. In that case an
+  // A lost response can leave the source cancelled or dismissed. In that case an
   // unchanged operation ID is the only way to recover its receipt safely.
   const uncertain = !!draft.operationId && !busy
   const status = useTeamData(client, retry && !draft.operationId && ready
     ? client.resource("task", { taskId: retry.taskId }) : undefined, channel.tasks)
   const row = status.data
   const matched = !!retry && row?.threadId === path && row.projectId === project.id &&
-    row.revision === retry.taskRevision && historyStates.some(state => state === row.state)
+    row.revision === retry.taskRevision && (retry.replacePending
+      ? row.state === retry.replacePending && row.dispatched === null
+      : historyStates.some(state => state === row.state))
   const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.tasks)))
   const times = scheduled && due ? localScheduleTimes(due) : []
-  const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
+  const instant = originalDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
   const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()
   const local = issue?.source === retry?.taskId ? issue : undefined
   const error = local?.problem ?? draft.problem
@@ -630,9 +634,10 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
     })) return limit()
     setError(undefined)
     try {
+      const source = retry && { taskId: retry.taskId, taskRevision: retry.taskRevision }
       await client.write("submitTask", { threadId: path }, {
         projectRevision: project.revision, operationId, message, due: date,
-        ...(retry ? { retryOf: { taskId: retry.taskId, taskRevision: retry.taskRevision } } : {}),
+        ...(source && retry?.replacePending ? { replacePending: source } : source ? { retryOf: source } : {}),
       })
       drafts.settle(path, operationId, true)
       channel.changed(project.id, "tasks")
@@ -649,17 +654,25 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
         {retry && !uncertain && (
           <div className="pt-revision">
             <div className="pt-row">
-              <strong>{t("Editing a previous request")}</strong>
+              <strong>{retry.replacePending ? t("Editing a pending request") : t("Editing a previous request")}</strong>
               <button type="button" disabled={busy} className="pt-link" onClick={() => {
                 setError(undefined)
                 drafts.cancelRevision(path, retry.taskId)
               }}>{t("Cancel editing")}</button>
             </div>
             {status.error ? <button type="button" className="pt-link" onClick={channel.refresh}>{status.error} · {t("Retry")}</button>
-              : row && !matched ? <small className="pt-error" role="alert">{t("This request changed. Open Tasks to check its current status.")}</small>
-                : !busy && !authorized && <small>{t("Loading…")}</small>}
+              : row && !matched ? <>
+                <small className="pt-error" role="alert">{t("This request changed. Open Tasks to check its current status.")}</small>
+                {retry.replacePending && <button type="button" className="pt-link" onClick={() => {
+                  input.current?.focus()
+                  input.current?.select()
+                }}>{t("Select edited text")}</button>}
+              </> : !busy && !authorized && <small>{t("Loading…")}</small>}
+            {retry.replacePending && matched && <small>{t("The original can still run while you edit it.")}</small>}
             {retry.mayHaveRun && <small>{t("The worker may already have received this message. Check the conversation before sending again.")}</small>}
-            {retry.wasScheduled && !scheduled && <small>{t("The old schedule was cleared. Choose a new time or send now.")}</small>}
+            {retry.wasScheduled && !scheduled && <small>{retry.replacePending
+              ? t("The replacement will have no scheduled time.")
+              : t("The old schedule was cleared. Choose a new time or send now.")}</small>}
             {retry.held && <small>{drafts.heldReceipt(path)
               ? t("Your earlier request is still unconfirmed. You can review it after sending or cancelling these edits.")
               : t("Your earlier draft will return after you send or cancel.")}</small>}
@@ -675,19 +688,19 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
           {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
           {project.approval && <small role="status">{project.reviewerAvailable === false
             ? t("No other member can approve your messages. Ask an administrator to assign another reviewer.")
-            : t("Another member must approve each message.")}</small>}
+            : retry?.replacePending ? t("The replacement requires new approval.") : t("Another member must approve each message.")}</small>}
           {tasks.length > 0 && <small role="status">{taskNames[tasks[0].state]} · {t("Tasks")} {tasks.length}</small>}
         </div>
         {scheduled && (
           <div className="pt-field">
             <label className="pt-field">{t("Send at local time")}
               <input type="datetime-local" required value={due} disabled={busy || uncertain}
-                onChange={e => change({ due: e.target.value, occurrence: "" })} />
+                onChange={e => change({ due: e.target.value, occurrence: "", originalDue: undefined })} />
             </label>
             <small>{Intl.DateTimeFormat().resolvedOptions().timeZone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
             {times.length > 1 && (
               <select aria-label={t("UTC offset")} value={occurrence} disabled={busy || uncertain}
-                onChange={event => change({ occurrence: event.currentTarget.value })}>
+                onChange={event => change({ due, occurrence: event.currentTarget.value, originalDue: undefined })}>
                 <option value="">{t("UTC offset")}</option>
                 {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
               </select>
@@ -756,10 +769,12 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
                 e.currentTarget.form?.requestSubmit()
               }
             }} />
-          <button className="pt-send" type="submit" aria-label={uncertain ? t("Retry") : scheduled ? t("Schedule") : retry ? t("Send again") : t("Send")}
-            disabled={!canSend}>
-            <ArrowUp size={19} strokeWidth={2.4} />
-          </button>
+          {retry?.replacePending && !uncertain
+            ? <button className="pt-action primary pt-replace" type="submit" disabled={!canSend}>{t("Replace request")}</button>
+            : <button className="pt-send" type="submit" aria-label={uncertain ? t("Retry") : scheduled ? t("Schedule") : retry ? t("Send again") : t("Send")}
+                disabled={!canSend}>
+              <ArrowUp size={19} strokeWidth={2.4} />
+            </button>}
         </div>
       </div>
     </form>

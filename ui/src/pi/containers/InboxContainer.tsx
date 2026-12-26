@@ -113,7 +113,7 @@ export function InboxContainer(props: PiContainerProps) {
                             </span>
                           ) : null}
                           {row.dismissible ? (
-                            <GhostIconButton label={tpl`Clear: ${row.title}`} title={t("Clear")} icon={<X />} onClick={() => relay.dismissInbox(row.key, row.entry.at)} />
+                            <GhostIconButton label={tpl`Clear: ${row.title}`} title={t("Clear")} icon={<X />} onClick={() => relay.dismissInbox(row.key, row.entry.receiptId)} />
                           ) : null}
                         </li>
                       )

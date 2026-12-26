@@ -257,7 +257,6 @@ const {
   piBinaryProblem,
   findPiInfo,
   findPiBinary,
-  md5File,
 } = sysopsMod;
 
 const {
@@ -2381,14 +2380,13 @@ class AttachController {
     return path.join(agentRoot, "extensions", "pi-remote-sync.ts");
   }
 
-  /** True when the installed extension file is byte-identical to the repository source. */
+  /** Accept a standalone source or its verified managed installation. */
   extensionInSync() {
     try {
       const source = path.join(this.deployRoot, "extension", "pi-remote-sync.ts");
       const target = this.extensionSyncTargetPath();
       if (!fs.existsSync(source) || !fs.existsSync(target)) return false;
-      const sourceHash = md5File(source);
-      return !!sourceHash && sourceHash === md5File(target);
+      return require("./lib/sync-profile.cjs").extensionMatches(source, target);
     } catch {
       return false;
     }
@@ -2399,7 +2397,8 @@ class AttachController {
     const candidates = [path.join(this.deployRoot, "extension", "pi-remote-sync.ts"), this.extensionSyncTargetPath()];
     for (const file of candidates) {
       try {
-        const match = fs.readFileSync(file, "utf8").match(/EXT_VERSION\s*=\s*"([^"]+)"/);
+        const source = require("./lib/extension-runtime.cjs").installedSource(file);
+        const match = source?.toString("utf8").match(/EXT_VERSION\s*=\s*"([^"]+)"/);
         if (match) return match[1];
       } catch {}
     }

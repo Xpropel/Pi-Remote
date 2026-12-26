@@ -807,19 +807,6 @@ function observeRoomTurnEvent(room, event, now = Date.now()) {
   return true;
 }
 
-/** Clear lastTurnEnd and matching inbox turn entries when entering a room; returns true if anything was cleared. */
-function clearRoomTurnEnd(room) {
-  if (!room) return false;
-  let had = false;
-  if (room.lastTurnEnd) {
-    room.lastTurnEnd = null;
-    had = true;
-  }
-  const inboxRef = room._inboxRef;
-  if (inboxRef && inboxRef.store && inboxRef.store.clearRoomTurns(inboxRef.accountId, room.id) > 0) had = true;
-  return had;
-}
-
 /** Broadcast room_attention (room + lastTurnEnd only) to all connections declaring room.attention. */
 function broadcastRoomAttention(rooms, room, config) {
   if (!rooms || !room) return;
@@ -1188,15 +1175,8 @@ class Rooms {
     return inboxViewFor(socket, scoped);
   }
   /** Dismiss a done/error inbox item (store rejects waiting entries) and broadcast the delta. */
-  dismissInbox(key) {
-    if (!this.inbox || typeof key !== "string" || !key) return false;
-    return this._afterDismiss(this.inbox.dismiss(key));
-  }
-  dismissInboxChecked(accountId, key, expectedAt, seen = false) {
-    if (!this.inbox || typeof key !== "string" || !key || !Number.isFinite(expectedAt)) {
-      return { code: "bad_args", error: "Invalid request" };
-    }
-    const result = this.inbox.dismissChecked(accountId, key, expectedAt, seen);
+  dismissInbox(accountId, target, seen) {
+    const result = this.inbox.dismissChecked(accountId, target, seen);
     if (result.entry) this._afterDismiss(result.entry);
     return result;
   }
@@ -2168,4 +2148,4 @@ function clearSessionState(room, { keepSchedules = false } = {}) {
   return hadTurnEnd;
 }
 
-module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, clearRoomTurnEnd, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
+module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };

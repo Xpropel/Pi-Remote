@@ -8,6 +8,7 @@ const { page } = require("./pages");
 const { recordUsage } = require("./usage");
 const { hasTeamCredential, historyStates, limits, prompt, reply, retrySource } = require("./protocol/models.mjs");
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
+const MISSED_AFTER = 15 * 60_000;
 
 function sliceUtf8Start(str, maxBytes) {
   if (maxBytes <= 0) return "";
@@ -81,21 +82,24 @@ class TeamStore extends Projects {
   }
 
   submit(actor, threadId, body, outcome = {}) {
-    exact(body, ["message","operationId","due","projectRevision","retryOf"]);
+    exact(body, ["message","operationId","due","projectRevision","retryOf","replacePending"]);
     const due = body.due ?? null;
     check(due === null || (Number.isSafeInteger(due) && due > 0 && due <= 8640000000000000));
     requestId(body.operationId);
     check(prompt.is(body.message), "bad_message");
     check(!hasTeamCredential(body.message), "private_content");
-    const retry = body.retryOf;
+    const retry = body.retryOf, replacement = body.replacePending;
     check(retry === undefined || retrySource.is(retry));
+    check(replacement === undefined || (retry === undefined && retrySource.is(replacement)));
+    const original = retry ?? replacement;
     // Leading indentation, Markdown line breaks and a final newline can
     // all change meaning. Validate nonblank text without rewriting it.
     const message = body.message;
     // An explicit revision is a new user intent. A transport retry of that
     // intent must retain the same source, content, schedule and operation ID.
     const intent = [threadId, message, due];
-    if (retry) intent.push(retry.taskId, retry.taskRevision);
+    if (replacement) intent.push("replacePending");
+    if (original) intent.push(original.taskId, original.taskRevision);
     const fingerprint = digest(JSON.stringify(intent));
     return this.db.write(() => {
       const { project } = this.thread(actor, threadId, due ? "schedule" : "prompt");
@@ -108,14 +112,25 @@ class TeamStore extends Projects {
         outcome.replayed = true;
         return { id: prior.id, state: prior.state, revision: prior.revision };
       }
-      if (retry) {
-        const source = this.db.one(`SELECT state,revision FROM jobs WHERE id=? AND thread=? AND project=? AND project_rev=?
-          AND member=? AND member_rev=?`, retry.taskId, threadId, project.id, project.revision, actor.id, actor.revision);
-        check(source, "missing", 404);
-        check(source.revision === retry.taskRevision && historyStates.includes(source.state), "conflict", 409);
-      }
       const now = Date.now();
+      if (original) {
+        const source = this.db.one(`SELECT state,revision,dispatched,due FROM jobs WHERE id=? AND thread=? AND project=? AND project_rev=?
+          AND member=? AND member_rev=?`, original.taskId, threadId, project.id, project.revision, actor.id, actor.revision);
+        check(source, "missing", 404);
+        check(source.revision === original.taskRevision, "conflict", 409);
+        if (replacement) {
+          check((source.state === "queued" || source.state === "approval") && source.dispatched === null &&
+            (source.due === null || source.due >= now - MISSED_AFTER), "conflict", 409);
+          check(source.due === null || permits(project.bits, "schedule"), "forbidden", 403);
+        } else check(historyStates.includes(source.state), "conflict", 409);
+      }
       check(!due || due > now, "past_due");
+      if (replacement) {
+        // Release exactly this author's existing slot inside the same write
+        // transaction. A failed insert or audit restores the complete task.
+        this.db.run("UPDATE jobs SET state='cancelled',prompt='',issue=NULL WHERE id=?", replacement.taskId);
+        this.db.audit(actor.id, "cancel", replacement.taskId);
+      }
       const count = this.db.one("SELECT count(*) AS n FROM jobs WHERE member=? AND state IN ('queued','approval','running')", actor.id);
       check(count.n < limits.active, "queue_full", 409);
       const state = project.approval ? "approval" : "queued";
@@ -284,7 +299,7 @@ class TeamStore extends Projects {
     });
   }
   expire() {
-    const now = Date.now(), cutoff = now - 15 * 60_000;
+    const now = Date.now(), cutoff = now - MISSED_AFTER;
     const invitations = this.db.run("DELETE FROM invitations WHERE expires<=?", now).changes;
     this.db.run("DELETE FROM member_claims WHERE expires<=?", now);
     const missed = this.db.all(`SELECT id,project,member,state FROM jobs
@@ -323,8 +338,8 @@ class TeamStore extends Projects {
       const job = this.db.one("SELECT * FROM jobs WHERE project=? AND id=? AND state='queued'", host.id, jobId);
       const now = Date.now();
       if (!job || (job.due && job.due > now)) return null;
-      if (!live(this.db, job) || (job.due && job.due < now - 15 * 60_000)) {
-        const state = job.due && job.due < now - 15 * 60_000 ? "missed" : "blocked";
+      if (!live(this.db, job) || (job.due && job.due < now - MISSED_AFTER)) {
+        const state = job.due && job.due < now - MISSED_AFTER ? "missed" : "blocked";
         this.db.run("UPDATE jobs SET state=? WHERE id=?", state, jobId);
         this.db.audit(null, state, jobId);
         outcome.changedJob = { project: job.project, member: job.member, state: job.state };

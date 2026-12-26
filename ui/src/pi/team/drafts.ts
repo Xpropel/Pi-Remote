@@ -6,7 +6,8 @@ import { has, historyStates, limits, type RetrySource, type TaskItem } from "./g
 // replication or offline sender. A retry of the same input keeps its request ID.
 export type TeamDraft = {
   message: string; due: string; scheduled: boolean; occurrence?: string; submittedDue?: number; operationId?: string; busy?: boolean
-  retry?: RetrySource & { held: boolean; wasScheduled: boolean; mayHaveRun: boolean }
+  retry?: RetrySource & { held: boolean; wasScheduled: boolean; mayHaveRun: boolean; replacePending?: "queued" | "approval" }
+  originalDue?: number
   review?: boolean; problem?: TeamProblem
 }
 const empty: TeamDraft = { message: "", due: "", scheduled: false }
@@ -127,11 +128,13 @@ export class TeamDrafts {
     return this.save(path, draft.message || draft.scheduled || draft.retry ? { project, revision, draft, held } : undefined)
   }
   // A revision never overwrites an ordinary draft or nests a second
-  // recovery. The old request's schedule and operation ID stay behind.
+  // recovery. A pending edit keeps the original instant, including seconds
+  // and the UTC offset at a repeated local hour. A history retry starts fresh.
   revise(project: string, revision: number, task: TaskItem, message: string) {
     const path = task.threadId
     const before = this.entries.get(path)
-    if (!task.own || !historyStates.some(state => state === task.state) ||
+    const pending = task.state === "queued" || task.state === "approval" ? task.state : undefined
+    if (!task.own || (!pending && !historyStates.some(state => state === task.state)) ||
         (before && (before.project !== project || before.revision !== revision))) return "stale"
     if (before?.draft.busy) return "busy"
     const current = before?.draft.retry
@@ -139,8 +142,10 @@ export class TeamDrafts {
     const retry = {
       taskId: task.id, taskRevision: task.revision, held: !!before, wasScheduled: task.due !== null,
       mayHaveRun: task.state === "interrupted" || task.state === "failed",
+      ...(pending ? { replacePending: pending } : {}),
     }
-    return this.save(path, { project, revision, draft: { ...empty, message, retry }, held: before?.draft }) ? "ready" : "limit"
+    const schedule = pending && task.due !== null ? { scheduled: true, originalDue: task.due } : {}
+    return this.save(path, { project, revision, draft: { ...empty, message, retry, ...schedule }, held: before?.draft }) ? "ready" : "limit"
   }
   private restore(path: string, { project, revision, held }: Entry, submitted = false) {
     // A second tap on Send can arrive after a fast local response. Never

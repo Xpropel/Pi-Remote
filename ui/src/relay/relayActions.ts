@@ -16,7 +16,6 @@ type RelayAction =
   | { type: "pair_lookup"; code: string }
   | (ExpectedSession & { type: "dialog_answer"; room: string; dialogId: string; action: string })
   | (ExpectedSession & SwitchAction & { room: string })
-  | { type: "inbox_dismiss"; key: string; expectedAt: number; seenIn?: string }
 
 type Reply<F extends RelayAction> = F extends { type: "pair_lookup" }
   ? { type: "pair_lookup_result" }

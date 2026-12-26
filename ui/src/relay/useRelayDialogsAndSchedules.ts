@@ -10,6 +10,7 @@ import { errorCode } from "./devices.ts"
 import { hasCap, type ServerInfo } from "./protocol.ts"
 import type { LoginSession } from "./loginSession.ts"
 import type { QueryClient } from "./data/queryClient.ts"
+import { markReminder, type InboxEntry } from "./inbox.ts"
 import { ScheduleClient } from "./data/schedules.ts"
 import { dialogAnswerFrame } from "./dialogCrypto.ts"
 import {
@@ -26,6 +27,7 @@ export interface UseRelayDialogsAndSchedulesArgs {
   targetOf: (room: string) => SessionTarget | null
   serverRef: MutableRefObject<ServerInfo>
   wsRef: MutableRefObject<WebSocket | null>
+  inboxRef: MutableRefObject<InboxEntry[]>
   dialogsRef: MutableRefObject<DialogCard[]>
   schedulesRef: MutableRefObject<Record<string, ScheduleEntry[]>>
   setSchedulesByRoom: Dispatch<SetStateAction<Record<string, ScheduleEntry[]>>>
@@ -44,6 +46,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
     serverRef,
     wsRef,
     dialogsRef,
+    inboxRef,
     schedulesRef,
     setSchedulesByRoom,
     setDialogReceipts,
@@ -110,30 +113,24 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
   )
 
   const dismissInbox = useCallback(
-    (key: string, expectedAt: number, seenIn?: string) => {
-      if (!key) return
-      if (seenIn !== undefined) {
-        if (seenIn !== roomRef.current || !hasCap(serverRef.current, "inbox.read")) return
-        // A passive read receipt can be retried on the next focus. Do not
-        // interrupt the conversation if the link drops during page changes.
-        void sendAction({ type: "inbox_dismiss", key, expectedAt, seenIn }).catch(() => {})
-        return
-      }
-      const report = (error?: unknown) => {
+    (key: string, receiptId: string | undefined, seenIn?: string) => {
+      const seen = seenIn !== undefined
+      const row = inboxRef.current.find(item => item.key === key && item.receiptId === receiptId)
+      if (!row || !receiptId || !hasCap(serverRef.current, "room.inbox")) return
+      const ws = wsRef.current
+      const current = () => ws === wsRef.current && row.accountId === serverRef.current.accountId &&
+        (!seen || (seenIn === row.roomId && seenIn === roomRef.current)) &&
+        inboxRef.current.some(item => item.key === key && item.receiptId === receiptId)
+      if (!current()) return
+      void markReminder(dataClient.mutate, row, seen, current).catch(error => {
+        // A passive read can retry on the next focus. Avoid interrupting
+        // a different login or a conversation that the viewer has left.
+        if (seen || !current()) return
         pushNotice({ level: "error", title: error instanceof Error && error.message
           ? error.message : t("Connection lost. Try again later") })
-      }
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN) return report()
-      if (hasCap(serverRef.current, "inbox.dismiss")) {
-        void sendAction({ type: "inbox_dismiss", key, expectedAt }).catch(report)
-        return
-      }
-      try {
-        ws.send(JSON.stringify({ type: "inbox_dismiss", key }))
-      } catch { report() }
+      })
     },
-    [sendAction, serverRef, wsRef, pushNotice, roomRef],
+    [dataClient, inboxRef, serverRef, wsRef, pushNotice, roomRef],
   )
 
   // Construct the client on first use so every state read happens inside

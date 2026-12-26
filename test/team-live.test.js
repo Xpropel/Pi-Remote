@@ -630,3 +630,41 @@ test("admin workload events carry no IDs and never ask a device directory to ref
   await other.watch();
   assert(!other.frames.some(frame => frame.type === "change"));
 });
+
+test("large reviewer changes retain exact work counts but only one notification per author and state", async t => {
+  const profile = fixture(t);
+  const f = await service(t, profile);
+  const p = await f.project("Workload", true);
+  const a = await f.owner.start(p.id, { title: "A" }), b = await f.owner.start(p.id, { title: "B" });
+  const reviewer = await participant(f, p, "Reviewer", 35);
+  const writer = await participant(f, p, "Author", 3);
+  const jobs = [];
+  for (let i = 0; i < 12; i++) {
+    const task = await (i < 10 ? writer : f.owner).submit(i % 2 ? b.id : a.id, { message: "Draft " + i });
+    jobs.push(await reviewer.decide(task.id, { action: "approve" }));
+  }
+  await reviewer.submit(a.id, { message: "My request" });
+  await f.app.close();
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const admin = store.session(store.login({ key: f.owner.key }).session);
+  const actor = store.session(store.login({ key: writer.key }).session);
+  const host = store.host(p.key);
+  assert.equal(store.dispatch(host, jobs[0].id).threadId, a.id);
+  const { member } = store.memberStatus(admin, reviewer.member.id);
+  assert.equal(member.impact.running, 1);
+  assert.equal(member.impact.queued, 12);
+  const outcome = {};
+  store.edit(admin, member.id, {
+    memberRevision: member.revision, proof: f.owner.key, impact: member.impact,
+    grants: { [p.id]: { projectRevision: 1, ownerId: admin.id, before: 35, bits: 3 } },
+  }, outcome);
+  assert.deepEqual(outcome.affected.map(row => [row.member, row.state, row.thread]).sort(), [
+    [writer.member.id, "running", a.id], [writer.member.id, "queued", null],
+    [admin.id, "queued", null], [member.id, "approval", null],
+  ].sort());
+  assert.equal(store.taskSummary(actor, p.id).history, 10);
+  assert.equal(store.finish(host, jobs[0].id, { state: "done", text: "Late result" }), false);
+  assert.equal(store.candidate(host), undefined);
+});

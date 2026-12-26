@@ -2,6 +2,7 @@
 // ghost resurrection and reason backfill, eviction rules (waiting is never evicted), per-room
 // turn replacement, restored markers and stale sweeping, persistence round-trip.
 "use strict";
+const { inboxTarget } = require("./helpers/inbox.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -143,12 +144,13 @@ test("dismiss allows only done/error: rejects waiting (prevents fake clear), wri
   const s = store();
   s.upsert(dialogEntry());
   s.upsert(turnEntry());
-  assert.equal(s.dismiss("dialog:d1"), null);
+  assert.equal(s.dismissChecked(ACCT, inboxTarget(dialogEntry())).code, "inbox_pending");
   assert.equal(s.snapshot().length, 2, "waiting entry remains");
-  const gone = s.dismiss("turn:room-1:2000");
+  const displayed = inboxTarget(s.snapshot().find(row => row.subkind === "turn"));
+  const gone = s.dismissChecked(ACCT, displayed).entry;
   assert.equal(gone.kind, "done");
   assert.deepEqual(s.snapshot().map((e) => e.key), ["dialog:d1"]);
-  assert.equal(s.dismiss("turn:room-1:2000"), null, "dismissing an already cleared entry is a no-op");
+  assert.ok(s.dismissChecked(ACCT, displayed).absent, "dismissing an already cleared entry is a no-op");
 });
 
 test("eviction policy: over limit evicts oldest done then oldest error; waiting is never evicted", () => {
@@ -246,11 +248,11 @@ test("§3/§B reserved surface: schedule error and ask entries enter and leave l
   const snap = s.snapshot();
   assert.deepEqual(snap.map((e) => [e.subkind, e.kind]), [["schedule", "error"], ["ask", "waiting"]]);
   // ask is waiting: cannot dismiss; resolved via removeAsk
-  assert.equal(s.dismiss("ask:a1"), null);
+  assert.equal(s.dismissChecked(ACCT, inboxTarget(snap[1])).code, "inbox_pending");
   assert.equal(s.removeAsk(ACCT, "a1", true), true);
   assert.equal(s.snapshot().length, 1);
   // schedule error is error: can dismiss
-  assert.ok(s.dismiss("sched:sch-1"));
+  assert.ok(s.dismissChecked(ACCT, inboxTarget(snap[0])).entry);
   assert.equal(s.snapshot().length, 0);
 });
 
@@ -345,11 +347,11 @@ test("restored confirm is read-only until replay. A missing schedule alert can b
   assert.equal(next.reconcileSchedule({ ...alert, title: undefined }), true);
   assert.equal(next.hasScheduleAlert(ACCT, "room-1"), false);
   next.upsertScheduleError(alert);
-  assert.ok(next.dismissChecked(ACCT, alert.key, alert.at).entry);
+  assert.ok(next.dismissChecked(ACCT, inboxTarget(next.snapshot().find(item => item.key === alert.key))).entry);
   const again = store(dir);
   assert.equal(again.reconcileSchedule(alert), true);
   assert.equal(again.hasScheduleAlert(ACCT, "room-1"), false);
-  assert.equal(again.dismissChecked(ACCT, "dialog:d1", 1000).code, "queue_locked");
+  assert.equal(again.dismissChecked(ACCT, inboxTarget(dialogEntry())).code, "inbox_pending");
 });
 
 test("a parseable but partial inbox is not replaced by a new live event. A repair merges the overlay once", t => {

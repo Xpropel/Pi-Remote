@@ -35,6 +35,8 @@ function regular(file) {
 
 function target(paths, name) {
   if (name === "@installed") return paths.installed;
+  // Recovery runs before any newly installed helper can be required.
+  if (name === "@runtime") return path.join(path.dirname(paths.installed), ".pi-remote-sync.cjs");
   if (name === "@restart") return paths.marker;
   if (!allowed(name)) throw new Error("Unknown component file.");
   const parts = name.split("/");
@@ -92,6 +94,10 @@ function validateRuntime(root) {
   if ((shells.some(code => code.includes("lib/launch-values.sh")) && !/\bread_pi_launch_values\s*\(\s*\)/.test(helper)) ||
       (shells.some(code => code.includes("run_pi_with_signals")) && !/\brun_pi_with_signals\s*\(\s*\)/.test(helper))) {
     throw new Error("Missing launcher helper. Restore deploy/lib/launch-values.sh from the same release.");
+  }
+  if (text("deploy/lib/sync-profile.cjs")?.includes("./extension-runtime.cjs") &&
+      !text("deploy/lib/extension-runtime.cjs")) {
+    throw new Error("Missing extension installer. Restore deploy/lib from the same release.");
   }
   const source = text("protocol/v5.json");
   const relay = text("relay/protocol.json");
@@ -159,7 +165,13 @@ function copyBackup(root, agent, installed) {
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
     fs.copyFileSync(path.join(root, name), dest);
   }
-  if (stat(installed)?.isFile()) fs.copyFileSync(installed, path.join(dir, "previous-installed-extension.ts"));
+  if (stat(installed)?.isFile()) {
+    const bytes = fs.readFileSync(installed);
+    fs.writeFileSync(path.join(dir, "previous-installed-extension.ts"), bytes, { mode: 0o600 });
+    const runtime = require("./extension-runtime.cjs");
+    const active = runtime.backupPayload(installed, bytes);
+    if (active) fs.writeFileSync(path.join(dir, runtime.runtimeName), active, { mode: 0o600 });
+  }
   return dir;
 }
 
@@ -253,9 +265,9 @@ function validateRecord(record, paths) {
   const valid = record?.v === 1 && /^[a-f0-9-]{36}$/.test(record.id) &&
     record.scope === scopeOf(paths) && Number.isSafeInteger(record.pid) && record.pid > 0 && record.pid <= 0x7fffffff &&
     (record.birth == null || (typeof record.birth === "string" && /^\d+$/.test(record.birth))) &&
-    Array.isArray(entries) && entries.length > 0 && entries.length <= MAX_FILES + 2 &&
+    Array.isArray(entries) && entries.length > 0 && entries.length <= MAX_FILES + 3 &&
     new Set(entries.map(e => e?.name)).size === entries.length &&
-    entries.every(e => typeof e?.name === "string" && (allowed(e.name) || e.name === "@installed" || e.name === "@restart") &&
+    entries.every(e => typeof e?.name === "string" && (allowed(e.name) || e.name === "@installed" || e.name === "@runtime" || e.name === "@restart") &&
       validDigest(e.after) && validMode(e.mode) && (e.before === null
         ? e.bytes === null && e.priorMode === null
         : validMode(e.priorMode) && validDigest(e.before) && typeof e.bytes === "string" && digest(Buffer.from(e.bytes, "base64")) === e.before)) &&
@@ -311,11 +323,12 @@ function prepare(paths, source, names, restart) {
   const changes = new Map();
   const dirs = new Set();
   let size = 0;
-  function add(name, next, mode) {
+  function add(name, next, mode, expected) {
     const file = target(paths, name);
     const previous = regular(file);
     const priorMode = previous.mode;
     const before = digest(previous.bytes);
+    if (expected !== undefined && digest(expected) !== before) throw new Error("A component changed during the update.");
     const after = digest(next);
     // Only a newly installed executable gets the conventional 0755.
     // Preserve any narrower group and other permissions on existing scripts.
@@ -346,7 +359,13 @@ function prepare(paths, source, names, restart) {
     const original = target(paths, extension);
     const targetInfo = stat(paths.installed);
     const linked = targetInfo?.isSymbolicLink() && fs.realpathSync(paths.installed) === fs.realpathSync(original);
-    if (!linked && paths.installed !== original) add("@installed", regular(target({ root: source }, extension)).bytes, 0o600);
+    if (!linked && paths.installed !== original) {
+      const runtime = require("./extension-runtime.cjs");
+      const prior = regular(paths.installed).bytes;
+      const install = runtime.plan(regular(target({ root: source }, extension)).bytes, paths.installed);
+      if (install.next) add("@runtime", install.next, 0o600, install.before);
+      add("@installed", install.entry, 0o600, prior);
+    }
     if (stat(paths.marker)) throw new Error("An earlier device operation is still pending. Check the operation record.");
     add("@restart", Buffer.from(JSON.stringify(restart)), 0o600);
   }
@@ -364,7 +383,8 @@ function prepare(paths, source, names, restart) {
     },
     apply(group) {
       for (const [name, { entry, next }] of changes) {
-        if (group !== (name.startsWith("@") ? name : "source")) continue;
+        const phase = name === "@runtime" ? "@installed" : name.startsWith("@") ? name : "source";
+        if (group !== phase) continue;
         if (stateOf(paths, entry) !== "before") throw new Error("A component changed during the update.");
         publish(target(paths, name), next, entry.mode, entry.before, record.id);
       }

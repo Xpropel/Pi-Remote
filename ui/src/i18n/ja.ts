@@ -4166,5 +4166,11 @@ export const JA: Record<string, string> = {
   "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "詳細を有効にするには、確認済みの暗号化されていないセッションを開いてください。暗号化されたセッションでは状態と進捗のみを表示します。",
   "Privacy mode hides lock screen details.": "プライバシーモードではロック画面の詳細を非表示にします。",
   "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "このデバイスでセッション名と概要をぼかし、通知の詳細を隠します。タイトルはポインターを合わせるかフォーカスすると表示されます。開いている会話は引き続き表示されます。",
-  "Open the session to review this request.": "セッションを開いてリクエストを確認してください。"
+  "Open the session to review this request.": "セッションを開いてリクエストを確認してください。",
+  "Editing a pending request": "待機中のリクエストを編集中",
+  "Replace request": "リクエストを置換",
+  "The original can still run while you edit it.": "編集中でも元のリクエストの実行が始まることがあります。",
+  "Select edited text": "編集したテキストを選択",
+  "The replacement requires new approval.": "置換後のリクエストには再承認が必要です。",
+  "The replacement will have no scheduled time.": "置換後のリクエストには実行時刻が指定されません。"
 }

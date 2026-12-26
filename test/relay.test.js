@@ -1,5 +1,6 @@
 "use strict";
 const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
+const { inboxMutation } = require("./helpers/inbox.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -760,7 +761,7 @@ test("room_list: offline rooms stay listed (viewable) with lastActivity", async 
   assert.equal(typeof gone.rooms.find((r) => r.id === ROOM).lastActivity, "number");
 });
 
-test("R3-1 turn summary: persisted in room_list and broadcast via room_attention; cleared on enter/activity, aborted ignored", async (t) => {
+test("R3-1 turn summary: persisted in room_list and broadcast via room_attention; cleared on explicit read or new activity, aborted ignored", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -795,16 +796,22 @@ test("R3-1 turn summary: persisted in room_list and broadcast via room_attention
   assert.equal(pendingAttention().length, 0, "duplicate settled does not broadcast again");
 
   // -- Snapshot recovery: new viewers see summary in auth_result / list_rooms (refresh scenario).
-  const { v: v2, auth: auth2 } = await viewer(relay, "10.3.1.2", { caps: ["room.attention"] });
+  const { v: v2, auth: auth2 } = await viewer(relay, "10.3.1.2", { caps: ["room.attention", "room.inbox"] });
   t.after(() => v2.close());
   assert.equal(entryOf(auth2).lastTurnEnd.kind, "done");
   v2.send(rosterQuery());
   const list2 = await v2.type("roster", observation => observation.frame.type === "result");
   assert.equal(entryOf(list2).lastTurnEnd.kind, "done");
 
-  // -- Entering the room marks read: any viewer subscribing clears summary and broadcasts null.
+  // A background subscription preserves the result. A visible receipt
+  // for this specific row clears both the roster and live attention.
   v2.send({ type: "subscribe", room: ROOM });
   await v2.type("subscribed");
+  const unread = list2.inbox.find(entry => entry.roomId === ROOM && entry.subkind === "turn");
+  assert.equal(unread.at, doneFrame.lastTurnEnd.at);
+  assert.deepEqual(relay.rooms.peek(ROOM).lastTurnEnd, doneFrame.lastTurnEnd);
+  v2.send(inboxMutation(unread, "inbox.read", "seen-result"));
+  assert.equal((await v2.type("result", frame => frame.id === "seen-result")).data.changed, true);
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   v.send(rosterQuery());
   const listAfter = await v.type("roster", observation => observation.frame.type === "result");

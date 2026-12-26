@@ -94,6 +94,11 @@ test("machine-readable HTTP and socket contracts, browser mirror and handlers st
   for (const table of [browser, operations]) {
     assert.equal(table.submitTask.body.is(body), false)
     assert.equal(table.submitTask.body.is({ ...body, message: "    x\n" }), true)
+    const pending = { taskId: opaqueId(), taskRevision: 2 }
+    const edited = { ...body, message: "Updated", replacePending: pending }
+    assert.equal(table.submitTask.body.is(edited), true)
+    assert.equal(table.submitTask.body.is({ ...edited, retryOf: pending }), false)
+    assert.equal(table.submitTask.body.is({ ...edited, replacePending: { ...pending, taskRevision: 0 } }), false)
   }
   assert.throws(() => routePath("threads", { projectId: "../auth" }))
   assert.throws(() => routePath("messages", { threadId: opaqueId() }, { since: "1", before: "2" }))
