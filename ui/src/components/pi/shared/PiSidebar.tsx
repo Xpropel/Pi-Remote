@@ -26,6 +26,7 @@ import { piAttentionRows } from "./adapters"
 import { usePiStatic } from "./layers"
 import { PiMenu } from "./PiOverlay"
 import { PiIconButton, PiMark, PiPlatformIcon } from "./PiMark"
+import { PI_ROW_MARKER_LABEL } from "./format"
 import type { PiAttentionItem, PiDevice, PiGrouping, PiLinkSummary, PiRowMarkerKind, PiSessionGroup, PiSessionRowData } from "./types"
 import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
@@ -34,16 +35,6 @@ import { translate as __piT, tpl } from "../../../i18n/index.ts"
 export interface PiRowMarkerProps {
   kind: PiRowMarkerKind
   className?: string
-}
-
-/** Localized accessible label for the leading marker (design §4.7); `idle` is silent (aria-hidden). */
-export const PI_ROW_MARKER_LABEL: Record<PiRowMarkerKind, string | null> = {
-  waiting: __piT("Waiting for your response"),
-  error: __piT("Unread errors"),
-  unread: __piT("Unread completions"),
-  running: __piT("Running"),
-  idle: null,
-  unloaded: __piT("Not loaded"),
 }
 
 /**

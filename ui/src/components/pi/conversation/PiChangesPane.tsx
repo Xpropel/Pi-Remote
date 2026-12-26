@@ -2,7 +2,7 @@ import { useState, type KeyboardEvent } from "react"
 import { ChangesSummaryRow, DiffFileRow, DiffFileSection, DiffStat, type DiffRow } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { hapticSelection } from "@/platform/haptics"
-import { langOf } from "./PiDiffCard"
+import { langOf } from "./patch"
 import { T_ERROR, T_SECONDARY, TOUCH_44_CHILD_BUTTON } from "./styles"
 import { t, tpl } from "../../../i18n/index.ts"
 

@@ -7,17 +7,11 @@ import {
   type RefObject,
 } from "react"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
-import { createLucideIcon, KitIcon } from "@/components/kit/icons"
+import { PiTerminalIcon } from "../shared/icons"
+import { KitIcon } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { CARD, CARD_GAP, CARD_TERMINAL_HEAD_H, INSET_FOCUS, PiDisclosure } from "./PiCard"
 import { ROW_HL_FOCUS, ROW_HL_HOVER, T_ATTENTION, T_ERROR, T_SECONDARY } from "./styles"
-
-/** Wide terminal icon (geometry matches TerminalWideIcon in ch2/TerminalCard; avoids importing ch2 and ch2.css) */
-export const PiTerminalIcon = createLucideIcon("PiTerminalWide", [
-  ["rect", { x: "2.8", y: "4.4", width: "18.4", height: "15.2", rx: "2.6", key: "frame" }],
-  ["path", { d: "m7.2 9.6 3.6 2.4-3.6 2.4", key: "chevron" }],
-  ["path", { d: "M13.1 14.6h4.1", key: "cursor" }],
-])
 
 /**
  * Terminal card status: TerminalItem.state (running / succeeded / failed / timed_out / aborted)

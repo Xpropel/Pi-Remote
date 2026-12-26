@@ -11,7 +11,8 @@ import {
   TRAY_TASKS,
   TRAY_TERMINAL,
 } from "@/pi/dev/fixtures/gallery/b"
-import { PiTaskPanel, PiTaskRows, taskProgress } from "@/components/pi/conversation/PiTaskPanel"
+import { PiTaskPanel, PiTaskRows } from "@/components/pi/conversation/PiTaskPanel"
+import { taskProgress } from "@/pi/model/tray"
 import { PiTranscript } from "@/components/pi/conversation/PiTranscript"
 import { PiComposerDock } from "@/components/pi/composer"
 import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"

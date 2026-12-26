@@ -7,6 +7,7 @@ import {
 import { AgentPlaneIcon, KitIcon } from "../src/components/kit/icons"
 import { SuggestionPills } from "../src/components/kit/composer/SuggestionPills"
 import { RUN_ON_SUGGESTIONS } from "../src/components/kit/composer/suggestions"
+import { PiPlatformIcon } from "../src/components/pi/shared/PiMark"
 import { UnifiedSidebar } from "../src/pi/sidebar/UnifiedSidebar"
 import type { PiSidebarActions, PiSidebarData } from "../src/pi/sidebar/types"
 import { MobileDrawerNav } from "../src/pi/mobile/MobileDrawerNav"
@@ -21,6 +22,7 @@ const dismissals: boolean[] = []
 Object.assign(window, { widths, dismissals })
 
 function KitSamples() {
+  const [version, update] = useState(0)
   const code = "const sum = 1"
   const marks = resolveMarks(code, ["sum"])
   return <>
@@ -30,6 +32,9 @@ function KitSamples() {
       <SidebarNavRow rowId="first" icon={AgentPlaneIcon} label="Start" />
       <SidebarNavRow rowId="second" label="Review" />
     </Sidebar>
+    <button onClick={() => update(n => n + 1)}>Update {version}</button>
+    {["darwin", "macOS", "Mac", "linux", "win32", "other"].map(platform =>
+      <PiPlatformIcon platform={platform} key={platform} />)}
     <div id="plane"><KitIcon icon={AgentPlaneIcon} /></div>
     <div id="markers">{AGENT_STATUS_MARKERS.map(variant =>
       <AgentStatusMarker key={variant} variant={variant} time="1m" />)}</div>

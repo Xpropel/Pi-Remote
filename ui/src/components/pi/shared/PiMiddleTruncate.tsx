@@ -1,8 +1,6 @@
 import { cn } from "@/lib/utils"
 import { middleTruncateText, splitMiddleTruncate } from "./middleTruncate"
 
-export { middleTruncateText, splitMiddleTruncate }
-
 export interface PiMiddleTruncateProps {
   /** Full string (file path, model id, command, session id). */
   text: string

@@ -3,32 +3,10 @@ import { cn } from "@/lib/utils"
 import { PaneTabBar } from "@/components/kit"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { Check, KeyRound } from "@/components/kit/icons"
-import { PiButton, PiCopyField, PiPlatformIcon, piAgo, piClock, type PiDevice } from "@/components/pi/shared"
-import { A_PAIR_HINT, aFormatPairCode, aPairCommands } from "./pairing"
+import { PiButton, PiCopyField, PiPlatformIcon, piClock, type PiDevice } from "@/components/pi/shared"
+import { A_PAIR_HINT, aDeviceRosterParts, aDeviceRosterText, aFormatPairCode, aPairCommands } from "./pairing"
 import { ASectionLabel, ATextButton, ATokenInput } from "./parts"
 import { t, tpl } from "../../../i18n/index.ts"
-
-/** Muted second line for registered devices (matches relay/devices.ts deviceAuthState) */
-export function aDeviceRosterText(device: PiDevice, now: number): string {
-  return aDeviceRosterParts(device, now).join(" · ")
-}
-
-/** Same content split into segments so mobile wraps at segment boundaries (never mid-label) */
-export function aDeviceRosterParts(device: PiDevice, now: number): string[] {
-  const parts: string[] = []
-  if (device.online) {
-    parts.push(t("Online"))
-    if (device.auth === "token") parts.push(t("Device token"))
-    else if (device.auth === "key") parts.push(t("Paired"))
-    else if (device.auth === "shared") parts.push(t("Shared token connection"))
-  } else {
-    const ago = piAgo(device.lastAttachAt, now)
-    parts.push(ago ? tpl`Disconnected · ${ago} online` : t("Not connected"))
-    parts.push(device.paired ? t("Paired") : t("Not paired"))
-  }
-  parts.push(tpl`${device.projects.length} allowed directories`)
-  return parts
-}
 
 function Section({ title, children, phone, className }: { title: ReactNode; children: ReactNode; phone: boolean; className?: string }) {
   return (

@@ -5,8 +5,20 @@
  * - Word-level highlight: pairs consecutive deleted lines with following added lines, finds common word prefix/suffix, and highlights the changed middle;
  *   skips highlight when lines differ by more than 70% to avoid solid blocks (inferred, standard diff tool behavior).
  */
-import type { DiffFold, DiffLine, DiffRow } from "@/components/kit"
+import type { DiffFold, DiffLine, DiffRow, SyntaxLang } from "@/components/kit"
 import { tpl } from "../../../i18n/index.ts"
+
+/** File extension -> kit tokenizer language */
+export function langOf(path: string): SyntaxLang {
+  const p = path.toLowerCase()
+  if (p.endsWith(".tsx")) return "tsx"
+  if (p.endsWith(".ts") || p.endsWith(".mts")) return "ts"
+  if (/\.(m?js|cjs)$/.test(p)) return "js"
+  if (p.endsWith(".jsx")) return "jsx"
+  if (p.endsWith(".json")) return "json"
+  if (p.endsWith(".html")) return "html"
+  return "text"
+}
 
 export interface PatchHunk {
   oldStart: number

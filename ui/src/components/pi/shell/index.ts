@@ -1,6 +1,7 @@
 // Lane a components (internal to this lane; note in your progress doc if another lane needs one)
 export * from "./pairing"
 export * from "./parts"
+export * from "./useAnchorRect"
 export * from "./PiLoginCard"
 export * from "./PiDeviceHub"
 export * from "./PiNoDevices"

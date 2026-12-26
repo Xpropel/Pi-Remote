@@ -162,3 +162,19 @@ test("kit exports retain suggestion sets, status markers, selection, icons and i
     await expect(page.locator(id + ' [data-slot="diff-word"]')).toHaveText("sum")
   }
 })
+
+test("platform icons keep their DOM identity across unrelated shell updates", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?kit")
+  const shapes = () => page.locator("svg[data-pi-platform]").evaluateAll(nodes => nodes.map(node => node.innerHTML))
+  const icons = page.locator("svg[data-pi-platform]")
+  await expect(icons).toHaveCount(6)
+  const [mac, os, alias, linux, windows, other] = await shapes()
+  expect(mac).toEqual(os)
+  expect(mac).toEqual(alias)
+  expect(other).toEqual(windows)
+  expect(new Set([mac, linux, windows]).size).toBe(3)
+  const original = await icons.elementHandles()
+  await page.getByText("Update 0").click()
+  await expect(page.getByText("Update 1")).toBeVisible()
+  expect(await icons.evaluateAll((nodes, prev) => nodes.every((node, i) => node === prev[i]), original)).toBe(true)
+})

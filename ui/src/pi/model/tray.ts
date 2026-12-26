@@ -81,6 +81,14 @@ function waitingForLink(linkOk: boolean, deviceOnline: boolean): boolean {
   return !linkOk || !deviceOnline
 }
 
+/** Remote totals can include tasks outside the visible page. */
+export function taskProgress(tasks: NonNullable<PiTrayInput["taskList"]>, progress?: PiTrayInput["taskProgress"]) {
+  if (progress) return { done: progress.completed, total: progress.total }
+  let done = 0
+  for (const task of tasks) if (task.status === "completed") done++
+  return { done, total: tasks.length }
+}
+
 /**
  * Tray pill list in order: Tasks -> Subagents -> Queued -> Terminal.
  * Shows only active or waiting entries; completed/static items do not occupy space above the composer.
@@ -89,10 +97,10 @@ export function trayItemsOf(input: PiTrayInput): PiTrayItem[] {
   const items: PiTrayItem[] = []
   const tasks = input.taskList ?? []
   if (tasks.some((x) => x.status === "in_progress")) {
-    const done = input.taskProgress?.completed ?? tasks.filter((x) => x.status === "completed").length
+    const { done, total } = taskProgress(tasks, input.taskProgress)
     items.push({
       kind: "tasks",
-      label: `Tasks ${done}/${input.taskProgress?.total ?? tasks.length}`,
+      label: `Tasks ${done}/${total}`,
       running: true,
       title: "Running tasks — click to view progress",
     })

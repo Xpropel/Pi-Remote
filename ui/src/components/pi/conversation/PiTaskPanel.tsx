@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from "react"
+import { taskProgress } from "@/pi/model/tray"
 import type { TaskProgress } from "@/chat/composer/taskList"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { CircleCheck } from "@/components/kit/icons"
@@ -24,12 +25,6 @@ function TaskIcon({ status }: { status: PiTaskStatus }) {
       <span className="size-[11.5px] rounded-full border-[1.5px] border-(--cw-status-idle-ring)" />
     </span>
   )
-}
-
-/** Completed / total task count */
-export function taskProgress(tasks: readonly PiTaskListItem[], progress?: TaskProgress) {
-  if (progress) return { done: progress.completed, total: progress.total }
-  return { done: tasks.filter((t) => t.status === "completed").length, total: tasks.length }
 }
 
 export interface PiTaskRowsProps {
