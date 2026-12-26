@@ -7,7 +7,7 @@ import { useReducedMotion } from "../hooks/useReducedMotion"
 import { usePiDevice } from "../hooks/usePiDevice"
 import { usePiTheme } from "../hooks/usePiTheme"
 import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf } from "../model/prefs"
-import { describe, has, type Self, TeamClient, TeamError } from "./api"
+import { describe, has, type Self, type SessionRef, TeamClient, TeamError } from "./api"
 import { roleLabel } from "./labels"
 import { TeamLogin } from "./TeamLogin"
 import { Administration } from "./Administration"
@@ -60,19 +60,29 @@ export default function TeamApp() {
 
 function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: () => void; phone: boolean }) {
   const [projectId, setProject] = useState("")
-  const [thread, setThread] = useState("")
+  const [thread, setThread] = useState<SessionRef>()
   const [admin, manage] = useState(false)
   const [lastSelf, setLastSelf] = useState<Self>()
-  const channel = useTeamChannel(client, thread)
-  const selfState = useTeamData<Self>(client, channel.connected ? "self" : "", channel.policy + channel.revision, self => {
-    setLastSelf(self)
-    const writable = new Set(self.projects.filter(p => has(p.bits, "prompt")).map(p => p.id))
-    client.drafts.prune(id => writable.has(id))
-    if (projectId && !self.projects.some(p => p.id === projectId)) {
+  const channel = useTeamChannel(client, projectId, thread?.id ?? "", admin, revoked => {
+    // Immediately hide only the withdrawn projects. Keep unrelated work
+    // and the administrator's one-time replacement ticket mounted.
+    setLastSelf(old => old && { ...old, projects: old.projects.filter(p => !revoked.includes(p.id)) })
+    if (revoked.includes(projectId)) {
       setProject("")
-      setThread("")
+      setThread(undefined)
     }
-  }, channel.connection)
+  })
+  const selfState = useTeamData<Self>(client, channel.connected ? "self" : "", channel.policy, self => {
+    const previous = new Map(lastSelf?.projects.map(p => [p.id, p.revision]))
+    const current = self.projects.filter(p => !previous.has(p.id) || previous.get(p.id) === p.revision)
+    setLastSelf(self)
+    const writable = new Set(current.filter(p => has(p.bits, "prompt")).map(p => p.id))
+    client.drafts.prune(id => writable.has(id))
+    if (projectId && !current.some(p => p.id === projectId)) {
+      setProject("")
+      setThread(undefined)
+    }
+  }, channel.connection + channel.access)
   // Keep the active workspace and partial stream mounted during transient disconnects.
   // Auth failures (4001 / unauthorized) unmount Workspace via sign-out.
   const data = selfState.data ?? lastSelf
@@ -81,8 +91,8 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const managing = data?.member.role === "admin" && admin
   const backRef = useRef<() => boolean>(() => false)
   const back = () => {
-    if (phone && thread) setThread("")
-    else { manage(false); setProject(""); setThread("") }
+    if (phone && thread) setThread(undefined)
+    else { manage(false); setProject(""); setThread(undefined) }
   }
   useEffect(() => {
     backRef.current = () => {

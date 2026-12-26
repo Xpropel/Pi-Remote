@@ -26,6 +26,10 @@ function check(condition, code = "invalid", status = 400) {
 function exact(obj, allowed) {
   check(obj && Object.getPrototypeOf(obj) === Object.prototype && Object.keys(obj).every(k => allowed.includes(k)));
 }
+function requestId(value) {
+  check(typeof value === "string" && /^[a-zA-Z0-9_-]{16,90}$/.test(value));
+  return value;
+}
 function text(value, max = 64) {
   check(typeof value === "string");
   const clean = value.trim().normalize("NFC");
@@ -59,4 +63,4 @@ function matches(hash, expected) {
   return !!hash && !!expected && timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(expected, "hex"));
 }
 
-module.exports = { TeamError, check, exact, text, identity, rights, checkedMask, permits, opaqueId, digest, issue, secretHash, matches };
+module.exports = { TeamError, check, exact, requestId, text, identity, rights, checkedMask, permits, opaqueId, digest, issue, secretHash, matches };

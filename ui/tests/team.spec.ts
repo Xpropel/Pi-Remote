@@ -17,6 +17,25 @@ async function login(page: Page, key: string) {
   await button(page, "Sign in to team").click()
   await expect(page.getByRole("heading", { name: "Shared projects" })).toBeVisible()
 }
+// Commit the first mutation on the real service and lose only its receipt.
+// The paged sidebar may concurrently GET the same /sessions URL.
+async function loseFirstReceipt(page: Page, url: string) {
+  const requests: string[] = []
+  await page.route(url, async route => {
+    if (route.request().method() !== "POST") return route.continue()
+    requests.push(route.request().postDataJSON().request)
+    const response = await route.fetch()
+    expect(response.status()).toBe(200)
+    if (requests.length === 1) return route.abort("failed")
+    return route.fulfill({ response })
+  })
+  return () => {
+    expect(requests).toHaveLength(2)
+    expect(requests[0]).toBeTruthy()
+    expect(requests[1]).toBe(requests[0])
+  }
+}
+
 async function noCredentials(page: Page) {
   const exposed = await page.evaluate(() => /pt[miehs]1\.[a-f0-9]{32}\./.test(
     JSON.stringify([localStorage, sessionStorage, location.href, performance.getEntriesByType("resource").map(e => e.name)])))
@@ -576,6 +595,7 @@ test("administrator can replace a lost device without losing conversations", asy
   await expect(dialog(page).getByRole("button", { name: "Replace device" })).toBeDisabled()
   await field(page, "Your member key").fill(f.owner.key)
   await confirm(page, "Replace device")
+  await expect(field(page, "Enrollment code")).toBeVisible()
   const code = await field(page, "Enrollment code").inputValue()
   await button(page, "Done").click()
   await expect(button(page, "New enrollment code")).toBeVisible()
@@ -622,16 +642,14 @@ test("retrying after losing a session creation response reopens the committed se
   await page.getByRole("button",{name:/Workspace/}).click()
   await button(page,"New session").click()
   await field(page,"Session title").fill("One conversation")
-  await page.route("**/team/v1/projects/" + project.id + "/sessions", async route => {
-    expect((await route.fetch()).status()).toBe(200)
-    await route.abort("failed")
-  }, {times:1})
+  const expectRetry = await loseFirstReceipt(page, f.api + "projects/" + project.id + "/sessions")
   await confirm(page,"Create session")
   await expect(dialog(page).getByRole("alert")).toBeVisible()
   const before = await f.owner.call("projects/" + project.id)
   expect(before.threads).toHaveLength(1)
   await confirm(page,"Create session")
   await expect(field(page,"Message")).toBeVisible()
+  expectRetry()
   expect((await f.owner.call("projects/" + project.id)).threads).toEqual(before.threads)
 })
 
@@ -681,4 +699,404 @@ test.describe("local team time", () => {
     await expect(field(page,"Message")).toHaveValue("")
     expect((await f.owner.call("projects/"+p.id)).pending[0].due).toBe(second)
   })
+})
+
+test("switching sessions during a reply marks missing chunks until the final answer arrives", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Live")
+  const a = await f.owner.call("projects/" + p.id + "/sessions", { title: "Alpha" })
+  const b = await f.owner.call("projects/" + p.id + "/sessions", { title: "Bravo" })
+  const worker = await f.connect(p.key, true)
+  let watching: string | null = null
+  page.on("websocket", socket => socket.on("framesent", ({ payload }) => {
+    const frame = JSON.parse(String(payload))
+    if (frame.type === "watch") watching = frame.thread
+  }))
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Alpha").click()
+  await expect.poll(() => watching).toBe(a.id)
+  const job = await f.owner.call("sessions/" + a.id + "/messages", { request: crypto.randomUUID(), message: "Check" })
+  await worker.wait("offer")
+  worker.send({ type: "claim", id: job.id })
+  await worker.wait("run")
+  const delta = (text: string) => worker.send({ type: "delta", id: job.id, text })
+  delta("答复 · This is ")
+  await expect(page.getByText("答复 · This is", { exact: true })).toBeVisible()
+  await expect(page.locator('article[data-interrupted="true"]')).toHaveCount(0)
+
+  await button(page, "Bravo").click()
+  await expect.poll(() => watching).toBe(b.id)
+  await field(page, "Message").fill("Bravo draft")
+  delta("not ")
+  await button(page, "Alpha").click()
+  await expect.poll(() => watching).toBe(a.id)
+  await expect(field(page, "Message")).toHaveValue("")
+  delta("correct")
+  await expect(page.locator('article[data-interrupted="true"]')).toContainText(/This is\s*…\s*correct/)
+  await expect(page.locator('article[data-interrupted="true"] small')).toContainText("Pi · Running · …")
+  worker.send({ type: "result", id: job.id, state: "done", text: "答复 · This is not correct" })
+  await expect(page.getByText("答复 · This is not correct", { exact: true })).toBeVisible()
+  await expect(page.locator('article[data-interrupted="true"]')).toHaveCount(0)
+  await button(page, "Bravo").click()
+  await expect(field(page, "Message")).toHaveValue("Bravo draft")
+  await expect(page.locator(".pt-transcript")).not.toContainText("This is")
+})
+
+test("other projects and sidebar changes never reload the active transcript or member profile", async ({ page }) => {
+  const f = await setup()
+  const [a, b, c] = [await f.project("First box"), await f.project("Second box"), await f.project("Third box")]
+  const create = (project: { id: string }, title: string) => f.owner.call("projects/" + project.id + "/sessions", { title })
+  const selected = await create(a, "Original session")
+  const worker = await f.connect(a.key, true)
+  const answer = async (message: string, text: string) => {
+    const job = await f.owner.call("sessions/" + selected.id + "/messages", { request: crypto.randomUUID(), message })
+    await worker.wait("offer")
+    worker.send({ type: "claim", id: job.id })
+    await worker.wait("run")
+    worker.send({ type: "result", id: job.id, state: "done", text })
+  }
+  await answer("First prompt", "A long answer. ".repeat(800))
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /First box/ }).click()
+  await button(page, "Original session").click()
+  await expect(page.getByText("First prompt", { exact: true })).toBeVisible()
+  await expect(page.getByText(/^A long answer/)).toBeVisible()
+  const reads: URL[] = []
+  page.on("request", request => {
+    if (request.method() === "GET" && request.url().startsWith(f.api)) reads.push(new URL(request.url()))
+  })
+  await create(b, "Second box session")
+  await create(c, "Third box session")
+  await create(a, "New sibling")
+  await expect(button(page, "New sibling")).toBeVisible()
+  await expect(button(page, "Second box session")).toHaveCount(0)
+  await expect(button(page, "Third box session")).toHaveCount(0)
+  const sessionReads = () => reads.filter(url => url.pathname === "/team/v1/sessions/" + selected.id)
+  expect(sessionReads()).toHaveLength(0)
+  expect(reads.some(url => url.pathname === "/team/v1/self" || url.pathname.includes(b.id) || url.pathname.includes(c.id))).toBe(false)
+
+  await answer("Second prompt", "New answer")
+  await expect(page.getByText("New answer", { exact: true })).toBeVisible()
+  await expect(page.getByText("First prompt", { exact: true })).toHaveCount(1)
+  await expect(page.getByText("Second prompt", { exact: true })).toHaveCount(1)
+  expect(sessionReads().length).toBeGreaterThan(0)
+  expect(sessionReads().every(url => Number(url.searchParams.get("after")) > 0)).toBe(true)
+})
+
+test("task counts load without prompt bodies until the member opens Tasks", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Approvals", true)
+  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Shared" })
+  const peer = await f.member("Reviewer")
+  await f.owner.edit(peer.member.id, { [p.id]: 35 })
+  const reviewer = await f.login(peer.key)
+  const path = "sessions/" + thread.id + "/messages"
+  const rejected = await f.owner.call(path, { request: crypto.randomUUID(), message: "Body in history" })
+  await reviewer.call("jobs/" + rejected.id, { action: "reject" })
+  await reviewer.call(path, { request: crypto.randomUUID(), message: "Body in review" })
+  await f.owner.call(path, { request: crypto.randomUUID(), message: "Body in progress" })
+  const requests: string[] = []
+  const bodies: Promise<string>[] = []
+  let collecting = true
+  page.on("response", response => {
+    if (response.request().method() === "GET" && response.url().startsWith(f.api + "projects/")) {
+      requests.push(new URL(response.url()).pathname.split("/").at(-1)!)
+      if (collecting) bodies.push(response.text())
+    }
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await expect(button(page, "Shared")).toBeVisible()
+  const tasks = page.getByRole("button", { name: /Tasks 3/ })
+  await expect(tasks).toBeVisible()
+  collecting = false
+  expect(requests).toContain("tasks")
+  expect(requests.filter(name => ["active", "reviews", "history"].includes(name))).toEqual([])
+  expect((await Promise.all(bodies)).some(text => text.includes("Body in "))).toBe(false)
+  await tasks.click()
+  for (const text of ["Body in history", "Body in review", "Body in progress"]) {
+    await expect(dialog(page).getByText(text, { exact: true })).toBeVisible()
+  }
+  expect(requests).toEqual(expect.arrayContaining(["active", "reviews", "history"]))
+  await confirm(page, "Dismiss")
+  await expect(dialog(page).getByText("Body in history")).toHaveCount(0)
+  await expect(dialog(page).getByText("Body in review")).toBeVisible()
+})
+
+
+test("paging the session sidebar keeps separate drafts when new sessions arrive", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Desktop")
+  const path = "projects/" + project.id + "/sessions"
+  for (let i = 1; i <= 46; i++) await f.owner.call(path, { title: "Thread " + i })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  const pager = page.locator("[data-session-page]")
+  const older = pager.getByRole("button", { name: "Older" })
+  const newer = pager.getByRole("button", { name: "Newer" })
+  await expect(older).toBeVisible()
+  await expect(page.getByRole("button", { name: /^Thread \d+$/ })).toHaveCount(40)
+  await button(page, "Thread 46").click()
+  await field(page, "Message").fill("Draft on first page")
+  await older.click()
+  await expect(button(page, "Thread 1")).toBeVisible()
+  await expect(field(page, "Message")).toHaveValue("Draft on first page")
+  await button(page, "Thread 1").click()
+  await expect(field(page, "Message")).toHaveValue("")
+  await field(page, "Message").fill("Draft on older page")
+  await f.owner.call(path, { title: "New arrival" })
+  await newer.click()
+  await expect(button(page, "Thread 46")).toBeVisible()
+  await expect(field(page, "Message")).toHaveValue("Draft on older page")
+  await button(page, "Thread 46").click()
+  await expect(field(page, "Message")).toHaveValue("Draft on first page")
+  await older.click()
+  await button(page, "Thread 1").click()
+  await expect(field(page, "Message")).toHaveValue("Draft on older page")
+  expect((await f.owner.call("projects/" + project.id)).pending).toHaveLength(0)
+})
+
+test("a lost send receipt can be retried after switching sessions without resubmitting the job", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Desktop")
+  const a = await f.owner.call("projects/" + p.id + "/sessions", { title: "First" })
+  await f.owner.call("projects/" + p.id + "/sessions", { title: "Second" })
+  const path = f.api + "sessions/" + a.id + "/messages"
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "First").click()
+  await field(page, "Message").fill("Only once")
+  const expectRetry = await loseFirstReceipt(page, path)
+  await button(page, "Send").click()
+  await expect(page.getByRole("alert")).toBeVisible()
+  await button(page, "Second").click()
+  await field(page, "Message").fill("Other notes")
+  await button(page, "First").click()
+  await expect(field(page, "Message")).toHaveValue("Only once")
+  await button(page, "Send").click()
+  await expect(field(page, "Message")).toHaveValue("")
+  expectRetry()
+  expect((await f.owner.call("projects/" + p.id)).pending).toMatchObject([{ thread: a.id, prompt: "Only once" }])
+  await button(page, "Second").click()
+  await expect(field(page, "Message")).toHaveValue("Other notes")
+})
+
+test("revoking access cancels a pending transcript and discards drafts across the old login", async ({ page }) => {
+  const f = await setup()
+  const a = await f.project("Desk A")
+  const b = await f.project("Desk B")
+  await f.owner.call("projects/" + a.id + "/sessions", { title: "First" })
+  const thread = await f.owner.call("projects/" + b.id + "/sessions", { title: "Second" })
+  const member = await f.member("Editor")
+  const grants = { [a.id]: 3, [b.id]: 3 }
+  await f.owner.edit(member.member.id, grants)
+  await page.goto(f.base)
+  await login(page, member.key)
+  await page.getByRole("button", { name: /Desk A/ }).click()
+  await button(page, "First").click()
+  await field(page, "Message").fill("A private draft")
+  await button(page, "Back").click()
+  const path = "/team/v1/sessions/" + thread.id
+  let aborted = 0
+  page.on("requestfailed", request => {
+    if (new URL(request.url()).pathname === path) aborted++
+  })
+  for (const action of ["leave", "revoke"]) {
+    const gate = Promise.withResolvers<void>()
+    let delayed = false
+    await page.route(url => url.pathname === path, async route => {
+      const response = await route.fetch()
+      expect(response.status()).toBe(200)
+      delayed = true
+      await gate.promise
+      await route.fulfill({ response })
+    }, { times: 1 })
+    try {
+      await page.getByRole("button", { name: /Desk B/ }).click()
+      await button(page, "Second").click()
+      await expect.poll(() => delayed).toBe(true)
+      if (action === "leave") {
+        await field(page, "Message").fill("A different draft")
+        await button(page, "Back").click()
+        await expect.poll(() => aborted).toBe(1)
+      } else {
+        await expect(field(page, "Message")).toHaveValue("A different draft")
+        await f.owner.edit(member.member.id, { [a.id]: 3 })
+        await expect(field(page, "Member login key")).toBeVisible()
+        await expect.poll(() => aborted).toBe(2)
+      }
+      await expect(page.locator(".pt-conversation")).toHaveCount(0)
+    } finally {
+      gate.resolve()
+    }
+  }
+  await f.owner.edit(member.member.id, grants)
+  await login(page, member.key)
+  for (const [box, title] of [["Desk A", "First"], ["Desk B", "Second"]]) {
+    await page.getByRole("button", { name: new RegExp(box) }).click()
+    await button(page, title).click()
+    await expect(field(page, "Message")).toHaveValue("")
+    await button(page, "Back").click()
+  }
+  await noCredentials(page)
+})
+
+test("replacing a host invalidates only its drafts even when access is immediately restored", async ({ page }) => {
+  const f = await setup()
+  const a = await f.project("Replaced")
+  const b = await f.project("Unchanged")
+  await f.owner.call("projects/" + a.id + "/sessions", { title: "First" })
+  await f.owner.call("projects/" + b.id + "/sessions", { title: "Second" })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Replaced/ }).click()
+  await button(page, "First").click()
+  await field(page, "Message").fill("Bound to the original host")
+  await button(page, "Back").click()
+  await page.getByRole("button", { name: /Unchanged/ }).click()
+  await button(page, "Second").click()
+  await field(page, "Message").fill("Keep this draft")
+  const replace = await f.owner.call("projects/" + a.id + "/reset-host", { ...await f.owner.guard(), revision: a.revision })
+  await f.anonymous("host/enroll", { code: replace.code, project: a.id, approval: false, grant: { name: "Owner", bits: 127 } })
+  await button(page, "Back").click()
+  await page.getByRole("button", { name: /Replaced/ }).click()
+  await button(page, "First").click()
+  await expect(field(page, "Message")).toHaveValue("")
+  await button(page, "Back").click()
+  await page.getByRole("button", { name: /Unchanged/ }).click()
+  await button(page, "Second").click()
+  await expect(field(page, "Message")).toHaveValue("Keep this draft")
+})
+
+test("a reviewer can replay a lost approval receipt while live updates are delayed", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Review", true)
+  const t = await f.owner.call("projects/" + p.id + "/sessions", { title: "Discussion" })
+  const member = await f.member("Author")
+  await f.owner.edit(member.member.id, { [p.id]: 3 })
+  const author = await f.login(member.key)
+  const job = await author.call("sessions/" + t.id + "/messages", { request: crypto.randomUUID(), message: "One approval" })
+  // Keep the stale row visible, as on a phone receiving the HTTP result
+  // before its live updates resume. Authentication and watch remain real.
+  await page.routeWebSocket("**/team/v1/events", client => {
+    const server = client.connectToServer()
+    server.onMessage(raw => {
+      if (JSON.parse(String(raw)).type !== "refresh") client.send(raw)
+    })
+  })
+  const expectRetry = await loseFirstReceipt(page, f.api + "jobs/" + job.id)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await page.getByRole("button", { name: /Tasks 1/ }).click()
+  await confirm(page, "Approve")
+  await expect(dialog(page).getByRole("alert")).toBeVisible()
+  await confirm(page, "Approve")
+  await expect(dialog(page)).toContainText("No pending tasks")
+  expectRetry()
+  expect((await author.call("projects/" + p.id)).pending).toMatchObject([{ id: job.id, state: "queued" }])
+})
+
+test("a late creation receipt from a replaced host cannot redirect another project's draft", async ({ page }) => {
+  const f = await setup()
+  const a = await f.project("Original device")
+  const b = await f.project("Current device")
+  const path = f.api + "projects/" + a.id + "/sessions"
+  await f.owner.call("projects/" + b.id + "/sessions", { title: "Stay here" })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Original device/ }).click()
+  await button(page, "New session").click()
+  await field(page, "Session title").fill("Late result")
+  const gate = Promise.withResolvers<void>()
+  let committed = false
+  let aborted = false
+  page.on("requestfailed", request => {
+    if (request.method() === "POST" && request.url() === path) aborted = true
+  })
+  await page.route(path, async route => {
+    if (route.request().method() !== "POST") return route.continue()
+    const response = await route.fetch()
+    expect(response.status()).toBe(200)
+    committed = true
+    await gate.promise
+    if (!aborted) await route.fulfill({ response })
+  })
+  try {
+    await confirm(page, "Create session")
+    await expect.poll(() => committed).toBe(true)
+    const reset = await f.owner.call("projects/" + a.id + "/reset-host", { ...await f.owner.guard(), revision: a.revision })
+    await f.anonymous("host/enroll", { code: reset.code, project: a.id, approval: false, grant: { name: "Owner", bits: 127 } })
+    await page.getByRole("button", { name: /Current device/ }).click()
+    await button(page, "Stay here").click()
+    await field(page, "Message").fill("Keep this draft")
+  } finally {
+    gate.resolve()
+  }
+  // Observe a fresh update to the current project after releasing the old POST.
+  await f.owner.call("projects/" + b.id + "/sessions", { title: "New sibling" })
+  await expect(button(page, "New sibling")).toBeVisible()
+  await expect(page.locator(".pt-chat-title strong")).toHaveText("Stay here")
+  await expect(field(page, "Message")).toHaveValue("Keep this draft")
+  await expect.poll(() => aborted).toBe(true)
+})
+
+test("a slow transcript coalesces live updates and preserves the earlier history", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Busy device")
+  const path = "projects/" + p.id + "/sessions"
+  const session = await f.owner.call(path, { title: "Active" })
+  const worker = await f.connect(p.key, true)
+  const turn = async (i: number) => {
+    const job = await f.owner.call("sessions/" + session.id + "/messages", { request: crypto.randomUUID(), message: "Question " + i })
+    await worker.wait("offer")
+    worker.send({ type: "claim", id: job.id })
+    await worker.wait("run")
+    worker.send({ type: "result", id: job.id, state: "done", text: "Answer " + i })
+  }
+  await turn(1)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Active").click()
+  await expect(page.getByText("Answer 1", { exact: true })).toBeVisible()
+
+  let reads = 0
+  const gate = Promise.withResolvers<void>()
+  await page.route(url => url.pathname === "/team/v1/sessions/" + session.id && url.searchParams.has("after"), async route => {
+    const response = await route.fetch()
+    if (++reads === 1) await gate.promise
+    await route.fulfill({ response })
+  })
+  try {
+    await turn(2)
+    await expect.poll(() => reads).toBe(1)
+    for (let i = 3; i <= 10; i++) {
+      await turn(i)
+      // Observe each refresh through the sidebar independently of the held
+      // transcript. This keeps the test independent of the debounce duration.
+      await f.owner.call(path, { title: "Checkpoint " + i })
+      await expect(button(page, "Checkpoint " + i)).toBeVisible()
+    }
+    expect(reads).toBe(1)
+  } finally {
+    gate.resolve()
+  }
+  const rows = page.locator(".pt-transcript article")
+  await expect(page.getByText("Answer 10", { exact: true })).toBeVisible()
+  await expect(rows).toHaveCount(20)
+  expect(reads).toBe(2)
+
+  for (let i = 11; i <= 31; i++) await turn(i)
+  await expect(page.getByText("Answer 31", { exact: true })).toBeVisible()
+  expect(await rows.count()).toBeLessThanOrEqual(41)
+  await button(page, "Earlier messages").click()
+  await expect(rows).toHaveCount(62)
+  await expect(rows).toContainText(Array.from({ length: 31 }, (_, i) => ["Question " + (i + 1), "Answer " + (i + 1)]).flat())
 })

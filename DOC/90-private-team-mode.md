@@ -108,6 +108,8 @@ The editor includes prerequisites and removes dependent actions automatically. T
 
 ### During a conversation
 
+- Use **Older** and **Newer** to browse the project's sessions. Your selected conversation and unsent draft stay open as you page through the list. **Earlier messages** loads older parts of a long conversation.
+- If the live reply is interrupted, the app marks the gap and checks the saved conversation again. A missing fragment can change the meaning of a sentence. Check the completed reply before acting on it.
 - After a connection error, retry creation in the same dialog with the original title. The server returns the original session. Opening a fresh dialog can still create a separate session with the same title.
 - Your active jobs stay visible in **Tasks**. Review requests and history have separate totals and **Older** and **Newer** controls. Changing an approver's permissions refreshes affected team members' open task lists.
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
@@ -115,7 +117,9 @@ The editor includes prerequisites and removes dependent actions automatically. T
 
 ## Storage and recovery
 
-**Before upgrading**, save a private backup with the old version. Opening a v1 database in the new service migrates it transactionally to v2 to retain session creation receipts and reply cutoff markers. Backing up a database does not upgrade it. The new restore command accepts v1 and v2 backups. To return to old software, keep the pre-upgrade backup separately. Old software cannot open v2.
+**Save a private backup with the old version before upgrading.** The first time the new service opens a v1 or v2 database, it upgrades the database to v3 in a single transaction. This adds decision receipts and indexes for paging. The v1 upgrade also adds session creation receipts and reply cutoff markers. The backup command leaves the source schema unchanged. The new restore command accepts v1, v2 and v3 backups.
+
+Older services cannot open v3. For rollback, keep your pre-upgrade backup and the matching old program separately. Changes made after that backup will be missing from a rollback. See the [team data API](team-api.md) for compatibility, request formats and recovery behavior.
 
 Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 

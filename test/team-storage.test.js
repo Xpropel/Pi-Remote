@@ -181,7 +181,9 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
   await backupTeam(f.dir,join(dir,"team.sqlite"));
   const db = openTeam(dir);
   try {
-    db.db.exec("DROP TABLE thread_requests; ALTER TABLE messages DROP COLUMN stop_reason; DROP INDEX approval_page; DROP INDEX history_page; PRAGMA user_version=1;");
+    db.db.exec(`DROP TABLE decision_requests; DROP INDEX session_page; DROP INDEX active_page;
+      DROP TABLE thread_requests; ALTER TABLE messages DROP COLUMN stop_reason;
+      DROP INDEX approval_page; DROP INDEX history_page; PRAGMA user_version=1;`);
   } finally { db.close(); }
   const dest = join(f.root,"before-upgrade.sqlite");
   await backupTeam(dir,dest);
@@ -200,7 +202,7 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
   } finally { rolledBack.close(); }
   const upgraded = openTeam(dir);
   try {
-    assert.equal(upgraded.one("PRAGMA user_version").user_version,2);
+    assert.equal(upgraded.one("PRAGMA user_version").user_version,3);
     const store = new TeamStore(upgraded);
     const owner = store.session(store.login({key:f.first.key}).session);
     assert.deepEqual(store.history(owner,id).messages.map(m=>m.body),["old message","old reply"]);
@@ -229,4 +231,37 @@ test("thread creation retries survive restarts without merging intentional dupli
   await g.owner.call("sessions/"+first.id,{proof:g.owner.key},200,"DELETE");
   await g.owner.call(dest,body,409);
   assert.equal((await g.owner.call("projects/"+p.id)).threads.length,1);
+});
+
+test("v2 backups remain unchanged while v3 receipts and pagination indexes migrate together", async t => {
+  const f = fixture(t);
+  const original = openTeam(f.dir);
+  try {
+    original.db.exec(`DROP TABLE decision_requests; DROP INDEX session_page;
+      DROP INDEX active_page; PRAGMA user_version=2;`);
+  } finally { original.close(); }
+  const backup = join(f.root, "v2.sqlite");
+  await backupTeam(f.dir, backup);
+  const source = openTeam(f.dir, { migrate: false });
+  try {
+    assert.equal(source.one("PRAGMA user_version").user_version, 2);
+    source.db.exec("CREATE INDEX active_page ON jobs(state)");
+  } finally { source.close(); }
+  assert.throws(() => openTeam(f.dir), /already exists/);
+  const unchanged = openTeam(f.dir, { migrate: false });
+  try {
+    assert.equal(unchanged.one("PRAGMA user_version").user_version, 2);
+    assert(!unchanged.one("SELECT 1 FROM sqlite_master WHERE name IN ('decision_requests','session_page')"));
+    unchanged.db.exec("DROP INDEX active_page");
+  } finally { unchanged.close(); }
+  const restoredDir = join(f.root, "converted");
+  await restoreTeam(restoredDir, backup, "Owner");
+  for (const dir of [f.dir, restoredDir]) {
+    const upgraded = openTeam(dir);
+    try {
+      assert.equal(upgraded.one("PRAGMA user_version").user_version, 3);
+      assert.equal(upgraded.one("SELECT count(*) AS n FROM decision_requests").n, 0);
+      assert.equal(upgraded.one("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('active_page','session_page')").n, 2);
+    } finally { upgraded.close(); }
+  }
 });

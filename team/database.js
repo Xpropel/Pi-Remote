@@ -81,6 +81,18 @@ const version2 = `
   PRAGMA user_version=2;
 `;
 
+const version3 = `
+  CREATE TABLE decision_requests(
+    member TEXT NOT NULL REFERENCES members(id), request TEXT NOT NULL,
+    member_rev INTEGER NOT NULL, job TEXT NOT NULL REFERENCES jobs(id),
+    action TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(member, request)
+  ) STRICT;
+  CREATE INDEX session_page ON threads(project,updated,id) WHERE deleted IS NULL;
+  CREATE INDEX active_page ON jobs(project,member,member_rev,project_rev,seq)
+    WHERE state IN ('queued','approval','running');
+  PRAGMA user_version=3;
+`;
+
 function privateDir(folder) {
   const absolute = path.resolve(folder);
   fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
@@ -112,6 +124,7 @@ class TeamDatabase {
   }
   one(sql, ...args) { return this.db.prepare(sql).get(...args); }
   all(sql, ...args) { return this.db.prepare(sql).all(...args); }
+  iterate(sql, ...args) { return this.db.prepare(sql).iterate(...args); }
   run(sql, ...args) { return this.db.prepare(sql).run(...args); }
   write(fn) {
     this.db.exec("BEGIN IMMEDIATE");
@@ -144,7 +157,7 @@ function createTeam(dir, name, adminName) {
   const db = new TeamDatabase(file);
   try {
     db.write(() => {
-      db.db.exec(schema + version2);
+      db.db.exec(schema + version2 + version3);
       db.run("INSERT INTO team VALUES(1,?,?,1)", teamId, title);
       db.run("INSERT INTO members VALUES(?,?,?,'admin',1,1,?,?)", member, owner, identity(owner), digest(key), Date.now());
       db.audit(null, "initialize", member);
@@ -161,10 +174,11 @@ function openTeam(dir, { migrate = true } = {}) {
   const db = new TeamDatabase(file);
   try {
     const version = () => db.one("PRAGMA user_version").user_version;
-    check([1, 2].includes(version()) && db.team(), "unsupported_database");
-    if (migrate && version() === 1) db.write(() => {
+    check([1, 2, 3].includes(version()) && db.team(), "unsupported_database");
+    if (migrate && version() < 3) db.write(() => {
       if (version() === 1) db.db.exec(version2);
-      check(version() === 2, "unsupported_database");
+      if (version() === 2) db.db.exec(version3);
+      check(version() === 3, "unsupported_database");
     });
     return db;
   } catch (error) {
@@ -210,6 +224,7 @@ async function restoreTeam(dir, src, adminName) {
         check(owner, "missing", 404);
         db.run("UPDATE team SET id=?, version=version+1", id);
         db.run("DELETE FROM thread_requests");
+        db.run("DELETE FROM decision_requests");
         db.run("DELETE FROM logins");
         db.run("DELETE FROM invitations");
         db.run("DELETE FROM grants");

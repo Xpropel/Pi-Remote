@@ -1,6 +1,9 @@
+import { validReply, type ReplyContext, type Capabilities } from "./contract.ts"
 import { TeamDrafts } from "./drafts.ts"
-import { t } from "../../i18n/index.ts"
+import { getLanguage, t } from "../../i18n/index.ts"
 import { hasTeamCredential } from "../../relay/relayEndpoint.ts"
+
+export { adjust, has, rights, type Right } from "./contract.ts"
 
 export type Member = { id: string; name: string; role: "admin" | "member"; revision: number }
 export type Project = { id: string; revision: number; device: string; name: string; online: boolean; approval: boolean }
@@ -18,31 +21,25 @@ export type Pending = {
   id: string; author: string; own: boolean; thread: string; title: string; prompt: string; due: number | null
   state: "approval" | "queued" | "running" | "interrupted" | "failed" | "missed" | "rejected"
 }
-export type TaskPageInfo = { total: number; next: number | null }
+export type TaskStatus = Pick<Pending, "id" | "state" | "thread">
+export type TaskSummary = {
+  pending: TaskStatus[]; pendingTotal: number; reviews: { total: number }; history: { total: number }
+}
+export type TaskPageInfo = { total: number; next: number | null; previous?: number | null }
 export type TaskPage = TaskPageInfo & { items: Pending[] }
-export type Overview = {
-  threads: { id: string; title: string; updated: number }[]
+export type SessionRef = { id: string; title: string }
+export type SessionPage = {
+  threads: (SessionRef & { updated: number })[]
   files: { id: string; name: string }[]
+  previous?: string | null; next?: string | null
+}
+export type Overview = SessionPage & {
   pending: Pending[]; pendingTotal?: number; reviews?: TaskPageInfo; history?: TaskPageInfo
 }
 export type History = {
   thread: { id: string; title: string; project: string }
   messages: { seq: number; role: "user" | "assistant"; author: string; body: string; created: number; job: string; stopReason?: "length" }[]
   more: boolean; running: string | null
-}
-
-export const rights = { view: 1, prompt: 2, launch: 4, files: 8, schedule: 16, approve: 32, delete: 64 }
-export type Right = keyof typeof rights
-const prerequisites = { view: 1, prompt: 3, launch: 7, files: 9, schedule: 19, approve: 35, delete: 65 }
-export function has(bits: number, right: Right) {
-  return (bits & prerequisites[right]) === prerequisites[right]
-}
-export function adjust(bits: number, right: Right, on: boolean) {
-  if (on) return bits | prerequisites[right]
-  for (const key of Object.keys(rights) as Right[]) {
-    if (prerequisites[key] & rights[right]) bits &= ~rights[key]
-  }
-  return bits
 }
 
 // A team profile contains only an address. Never restore a credential on a
@@ -86,12 +83,23 @@ export function saveTeam(origin: string, remove = false) {
   return next
 }
 
-export class TeamError extends Error {}
+export class TeamError extends Error {
+  readonly status: number
+  readonly retryable: boolean
+  readonly retryAfterMs?: number
+  constructor(code: string, status = 0, retryable = false, retryAfterMs?: number) {
+    super(code)
+    this.status = status
+    this.retryable = retryable
+    this.retryAfterMs = retryAfterMs
+  }
+}
 export function describe(err: unknown): string {
   switch (err instanceof TeamError ? err.message : "") {
     case "invalid_origin": return t("Enter an IP address or domain with an optional port. Use HTTPS outside localhost.")
     case "wrong_team": return t("This key or code belongs to a different team. Check the server address.")
     case "wrong_service": return t("A team service was not found at this address.")
+    case "invalid_response": return t("The team service returned invalid data. Try again.")
     case "bad_key": return t("Check your member key or ask an administrator to reset it.")
     case "bad_invite": return t("Check your name and invitation code. The code may have expired or already been used.")
     case "unauthorized": return t("Your sign-in is no longer valid. Sign in again to check your access.")
@@ -105,15 +113,22 @@ export function describe(err: unknown): string {
     case "past_due": return t("Choose a time in the future.")
     case "queue_full": return t("Cancel a pending message before adding another.")
     case "bad_message": return t("Enter a message of up to 32 KB.")
-    case "slow_down": return t("Too many attempts. Try again in a minute.")
+    case "slow_down": {
+      if (!(err instanceof TeamError) || !err.retryAfterMs) return t("Too many attempts. Try again in a minute.")
+      const next = new Date(Date.now() + err.retryAfterMs).toLocaleTimeString(getLanguage())
+      return t("Too many requests") + " · " + t("Retry") + " " + next
+    }
     case "invalid": return t("Check the fields and try again.")
     default: return t("Cannot reach the team service. Check the address, certificate and network.")
   }
 }
 
-async function request<T>(base: string, path: string, signal: AbortSignal, data?: object, token?: string, method?: string): Promise<T> {
+async function request<T>(
+  base: string, path: string, signal: AbortSignal, data?: object, token?: string,
+  method = data ? "POST" : "GET", context: ReplyContext = {},
+): Promise<T> {
   const res = await fetch(base + "/team/v1/" + path, {
-    method: method || (data ? "POST" : "GET"),
+    method,
     signal, redirect: "error", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),
@@ -121,10 +136,41 @@ async function request<T>(base: string, path: string, signal: AbortSignal, data?
     },
     body: data ? JSON.stringify(data) : undefined,
   })
-  if (!res.headers.get("content-type")?.includes("application/json")) throw new TeamError("wrong_service")
-  const payload = await res.json()
-  if (!res.ok) throw new TeamError(res.status === 401 && token ? "unauthorized" : payload.error || "unavailable")
+  if (token && res.status === 401) throw new TeamError("unauthorized", 401)
+  const invalid = token ? "invalid_response" : "wrong_service"
+  if (!/^application\/json(?:\s*;|$)/i.test(res.headers.get("content-type") || "")) throw new TeamError(invalid)
+  let payload
+  try { payload = await res.json() }
+  catch {
+    if (signal.aborted) throw signal.reason
+    throw new TeamError(invalid)
+  }
+  if (!res.ok || (payload && Object.hasOwn(payload, "error"))) {
+    const code = typeof payload?.error === "string" ? payload.error : "unavailable"
+    const delay = payload?.retryAfterMs
+    const header = res.headers.get("Retry-After")
+    const seconds = header && /^\d+$/.test(header) ? Number(header) : NaN
+    const retryAfter = Number.isSafeInteger(delay) && delay >= 0 ? delay :
+      Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : undefined
+    throw new TeamError(code, res.status, payload?.retryable === true, retryAfter)
+  }
+  if (!validReply(path, method, payload, context)) throw new TeamError(invalid)
   return payload
+}
+
+function waitForRetry(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel)
+      resolve()
+    }, ms)
+    if (signal.aborted) cancel()
+    else signal.addEventListener("abort", cancel, { once: true })
+  })
 }
 
 // No fallback to a personal connection. Compare the team incarnation in the
@@ -133,45 +179,65 @@ export async function enterTeam(origin: string, secret: string, name: string | n
   if (!origin || origin !== teamOrigin(origin)) throw new TeamError("invalid_origin")
   const parts = /^(ptm1|pti1)\.([0-9a-f]{32})\.[a-zA-Z0-9_-]{43}$/.exec(secret)
   if (!parts || parts[1] !== (name === null ? "ptm1" : "pti1")) throw new TeamError(name === null ? "bad_key" : "bad_invite")
-  const info = await request<{ mode: string; version: number; id: string }>(origin, "info", signal)
-  if (info.mode !== "team" || info.version !== 1) throw new TeamError("wrong_service")
+  const info = await request<{ mode: string; version: number; id: string; capabilities?: Capabilities }>(origin, "info", signal)
   if (info.id !== parts[2]) throw new TeamError("wrong_team")
   if (name !== null) {
-    const result = await request<{ key: string; name: string }>(origin, "join", signal, { name, code: secret })
-    if (!result.key?.startsWith("ptm1." + info.id + ".")) throw new TeamError("wrong_service")
-    return result
+    return request<{ key: string; name: string }>(origin, "join", signal, { name, code: secret }, undefined, "POST", { team: info.id })
   }
-  const { session } = await request<{ session: string }>(origin, "login", signal, { key: secret })
-  if (!session?.startsWith("pts1." + info.id + ".")) throw new TeamError("wrong_service")
-  return new TeamClient(origin, info.id, session)
+  const result = await request<{ session: string; member: Member }>(
+    origin, "login", signal, { key: secret }, undefined, "POST", { team: info.id })
+  return new TeamClient(origin, info.id, result.session, info.capabilities, result.member)
 }
 
 export class TeamClient {
   readonly drafts = new TeamDrafts()
   readonly origin: string
   readonly team: string
+  readonly account?: Member
+  readonly capabilities: Capabilities
   private token: string
   private readonly controller = new AbortController()
   onExpired?: () => void
 
-  constructor(origin: string, team: string, token: string) {
+  constructor(origin: string, team: string, token: string, capabilities: Capabilities = {}, account?: Member) {
     this.origin = origin
     this.team = team
+    this.account = account
     this.token = token
+    this.capabilities = capabilities
   }
   get active() { return !this.controller.signal.aborted }
-  async call<T>(path: string, data?: object, method?: string): Promise<T> {
+  // A replaced host can receive the same project ID and grants. Bind a
+  // delayed write to the revision where the user composed or confirmed it.
+  forProject(project: Project, data: object) {
+    return this.capabilities.projectRevision ? { ...data, projectRevision: project.revision } : data
+  }
+  async call<T>(path: string, data?: object, method?: string, signal?: AbortSignal): Promise<T> {
     const timer = new AbortController()
     const cancel = () => timer.abort()
     if (!this.active) throw new TeamError("unauthorized")
+    if (signal?.aborted) throw signal.reason
     if (data && "proof" in data && (typeof data.proof !== "string" || !data.proof.startsWith("ptm1." + this.team + "."))) {
       throw new TeamError("verify_key")
     }
     this.controller.signal.addEventListener("abort", cancel, { once: true })
-    const timeout = setTimeout(cancel, 20000)
+    signal?.addEventListener("abort", cancel, { once: true })
+    const transportMs = 20000
+    const timeout = setTimeout(cancel, transportMs)
     try {
-      const value = await request<T>(this.origin, path, timer.signal, data, this.token, method)
+      const send = () => request<T>(this.origin, path, timer.signal, data, this.token, method, this)
+      const value = await send().catch(async err => {
+        // Only reads have a transparent retry. A mutation needs the caller's
+        // retained request ID and a deliberate retry of the same operation.
+        if (data || (method && method !== "GET") || timer.signal.aborted ||
+            !(err instanceof TypeError || (err instanceof TeamError && err.status === 503 && err.retryable))) throw err
+        const wait = err instanceof TeamError ? err.retryAfterMs ?? 250 : 250
+        if (wait >= transportMs) throw err
+        await waitForRetry(wait, timer.signal)
+        return send()
+      })
       if (!this.active) throw new TeamError("unauthorized")
+      if (timer.signal.aborted) throw timer.signal.reason
       return value
     } catch (err) {
       if (this.active && err instanceof TeamError && err.message === "unauthorized") this.onExpired?.()
@@ -179,7 +245,26 @@ export class TeamClient {
     } finally {
       clearTimeout(timeout)
       this.controller.signal.removeEventListener("abort", cancel)
+      signal?.removeEventListener("abort", cancel)
     }
+  }
+  async history(path: string, previous: History | undefined, signal: AbortSignal, project = previous?.thread?.project) {
+    const after = previous?.messages.at(-1)?.seq ?? 0
+    const tail = this.capabilities.incrementalHistory
+    const page = await this.call<History>(tail ? path + "?after=" + after : path, undefined, "GET", signal)
+    if (project && page.thread.project !== project) throw new TeamError("invalid_response")
+    if (!tail || !previous || !after || page.more) return page
+    if (!page.messages.length && previous.running === page.running) return previous
+    const joined = [...previous.messages, ...page.messages]
+    // Retain one overlapping row, even if exactly 40 messages arrived. The
+    // transcript uses this anchor to distinguish a continuous tail from a gap.
+    return { ...page, more: previous.more || joined.length > 41, messages: joined.slice(-41) }
+  }
+  async earlier(path: string, before: number, signal: AbortSignal, project?: string) {
+    const query = "?before=" + before + (this.capabilities.incrementalHistory ? "&compact=1" : "")
+    const page = await this.call<History>(path + query, undefined, "GET", signal)
+    if (project && page.thread.project !== project) throw new TeamError("invalid_response")
+    return page
   }
   authorize(ws: WebSocket, hello: { mode?: string; id?: string }) {
     if (!this.active || hello.mode !== "team" || hello.id !== this.team) return ws.close(4001)

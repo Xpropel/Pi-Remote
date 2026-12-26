@@ -1,6 +1,6 @@
 "use strict";
 const { Membership, projectInfo } = require("./members");
-const { check, exact, text, identity, checkedMask, opaqueId, digest, issue, secretHash } = require("./access");
+const { check, exact, requestId, text, identity, checkedMask, opaqueId, digest, issue, secretHash } = require("./access");
 
 const FILE_LIMIT = 96 * 1024;
 const TOTAL_LIMIT = 384 * 1024;
@@ -135,8 +135,34 @@ class Projects extends Membership {
   overview(actor, id) {
     const p = this.project(actor, id);
     const threads = this.db.all("SELECT id,title,updated FROM threads WHERE project=? AND deleted IS NULL ORDER BY updated DESC,id", id);
-    const files = p.bits & 8 ? this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", id) : [];
-    return { threads, files };
+    return { threads, files: this.fileList(p) };
+  }
+  fileList(project) {
+    return project.bits & 8 ? this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", project.id) : [];
+  }
+  sessions(actor, project, { before, after }) {
+    const p = this.project(actor, project);
+    // Use both sort columns. A new session can have the exact millisecond
+    // of its neighbours, and the cursor's own row may have moved or gone.
+    const cursor = before ?? after;
+    const where = "FROM threads WHERE project=? AND deleted IS NULL";
+    const threads = this.db.all(`SELECT id,title,updated ${where}
+      ${cursor ? `AND (updated,id) ${after ? ">" : "<"} (?,?)` : ""}
+      ORDER BY updated ${after ? "ASC,id ASC" : "DESC,id DESC"} LIMIT 41`,
+      project, ...(cursor ? [cursor.updated, cursor.id] : []));
+    const extra = threads.length > 40;
+    if (extra) threads.pop();
+    if (after) threads.reverse();
+    const first = threads[0], last = threads.at(-1);
+    const previous = after ? extra : before && first && this.db.one(
+      `SELECT 1 ${where} AND (updated,id) > (?,?)`, project, first.updated, first.id);
+    const next = !after ? extra : last && this.db.one(
+      `SELECT 1 ${where} AND (updated,id) < (?,?)`, project, last.updated, last.id);
+    return {
+      threads, files: this.fileList(p),
+      previous: previous ? first.updated + "." + first.id : null,
+      next: next ? last.updated + "." + last.id : null,
+    };
   }
   file(actor, project, id) {
     this.project(actor, project, "files");
@@ -145,19 +171,25 @@ class Projects extends Membership {
     return file;
   }
 
-  start(actor, project, body) {
-    exact(body, ["title", "request"]);
-    const request = body.request;
-    check(request === undefined || (typeof request === "string" && /^[A-Za-z0-9_-]{16,90}$/.test(request)));
+  checkRevision(project, expected) {
+    if (expected === undefined) return;
+    check(Number.isSafeInteger(expected) && expected > 0);
+    check(project.revision === expected, "conflict", 409);
+  }
+  start(actor, project, body, outcome = {}) {
+    exact(body, ["title", "request", "projectRevision"]);
+    const request = body.request === undefined ? undefined : requestId(body.request);
     const title = text(body.title, 120);
     return this.db.write(() => {
       const current = this.project(actor, project, "launch");
+      this.checkRevision(current, body.projectRevision);
       if (request) {
         const prior = this.db.one(`SELECT r.member_rev,r.project_rev,t.id,t.project,t.title,t.deleted
           FROM thread_requests r JOIN threads t ON t.id=r.thread WHERE r.member=? AND r.request=?`, actor.id, request);
         if (prior) {
           check(prior.deleted == null && prior.project === project && prior.title === title &&
             prior.member_rev === actor.revision && prior.project_rev === current.revision, "conflict", 409);
+          outcome.replayed = true;
           return { id: prior.id, title };
         }
       }
@@ -177,12 +209,13 @@ class Projects extends Membership {
     return { thread, project };
   }
   removeThread(actor, id, body) {
-    exact(body, ["proof"]);
+    exact(body, ["proof", "projectRevision"]);
     return this.db.write(() => {
       if (this.requireAdminProof || body.proof !== undefined) {
         this.verify(actor, body.proof);
       }
-      this.thread(actor, id, "delete");
+      const { project } = this.thread(actor, id, "delete");
+      this.checkRevision(project, body.projectRevision);
       this.db.run("UPDATE threads SET deleted=?,title='' WHERE id=?", Date.now(), id);
       this.db.run("DELETE FROM messages WHERE thread=?", id);
       // Keep only IDs for deduplication and auditing. Never redispatch.

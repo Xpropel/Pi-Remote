@@ -6,11 +6,11 @@ import { FileTypeIcon } from "@/components/kit"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "@/components/pi/conversation/actions"
 import { parseFileTarget } from "@/shell/filePreview"
-import { describe, has, type Granted, type Overview, type Pending, type TaskPage, type TeamClient } from "./api"
+import { describe, has, type Granted, type Overview, type Pending, type SessionPage, type SessionRef, type TaskPage, type TaskSummary, type TeamClient } from "./api"
 import { Dialog } from "./controls"
 import { taskNames } from "./labels"
 import { Conversation } from "./Conversation"
-import { useTeamData, type Channel } from "./useTeam"
+import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type FileItem = Overview["files"][number]
 type FilePreview = { kind: "file"; file: string; line?: number; endLine?: number }
@@ -45,14 +45,43 @@ function pushFile(map: Map<string, FileItem[]>, key: string, file: FileItem) {
 
 type Props = {
   client: TeamClient; project: Granted; channel: Channel; phone: boolean
-  thread: string; select: (id: string) => void
+  thread?: SessionRef; select: (session?: SessionRef) => void
 }
+
+// A keyset page can disappear when the last item is approved or removed.
+// Keep its source page as a fallback. Legacy services only support "before".
+function usePager(legacy = false) {
+  const [pages, setPages] = useState<string[]>([])
+  const query = pages.at(-1) ?? ""
+  const visit = (next: string) => setPages(old => [...(legacy ? old : old.slice(-1)), next])
+  const back = () => setPages(old => old.slice(0, -1))
+  return {
+    query, back, reset: () => setPages([]),
+    controls: (page?: { next?: number | string | null; previous?: number | string | null }) => (
+      <>
+        {legacy && query && <button className="pt-link" onClick={back}>{t("Newer")}</button>}
+        {!legacy && page?.previous && <button className="pt-link" onClick={() => visit("?after=" + page.previous)}>{t("Newer")}</button>}
+        {page?.next && <button className="pt-link" onClick={() => visit("?before=" + page.next)}>{t("Older")}</button>}
+      </>
+    ),
+  }
+}
+
 export function ProjectView({ client, project, channel, phone, thread, select }: Props) {
   const path = "projects/" + project.id
-  const { data, error, generation } = useTeamData<Overview>(client, path, channel.revision, snapshot => {
+  const submit = useViewAction(client)
+  const compact = client.capabilities.pagedProjects
+  const pager = usePager()
+  const legacy = useTeamData<Overview>(client, compact ? "" : path, channel.sessions + channel.tasks, snapshot => {
     const visible = new Set(snapshot.threads.map(item => "sessions/" + item.id))
     client.drafts.prune((id, target) => id !== project.id || visible.has(target))
   })
+  const page = useTeamData<SessionPage>(client, compact ? path + "/sessions" + pager.query : "", channel.sessions, snapshot => {
+    if (pager.query && !snapshot.threads.length) pager.back()
+  })
+  const summary = useTeamData<TaskSummary>(client, compact ? path + "/tasks" : "", channel.tasks)
+  const { data, error } = compact ? page : legacy
+  const taskError = compact ? summary.error : legacy.error
   const [panel, show] = useState<"create" | "work" | FilePanel>()
   const [title, setTitle] = useState("")
   const [failure, setFailure] = useState("")
@@ -60,7 +89,7 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
   const preview = useTeamData<{ name: string; content: string }>(
     client,
     typeof panel === "object" && panel.kind === "file" ? path + "/files/" + panel.file : "",
-    channel.policy,
+    channel.connection,
   )
   // A model cannot supply a path to the host. Only a name or relative path whose
   // basename uniquely matches this project's current snapshot list resolves to a
@@ -105,15 +134,12 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       },
     }
   }, [data?.files])
-  const selected = data?.threads.find(item => item.id === thread)
-  const count = data?.pendingTotal ?? data?.pending.length ?? 0
+  const mine = summary.data?.pending ?? legacy.data?.pending.filter(item => item.own) ?? []
+  const count = summary.data?.pendingTotal ?? legacy.data?.pendingTotal ?? legacy.data?.pending.length
   // An uncertain response leaves the request attached to this dialog.
   // Submitting an unchanged title retries the original creation.
   const creation = useRef<{ path: string; title: string; request: string } | null>(null)
   const close = () => { creation.current = null; show(undefined); setTitle(""); setFailure("") }
-  useEffect(() => {
-    if (data && generation === channel.revision && thread && !selected) select("")
-  }, [data, thread, selected, select, generation, channel.revision])
   const create = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim() || busy) return
@@ -123,16 +149,18 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       if (creation.current?.path !== path || creation.current.title !== name) {
         creation.current = { path, title: name, request: newCid() }
       }
-      const item = await client.call<{ id: string }>(path + "/sessions", { title: name, request: creation.current.request })
+      const body = client.forProject(project, { title: name, request: creation.current.request })
+      const item = await submit<SessionRef>(path + "/sessions", body)
       close()
-      channel.refresh()
-      select(item.id)
+      pager.reset()
+      channel.changed(project.id, "sessions")
+      select(item)
     } catch (err) { setFailure(describe(err)) }
     finally { setBusy(false) }
   }
   const work = (
     <button type="button" className="pt-link" onClick={() => show("work")}>
-      <Clock3 size={16} />{t("Tasks")} <span className="pt-count">{count}</span>
+      <Clock3 size={16} />{t("Tasks")} <span className="pt-count">{count ?? "…"}</span>
     </button>
   )
   return (
@@ -147,12 +175,16 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
             {has(project.bits, "launch") && (
               <button className="pt-action primary" onClick={() => show("create")}><Plus size={17} />{t("New session")}</button>
             )}
-            <div className="pt-stack compact">
-              <h3>{t("Sessions")}</h3>
+            <div className="pt-stack compact" data-session-page>
+              <div className="pt-row">
+                <h3>{t("Sessions")}</h3>
+                {pager.controls(data)}
+              </div>
               {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
-              {!data?.threads.length && <p>{t("No sessions yet")}</p>}
+              {!data && !error && <p>{t("Loading…")}</p>}
+              {data && !data.threads.length && !pager.query && <p>{t("No sessions yet")}</p>}
               {data?.threads.map(item => (
-                <button className="pt-nav" key={item.id} aria-current={item.id === thread} onClick={() => select(item.id)}>
+                <button className="pt-nav" key={item.id} aria-current={item.id === thread?.id} onClick={() => select(item)}>
                   <MessageSquare size={15} /><span>{item.title}</span>
                 </button>
               ))}
@@ -170,11 +202,11 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
           </div>
         </aside>
       )}
-      {selected ? (
+      {thread ? (
         <PiTranscriptActionsContext.Provider value={actions}>
-          <Conversation key={selected.id} client={client} project={project} channel={channel} session={selected}
-            tasks={data?.pending.filter(item => item.own && item.thread === selected.id) || []}
-            work={phone ? work : null} close={() => select("")} />
+          <Conversation key={thread.id} client={client} project={project} channel={channel} session={thread}
+            tasks={mine.filter(item => item.thread === thread.id)}
+            work={phone ? work : null} close={() => select()} />
         </PiTranscriptActionsContext.Provider>
       ) : !phone && (
         <div className="pt-empty">
@@ -238,10 +270,10 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       {panel === "work" && (
         <Dialog title={t("Tasks")} close={close}>
           <div className="pt-stack">
-            {error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>
-              : !data ? <p>{t("Loading…")}</p>
+            {taskError && <button className="pt-link" onClick={channel.refresh}>{taskError} · {t("Retry")}</button>}
+            {count === undefined ? !taskError && <p>{t("Loading…")}</p>
               : !count ? <p>{t("No pending tasks")}</p>
-              : <Tasks client={client} channel={channel} path={path} data={data} />}
+              : <Tasks client={client} channel={channel} project={project.id} legacy={legacy.data} summary={summary.data} />}
           </div>
         </Dialog>
       )}
@@ -249,51 +281,51 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
   )
 }
 
-type TaskProps = { client: TeamClient; channel: Channel; path: string; data: Overview }
+type TaskProps = { client: TeamClient; channel: Channel; project: string }
+type Section = "active" | "reviews" | "history"
 const active = (item: Pending) => ["queued", "approval", "running"].includes(item.state)
 
-function Tasks(props: TaskProps) {
-  const { data, client, channel } = props
-  const mine = data.pending.filter(item => item.own && active(item))
-  return (
-    <>
-      {mine.length > 0 && <>
-        <h3>{t("My active tasks")} · {mine.length}</h3>
-        {mine.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
-      </>}
-      {data.reviews?.total !== 0 && <TaskSection {...props} section="reviews" />}
-      {data.history?.total !== 0 && <TaskSection {...props} section="history" />}
-    </>
-  )
+function Tasks({ legacy, summary, ...props }: TaskProps & { legacy?: Overview; summary?: TaskSummary }) {
+  const section = (name: Section) => {
+    const items = legacy?.pending.filter(item => {
+      if (name === "reviews") return !item.own
+      return item.own && active(item) === (name === "active")
+    })
+    const page = name === "active" ? undefined : legacy?.[name]
+    const total = (name === "active" ? summary?.pending.length : summary?.[name].total) ?? page?.total ?? items?.length
+    const first = items && total ? { items, total, next: page?.next ?? null } : undefined
+    return total ? <TaskSection {...props} section={name} first={first} total={total} /> : null
+  }
+  return <>{section("active")}{section("reviews")}{section("history")}</>
 }
 
-function TaskSection({ client, channel, path, data, section }: TaskProps & { section: "reviews" | "history" }) {
-  const [cursors, setCursors] = useState<number[]>([])
+function TaskSection({ client, channel, project, section, first, total }: TaskProps & {
+  section: Section; first?: TaskPage; total: number
+}) {
+  const pager = usePager(!!first)
   const heading = useRef<HTMLDivElement>(null)
-  const before = cursors.at(-1)
-  const page = useTeamData<TaskPage>(client, before ? `${path}/${section}?before=${before}` : "", channel.revision, result => {
-    if (before && !result.items.length) setCursors(prev => prev.at(-1) === before ? prev.slice(0, -1) : prev)
-  })
-  const first = data.pending.filter(item => section === "reviews" ? !item.own : item.own && !active(item))
-  const total = data[section]?.total ?? first.length
-  const rows = before ? page.data?.items : first
-  const next = before ? page.data?.next : data[section]?.next
-  const lastBefore = useRef(before)
+  const page = useTeamData<TaskPage>(
+    client, first && !pager.query ? "" : "projects/" + project + "/" + section + pager.query, channel.tasks,
+    result => { if (pager.query && !result.items.length) pager.back() },
+  )
+  const data = pager.query || !first ? page.data : first
+  const lastQuery = useRef(pager.query)
   useLayoutEffect(() => {
-    if (before !== lastBefore.current) heading.current?.scrollIntoView({ block: "start" })
-    lastBefore.current = before
-  }, [before])
-  if (!total) return null
+    if (pager.query !== lastQuery.current) heading.current?.scrollIntoView({ block: "start" })
+    lastQuery.current = pager.query
+  }, [pager.query])
+  const title = section === "active" ? t("My active tasks") : section === "reviews" ? t("Review requests") : t("Task history")
   return (
     <section className="pt-stack" data-task-section={section}>
       <div ref={heading} className="pt-row pt-task-head">
-        <h3>{section === "reviews" ? t("Review requests") : t("Task history")} · {total}</h3>
-        {before && <button className="pt-link" onClick={() => setCursors(prev => prev.slice(0, -1))}>{t("Newer")}</button>}
-        {next && <button className="pt-link" onClick={() => setCursors(prev => [...prev, next])}>{t("Older")}</button>}
+        <h3>{title} · {total}</h3>
+        {pager.controls(data)}
       </div>
       {page.error && <button className="pt-link" onClick={channel.refresh}>{page.error} · {t("Retry")}</button>}
-      {!rows && !page.error && <p>{t("Loading…")}</p>}
-      {rows?.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
+      {!data && !page.error && <p>{t("Loading…")}</p>}
+      {data?.items.map(item => (
+        <Task key={item.id} item={item} client={client} refresh={() => channel.changed(project, "tasks")} />
+      ))}
     </section>
   )
 }
@@ -304,8 +336,12 @@ function Task({ item, client, refresh }: { item: Pending; client: TeamClient; re
   const decide = async (action: string) => {
     if (busy) return
     setBusy(true)
+    setError("")
     try {
-      await client.call("jobs/" + item.id, { action })
+      // A job can undergo each decision only once. Its random ID and the
+      // action remain stable even after changing pages or reopening Tasks.
+      const request = client.capabilities.decisionRequests ? item.id + "_" + action : undefined
+      await client.call("jobs/" + item.id, { action, request })
       refresh()
     } catch (err) { setError(describe(err)) }
     finally { setBusy(false) }

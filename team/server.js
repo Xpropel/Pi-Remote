@@ -132,6 +132,7 @@ function makeBucketStore(nowFn, maxAttempts = LIMIT_MAX, windowMs = LIMIT_WINDOW
   }
   return {
     blocked: key => (get(key, false)?.count || 0) >= maxAttempts,
+    remaining: key => Math.max(0, (get(key, false)?.end || 0) - nowFn()),
     fail: key => { get(key, true).count++; },
     size: () => attempts.size,
   };
@@ -147,6 +148,7 @@ function authLimit({ trustProxy = false, now = Date.now, max = LIMIT_MAX, window
   return {
     address: req => clientAddress(req, trustProxy),
     blocked: (surface, key) => bucket(surface).blocked(key),
+    remaining: (surface, key) => bucket(surface).remaining(key),
     fail: (surface, key) => { bucket(surface).fail(key); },
     size: surface => bucket(surface).size(),
   };
@@ -257,11 +259,26 @@ async function readBody(req, limit) {
   } catch { throw new TeamError("invalid"); }
 }
 
-function cursor(url) {
-  const before = url.searchParams.get("before");
-  if (before === null) return Number.MAX_SAFE_INTEGER;
-  check(/^\d+$/.test(before) && Number.isSafeInteger(Number(before)) && Number(before) > 0);
-  return Number(before);
+function pageQuery(path, method, query) {
+  if (!query.size) return {};
+  check(method === "GET");
+  const project = /^projects\/[a-f0-9]{32}\/(sessions|active|history|reviews)$/.exec(path);
+  const messages = /^sessions\/[a-f0-9]{32}$/.test(path);
+  const compact = messages && query.get("compact") === "1";
+  const after = query.has("after");
+  const key = after ? "after" : "before";
+  const value = query.get(key);
+  // Reject ambiguous cursors, including duplicate query fields.
+  check((project || messages || (path === "audit" && !after)) &&
+    query.size === Number(compact) + Number(value !== null));
+  if (value === null) return { compact };
+  if (project?.[1] === "sessions") {
+    const match = /^(\d+)\.([a-f0-9]{32})$/.exec(value);
+    check(match && Number.isSafeInteger(Number(match[1])) && Number(match[1]) > 0);
+    return { [key]: { updated: Number(match[1]), id: match[2] } };
+  }
+  check(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && (Number(value) > 0 || (messages && after)));
+  return { [key]: Number(value), compact };
 }
 
 function online(data, live) {
@@ -275,7 +292,10 @@ function route(store, live, limiter, req, url, body, context) {
   const action = req.method + " " + path;
   const { id, name } = store.db.team();
   const policy = result => { live.policy(); return result; };
-  if (action === "GET info") return { mode: "team", version: 1, id, name };
+  if (action === "GET info") return {
+    mode: "team", version: 1, id, name,
+    capabilities: { pagedProjects: true, incrementalHistory: true, decisionRequests: true, projectRevision: true },
+  };
   if (action === "POST login") {
     const result = store.login(body);
     live.policy();
@@ -309,7 +329,7 @@ function route(store, live, limiter, req, url, body, context) {
   if (action === "GET members") return online(store.roster(actor), live);
   if (action === "GET audit") {
     requireAdmin(actor);
-    return { entries: store.db.auditPage(cursor(url)) };
+    return { entries: store.db.auditPage(context.page.before ?? Number.MAX_SAFE_INTEGER) };
   }
   if (action === "POST invites") return policy(store.invite(actor, body));
   if (action === "POST projects") return policy(store.propose(actor, body));
@@ -317,8 +337,9 @@ function route(store, live, limiter, req, url, body, context) {
   const [resource, target, operation, child, ...rest] = path.split("/");
   check(!rest.length && /^[a-f0-9]{32}$/.test(target), "missing", 404);
   const method = req.method;
-  const update = (project, result) => {
-    live.refresh(project);
+  const update = (project, result, scope, thread, audience) => {
+    if (context.replayed) return result;
+    live.refresh(project, scope, thread, audience);
     live.pump();
     return result;
   };
@@ -341,21 +362,35 @@ function route(store, live, limiter, req, url, body, context) {
     }
     if (method === "POST" && operation === "reset-host" && child === undefined) return policy(store.resetHost(actor, target, body));
     if (method === "POST" && operation === "renew" && child === undefined) return policy(store.renewProject(actor, target, body));
-    if (method === "GET" && (operation === "reviews" || operation === "history") && child === undefined) {
-      return store.taskPage(actor, target, operation, cursor(url));
+    if (method === "GET" && child === undefined) {
+      if (operation === "sessions") return { project: target, ...store.sessions(actor, target, context.page) };
+      if (operation === "tasks") return { project: target, ...store.taskSummary(actor, target) };
+      if (["active", "reviews", "history"].includes(operation)) {
+        return { project: target, ...store.taskPage(actor, target, operation, context.page) };
+      }
     }
-    if (method === "GET" && operation === "files" && /^[a-f0-9]{32}$/.test(child)) return store.file(actor, target, child);
-    if (method === "POST" && operation === "sessions" && child === undefined) return update(target, store.start(actor, target, body));
+    if (method === "GET" && operation === "files" && /^[a-f0-9]{32}$/.test(child)) {
+      return { project: target, id: child, ...store.file(actor, target, child) };
+    }
+    if (method === "POST" && operation === "sessions" && child === undefined) {
+      return update(target, { project: target, ...store.start(actor, target, body, context) }, "sessions");
+    }
   }
   if (resource === "sessions" && child === undefined) {
-    if (operation === undefined && method === "GET") return store.history(actor, target, cursor(url));
+    if (operation === undefined && method === "GET") return store.history(actor, target, context.page);
     const { project } = store.thread(actor, target);
-    if (operation === undefined && method === "DELETE") return update(project.id, store.removeThread(actor, target, body));
-    if (operation === "messages" && method === "POST") return update(project.id, store.submit(actor, target, body));
+    if (operation === undefined && method === "DELETE") return update(project.id, store.removeThread(actor, target, body), "removed", target);
+    if (operation === "messages" && method === "POST") {
+      const result = store.submit(actor, target, body, context);
+      return update(project.id, result, "tasks", undefined, { member: actor.id, review: result.state === "approval" });
+    }
   }
   if (resource === "jobs" && operation === undefined && method === "POST") {
-    const result = store.decide(actor, target, body);
-    return update(store.db.one("SELECT project FROM jobs WHERE id=?", target).project, result);
+    const result = store.decide(actor, target, body, context);
+    const job = context.changedJob;
+    if (!job) return result;
+    if (job.state === "running" && body.action === "cancel") return update(job.project, result, "messages", job.thread, { member: job.member });
+    return update(job.project, result, "tasks", undefined, { member: job.member, review: job.state === "approval" });
   }
   throw new TeamError("missing", 404);
 }
@@ -429,8 +464,8 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
           return res.end();
         }
         check(["GET","POST","PATCH","DELETE"].includes(req.method), "method", 405);
-        check([...url.searchParams.keys()].every(key => key === "before" && req.method === "GET"));
         const actionPath = url.pathname.slice(api.length);
+        context.page = pageQuery(actionPath, req.method, url.searchParams);
         const isLoginSurface = ["login","join","host/inspect","host/enroll","host/check"].includes(actionPath);
         if (isLoginSurface) check(!limiter.blocked("login", address), "slow_down", 429);
         const limit = actionPath === "host/enroll" ? 2400 * 1024 : 200 * 1024;
@@ -445,7 +480,17 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         if (context.actor && [403,404,409].includes(error.status)) {
           try { db.audit(context.actor, "deny_" + error.code); } catch { /* still denied */ }
         }
-        if (!res.headersSent && !res.destroyed) reply(res, error.status, { error: error.code });
+        if (!res.headersSent && !res.destroyed) {
+          const limited = error.status === 429;
+          const retryable = limited || (error.status === 503 && (req.method === "GET" || !!context.body?.request));
+          const failure = { error: error.code, retryable };
+          if (limited) {
+            failure.retryAfterMs = context.actor ? limiter.remaining("admin", context.actor) : limiter.remaining("login", address);
+            res.setHeader("Retry-After", String(Math.max(1, Math.ceil(failure.retryAfterMs / 1000))));
+            res.setHeader("Access-Control-Expose-Headers", "Retry-After");
+          }
+          reply(res, error.status, failure);
+        }
       }
     };
     server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }, handler) : http.createServer(handler);
