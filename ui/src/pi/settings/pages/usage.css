@@ -299,7 +299,8 @@
 
 .settings-usage-heat-scroll {
   overflow-x: auto;
-  padding: 2px 0;
+  padding: 4px;
+  scroll-padding: 4px;
   scrollbar-width: thin;
 }
 
@@ -329,6 +330,15 @@
 
 .settings-usage button.settings-usage-cell {
   cursor: default;
+}
+
+.settings-usage button.settings-usage-cell:focus-visible {
+  outline: 2px solid var(--st-text-1);
+  outline-offset: 1px;
+}
+
+.settings-usage button.settings-usage-cell:disabled {
+  opacity: .35;
 }
 
 .settings-usage-cell[data-level="1"] {
@@ -673,7 +683,8 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-width: 280px;
+  width: 300px;
+  max-width: calc(100vw - 20px);
   padding: 8px 12px;
   border: 1px solid var(--st-menu-border);
   border-radius: var(--st-radius-row);
@@ -685,11 +696,28 @@
   line-height: 1.5;
   pointer-events: none;
   transform: translate(-50%, -100%);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.settings-usage-tip[data-below] {
+  transform: translateX(-50%);
 }
 
 .settings-usage-tip span {
   color: var(--st-text-3);
+}
+
+.settings-usage-tip .usage-day-counts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, .85fr);
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.settings-usage-tip .usage-day-counts b {
+  display: block;
+  color: var(--st-text-1);
+  font-variant-numeric: tabular-nums;
 }
 
 .settings-usage-tip b {

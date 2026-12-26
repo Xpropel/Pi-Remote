@@ -1182,3 +1182,62 @@ test("later device activity cannot clear the first pairing marker or the current
   assert.equal(reopened.sessionPolicy("admin", "desk").revision, prior.row.sessionPolicy.revision);
   reopened.release();
 });
+
+test("closing a relay cancels deferred roster and token rewrites before handing the directory to another owner", async t => {
+  const home = tmpDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, "accounts");
+  const before = new AccountIndex(dir);
+  before.touchAccount("admin");
+  before.upsertDevice("admin", { id: "pc", name: "first" });
+  before.issueDeviceToken("admin", "pc", "test-record");
+  const files = [before._devicesFile("admin"), before._tokensFile("admin")];
+  before.release();
+  for (const file of files) fs.appendFileSync(file, " ".repeat(260 * 1024) + "\n");
+  const index = new AccountIndex(dir);
+  index.upsertDevice("admin", { id: "pc", name: "latest" });
+  index.issueDeviceToken("admin", "desk", "second-record");
+  index.release();
+  const handoff = files.map(file => fs.readFileSync(file));
+  const current = new AccountIndex(dir);
+  t.after(() => current.release());
+  await compactTick();
+  for (const [i, file] of files.entries()) {
+    assert.ok(fs.readFileSync(file).equals(handoff[i]), "released index modified the managed directory after handoff");
+  }
+  assert.equal(index.fileCache.size, 0);
+  assert.equal(index.tokenCache.size, 0);
+  assert.equal(current.getDeviceRow("admin", "pc").name, "latest");
+  assert.equal(current.hasDeviceToken("admin", "desk"), true);
+  current.upsertDevice("admin", { id: "pc", name: "third" });
+  current.issueDeviceToken("admin", "desk", "third-record");
+  await compactTick();
+  for (const file of files) assert.ok(fs.statSync(file).size < 4096);
+});
+
+test("a roster change that would fail on reopen cannot be acknowledged or modify a healthy source", t => {
+  const home = tmpDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const index = new AccountIndex(home);
+  index.upsertDevice("admin", { id: "pc", name: "first", pairedAt: 1 });
+  index.upsertViewer("admin", { viewerId: "owner", admin: false });
+  index.issueDeviceToken("admin", "pc", "fixture", 10);
+  let published = 0;
+  const files = [index._devicesFile("admin"), index._viewersFile("admin"), index._tokensFile("admin")];
+  const original = files.map(file => fs.readFileSync(file));
+  for (const change of [
+    () => index.upsertDevice("admin", { id: "pc", keys: { sign: {} } }),
+    () => index.upsertViewer("admin", { viewerId: "owner", admin: "false" }),
+    () => index.issueDeviceToken("admin", "pc", "fixture", 20, () => { published++; }),
+    () => index.issueDeviceToken("admin", "desk", "fixture", 10, () => { published++; }),
+    () => index.revokeDeviceTokens("admin", "pc", 0),
+  ]) assert.throws(change, /Cannot verify/);
+  assert.equal(published, 0);
+  index.release();
+  for (const [i, file] of files.entries()) assert.deepEqual(fs.readFileSync(file), original[i]);
+  const loaded = new AccountIndex(home);
+  assert.equal(loaded.getDeviceRow("admin", "pc").name, "first");
+  assert.equal(loaded.getViewerRow("admin", "owner").admin, false);
+  assert.equal(loaded.hasDeviceToken("admin", "pc"), true);
+  loaded.release();
+});

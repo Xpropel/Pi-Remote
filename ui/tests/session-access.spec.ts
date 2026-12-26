@@ -2,6 +2,7 @@ import { createRequire } from "node:module"
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test"
 import { openDataRelay, sessionRows } from "../../test/helpers/data-relay.mjs"
 import { emptyData, historyGrant, viewerHello } from "./personalFrames"
+import { piUsageEmptySnapshot } from "../src/pi/usage/validate"
 
 const load = createRequire(import.meta.url)
 const { publisher } = load("../../test/helpers/catalog.cjs")
@@ -215,6 +216,23 @@ async function fake(page: Page, active = true) {
           ok({ deviceId: params.deviceId, sessionId: params.sessionId, state: "ready", session: {
             id: params.sessionId, messages: [{ id: "text", role: "user", text: restoring ? "Verified new preview" : body }],
           } })
+        } else if (op === "usage.get") {
+          if (params.accessRevision !== historyGrant.accessRevision) {
+            ok({ deviceId: params.deviceId, available: false, reason: "no_data" })
+            return
+          }
+          const snapshot = piUsageEmptySnapshot({ deviceId: params.deviceId, timezone: { id: "UTC", offsetMinutes: 0 } })
+          const date = new Date(snapshot.generatedAt).toISOString().slice(0, 10)
+          snapshot.days.push({
+            date, tokens: { total: 30, input: 10, output: 20, cacheRead: 0, cacheWrite: 0 },
+            messages: { user: 1, assistant: 1 }, sessions: 1,
+          })
+          snapshot.range = { days: 1, firstDay: date, lastDay: date }
+          snapshot.summary.totals = { tokens: 30, messagesUser: 1, messagesAssistant: 1, sessions: 1, activeDays: 1 }
+          snapshot.summary.streaks = { current: 1, longest: 1 }
+          snapshot.summary.peaks = { tokens: { date, value: 30 }, messages: { date, value: 1 } }
+          snapshot.summary.models = [{ provider: "fixture", model: "Private model label", tokens: 30 }]
+          ok({ deviceId: params.deviceId, available: true, stale: false, snapshotId: "dc".repeat(16), receivedAt: Date.now(), snapshot })
         } else send(emptyData(frame))
       }
     })
@@ -301,6 +319,26 @@ test("a missing grant does not fetch history or purge drafts and can only addres
   await expect(page.getByText("Live only", { exact: true })).toHaveCount(0)
   expect(await storedDrafts(page)).toContain(draft)
   expect(host.sends).toEqual([])
+})
+
+test("usage withdraws its chart immediately and never reuses an older scope's report ID", async ({ page }) => {
+  const host = await fake(page)
+  await expect(editor(page)).toBeVisible()
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  await page.getByRole("button", { name: "Usage activity", exact: true }).click()
+  const chart = page.locator('[data-settings-page="usage"]')
+  await expect(chart).toContainText("Private model label")
+  host.update(deviceId, undefined, true, "Live only")
+  await expect(chart).toContainText("Waiting for session access")
+  await expect(chart).not.toContainText("Private model label")
+  await expect(chart.getByRole("button", { name: /Retry|Refresh/ })).toHaveCount(0)
+  const calls = () => host.queries.filter(query => query.op === "usage.get").map(query => query.params)
+  expect(calls()).toHaveLength(1)
+  host.update(deviceId, C, true, "Verified again")
+  await expect(chart).toContainText("No usage activity yet")
+  await expect(chart).not.toContainText("Private model label")
+  expect(calls()).toHaveLength(2)
+  expect(calls()[1]).toEqual({ deviceId, accessRevision: C.accessRevision })
 })
 
 test("another settings tab cannot silently change approval policy, but an explicit change carries the room grant", async ({ page, context }) => {

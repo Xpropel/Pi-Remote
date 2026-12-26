@@ -1,4 +1,5 @@
 import { USAGE_UNAVAILABLE as REASON_COPY } from "./activityStatus.ts"
+import { calendarTarget, heatmapWeekDates, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
 import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
@@ -30,7 +31,7 @@ import { t, tpl } from "../../i18n/index.ts"
  * `<html data-pi-theme>` or forced `theme` prop. Six sections: 2 header switches -> 4 KPI cards -> main chart (heat/weekly/cumulative) ->
  * details + model share -> footnote; covers empty / sparse / 420px narrow layouts.
  */
-export type UsageMetric = "tokens" | "messages" | "sessions"
+export type { UsageMetric } from "./calendar.ts"
 export type UsageViewMode = "daily" | "weekly" | "cumulative"
 
 const METRIC_LABEL: Record<UsageMetric, string> = { tokens: "Token", messages: t("Message"), sessions: t("Sessions") }
@@ -42,10 +43,6 @@ function formatDayHuman(dayKey: string): string {
   const [, m, d] = dayKey.split("-").map(Number)
   const weekday = WEEKDAY_LABEL[weekdayOfDayKey(dayKey)]
   return tpl`${m}/${d} · ${weekday}`
-}
-
-function metricOf(day: UsageDay, metric: UsageMetric): number {
-  return metric === "tokens" ? day.tokens.total : metric === "messages" ? day.messages.user : day.sessions
 }
 
 function useDomTheme(): "light" | "dark" {
@@ -111,7 +108,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const loading = forcedLoading || (!provided && real.loading && !real.snapshot)
   const reason = provided ? null : real.reason
   const stale = !provided && real.stale
-  const snapshot = provided ?? real.snapshot ?? piUsageEmptySnapshot({ deviceId })
+  const snapshot = useMemo(() => provided ?? real.snapshot ?? piUsageEmptySnapshot({ deviceId }), [provided, real.snapshot, deviceId])
   const [metric, setMetric] = useState<UsageMetric>("tokens")
   const [view, setView] = useState<UsageViewMode>("daily")
   const days = snapshot.days
@@ -130,19 +127,14 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const totals = snapshot.summary.totals
   const prevTotals = prev30.reduce((acc, day) => ({ tokens: acc.tokens + day.tokens.total, messages: acc.messages + day.messages.user, sessions: acc.sessions + day.sessions }), { tokens: 0, messages: 0, sessions: 0 })
   const heat = useMemo(() => heatmapScaleOf(days.map((day) => metricOf(day, metric))), [days, metric])
-  const cells = useMemo(() => {
-    if (days.length === 0) return [] as (UsageDay | null)[]
-    // spec §3.3: 52 weeks x 7 rows (Sun -> Sat); end=today, start=Sunday 51 weeks before today's week;
-    // cells after today render empty/transparent.
-    const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey)) // 0=Sun
-    const start = addDaysToDayKey(currentSunday, -51 * 7)
-    const map = new Map(days.map((day) => [day.date, day]))
-    return dayKeyRange(start, addDaysToDayKey(start, 363)).map((date) => (date <= todayKey ? map.get(date) ?? null : null))
-  }, [days, todayKey])
-  const weeks: (UsageDay | null)[][] = []
-  for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7))
+  const dates = useMemo(() => heatmapWeekDates(todayKey, 52), [todayKey])
+  const weeks = useMemo(() => {
+    const map = new Map(days.map(day => [day.date, day]))
+    return dates.map(week => week.map(date => date <= todayKey ? map.get(date) ?? null : null))
+  }, [days, dates, todayKey])
   const [tip, setTip] = useState<{ day: UsageDay; x: number; y: number; flip: boolean } | null>(null)
   const [focusDate, setFocusDate] = useState<string | null>(null)
+  const focus = focusDate && focusDate >= dates[0][0] && focusDate <= todayKey ? focusDate : todayKey
   const months = useMemo(() => {
     const result: { key: string; label: string }[] = []
     let lastMonth = ""
@@ -173,34 +165,20 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
     if (!el || view !== "daily") return
     // On narrow screens, scroll initially to the most recent edge (today / dense area)
     el.scrollLeft = el.scrollWidth
-  }, [view, cells.length])
+  }, [view, todayKey, empty])
   const modelRows = snapshot.summary.models.slice(0, 4)
   const otherTokens = snapshot.summary.models.slice(4).reduce((n, row) => n + row.tokens, 0)
   const modelSum = snapshot.summary.models.reduce((n, row) => n + row.tokens, 0)
-  const weekBuckets = useMemo(() => {
-    // Weeks start on Monday: anchor at Monday of today's week and walk back 14 complete/in-progress weeks
-    const todayWeekday = weekdayOfDayKey(todayKey) // 0=Sun
-    const mondayOffset = (todayWeekday + 6) % 7
-    const currentMonday = addDaysToDayKey(todayKey, -mondayOffset)
-    const byDay = new Map(days.map((day) => [day.date, day]))
-    const list: { start: string; end: string; value: number }[] = []
-    for (let i = 13; i >= 0; i--) {
-      const start = addDaysToDayKey(currentMonday, -i * 7)
-      const end = addDaysToDayKey(start, 6)
-      let value = 0
-      for (let d = 0; d < 7; d++) {
-        const day = byDay.get(addDaysToDayKey(start, d))
-        if (day) value += metricOf(day, metric)
-      }
-      list.push({ start, end: end > todayKey ? todayKey : end, value })
-    }
-    return list
-  }, [days, metric, todayKey])
+  const weekBuckets = useMemo(() => weeklyUsage(days, todayKey, metric, 14), [days, metric, todayKey])
   const peakWeek = weekBuckets.reduce((best, week) => (week.value > best.value ? week : best), weekBuckets[0] ?? { start: "", end: "", value: 0 })
   const latestWeek = { start: weekBuckets[weekBuckets.length - 1]?.start ?? todayKey, end: todayKey, value: weekBuckets[weekBuckets.length - 1]?.value ?? 0 }
   const cumulative = useMemo(() => {
     let sum = 0
-    const points = days.map((day) => (sum += metricOf(day, metric)))
+    const points: number[] = []
+    for (const day of days) {
+      sum += metricOf(day, metric)
+      points.push(sum)
+    }
     const max = Math.max(1, sum)
     const step = points.length > 1 ? 100 / (points.length - 1) : 100
     const line = points.map((value, index) => `${index === 0 ? "M" : "L"}${(index * step).toFixed(2)},${(40 - (value / max) * 36).toFixed(2)}`).join(" ")
@@ -424,18 +402,12 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 role="group"
                 aria-label={t("Daily Usage Heatmap")}
                 onKeyDown={(event) => {
-                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
-                  const cell = (event.target as HTMLElement).closest(".pi-usage-cell") as HTMLElement | null
-                  const date = cell?.dataset.date
+                  const date = (event.target as HTMLElement).closest<HTMLElement>(".pi-usage-cell")?.dataset.date
                   if (!date) return
+                  const next = calendarTarget(date, event.key, dates[0][0], todayKey)
+                  if (!next) return
                   event.preventDefault()
-                  const delta = event.key === "ArrowUp" ? -7 : event.key === "ArrowDown" ? 7 : event.key === "ArrowLeft" ? -1 : 1
-                  const index = cells.findIndex((day) => day?.date === date)
-                  if (index < 0) return
-                  const nextDay = cells[Math.max(0, Math.min(cells.length - 1, index + delta))]
-                  if (!nextDay) return
-                  setFocusDate(nextDay.date)
-                  const scope = (event.currentTarget as HTMLElement).querySelector(`[data-date="${nextDay.date}"]`) as HTMLElement | null
+                  const scope = event.currentTarget.querySelector<HTMLElement>(`[data-date="${next}"]`)
                   scope?.focus()
                 }}
               >
@@ -443,6 +415,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                   <div key={wi} className="pi-usage-heat-col">
                     {Array.from({ length: 7 }, (_, di) => {
                       const day = week[di]
+                      const date = dates[wi][di]
                       const level = day ? heat.bucketOf(metricOf(day, metric)) : 0
                       return (
                         <button
@@ -450,14 +423,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                           type="button"
                           className="pi-usage-cell"
                           data-level={level}
-                          data-date={day?.date}
-                          data-today={day?.date === todayKey ? "" : undefined}
-                          tabIndex={day && (focusDate ? day.date === focusDate : day.date === todayKey) ? 0 : -1}
-                          aria-label={day ? tpl`${formatDayHuman(day.date)}: ${formatTokenCount(day.tokens.total)} tokens / ${formatCount(day.messages.user)} messages / ${formatCount(day.sessions)} sessions` : t("No data")}
+                          data-date={date}
+                          disabled={date > todayKey}
+                          data-today={date === todayKey ? "" : undefined}
+                          tabIndex={date === focus ? 0 : -1}
+                          aria-label={day ? tpl`${formatDayHuman(day.date)}: ${formatTokenCount(day.tokens.total)} tokens / ${formatCount(day.messages.user)} messages / ${formatCount(day.sessions)} sessions` : `${date} · ${t("No data")}`}
                           onFocus={(event) => {
-                            if (!day) return
+                            setFocusDate(date)
+                            if (!day) return setTip(null)
                             const rect = event.currentTarget.getBoundingClientRect()
-                            setFocusDate(day.date)
                             setTip({ day, x: Math.max(8, rect.left), y: Math.max(44, rect.top), flip: rect.left < 190 })
                           }}
                           onBlur={() => setTip(null)}

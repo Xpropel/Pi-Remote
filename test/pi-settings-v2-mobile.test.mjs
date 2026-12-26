@@ -116,18 +116,18 @@ test("mobile geometry: single-column full width, >=44px touch targets, safe area
   assert.ok(!/52\s*\*\s*7|52 weeks/i.test(usagePage), "mobile never draws 52 weeks")
 })
 
-test("26-week calendar: 26x7 grid starting Sunday, includes today and rest of week", () => {
+test("26-week calendar: 26x7 grid starting Monday, includes today and rest of week", () => {
   const weeks = model.heatmapWeekDates("2026-10-27", 26)
   assert.equal(weeks.length, 26)
   assert.equal(weeks.every((week) => week.length === 7), true)
   const days = weeks.flat()
   assert.equal(days.length, 182)
   assert.equal(new Set(days).size, 182)
-  assert.equal(model.weekdayOf(days[0]), 0)
-  assert.equal(model.weekdayOf(days[6]), 6)
+  assert.equal(model.weekdayOf(days[0]), 1)
+  assert.equal(model.weekdayOf(days[6]), 0)
   assert.ok(days.includes("2026-10-27"))
-  assert.equal(days[0], "2026-05-03")
-  assert.equal(days[days.length - 1], "2026-10-31")
+  assert.equal(days[0], "2026-05-04")
+  assert.equal(days[days.length - 1], "2026-11-01")
   assert.equal(model.addDayKeys("2026-02-28", 1), "2026-03-01")
   assert.equal(model.weekdayOf("2026-02-31"), Number.NaN)
   assert.equal(model.heatmapWeekDates("bad-date").length, 26, "invalid anchor falls back to today without crashing")

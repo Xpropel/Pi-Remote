@@ -2,7 +2,8 @@ import { historyRevision, type HistoryDevice } from "../../relay/data/sessionAcc
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { t, tpl } from "../../i18n/index.ts"
 import { errorCode } from "../../relay/devices.ts"
-import { checkedUsage, type UsageOptions, type UsageReport } from "../../relay/data/computerUsage.ts"
+import type { UsageOptions, UsageReport } from "../../relay/data/computerUsage.ts"
+import { checkedUsage } from "./validate.ts"
 import { settingsSessionKey } from "../settings/pages/useSettingsOperationTarget.ts"
 import type { UsageSnapshotV1, UsageUnavailableReason } from "./types.ts"
 

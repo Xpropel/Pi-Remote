@@ -15,6 +15,8 @@ test.beforeAll(async () => {
     resolve: { alias: { "@": resolve(root, "src") } },
     build: { write: false, minify: false, target: "esnext", rolldownOptions: {
       input: resolve(root, "tests/team-reading.fixture.tsx"),
+      // No code fences in this fixture. Skip the lazy syntax grammars.
+      external: ["shiki"],
       output: { entryFileNames: "main.js", assetFileNames: "[name][extname]" },
     } },
   })
@@ -23,6 +25,7 @@ test.beforeAll(async () => {
     files.set("/" + file.fileName, file.type === "chunk" ? file.code : Buffer.from(file.source))
   }
 })
+test.afterAll(() => files.clear())
 test.beforeEach(async ({ page }) => {
   await page.route("**/*", route => {
     const path = new URL(route.request().url()).pathname
@@ -143,6 +146,11 @@ test.describe("turning a phone sideways", () => {
     await expect.poll(() => hit.locator("mark").evaluate(exposed)).toBe(true)
     await hit.tap()
     await expect.poll(() => source.evaluate(exposed)).toBe(true)
+    await button(page, "Switch project").tap()
+    await expect(page.locator(".pt-chat-title")).toContainText("回顾 · Retrospective")
+    await expect(button(page, "Search results")).toHaveCount(0)
+    await button(page, "Search messages").tap()
+    await expect(page.getByRole("dialog").getByRole("searchbox")).toHaveValue("")
     expect(await reads(page)).toEqual(["find 60", "find 36", "open 20", "open 20"])
   })
 })

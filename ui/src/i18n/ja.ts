@@ -4122,5 +4122,6 @@ export const JA: Record<string, string> = {
   "Next day": "次の日",
   "Go to today": "今日に戻る",
   "{0} (device time)": "{0}（端末の時刻）",
-  "Weeks start on Monday": "週の始まりは月曜日です"
+  "Weeks start on Monday": "週の始まりは月曜日です",
+  "Status on this page": "このページの状態"
 }

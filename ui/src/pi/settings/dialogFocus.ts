@@ -32,7 +32,7 @@ export function focusableWithin(root: HTMLElement | null): HTMLElement[] {
   const nodes = root.querySelectorAll<HTMLElement>(SETTINGS_FOCUSABLE_SELECTOR)
   const out: HTMLElement[] = []
   for (const node of nodes) {
-    if (node.closest("[inert]")) continue
+    if (node.tabIndex < 0 || node.closest("[inert]")) continue
     if (node.getAttribute("aria-hidden") === "true") continue
     const style = window.getComputedStyle(node)
     if (style.display === "none" || style.visibility === "hidden") continue
@@ -173,8 +173,9 @@ export function useSettingsDialogFocus({
     const onKeyDownCapture = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
       const target = event.target instanceof Element ? event.target : null
-      // Shortcut capture / IME composition: Esc belongs to the control itself, don't close settings.
-      if (target?.closest('.settings-keycap-capture[aria-pressed="true"]') || event.isComposing) {
+      // Let controls with an open local detail handle Escape before
+      // deciding to leave settings. A second Escape can close the dialog.
+      if (target?.closest('.settings-keycap-capture[aria-pressed="true"], [data-settings-local-escape]') || event.isComposing) {
         escapeClaimed.current = true
         return
       }

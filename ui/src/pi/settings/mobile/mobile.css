@@ -1164,6 +1164,11 @@
 }
 
 [data-pi-settings-mobile] .sm-heat-cell {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  min-width: 0;
   flex: 1;
   min-height: 0;
   border-radius: 2px;
@@ -1198,6 +1203,70 @@
 [data-pi-settings-mobile] .sm-heat-cell[data-hot] {
   border-radius: 2px;
   corner-shape: squircle;
+}
+
+[data-pi-settings-mobile] .sm-heat-cell[aria-pressed="true"],
+[data-pi-settings-mobile] .sm-heat-cell:focus-visible {
+  outline: 1.5px solid var(--st-text-1);
+  outline-offset: 1px;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: stretch;
+  margin-top: 8px;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  appearance: none;
+  background: transparent;
+  color: var(--st-accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:disabled {
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:disabled svg {
+  opacity: .35;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:active:not(:disabled) {
+  background: var(--st-tile-bg);
+}
+
+[data-pi-settings-mobile] .sm-heat-counts,
+[data-pi-settings-mobile] .sm-week-caption {
+  display: block;
+  color: var(--st-text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-pi-settings-mobile] .usage-day-counts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, .85fr);
+  gap: 8px;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .usage-day-counts b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--st-text-1);
 }
 
 [data-pi-settings-mobile] .sm-heat-foot {
@@ -1261,7 +1330,7 @@
 
 [data-pi-settings-mobile] .sm-week-label {
   flex: none;
-  width: 44px;
+  width: 96px;
   color: var(--st-text-4);
   font-variant-numeric: tabular-nums;
 }
@@ -1283,7 +1352,8 @@
 
 [data-pi-settings-mobile] .sm-week-value {
   flex: none;
-  width: 52px;
+  width: 68px;
+  overflow-wrap: anywhere;
   color: var(--st-text-3);
   text-align: right;
   font-variant-numeric: tabular-nums;

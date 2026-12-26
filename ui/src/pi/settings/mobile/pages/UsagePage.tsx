@@ -6,17 +6,19 @@ import {
   formatCount,
   formatPercent,
   formatTokenCount,
-  heatmapScaleOf,
+  dateLabel,
   usageDeltaOf,
   usageTodayDayKey,
   weekdayOfDayKey,
 } from "@/pi/usage/format"
 import { MONTHLY_BUDGET_PRESETS, monthlyBudgetPresetLabel, monthlyQuotaSummaryOf } from "@/pi/usage/monthlyQuota"
 import { useUsageActivity } from "@/pi/usage/useUsage"
-import type { UsageDay, UsageSnapshotV1 } from "@/pi/usage/types"
+import type { UsageDay } from "@/pi/usage/types"
 import { settingsDeviceOfflineOf } from "../../model.ts"
 import { useSettings } from "../../SettingsContext.tsx"
-import { heatmapWeekDates } from "../model.ts"
+import { UsageHeatmap } from "../../../usage/UsageHeatmap.tsx"
+import { usageValue as metricValueOf, weeklyUsage, type UsageMetric } from "../../../usage/calendar.ts"
+import { MOBILE_SETTINGS_METRICS } from "../types.ts"
 import {
   MobileActionRow,
   MobileCard,
@@ -45,12 +47,6 @@ const RANGE_OPTIONS = [
 const ACTIVITY_LABEL: Record<string, string> = { tokens: t("Token activity"), messages: t("Message activity"), sessions: t("Session activity") }
 const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
 
-function metricValueOf(day: UsageDay, metric: string): number {
-  if (metric === "messages") return day.messages.user
-  if (metric === "sessions") return day.sessions
-  return day.tokens.total
-}
-
 function formatDayHuman(dayKey: string): string {
   const parts = dayKey.split("-").map(Number)
   if (parts.length !== 3 || parts.some((value) => !Number.isFinite(value))) return dayKey
@@ -58,7 +54,7 @@ function formatDayHuman(dayKey: string): string {
   return tpl`${parts[1]}/${parts[2]} · ${weekday}`
 }
 
-function sumDays(days: readonly UsageDay[], metric: string): number {
+function sumDays(days: readonly UsageDay[], metric: UsageMetric): number {
   return days.reduce((total, day) => total + metricValueOf(day, metric), 0)
 }
 
@@ -68,71 +64,21 @@ function previousWindow(days: readonly UsageDay[], todayKey: string): UsageDay[]
   return days.filter((day) => day.date >= start && day.date <= end)
 }
 
-/** Weekly aggregation: 8 weeks back from the Sunday of today's week. */
-function weeklyBuckets(days: readonly UsageDay[], todayKey: string, metric: string): { label: string; value: number }[] {
-  const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey))
-  const buckets: { label: string; value: number }[] = []
-  for (let index = 7; index >= 0; index -= 1) {
-    const start = addDaysToDayKey(currentSunday, -index * 7)
-    const end = addDaysToDayKey(start, 6)
-    const subset = days.filter((day) => day.date >= start && day.date <= end)
-    const parts = start.split("-").map(Number)
-    buckets.push({ label: `${parts[1]}/${parts[2]}`, value: sumDays(subset, metric) })
-  }
-  return buckets
-}
-
-function Heatmap({ snapshot, metric }: { snapshot: UsageSnapshotV1; metric: string }) {
-  const todayKey = usageTodayDayKey(snapshot)
-  const columns = useMemo(() => heatmapWeekDates(todayKey, 26), [todayKey])
-  const byDate = useMemo(() => new Map(snapshot.days.map((day) => [day.date, metricValueOf(day, metric)])), [snapshot.days, metric])
-  const scale = useMemo(() => heatmapScaleOf([...byDate.values()]), [byDate])
-  const max = Math.max(0, ...byDate.values())
-  return (
-    <div className="sm-heat">
-      <div className="sm-heat-body">
-        {columns.map((week, weekIndex) => (
-          <div className="sm-heat-week" key={`${week[0]}-${weekIndex}`}>
-            {week.map((date) => {
-              const value = byDate.get(date) ?? 0
-              const future = date > todayKey
-              const level = future ? 0 : scale.bucketOf(value)
-              const label = future
-                ? tpl`${date} · not reached`
-                : `${formatDayHuman(date)} · ${metric === "messages" ? tpl`${formatCount(value)} items` : metric === "sessions" ? tpl`${formatCount(value)} times` : formatTokenCount(value)}`
-              return (
-                <span
-                  key={date}
-                  className="sm-heat-cell"
-                  data-level={value > 0 ? level : 0}
-                  data-empty={value <= 0 && !future ? "" : undefined}
-                  data-future={future ? "" : undefined}
-                  data-today={date === todayKey ? "" : undefined}
-                  data-hot={value > 0 && value >= max ? "" : undefined}
-                  title={label}
-                  aria-label={label}
-                />
-              )
-            })}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: string }) {
-  const buckets = weeklyBuckets(days, todayKey, metric)
-  const max = Math.max(0, ...buckets.map((bucket) => bucket.value))
+function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: UsageMetric }) {
+  const buckets = weeklyUsage(days, todayKey, metric, 8)
+  const max = Math.max(0, ...buckets.map(bucket => bucket.value))
   return (
     <div className="sm-week-bars">
-      {buckets.map((bucket) => (
-        <div className="sm-week-row" key={bucket.label}>
-          <span className="sm-week-label">{bucket.label}</span>
+      <span className="sm-week-caption">{t("Weeks start on Monday")}</span>
+      {buckets.map(bucket => (
+        <div className="sm-week-row" key={bucket.start} data-usage-week={bucket.start}>
+          <span className="sm-week-label">{dateLabel(bucket.start)}–{dateLabel(bucket.end)}</span>
           <span className="sm-week-track">
-            <span className="sm-week-fill" style={{ width: `${max > 0 ? Math.max(2, (bucket.value / max) * 100) : 0}%` }} />
+            <span className="sm-week-fill" style={{ width: bucket.value ? `${Math.max(2, bucket.value / max * 100)}%` : 0 }} />
           </span>
-          <span className="sm-week-value">{metric === "tokens" ? formatTokenCount(bucket.value) : formatCount(bucket.value)}</span>
+          <span className="sm-week-value">
+            {!bucket.recorded ? t("No data") : metric === "tokens" ? formatTokenCount(bucket.value) : formatCount(bucket.value)}
+          </span>
         </div>
       ))}
     </div>
@@ -140,7 +86,7 @@ function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; tod
 }
 
 /** 14-day smooth area sparkline (zero axes/gridlines, clay dot marking today). */
-function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: string }) {
+function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: UsageMetric }) {
   const series = useMemo(() => {
     const byDate = new Map(days.map((d) => [d.date, metricValueOf(d, metric)]))
     const pts: number[] = []
@@ -211,7 +157,7 @@ export function UsagePage() {
       </MobileCard>
       {status.warning ? <MobileNote>{status.warning}</MobileNote> : null}
 
-      {snapshot ? (
+      {snapshot?.days.length ? (
         <>
           <MobileCard>
             <MobileActionRow title={status.refreshLabel} description={status.coverage}
@@ -313,7 +259,7 @@ export function UsagePage() {
           <MobileGroup label={ACTIVITY_LABEL[metric] ?? t("Token activity")} stacked>
             <MobileCard>
               {range === "daily" ? (
-                <Heatmap snapshot={snapshot} metric={metric} />
+                <UsageHeatmap snapshot={snapshot} metric={metric} weeks={MOBILE_SETTINGS_METRICS.heatmapWeeks} key={deviceId} />
               ) : range === "weekly" ? (
                 <WeeklyBars days={snapshot.days} todayKey={todayKey} metric={metric} />
               ) : (
@@ -434,6 +380,7 @@ export function UsagePage() {
               title={usage.loading ? t("Reading usage activity…") : status.unavailable.title}
               body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : status.unavailable.body}
             />
+            {status.coverage && <MobileNote>{status.coverage}</MobileNote>}
             {status.canRefresh ? <MobileActionRow title={t("Read again")} onClick={usage.refresh} /> : null}
           </MobileCard>
         </MobileGroup>

@@ -1,24 +1,12 @@
 import { t } from "../../i18n/index.ts"
-import { validateUsageSnapshot } from "../../pi/usage/validate.ts"
 import { RelayError } from "../devices.ts"
-import type { QueryMap, UsageData, UsageSnapshot } from "./contract.generated.ts"
+import type { QueryMap, UsageData } from "./contract.generated.ts"
 
 export type FetchUsage = (params: QueryMap["usage.get"]["params"], options: { signal?: AbortSignal }) => Promise<UsageData>
 export type UsageReport = Exclude<UsageData, { unchanged: true }>
 export type UsageOptions = { accessRevision: string; force?: boolean; signal?: AbortSignal }
 type Complete = Extract<UsageReport, { available: true }>
 type Slot = { deviceId: string; accessRevision: string; issued: number; settled: number; saved?: Complete }
-
-// The wire object is immutable. Reuse its calendar check and normalized
-// day array when a revalidation changes only the freshness metadata.
-const checked = new WeakMap<UsageSnapshot, ReturnType<typeof validateUsageSnapshot>>()
-export function checkedUsage(snapshot: UsageSnapshot) {
-  const known = checked.get(snapshot)
-  if (known) return known
-  const result = validateUsageSnapshot(snapshot)
-  if (result.ok) checked.set(snapshot, result)
-  return result
-}
 
 function invalid() {
   return new RelayError("invalid_response", t("Incomplete server response. Please try again."))
@@ -75,10 +63,13 @@ export class ComputerUsage {
         if ("unchanged" in data) throw invalid()
       }
     }
+    // Keep the calendar validator with the usage view, off the login path.
+    const valid = data.available && (await import("../../pi/usage/validate.ts")).checkedUsage(data.snapshot).ok
+    if (signal?.aborted || this.slot !== slot) throw new DOMException("Aborted", "AbortError")
     if (serial >= slot.settled) {
       slot.settled = serial
       if (data.available) {
-        if (checkedUsage(data.snapshot).ok) slot.saved = data
+        if (valid) slot.saved = data
       } else if (data.reason === "no_data" || data.reason === "unsupported") slot.saved = undefined
     }
     return data

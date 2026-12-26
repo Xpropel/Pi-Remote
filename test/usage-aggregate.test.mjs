@@ -3,6 +3,7 @@
 // compaction/abandoned branches/non-message entries, bad lines, empty directory, incremental cache
 // (hit/single-file change/delete/corruption/timezone change), 400-day cap, computer/shared parity.
 import test from "node:test"
+import { Worker } from "node:worker_threads"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -462,6 +463,24 @@ function attachFixture(t) {
   return { ctl, frames, refresh, cancel, cwd, agentDir }
 }
 
+test("a viewer condition or malformed cancellation cannot change the computer scan", async t => {
+  const { ctl, frames, refresh } = attachFixture(t)
+  const request = refresh("running")
+  const job = ctl.usageRead
+  const ref = { deviceId: ctl.deviceId, ifSnapshotId: "f".repeat(32) }
+  ctl.handleMessage({ ...ref, type: "usage_cancel", requestId: "running" })
+  assert.equal(ctl.usageRead, job)
+  assert.deepEqual([...job.requests], ["running"])
+  ctl.handleMessage({ ...ref, type: "usage_refresh", requestId: "bad" })
+  assert.equal(ctl.usageRead, job)
+  assert.equal(frames.length, 1)
+  assert.deepEqual(frames[0], { type: "usage_snapshot", requestId: "bad", deviceId: ctl.deviceId, ok: false, code: "bad_args" })
+  await request
+  assert.equal(frames.length, 2)
+  assert.equal(frames[1].requestId, "running")
+  assert.ok(frames[1].ok)
+})
+
 test("usage refreshes share one scan with cancellation scoped to request, device and socket", async t => {
   const { ctl, frames, refresh, cancel } = attachFixture(t)
   const first = refresh("one")
@@ -601,4 +620,346 @@ test("a linked cache is neither followed nor replaced", async t => {
     assert.equal(fs.lstatSync(cachePath).ino, before.ino)
     fs.unlinkSync(cachePath)
   }
+})
+
+test("usage for live rooms updates only the changed counters and agrees with a fresh full read", async t => {
+  const root = mkTemp()
+  const profile = path.join(root, "profile")
+  const sessionRoot = path.join(profile, "sessions")
+  const cachePath = path.join(profile, "usage-days-v5.json")
+  const now = Date.now() - 1000
+  const prior = now - 86400000
+  // Keep one filesystem timestamp throughout, so varying clock
+  // precision cannot change which edits are identified by a size hint.
+  const time = new Date(Math.floor(prior / 1000) * 1000)
+  const entries = Array.from({ length: 512 }, (_, index) => {
+    const id = "room-" + index
+    const file = writeSession(sessionRoot, id, [
+      { ...sessionRow(prior), id, cwd: root },
+      msg("user", prior, { id: "ask", content: "Local message" }),
+      msg("assistant", prior, { id: "answer", usage: usageOf(2), model: "base" }),
+    ])
+    fs.utimesSync(file, time, time)
+    return { id, file }
+  })
+  const ctl = new AttachController({
+    env: { HOME: root, PI_CODING_AGENT_DIR: profile }, agentDir: profile, projects: [root],
+    deviceId: "usage-fixture", attachFile: path.join(root, "window.json"), exitHome: root,
+    status: false, launcher: "hidden", writeOut() {}, exit() {},
+  })
+  t.after(() => { ctl.shutdown(); fs.rmSync(root, { recursive: true, force: true }) })
+  const frames = []
+  connectCatalog(ctl, frames)
+  ctl.onlineRooms = entries.slice(0, 2).map(({ id }) => ({ id, online: true }))
+  await ctl.publishLibrary()
+  assert.equal(ctl.publishedSessions.size, entries.length)
+  const open = fs.promises.open
+  let cacheBytes = 0, sessionReads = 0
+  t.mock.method(fs.promises, "open", async (file, ...args) => {
+    const fd = await open(file, ...args)
+    if (file === cachePath) {
+      const read = fd.read.bind(fd)
+      fd.read = async (...args) => {
+        const data = await read(...args)
+        cacheBytes += data.bytesRead
+        return data
+      }
+    }
+    if (file.endsWith(".jsonl")) sessionReads++
+    return fd
+  })
+  let serial = 0
+  const refresh = async () => {
+    cacheBytes = sessionReads = 0
+    const requestId = "usage_" + ++serial
+    await ctl.handleMessage({ type: "usage_refresh", requestId, deviceId: ctl.deviceId })
+    const response = frames.find(frame => frame.requestId === requestId)
+    assert.equal(response?.ok, true)
+    assert.ok(usageSnapshot.is(response.snapshot))
+    const { coverage } = response.snapshot
+    assert.equal(coverage.truncated, false)
+    assert.equal(coverage.cacheHitFiles + coverage.parsedFiles, entries.length)
+    return response.snapshot
+  }
+  const fresh = async actual => {
+    const { snapshot } = await scanUsage({ sessionRoot, now: actual.generatedAt, useCache: false })
+    assert.deepEqual(actual.summary, snapshot.summary)
+    assert.deepEqual(actual.days, snapshot.days)
+  }
+  const append = (i, tokens) => {
+    const file = entries[i].file
+    const next = msg("assistant", now, { id: "extra-" + tokens, model: "live", usage: usageOf(tokens) })
+    fs.appendFileSync(file, JSON.stringify(next) + "\n")
+    fs.utimesSync(file, time, time)
+  }
+  const cold = await refresh()
+  assert.equal(cold.summary.totals.tokens, 1024)
+  assert.equal(sessionReads, entries.length)
+  const disk = fs.readFileSync(cachePath)
+  append(0, 20)
+  const first = await refresh()
+  assert.equal(first.summary.totals.tokens, 1044)
+  assert.equal(first.coverage.parsedFiles, 1)
+  assert.ok(cacheBytes > 0 && cacheBytes < 1024)
+  assert.equal(sessionReads, 1)
+  append(0, 23)
+  append(1, 17)
+  const both = await refresh()
+  assert.equal(both.summary.totals.tokens, 1084)
+  assert.equal(both.coverage.parsedFiles, 2)
+  assert.ok(cacheBytes > 0 && cacheBytes < 1024)
+  assert.equal(sessionReads, 2)
+  assert.ok(fs.readFileSync(cachePath).equals(disk))
+  await fresh(both)
+
+  // A normal rewrite can reduce the model totals and active dates.
+  writeSession(sessionRoot, entries[0].id, [
+    { ...sessionRow(now), id: entries[0].id, cwd: root },
+    msg("assistant", now, { id: "rewrite", model: "replacement", usage: usageOf(3) }),
+  ])
+  fs.utimesSync(entries[0].file, time, time)
+  const rewritten = await refresh()
+  assert.equal(cacheBytes, 0)
+  assert.equal(sessionReads, 1)
+  await fresh(rewritten)
+  append(5, 11)
+  append(0, 3)
+  const outside = await refresh()
+  assert.ok(cacheBytes > 0 && cacheBytes < 1024)
+  assert.equal(sessionReads, 2)
+  await fresh(outside)
+  ctl.onlineRooms = [{ id: entries[6].id, online: true }]
+  await ctl.rescanOnce()
+  const roomOnly = await refresh()
+  assert.equal(cacheBytes, 0)
+  assert.equal(sessionReads, 0)
+  assert.deepEqual(roomOnly.summary, outside.summary)
+  append(6, 13)
+  const switched = await refresh()
+  assert.ok(cacheBytes > 0 && cacheBytes < 1024)
+  await fresh(switched)
+  append(6, 14)
+  const latest = await refresh()
+  assert.equal(cacheBytes, 0)
+  assert.equal(sessionReads, 1)
+  assert.equal(latest.summary.totals.tokens, switched.summary.totals.tokens + 14)
+  const unchanged = await refresh()
+  assert.equal(cacheBytes, 0)
+  assert.equal(sessionReads, 0)
+  assert.deepEqual(unchanged.days, latest.days)
+
+  // Once the ordinary one-minute interval elapses, a complete write
+  // checkpoints all previous active updates before a process restart.
+  ctl.usageMemo.since = Date.now() - 61000
+  append(6, 19)
+  const persisted = await refresh()
+  assert.equal(cacheBytes, disk.length)
+  assert.equal(sessionReads, 1)
+  assert.equal(ctl.usageMemo.delta, undefined)
+  assert.equal(persisted.summary.totals.tokens, latest.summary.totals.tokens + 19)
+  ctl.usageMemo = {}
+  const reopened = await refresh()
+  assert.equal(reopened.coverage.cacheHitFiles, entries.length)
+  assert.deepEqual(reopened.summary, persisted.summary)
+  assert.deepEqual(reopened.days, persisted.days)
+
+  // The same active room can move within the next filesystem enumeration.
+  // A new session and another activity must both make the next report.
+  const id = "000-earlier"
+  const file = writeSession(sessionRoot, id, [
+    { ...sessionRow(now), id, cwd: root },
+    msg("assistant", now, { model: "extra", usage: usageOf(7) }),
+  ])
+  entries.push({ id, file })
+  append(6, 5)
+  const beforeInsert = fs.statSync(cachePath).size
+  const expanded = await refresh()
+  assert.equal(cacheBytes, beforeInsert)
+  assert.equal(sessionReads, 2)
+  assert.equal(expanded.summary.totals.tokens, reopened.summary.totals.tokens + 12)
+  await fresh(expanded)
+})
+
+test("usage for a long-running group keeps the regular disk cache when live counters exceed the memory budget", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const memo = {}, cachePath = path.join(root, "days.json")
+  let changed
+  const day = 86400000
+  for (let i = 0; i < 512; i++) {
+    const id = "room-" + i
+    const rows = [{ ...sessionRow(), id }]
+    if (i < 64) {
+      for (let n = 0; n < 40; n++) rows.push(msg("assistant", SESSION_DAY - n * day, { usage: usageOf(10), model: "example-" + i + "-" + n }))
+    }
+    const file = writeSession(root, id, rows)
+    if (i === 0) changed = file
+  }
+  const options = { sessionRoot: root, cachePath, memo, now: SESSION_DAY }
+  const before = await scanUsage(options)
+  assert.equal(before.snapshot.coverage.truncated, false)
+  assert.equal(memo.offsets, undefined)
+  fs.appendFileSync(changed, JSON.stringify(msg("assistant", SESSION_DAY, { usage: usageOf(9) })) + "\n")
+  const after = await scanUsage(options)
+  assert.equal(after.snapshot.coverage.truncated, false)
+  assert.equal(after.snapshot.coverage.parsedFiles, 1)
+  assert.equal(after.snapshot.coverage.cacheHitFiles, 511)
+  assert.equal(after.snapshot.summary.totals.tokens, before.snapshot.summary.totals.tokens + 9)
+  assert.equal(memo.offsets, undefined)
+})
+
+test("the first large usage scan batches small logs off-thread and closes its reader when the page leaves", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const zone = process.env.TZ
+  process.env.TZ = "America/New_York"
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ
+    else process.env.TZ = zone
+  })
+  // At the same UTC hour, the prior local day in winter and today's
+  // date in summer must agree across the worker and main thread.
+  const january = Date.UTC(2026, 0, 15, 4, 30)
+  const july = Date.UTC(2026, 6, 15, 4, 30)
+  const n = 1100
+  for (let i = 0; i < n; i++) {
+    writeSession(root, "room-" + i, [
+      { ...sessionRow(january), id: "room-" + i },
+      msg("user", july, { content: "Local note" }),
+      msg("assistant", july, { model: i % 2 ? "half" : "other", usage: usageOf(3) }),
+    ])
+  }
+  writeSession(root, "long", [
+    { ...sessionRow(january), id: "long" },
+    msg("user", july, { content: "ordinary note ".repeat(2000) }),
+    msg("assistant", july, { model: "long", usage: usageOf(11) }),
+  ])
+  const cachePath = path.join(root, "days.json")
+  const options = { sessionRoot: root, cachePath, now: july + 86400000 }
+  const stop = new AbortController()
+  const post = Worker.prototype.postMessage
+  let sent = 0, exited, cancel = true, active = false
+  const threads = new Set()
+  t.mock.method(Worker.prototype, "postMessage", function(batch, ...args) {
+    if (Array.isArray(batch) && batch[0]?.file?.startsWith(root)) {
+      assert.ok(batch.length <= 128)
+      assert.ok(batch.every(row => row.size <= 16384 && Object.keys(row).sort().join() === "file,size,stamp"))
+      sent += batch.length
+      threads.add(this.threadId)
+      if (!active) {
+        active = true
+        exited = new Promise((resolve, reject) => {
+          const guard = setTimeout(() => reject(new Error("Usage helper did not exit")), 5000)
+          this.once("exit", () => { clearTimeout(guard); active = false; resolve() })
+        })
+      }
+      if (cancel) setImmediate(() => stop.abort())
+    }
+    return post.call(this, batch, ...args)
+  })
+  await assert.rejects(scanUsage({ ...options, signal: stop.signal }), { name: "AbortError" })
+  await exited
+  assert.ok(sent > 0 && sent < n)
+  assert.equal(fs.existsSync(cachePath), false)
+  threads.clear()
+  sent = 0
+  cancel = false
+  const open = fs.promises.open
+  const direct = []
+  t.mock.method(fs.promises, "open", (name, ...args) => {
+    if (name.endsWith(".jsonl")) direct.push(name)
+    return open(name, ...args)
+  })
+  const first = await scanUsage(options)
+  await exited
+  assert.equal(threads.size, 1)
+  const batched = sent
+  assert.ok(batched > n / 2)
+  assert.equal(batched + direct.length, n + 1)
+  assert.ok(direct.includes(path.join(root, "--proj--", "long.jsonl")))
+  assert.equal(first.snapshot.coverage.parsedFiles, n + 1)
+  assert.equal(first.snapshot.coverage.truncated, false)
+  assert.equal(first.snapshot.summary.totals.messagesUser, n + 1)
+  assert.equal(first.snapshot.summary.totals.tokens, n * 3 + 11)
+  assert.deepEqual(first.snapshot.days.map(day => [day.date, day.sessions, day.messages.user]),
+    [["2026-01-14", n + 1, 0], ["2026-07-15", 0, n + 1]])
+  const second = await scanUsage(options)
+  assert.equal(second.snapshot.coverage.cacheHitFiles, n + 1)
+  assert.deepEqual(second.snapshot.summary, first.snapshot.summary)
+  assert.deepEqual(second.snapshot.days, first.snapshot.days)
+  assert.equal(sent, batched)
+})
+
+test("an ordinary same-size rewrite mixed with an append uses only verified prior counters", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const memo = {}, cachePath = path.join(root, "days.json")
+  const options = { sessionRoot: root, cachePath, memo, now: SESSION_DAY }
+  const rows = [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(10) })]
+  const files = Array.from({ length: 512 }, (_, i) => writeSession(root, "room-" + i, rows))
+  const at = new Date(SESSION_DAY)
+  fs.utimesSync(files[0], at, at)
+  const cold = await scanUsage(options)
+  assert.equal(cold.snapshot.summary.totals.tokens, 5120)
+  const { hints, start, length, models } = memo.offsets
+  assert.equal(hints.byteLength + start.byteLength + length.byteLength, files.length * 7)
+  assert.ok(Buffer.byteLength(models) <= 32768)
+  const previous = fs.readFileSync(files[0], "utf8")
+  const updated = previous.replace('"input":10', '"input":20').replace('"totalTokens":10', '"totalTokens":20')
+  assert.equal(previous.length, updated.length)
+  fs.writeFileSync(files[0], updated)
+  fs.utimesSync(files[0], at, at)
+  fs.appendFileSync(files[1], JSON.stringify(msg("assistant", SESSION_DAY, { usage: usageOf(7) })) + "\n")
+  const edit = await scanUsage(options)
+  assert.equal(edit.snapshot.coverage.parsedFiles, 2)
+  assert.equal(edit.snapshot.summary.totals.tokens, 5137)
+  assert.deepEqual(edit.snapshot.days, (await scanUsage({ ...options, useCache: false })).snapshot.days)
+
+  // One transcript can cause totals to saturate. Its next revision
+  // needs an exact rebuild to recover the underlying values.
+  writeSession(root, "room-0", [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(Number.MAX_SAFE_INTEGER) })])
+  assert.equal((await scanUsage(options)).snapshot.summary.totals.tokens, Number.MAX_SAFE_INTEGER)
+  writeSession(root, "room-0", [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(1) })])
+  const smaller = await scanUsage(options)
+  assert.equal(smaller.snapshot.summary.totals.tokens, 5118)
+  assert.deepEqual(smaller.snapshot.summary, (await scanUsage({ ...options, useCache: false })).snapshot.summary)
+})
+
+test("four open Pi sessions share one short-lived reader across simultaneous usage requests", async t => {
+  const { ctl, frames, agentDir, cwd, refresh, cancel } = attachFixture(t)
+  const sessionRoot = path.join(agentDir, "sessions")
+  const now = Date.now() - 1000
+  const count = 1050
+  ctl.onlineRooms = Array.from({ length: 4 }, (_, i) => ({ id: "room-" + i, online: true }))
+  for (let i = 0; i < count; i++) writeSession(sessionRoot, "room-" + i, [
+    { ...sessionRow(now), id: "room-" + i, cwd },
+    msg("assistant", now, { usage: usageOf(5) }),
+  ])
+  const post = Worker.prototype.postMessage
+  const workers = new Set()
+  let files = 0
+  t.mock.method(Worker.prototype, "postMessage", function(batch, ...args) {
+    if (Array.isArray(batch) && batch[0]?.file?.startsWith(sessionRoot)) {
+      workers.add(this)
+      files += batch.length
+    }
+    return post.call(this, batch, ...args)
+  })
+  const first = refresh("home")
+  assert.equal(first, refresh("phone"))
+  assert.equal(first, refresh("closed"))
+  cancel("closed")
+  await first
+  assert.equal(files, count)
+  assert.equal(workers.size, 1)
+  assert.equal(ctl.usageRead, null)
+  const replies = frames.filter(x => x.type === "usage_snapshot")
+  assert.deepEqual(replies.map(x => x.requestId), ["home", "phone"])
+  assert.equal(replies[0].snapshot.coverage.parsedFiles, count)
+  assert.equal(replies[0].snapshot.summary.totals.tokens, count * 5)
+  assert.deepEqual(replies[0].snapshot, replies[1].snapshot)
+  await refresh("again")
+  assert.equal(frames.at(-1).snapshot.coverage.cacheHitFiles, count)
+  assert.equal(workers.size, 1)
+  assert.equal(files, count)
 })

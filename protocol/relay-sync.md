@@ -100,6 +100,12 @@ inbound limit on one uncompressed WebSocket frame. The web client counts seriali
 UTF-8 bytes, including JSON escaping, attachments and frame fields. The default for
 relays that omit the field is 256 KiB. An oversized draft stays editable.
 
+On successful viewer sign-in, `auth_result.transcriptPersistence` is a boolean
+reporting the active relay's setting for **new transcript writes**. A missing
+field means the viewer cannot determine the setting. This does not describe
+older files, computer history, account metadata, scheduled prompts or the
+success of individual writes. Check room storage warnings separately.
+
 When a saved account file cannot be read, `auth_result.metadataReadPending` warns that
 the corresponding data may be missing. An unavailable preferences snapshot is omitted
 instead of initialized as a new account. Schedule and preference writes return

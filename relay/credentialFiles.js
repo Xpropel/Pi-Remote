@@ -85,6 +85,51 @@ function registryItem(rows, kind, item, number) {
   rows.set(item.id, item);
 }
 
+function accept(rows, kind, item, number) {
+  if (!item || item.kind !== kind || (item.revokedAt != null && !timestamp(item.revokedAt))) {
+    throw invalid(kind, number);
+  }
+  if (registry(kind)) {
+    registryItem(rows, kind, item, number);
+  } else if (kind === "token") {
+    if (!field(item.deviceId) || !field(item.hash) || !timestamp(item.createdAt)) throw invalid(kind, number);
+    const prior = rows.get(item.hash);
+    if (prior && (prior.deviceId !== item.deviceId || prior.createdAt !== item.createdAt ||
+        (prior.revokedAt && !item.revokedAt))) throw invalid(kind, number);
+    rows.set(item.hash, item);
+  } else {
+    if (!field(item.viewerId) || item.viewerId !== item.id ||
+        (item.admin !== undefined && typeof item.admin !== "boolean") ||
+        (item.updatedAt !== undefined && !timestamp(item.updatedAt))) throw invalid(kind, number);
+    const prior = rows.get(item.id);
+    if (prior && prior.updatedAt > item.updatedAt) return;
+    if (prior?.revokedAt && !item.revokedAt && prior.signPub === item.signPub) throw invalid(kind, number);
+    rows.set(item.id, item);
+  }
+}
+
+// Enforce the same invariants before a write as on restart. Keep a
+// small overlay for a rotation batch instead of cloning a large roster.
+function checkChanges(existing, kind, changes) {
+  const touched = new Map();
+  const view = {
+    get(key) { return touched.get(key) ?? existing.get(key); },
+    set(key, value) { touched.set(key, value); },
+  };
+  for (const row of changes) {
+    accept(view, kind, row);
+    if (touched.get(kind === "token" ? row.hash : row.id) !== row) throw invalid(kind);
+  }
+}
+
+function checkSize(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes > maxBytes) {
+    throw Object.assign(new Error("Registration storage limit reached. Keep the existing file and check its size."), {
+      code: "ROSTER_CAPACITY",
+    });
+  }
+}
+
 function parse(source, kind) {
   const rows = new Map();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -107,26 +152,7 @@ function parse(source, kind) {
       }
       throw invalid(kind, number);
     }
-    if (!item || item.kind !== kind || (item.revokedAt != null && !timestamp(item.revokedAt))) {
-      throw invalid(kind, number);
-    }
-    if (registry(kind)) {
-      registryItem(rows, kind, item, number);
-    } else if (kind === "token") {
-      if (!field(item.deviceId) || !field(item.hash) || !timestamp(item.createdAt)) throw invalid(kind, number);
-      const prior = rows.get(item.hash);
-      if (prior && (prior.deviceId !== item.deviceId || prior.createdAt !== item.createdAt ||
-          (prior.revokedAt && !item.revokedAt))) throw invalid(kind, number);
-      rows.set(item.hash, item);
-    } else {
-      if (!field(item.viewerId) || item.viewerId !== item.id ||
-          (item.admin !== undefined && typeof item.admin !== "boolean") ||
-          (item.updatedAt !== undefined && !timestamp(item.updatedAt))) throw invalid(kind, number);
-      const prior = rows.get(item.id);
-      if (prior && prior.updatedAt > item.updatedAt) continue;
-      if (prior?.revokedAt && !item.revokedAt && prior.signPub === item.signPub) throw invalid(kind, number);
-      rows.set(item.id, item);
-    }
+    accept(rows, kind, item, number);
   }
   if (source.length && !rows.size) throw invalid(kind);
   return rows;
@@ -242,4 +268,4 @@ function verifiedRows(file, kind) {
   return read(file, kind, rosterInfo(file));
 }
 
-module.exports = { CredentialFiles, rosterInfo, inspectCredentials, preserveFragment, verifiedRows };
+module.exports = { CredentialFiles, checkChanges, checkSize, rosterInfo, inspectCredentials, preserveFragment, verifiedRows };

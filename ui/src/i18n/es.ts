@@ -4122,5 +4122,6 @@ export const ES: Record<string, string> = {
   "Next day": "Día siguiente",
   "Go to today": "Ir a hoy",
   "{0} (device time)": "{0} (hora del dispositivo)",
-  "Weeks start on Monday": "Las semanas empiezan el lunes"
+  "Weeks start on Monday": "Las semanas empiezan el lunes",
+  "Status on this page": "Estado en esta página"
 }

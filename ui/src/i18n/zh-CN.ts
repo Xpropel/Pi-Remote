@@ -4122,5 +4122,6 @@ export const ZH_CN: Record<string, string> = {
   "Next day": "后一天",
   "Go to today": "回到今天",
   "{0} (device time)": "{0}（设备时间）",
-  "Weeks start on Monday": "每周从周一开始"
+  "Weeks start on Monday": "每周从周一开始",
+  "Status on this page": "本页任务状态"
 }

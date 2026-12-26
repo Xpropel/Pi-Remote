@@ -16,7 +16,7 @@
  * Stop the relay before any offline repair.
  */
 const { Catalogs } = require("./catalogStore");
-const { CredentialFiles, rosterInfo, preserveFragment, verifiedRows } = require("./credentialFiles");
+const { CredentialFiles, checkChanges, checkSize, rosterInfo, preserveFragment, verifiedRows } = require("./credentialFiles");
 const { nextPolicy, validate: validatePolicy } = require("./sessionAccess");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -93,6 +93,8 @@ function openForAppendRw(file, expected) {
 // the next valid record. A failed batch must not become visible on restart.
 function appendRows(file, rows, invalidate, companion, expected) {
   if (!rows.length) return;
+  const text = rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+  if (expected !== undefined) checkSize((expected?.size || 0) + Buffer.byteLength(text));
   ensureParent(file);
   const fd = openForAppendRw(file, expected);
   try {
@@ -103,7 +105,8 @@ function appendRows(file, rows, invalidate, companion, expected) {
       if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not verify the end of the index");
       if (last[0] !== 10) separator = "\n";
     }
-    const batch = Buffer.from(separator + rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const batch = Buffer.from(separator + text);
+    if (expected !== undefined) checkSize(size + batch.length);
     try {
       let written = 0;
       while (written < batch.length) {
@@ -152,15 +155,13 @@ const COMPACT_MIN_INTERVAL_MS = 60 * 1000;
 
 // Queued one-shot full-file rewrites (deduped by file). Write paths only enqueue; stringify/write/rename/fsync
 // run after the current message turn so a 256KB+ rewrite never blocks synchronous token/roster writes.
-const pendingCompacts = new Set();
 
 /** Schedule a full-file rewrite on the next event-loop turn. Coalesced per file while pending;
  *  `run` re-reads the latest cache at execution time so new rows/tombstones aren't overwritten. */
-function scheduleRewrite(file, run, failText = "[index] index compaction failed (original file kept; write succeeded):") {
-  if (pendingCompacts.has(file)) return false;
-  pendingCompacts.add(file);
-  setImmediate(() => {
-    pendingCompacts.delete(file);
+function scheduleRewrite(pending, file, run, failText = "[index] index compaction failed (original file kept; write succeeded):") {
+  if (pending.has(file)) return false;
+  const task = setImmediate(() => {
+    pending.delete(file);
     try {
       // File was moved/deleted while queued (e.g., dir rename/merge): never recreate an empty file.
       if (!fs.existsSync(file)) return;
@@ -169,6 +170,7 @@ function scheduleRewrite(file, run, failText = "[index] index compaction failed 
       console.warn(failText, file, rewriteError.message);
     }
   });
+  pending.set(file, task);
   return true;
 }
 
@@ -181,9 +183,10 @@ const TOKEN_REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
 
 // Roster snapshots and credential maintenance share the same private,
 // exclusive temp file, exact length check and metadata durability rules.
-function rewriteFromMap(file, map, progress = {}, expected) {
+function rewriteFromMap(file, map, progress = {}, expected, reserve = 0) {
   const rows = [...map.values()];
   const body = rows.length ? rows.map(row => JSON.stringify(row)).join("\n") + "\n" : "";
+  if (expected !== undefined) checkSize(Buffer.byteLength(body) + reserve);
   const prior = rosterInfo(file);
   if (expected !== undefined && !sameRevision(prior, expected)) throw new Error("Roster changed before replacement");
   progress.verifyCurrent = () => {
@@ -221,15 +224,18 @@ class AccountIndex {
     this.credentials = new CredentialFiles();
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
+    this.rewrites = new Map();
     this.lastCompactAt = new Map();
     this.lastTokenCompactAt = new Map();
     fs.mkdirSync(this.dir, { recursive: true });
     this._migrateLegacyNames();
   }
 
-  // The owner calls this after the last queued rewrite and before
-  // handing off the directory. Retain no rosters in closed instances.
+  // Appends are already durable. Cancel optional rewrites before the
+  // data lease passes to a backup, a restarted service or another owner.
   release() {
+    for (const task of this.rewrites.values()) clearImmediate(task);
+    this.rewrites.clear();
     this.fileCache.clear();
     this.catalogs.close();
     this.tokenCache.clear();
@@ -257,13 +263,23 @@ class AccountIndex {
   _append(file, rows) {
     const map = this._map(file);
     if (rows.length) {
+      const tracked = this.credentials.versions.has(map);
+      if (tracked) checkChanges(map, file === path.join(this.dir, "index.jsonl") ? "account" : "device", rows);
       if (preserveFragment(file, map)) {
         this._replace(file, map, rows);
         return;
       }
-      const end = appendRows(file, rows, () => {
-        if (!this.credentials.versions.has(map)) this.fileCache.delete(file);
-      }, undefined, this.credentials.versions.get(map));
+      let end;
+      try {
+        end = appendRows(file, rows, () => {
+          if (!tracked) this.fileCache.delete(file);
+        }, undefined, this.credentials.versions.get(map));
+      } catch (error) {
+        if (!tracked || error.code !== "ROSTER_CAPACITY") throw error;
+        // A burst of duplicate observations can fill the log before its
+        // scheduled rewrite. Commit the new compact snapshot directly.
+        return this._replace(file, map, rows);
+      }
       for (const row of rows) map.set(row.id, row);
       if (this.credentials.versions.has(map)) this.credentials.committed(map, end);
     }
@@ -275,6 +291,9 @@ class AccountIndex {
    * activity still uses the append path. */
   _commitRoster(file, row) {
     const map = this._map(file);
+    const kind = path.basename(file) === "viewers.jsonl" ? "viewer" :
+      path.basename(file) === "devices.jsonl" ? "device" : "account";
+    checkChanges(map, kind, [row]);
     preserveFragment(file, map);
     this._replace(file, map, [row]);
   }
@@ -303,7 +322,7 @@ class AccountIndex {
     const last = this.lastCompactAt.get(file) || 0;
     if (Date.now() - last < COMPACT_MIN_INTERVAL_MS) return;
     this.lastCompactAt.set(file, Date.now());
-    scheduleRewrite(file, () => {
+    scheduleRewrite(this.rewrites, file, () => {
       const map = this._map(file);
       const now = Date.now();
       const keep = new Map();
@@ -328,6 +347,8 @@ class AccountIndex {
     const prefix = directoryPath + path.sep;
     for (const file of this.fileCache.keys()) {
       if (file.startsWith(prefix)) {
+        clearImmediate(this.rewrites.get(file));
+        this.rewrites.delete(file);
         this.fileCache.delete(file);
       }
     }
@@ -691,8 +712,26 @@ class AccountIndex {
     }
     const file = this._tokensFile(accountId);
     const map = this._tokens(accountId);
-    const end = appendRows(file, rows, () => this.tokenCache.delete(this._accountId(accountId)),
-      commitRoster, this.credentials.versions.get(map));
+    checkChanges(map, "token", rows);
+    let invoked = false;
+    const companion = commitRoster && (() => { invoked = true; commitRoster(); });
+    const append = () => appendRows(file, rows, () => this.tokenCache.delete(this._accountId(accountId)),
+      companion, this.credentials.versions.get(map));
+    let end;
+    try { end = append(); }
+    catch (error) {
+      if (invoked || error.code !== "ROSTER_CAPACITY") throw error;
+      // Preserve the normal append rollback boundary for the companion
+      // device write. First reclaim only redundant historical rows.
+      const before = this.credentials.versions.get(map);
+      if (!before) throw error;
+      const progress = {};
+      const need = rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row)) + 1, 0);
+      try { rewriteFromMap(file, map, progress, before, need); }
+      finally { if (progress.installed) this.credentials.committed(map); }
+      this._tokens(accountId); // Verify the compacted source before another append.
+      end = append();
+    }
     for (const row of rows) map.set(row.hash, row);
     this.credentials.committed(map, end);
     this._compactTokensIfLarge(accountId);
@@ -711,7 +750,7 @@ class AccountIndex {
     const last = this.lastTokenCompactAt.get(file) || 0;
     if (Date.now() - last < TOKEN_COMPACT_MIN_INTERVAL_MS) return false;
     this.lastTokenCompactAt.set(file, Date.now());
-    return scheduleRewrite(file, () => {
+    return scheduleRewrite(this.rewrites, file, () => {
       const map = this._tokens(accountId);
       const now = Date.now();
       const rows = [];

@@ -80,8 +80,9 @@ test("Data & Privacy: privacyMode is local-writable, no read-only bridge rows le
 test("Usage Activity: real usage hook, 52-week heatmap, 880px column, no cost, live monthly budget card", () => {
   assert.match(USAGE, /useUsageActivity\(relay, \{ deviceId \}\)/)
   assert.match(USAGE, /from "@\/pi\/usage"/)
-  assert.match(USAGE, /addDaysToDayKey\(currentSunday, -51 \* 7\)/)
-  assert.match(USAGE, /addDaysToDayKey\(heatStart, 363\)/)
+  assert.match(USAGE, /<UsageHeatmap [^>]*weeks=\{52\}/)
+  const chart = read("ui/src/pi/usage/UsageHeatmap.tsx")
+  assert.match(chart, /heatmapWeekDates\(today, weeks\)/)
   assert.match(USAGE, /data-settings-page="usage"/)
   assert.doesNotMatch(USAGE, /status="reserved"/, "UsagePage no longer has reserved placeholders")
   assert.match(USAGE, /monthlyQuotaSummaryOf/)

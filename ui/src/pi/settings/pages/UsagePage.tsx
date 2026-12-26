@@ -7,14 +7,14 @@
  * Layout: SETTINGS_PAGE_META.usage.wide = true gives an 880px column (other pages use 692px).
  * Color: data accents use --st-accent; today border and daily peak highlights use terracotta.
  */
-import { useState, type CSSProperties, type ReactNode } from "react"
+import type { ReactNode } from "react"
+import { UsageHeatmap } from "../../usage/UsageHeatmap.tsx"
+import { usageValue as metricValueOf, weeklyUsage } from "../../usage/calendar.ts"
 import {
   addDaysToDayKey,
-  dayKeyRange,
   formatCount,
   formatPercent,
   formatTokenCount,
-  heatmapScaleOf,
   MONTHLY_BUDGET_PRESETS,
   monthlyBudgetPresetLabel,
   monthlyQuotaSummaryOf,
@@ -22,7 +22,6 @@ import {
   usageTodayDayKey,
   useUsageActivity,
   weekdayOfDayKey,
-  type UsageDay,
   type UsageSnapshotV1,
 } from "@/pi/usage"
 import { usageStatus } from "../../usage/activityStatus.ts"
@@ -48,10 +47,6 @@ const VIEW_OPTIONS = [
   { value: "weekly", label: t("Weekly") },
   { value: "cumulative", label: t("Total") },
 ] as const satisfies readonly { value: SettingsUsageRange; label: string }[]
-
-function metricValueOf(day: UsageDay, metric: SettingsUsageMetric): number {
-  return metric === "tokens" ? day.tokens.total : metric === "messages" ? day.messages.user : day.sessions
-}
 
 function metricTextOf(value: number, metric: SettingsUsageMetric): string {
   return metric === "tokens" ? formatTokenCount(value) : formatCount(value)
@@ -85,12 +80,6 @@ export function UsagePage() {
   const usage = useUsageActivity(relay, { deviceId })
   const snapshot: UsageSnapshotV1 | null = usage.snapshot
   const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
-  const [tip, setTip] = useState<{ snapshot: UsageSnapshotV1 | null; date: string; day: UsageDay | null; x: number; y: number } | null>(null)
-
-  const showTip = (date: string, day: UsageDay | null, element: HTMLElement) => {
-    const rect = element.getBoundingClientRect()
-    setTip({ snapshot, date, day, x: rect.left + rect.width / 2, y: rect.top - 8 })
-  }
 
   const header = (
     <header className="settings-usage-head">
@@ -122,7 +111,7 @@ export function UsagePage() {
     </header>
   )
 
-  if (!snapshot) {
+  if (!snapshot?.days.length) {
     const loading = usage.loading
     const copy = status.unavailable
     return (
@@ -133,11 +122,13 @@ export function UsagePage() {
           <p className="settings-usage-state-body">
             {loading ? t("Reading aggregated usage activity from the device; demo data will not be shown.") : copy.body}
           </p>
+          {status.coverage && <p className="settings-usage-state-body">{status.coverage}</p>}
+          {status.warning && <p role="status">{status.warning}</p>}
           {!loading && status.detail ? (
             <p className="settings-usage-state-error">{status.detail}</p>
           ) : null}
           {status.canRefresh ? (
-            <button type="button" className="settings-usage-retry" onClick={usage.refresh}>{t("Retry")}</button>
+            <button type="button" className="settings-usage-retry" onClick={usage.refresh}>{snapshot ? t("Refresh") : t("Retry")}</button>
           ) : null}
         </section>
       </div>
@@ -145,11 +136,10 @@ export function UsagePage() {
   }
 
   const days = snapshot.days
-  const empty = days.length === 0
   const todayKey = usageTodayDayKey(snapshot)
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
   // days is sparse (only recorded dates): measure history span from the first recorded day, not array length.
-  const short = !empty && days[0].date > addDaysToDayKey(todayKey, -29)
+  const short = days[0].date > addDaysToDayKey(todayKey, -29)
   const totals = snapshot.summary.totals
   const prevStart = addDaysToDayKey(todayKey, -59)
   const prevEnd = addDaysToDayKey(todayKey, -30)
@@ -160,7 +150,7 @@ export function UsagePage() {
   )
   const tokenMain = tokenParts(totals.tokens)
   const deltaNode = (current: number, previous: number): ReactNode => {
-    if (short || empty) return t("Accumulating data")
+    if (short) return t("Accumulating data")
     const info = usageDeltaOf(current, previous)
     if (!info.show) return t("Accumulating data")
     return (
@@ -175,7 +165,7 @@ export function UsagePage() {
       label: t("Active days"),
       value: String(totals.activeDays),
       unit: t("/ 30 days"),
-      sub: short || empty ? (
+      sub: short ? (
         <>{t("Accumulating data · recorded ")}<span className="settings-usage-flat">{days.length}{t(" days")}</span>
         </>
       ) : (
@@ -194,55 +184,15 @@ export function UsagePage() {
     },
   ]
 
-  const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey))
-  const heatStart = addDaysToDayKey(currentSunday, -51 * 7)
-  const byDate = new Map(days.map((day) => [day.date, day]))
-  const cells = dayKeyRange(heatStart, addDaysToDayKey(heatStart, 363)).map((date) => ({
-    date,
-    day: date <= todayKey ? byDate.get(date) ?? null : null,
-  }))
-  const weeks: (typeof cells)[] = []
-  for (let index = 0; index < cells.length; index += 7) weeks.push(cells.slice(index, index + 7))
-  const monthLabels: { key: string; label: string }[] = []
-  let lastMonth = ""
-  let lastLabelIndex = -1
-  for (const week of weeks) {
-    const first = week[0]?.date ?? ""
-    const month = first.slice(0, 7)
-    if (month !== lastMonth) {
-      // First column is often leftover days of the prior month: suppress its label if fewer than 3 columns from the next month label.
-      const previous = monthLabels[lastLabelIndex]
-      if (previous && monthLabels.length - lastLabelIndex < 3) previous.label = ""
-      lastLabelIndex = monthLabels.length
-      monthLabels.push({ key: first, label: first ? tpl`Month ${Number(first.slice(5, 7))}` : "" })
-      lastMonth = month
-    } else {
-      monthLabels.push({ key: first || `w-${monthLabels.length}`, label: "" })
-    }
-  }
-  const heat = heatmapScaleOf(days.map((day) => metricValueOf(day, metric)))
-  const todayWeekday = weekdayOfDayKey(todayKey)
-  const mondayOffset = (todayWeekday + 6) % 7
-  const currentMonday = addDaysToDayKey(todayKey, -mondayOffset)
-  const weekBuckets: { start: string; end: string; value: number }[] = []
-  for (let index = 13; index >= 0; index--) {
-    const start = addDaysToDayKey(currentMonday, -index * 7)
-    const end = addDaysToDayKey(start, 6)
-    let value = 0
-    for (let offset = 0; offset < 7; offset++) {
-      const day = byDate.get(addDaysToDayKey(start, offset))
-      if (day) value += metricValueOf(day, metric)
-    }
-    weekBuckets.push({ start, end: end > todayKey ? todayKey : end, value })
-  }
-  const peakWeek = weekBuckets.reduce((best, week) => (week.value > best.value ? week : best), weekBuckets[0] ?? { start: "", end: "", value: 0 })
-  const latestWeek = weekBuckets[weekBuckets.length - 1] ?? { start: todayKey, end: todayKey, value: 0 }
+  const weekBuckets = view === "weekly" ? weeklyUsage(days, todayKey, metric, 14) : []
+  const peakWeek = weekBuckets.reduce((best, week) => !best.recorded || week.value > best.value ? week : best, weekBuckets[0])
+  const latestWeek = weekBuckets.at(-1)
 
-  const cumulativePoints = days.reduce<number[]>((points, day) => {
+  const cumulativePoints = view === "cumulative" ? days.reduce<number[]>((points, day) => {
     const previous = points.length > 0 ? points[points.length - 1] : 0
     points.push(previous + metricValueOf(day, metric))
     return points
-  }, [])
+  }, []) : []
   const cumulativeValue = cumulativePoints[cumulativePoints.length - 1] ?? 0
   const cumulativeMax = Math.max(1, cumulativeValue)
   const cumulativeStep = cumulativePoints.length > 1 ? 100 / (cumulativePoints.length - 1) : 100
@@ -352,118 +302,45 @@ export function UsagePage() {
           <h2 className="settings-usage-card-title">{HEAT_LABEL[metric]}</h2>
         </div>
         {view === "daily" ? (
-          empty ? (
-            <div className="settings-usage-empty">
-              <p className="settings-usage-empty-title">{t("No usage activity yet")}</p>
-              <p className="settings-usage-empty-body">{t("Your usage activity will appear here once you start chatting with pi.")}</p>
-            </div>
-          ) : (
-            <div className="settings-usage-heat">
-              <div className="settings-usage-heat-scroll">
-                <div
-                  className="settings-usage-heat-grid"
-                  role="group"
-                  aria-label={t("Daily Usage Heatmap")}
-                  onKeyDown={(event) => {
-                    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return
-                    const cell = (event.target as HTMLElement).closest<HTMLElement>("[data-usage-date]")
-                    const date = cell?.dataset.usageDate
-                    if (!date) return
-                    event.preventDefault()
-                    const delta = event.key === "ArrowUp" ? -7 : event.key === "ArrowDown" ? 7 : event.key === "ArrowLeft" ? -1 : 1
-                    const index = cells.findIndex((item) => item.date === date)
-                    if (index < 0) return
-                    const next = cells[Math.max(0, Math.min(cells.length - 1, index + delta))]
-                    if (!next) return
-                    const grid = (event.currentTarget as HTMLElement).closest(".settings-usage-heat-scroll")
-                    const target = grid?.querySelector<HTMLElement>(`[data-usage-date="${next.date}"]`)
-                    target?.focus()
-                  }}
-                >
-                  {weeks.map((week, weekIndex) => (
-                    <div key={weekIndex} className="settings-usage-heat-week">
-                      {Array.from({ length: 7 }, (_, dayIndex) => {
-                        const cell = week[dayIndex]
-                        if (!cell) return <span key={dayIndex} className="settings-usage-cell" data-level="0" />
-                        const level = cell.day ? heat.bucketOf(metricValueOf(cell.day, metric)) : 0
-                        const isToday = cell.date === todayKey
-                        return (
-                          <button
-                            key={cell.date}
-                            type="button"
-                            className="settings-usage-cell"
-                            data-level={level}
-                            data-today={isToday ? "" : undefined}
-                            data-usage-date={cell.date}
-                            tabIndex={isToday ? 0 : -1}
-                            aria-label={
-                              cell.day
-                                ? tpl`${formatDayHuman(cell.date)}: ${formatTokenCount(cell.day.tokens.total)} Tokens / ${formatCount(cell.day.messages.user)} messages / ${formatCount(cell.day.sessions)} sessions`
-                                : tpl`${formatDayHuman(cell.date)}: no data`
-                            }
-                            onFocus={(event) => showTip(cell.date, cell.day, event.currentTarget)}
-                            onBlur={() => setTip(null)}
-                            onMouseEnter={(event) => showTip(cell.date, cell.day, event.currentTarget)}
-                            onMouseLeave={() => setTip(null)}
-                          />
-                        )
-                      })}
-                    </div>
-                  ))}
-                </div>
-                <div
-                  className="settings-usage-months"
-                  aria-hidden="true"
-                  style={{ gridTemplateColumns: `repeat(${weeks.length}, 13px)` } as CSSProperties}
-                >
-                  {monthLabels.map((month) => (
-                    <span key={month.key} className="settings-usage-month">
-                      {month.label}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )
-        ) : view === "weekly" ? (
-          empty ? (
-            <div className="settings-usage-empty">
-              <p className="settings-usage-empty-title">{t("No usage activity yet")}</p>
-              <p className="settings-usage-empty-body">{t("Your weekly usage activity will appear here after you start chatting with pi.")}</p>
-            </div>
-          ) : (
-            <div className="settings-usage-week">
-              <div className="settings-usage-bars">
-                {weekBuckets.map((week) => (
-                  <div key={week.start} className="settings-usage-bar-col" title={`${week.start} ~ ${week.end}`}>
+          <UsageHeatmap snapshot={snapshot} metric={metric} weeks={52} key={deviceId} />
+        ) : view === "weekly" && latestWeek ? (
+          <div className="settings-usage-week">
+            <div className="settings-usage-bars">
+              {weekBuckets.map(week => {
+                const value = week.recorded ? metricTextOf(week.value, metric) : t("No data")
+                const title = `${week.start} – ${week.end} · ${value}`
+                return (
+                  <div key={week.start} className="settings-usage-bar-col" title={title} data-usage-week={week.start}>
+                    <span className="sr-only">{title}</span>
                     <span
                       className="settings-usage-bar"
                       data-peak={week.start === peakWeek.start ? "" : undefined}
-                      style={{ height: `${Math.max(2, Math.round((week.value / Math.max(1, peakWeek.value)) * 100))}%` }}
+                      style={{ height: week.value ? `${Math.max(2, Math.round(week.value / peakWeek.value * 100))}%` : 0 }}
                     />
                   </div>
-                ))}
-              </div>
-              <p className="settings-usage-chart-note">{t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}{t(":")}{metricTextOf(peakWeek.value, metric)} {METRIC_UNIT[metric]}{t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")}{metricTextOf(latestWeek.value, metric)}
-              </p>
+                )
+              })}
             </div>
-          )
+            <p className="settings-usage-chart-note">
+              {peakWeek.recorded ? (
+                <>
+                  {t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}
+                  {t(":")} {metricTextOf(peakWeek.value, metric)} {METRIC_UNIT[metric]}
+                  {t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")} {latestWeek.recorded ? metricTextOf(latestWeek.value, metric) : t("No data")}
+                </>
+              ) : t("No data")}
+            </p>
+          </div>
         ) : (
           <div className="settings-usage-cumulative">
-            {empty ? (
-              <p className="settings-usage-empty-body">{t("Your cumulative usage curve will appear here after you start chatting with pi.")}</p>
-            ) : (
-              <>
-                <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="settings-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
-                  <path d={cumulativeArea} className="settings-usage-area-fill" />
-                  <path d={cumulativeLine} className="settings-usage-area-line" />
-                </svg>
-                <p className="settings-usage-chart-note">
-                  {days[0]?.date ?? "—"}{t(" to ")}{todayKey}{t(" Total ")}{metricTextOf(cumulativeValue, metric)} {METRIC_UNIT[metric]}
-                  {short ? t("(accumulating data)") : ""}
-                </p>
-              </>
-            )}
+            <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="settings-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
+              <path d={cumulativeArea} className="settings-usage-area-fill" />
+              <path d={cumulativeLine} className="settings-usage-area-line" />
+            </svg>
+            <p className="settings-usage-chart-note">
+              {days[0]?.date ?? "—"}{t(" to ")}{todayKey}{t(" Total ")}{metricTextOf(cumulativeValue, metric)} {METRIC_UNIT[metric]}
+              {short ? t("(accumulating data)") : ""}
+            </p>
           </div>
         )}
       </section>
@@ -551,20 +428,6 @@ export function UsagePage() {
         </section>
       </div>
 
-      {tip && tip.snapshot === snapshot ? (
-        <div
-          className="settings-usage-tip"
-          role="tooltip"
-          style={{ left: tip.x, top: tip.y }}
-        >
-          <b>{formatDayHuman(tip.date)}</b>
-          <span>
-            {tip.day
-              ? tpl`${formatTokenCount(tip.day.tokens.total)} Tokens · ${formatCount(tip.day.messages.user)} messages · ${formatCount(tip.day.sessions)} sessions`
-              : t("No data")}
-          </span>
-        </div>
-      ) : null}
     </div>
   )
 }

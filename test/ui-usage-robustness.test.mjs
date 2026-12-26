@@ -25,6 +25,7 @@ import {
   usageTodayDayKey,
   weekdayOfDayKey,
 } from "../ui/src/pi/usage/format.ts"
+import { calendarTarget, heatmapWeekDates, weeklyUsage } from "../ui/src/pi/usage/calendar.ts"
 import { USAGE_UNAVAILABLE, usageStatus } from "../ui/src/pi/usage/activityStatus.ts"
 import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
 import { ComputerUsage } from "../ui/src/relay/data/computerUsage.ts"
@@ -372,4 +373,57 @@ test("unverified access and malformed reports cannot seed a usage cache or a mis
   const client = new ComputerUsage(async () => ({ ...data, snapshot: { ...data.snapshot, summary: null } }))
   assert.equal(usageDisplay(await client.read(deviceId, { accessRevision }), deviceId).reason, "invalid")
   assert.equal(client.peek(deviceId, accessRevision), undefined)
+})
+
+test("Monday usage columns and totals agree across New Year, leap day, daylight transitions and device offsets", () => {
+  const samples = [
+    ["2025-12-31T11:05:00Z", 840, "2026-01-01", "2025-12-29"],
+    ["2026-01-01T08:15:00Z", -600, "2025-12-31", "2025-12-29"],
+    ["2024-03-01T02:00:00Z", -300, "2024-02-29", "2024-02-26"],
+    ["2026-03-08T06:55:00Z", -300, "2026-03-08", "2026-03-02"],
+    ["2026-03-08T07:05:00Z", -240, "2026-03-08", "2026-03-02"],
+    ["2026-03-09T03:30:00Z", -240, "2026-03-08", "2026-03-02"],
+    ["2026-03-09T04:30:00Z", -240, "2026-03-09", "2026-03-09"],
+    ["2026-11-01T05:30:00Z", -240, "2026-11-01", "2026-10-26"],
+    ["2026-11-01T06:30:00Z", -300, "2026-11-01", "2026-10-26"],
+    ["2026-11-02T04:30:00Z", -300, "2026-11-01", "2026-10-26"],
+  ]
+  for (const [iso, offsetMinutes, date, monday] of samples) {
+    const today = usageTodayDayKey({ generatedAt: Date.parse(iso), timezone: { offsetMinutes } })
+    assert.equal(today, date)
+    const phone = heatmapWeekDates(today, 26)
+    const desktop = heatmapWeekDates(today, 52)
+    assert.deepEqual(phone, desktop.slice(-26))
+    assert.equal(phone.at(-1)[0], monday)
+    assert.ok(phone.at(-1).includes(today))
+    assert.equal(new Set(desktop.flat()).size, 364)
+    const days = [
+      usageDay(addDaysToDayKey(monday, -1)), usageDay(monday),
+      ...(monday === today ? [] : [usageDay(today)]),
+      usageDay(addDaysToDayKey(today, 1)),
+    ]
+    for (const [metric, unit] of [["tokens", 10], ["messages", 1], ["sessions", 1]]) {
+      const weeks = weeklyUsage(days, today, metric, 8)
+      assert.deepEqual(weeks, weeklyUsage(days, today, metric, 14).slice(-8))
+      assert.deepEqual(weeks.at(-1), { start: monday, end: today, value: unit * (monday === today ? 1 : 2), recorded: true })
+      assert.equal(weeks.at(-2).value, unit)
+      assert.equal(weeks.at(-3).recorded, false)
+    }
+  }
+  const zero = weeklyUsage([usageDay("2026-03-01", { sessions: 0 })], "2026-03-01", "sessions", 2)
+  assert.deepEqual(zero.map(row => [row.value, row.recorded]), [[0, false], [0, true]])
+})
+
+test("calendar keys follow visual axes and do not wrap into another week or the future", () => {
+  const move = (from, key) => calendarTarget(from, key, "2025-12-22", "2026-01-01")
+  assert.equal(move("2026-01-01", "ArrowLeft"), "2025-12-25")
+  assert.equal(move("2025-12-25", "ArrowRight"), "2026-01-01")
+  assert.equal(move("2026-01-01", "ArrowUp"), "2025-12-31")
+  assert.equal(move("2025-12-31", "ArrowDown"), "2026-01-01")
+  assert.equal(move("2025-12-26", "ArrowRight"), "2025-12-26")
+  assert.equal(move("2025-12-29", "ArrowUp"), "2025-12-29")
+  assert.equal(move("2025-12-28", "ArrowDown"), "2025-12-28")
+  assert.equal(move("2026-01-01", "Home"), "2025-12-22")
+  assert.equal(move("2025-12-22", "End"), "2026-01-01")
+  assert.equal(move("2026-01-01", "Tab"), null)
 })

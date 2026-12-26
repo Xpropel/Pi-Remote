@@ -4,10 +4,11 @@
 // Only per-day counters and model labels leave the file reader. Cache keys
 // include the active directory policy and the nanosecond file identity.
 const fs = require("node:fs");
+const { Worker, parentPort, workerData, isMainThread } = require("node:worker_threads");
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
-const { DATA_LIMITS, requestId, usageSnapshot } = require("./contract.generated.mjs");
+const { DATA_LIMITS, requestId, usageSnapshot, usageRefresh, usageCancel } = require("./contract.generated.mjs");
 const { PROTOCOL } = require("./attach-env.cjs");
 const history = require("./session-folders.cjs");
 const { version, stamp, scanRows } = require("./attach-rows.cjs");
@@ -23,7 +24,17 @@ const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_PER_FILE = 1024;
 const CACHE_VERSION = 4;
 const DELTA_LIMIT = 256 * 1024;
+const WORKER_THRESHOLD = 1024;
+const SMALL_LOG = 16 * 1024;
+const WORKER_BATCH = 128;
+const WORKER_BYTES = 512 * 1024;
 const DELTA_AGE = 60_000;
+const TURN_MS = 3;
+const MIN_INDEX = 512;
+// The symbol keeps this temporary byte position out of the JSON file.
+// With a 16 MiB cache, offset * 2^16 + length is an exact safe integer.
+const LINE = Symbol("cache position");
+const LINE_SPAN = 65536;
 const KEY_CHARS = 43; // encoded SHA-256 digest without padding
 const VALUE_OFFSET = KEY_CHARS + 3; // quoted key and colon
 const tokenKeys = ["total", "input", "output", "cacheRead", "cacheWrite"];
@@ -66,11 +77,11 @@ function modelLabel(value, max) {
 // Pi stores role, usage and model information on each completed message.
 // One file counts once on its header day. Activity on later days still
 // participates in the streak. No tool, attachment, cost or text is copied.
-async function contribution(item, today, signal, deadline) {
+async function contribution(item, today, signal, deadline, workerRead = false) {
   const days = {}, models = {};
   const modelNames = new Set();
   let sessionDay = "", errors = 0;
-  const run = await scanRows(item, { signal, deadline, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
+  const run = await scanRows(item, { signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
     if (!object(row)) { errors++; return; }
     const header = row.type === "session";
     const message = row.message;
@@ -123,6 +134,71 @@ async function contribution(item, today, signal, deadline) {
   };
 }
 
+// Hundreds of tiny histories would otherwise enqueue five separate
+// filesystem jobs per file. Batch those in a single helper thread. It
+// receives only observed files and returns counters in exactly that order.
+if (!isMainThread && require.main === module && workerData?.kind === "usage") {
+  parentPort.on("message", async items => {
+    const entries = [];
+    for (const item of items) {
+      try {
+        entries.push(performance.now() >= workerData.deadline ? null :
+          await contribution(item, workerData.today, null, workerData.deadline, true));
+      } catch { entries.push(null); }
+    }
+    parentPort.postMessage(entries);
+  });
+}
+
+let workerBusy = false;
+function beginReader(today, signal, deadline) {
+  // A cancelled read can still be returning from the operating system.
+  // Never accumulate more threads waiting on a slow or sleeping volume.
+  if (workerBusy || !isMainThread || performance.now() + 50 >= deadline) return;
+  let worker;
+  try {
+    worker = new Worker(__filename, {
+      workerData: { kind: "usage", today, deadline }, name: "pi-usage",
+      execArgv: [], env: process.env.TZ ? { TZ: process.env.TZ } : {},
+    });
+  } catch { return; }
+  workerBusy = true;
+  let waiting, finished = false;
+  const settle = entries => {
+    waiting?.(entries);
+    waiting = null;
+  };
+  function close() {
+    if (finished) return;
+    finished = true;
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", close);
+    settle(null);
+    worker.terminate().catch(() => {});
+    worker.unref();
+  }
+  const left = deadline - performance.now();
+  const timer = left < 2 ** 31 ? setTimeout(close, Math.max(0, left)) : null;
+  signal?.addEventListener("abort", close, { once: true });
+  worker.on("message", settle);
+  worker.once("error", close);
+  worker.once("exit", () => {
+    workerBusy = false;
+    close();
+  });
+  return {
+    close,
+    read(items) {
+      if (finished) return null;
+      return new Promise(resolve => {
+        waiting = resolve;
+        try { worker.postMessage(items.map(({ file, stamp, size }) => ({ file, stamp, size }))); }
+        catch { close(); }
+      });
+    },
+  };
+}
+
 function validEntry(item, entry, today, checked) {
   if (!object(entry) || entry.revision !== item.stamp || entry.size !== item.size ||
       !count(entry.errors) || !object(entry.days) || !object(entry.models) ||
@@ -165,7 +241,7 @@ function cacheHeader(zone) {
 // Keep a normal JSON document on disk, with each entry on its own line.
 // Parsing and serializing the old 16 MiB object in one turn could stall
 // session delivery, even for a refresh containing a single new message.
-async function readCache(file, zone, expected, signal) {
+async function readCache(file, zone, expected, signal, remember) {
   const empty = () => new Map();
   if (!expected) return empty();
   let fd;
@@ -194,12 +270,12 @@ async function readCache(file, zone, expected, signal) {
     }
     if (raw.subarray(-4).toString() !== "\n}}\n") return empty();
     const cache = new Map();
-    let until = performance.now() + 4;
+    let until = performance.now() + TURN_MS;
     for (let offset = header.length; offset < raw.length - 4;) {
       if (performance.now() >= until) {
         await yieldTurn();
         signal?.throwIfAborted();
-        until = performance.now() + 4;
+        until = performance.now() + TURN_MS;
       }
       const end = raw.indexOf(10, offset);
       const value = offset + VALUE_OFFSET;
@@ -208,7 +284,12 @@ async function readCache(file, zone, expected, signal) {
       const stop = end === raw.length - 4 ? end : end - 1;
       if (stop < end && raw[stop] !== 44) return empty();
       if (cache.size >= MAX_FILES || !/^[a-zA-Z0-9_-]+$/.test(key)) return empty();
-      try { cache.set(key, JSON.parse(raw.toString("utf8", value, stop))); }
+      try {
+        const row = JSON.parse(raw.toString("utf8", value, stop));
+        const length = stop - offset;
+        if (remember && object(row) && length < LINE_SPAN) row[LINE] = offset * LINE_SPAN + length;
+        cache.set(key, row);
+      }
       catch { cache.set(key, null); }
       offset = end + 1;
     }
@@ -221,7 +302,7 @@ async function readCache(file, zone, expected, signal) {
   }
 }
 
-async function writeCache(file, zone, records, expected, signal) {
+async function writeCache(file, zone, records, expected, signal, positions) {
   if (expected === false) return false;
   const temp = file + "." + randomUUID() + ".tmp";
   let fd, created = false;
@@ -232,17 +313,22 @@ async function writeCache(file, zone, records, expected, signal) {
     let chunk = cacheHeader(zone);
     let bytes = Buffer.byteLength(chunk) + 4;
     let separator = "";
-    let until = performance.now() + 4;
+    let until = performance.now() + TURN_MS;
     // Large files cost more to parse on the next request.
-    for (const [key, value] of records.sort((a, b) => b[1].size - a[1].size)) {
+    for (const { key, record, index } of records.sort((a, b) => b.size - a.size)) {
       if (performance.now() >= until) {
         await yieldTurn();
         signal?.throwIfAborted();
-        until = performance.now() + 4;
+        until = performance.now() + TURN_MS;
       }
-      const line = separator + '"' + key + '":' + JSON.stringify(value);
+      const line = separator + '"' + key + '":' + JSON.stringify(record);
       const size = Buffer.byteLength(line);
+      if (positions) positions.length[index] = 0;
       if (bytes + size > MAX_CACHE_BYTES) continue;
+      if (positions && size - separator.length < LINE_SPAN) {
+        positions.start[index] = bytes - 4 + separator.length;
+        positions.length[index] = size - separator.length;
+      }
       bytes += size;
       chunk += line;
       separator = ",\n";
@@ -268,17 +354,132 @@ async function writeCache(file, zone, records, expected, signal) {
   }
 }
 
-function mergeRecord(merged, tokensByModel, start, record) {
+function boundedDelta(prior, changed) {
+  const delta = new Map(prior);
+  for (const item of changed) delta.set(item.key, item.record);
+  if (delta.size > 128) return;
+  let bytes = 0;
+  for (const [key, row] of delta) {
+    bytes += key.length + Buffer.byteLength(JSON.stringify(row));
+    if (bytes > DELTA_LIMIT) return;
+  }
+  return delta;
+}
+
+// A previously saturated total cannot be decremented exactly. Rebuild
+// from the individual contributions in this uncommon case.
+function subtract(a, b) {
+  if (a < b || a === Number.MAX_SAFE_INTEGER) throw new Error("Rebuild usage totals");
+  return a - b;
+}
+
+function mergeRecord(merged, tokensByModel, start, record, remove = false) {
+  const add = remove ? subtract : sum;
   for (const [date, row] of Object.entries(record.days)) {
     const dest = bucket(merged, date);
-    dest.sessions = sum(dest.sessions, row.sessions);
-    for (const field of tokenKeys) dest.tokens[field] = sum(dest.tokens[field], row.tokens[field]);
-    for (const who of ["assistant", "user"]) dest.messages[who] = sum(dest.messages[who], row.messages[who]);
+    dest.sessions = add(dest.sessions, row.sessions);
+    for (const field of tokenKeys) dest.tokens[field] = add(dest.tokens[field], row.tokens[field]);
+    for (const who of ["assistant", "user"]) dest.messages[who] = add(dest.messages[who], row.messages[who]);
+    if (remove && !dest.sessions && !dest.messages.user && !dest.messages.assistant) delete merged[date];
   }
   for (const [date, models] of Object.entries(record.models)) {
     if (date < start) continue;
-    for (const [key, value] of Object.entries(models)) tokensByModel[key] = sum(tokensByModel[key] || 0, value);
+    for (const [key, value] of Object.entries(models)) {
+      tokensByModel[key] = add(tokensByModel[key] || 0, value);
+      if (remove && !tokensByModel[key]) delete tokensByModel[key];
+    }
   }
+}
+
+// Hints identify likely edits. Only the complete digest can prove them.
+const hint = item => (item.modified ^ item.size) & 255;
+
+function packModels(models) {
+  if (Object.keys(models).length > 512) return;
+  const data = JSON.stringify(models);
+  if (Buffer.byteLength(data) <= 32 * 1024) return data;
+}
+
+// Seven bytes per file and at most 32 KiB for model totals. Lines
+// that cannot fit the length field take the ordinary full-cache path.
+function offsets(n) {
+  return { start: new Uint32Array(n), length: new Uint16Array(n), hints: new Uint8Array(n) };
+}
+
+async function updateCounters(memo, items, options) {
+  const { cachePath, identityKey, scopeId, today, signal, deadline, maxFileBytes } = options;
+  const { start, length, hints } = memo.offsets;
+  if (items.length !== hints.length || (memo.since && Date.now() - memo.since >= DELTA_AGE)) return;
+  const changes = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (hints[i] === hint(item)) continue;
+    if (item.size > maxFileBytes || changes.length >= 64) return;
+    changes.push({ ...item, index: i, key: hash([scopeId, item.file]) });
+  }
+  if (!changes.length) return;
+  let fd;
+  try {
+    const checked = { dates: new Set(), models: new Set() };
+    for (const item of changes) {
+      signal?.throwIfAborted();
+      if (performance.now() >= deadline) return;
+      const { key, index } = item;
+      let previous = memo.delta?.get(key);
+      if (!previous) {
+        if (!length[index]) return;
+        if (!fd) {
+          fd = await fs.promises.open(cachePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) |
+            (fs.constants.O_NONBLOCK || 0));
+          const st = await fd.stat({ bigint: true });
+          if (st.nlink !== 1n || version(st) !== memo.stamp || st.size > BigInt(MAX_CACHE_BYTES)) return;
+        }
+        const chunk = Buffer.allocUnsafe(length[index]);
+        const { bytesRead } = await fd.read(chunk, 0, chunk.length, start[index]);
+        if (bytesRead !== chunk.length) return;
+        previous = JSON.parse("{" + chunk.toString("utf8") + "}")[key];
+        if (typeof previous?.revision !== "string" || !count(previous.size) || previous.errors ||
+            !validEntry({ stamp: previous.revision, size: previous.size }, previous, today, checked)) return;
+      }
+      item.previous = previous;
+    }
+    if (fd) {
+      await fd.close();
+      fd = null;
+    }
+    // The small hints may collide or point at different files. Only a
+    // reconstruction of the complete old identity proves all changes.
+    const digest = createHash("sha256").update(identityKey);
+    let next = 0, until = performance.now() + TURN_MS;
+    for (let i = 0; i < items.length; i++) {
+      if (performance.now() >= until) {
+        await yieldTurn();
+        signal?.throwIfAborted();
+        until = performance.now() + TURN_MS;
+      }
+      const item = items[i];
+      const stamp = changes[next]?.index === i ? changes[next++].previous.revision : item.stamp;
+      digest.update(item.file).update("\0").update(stamp).update("\0");
+    }
+    if (digest.digest("hex") !== memo.identity) return;
+    const merged = {}, models = JSON.parse(memo.offsets.models);
+    for (const { date, ...stats } of JSON.parse(memo.summary).days) merged[date] = stats;
+    const first = shiftDay(today, 1 - WINDOW);
+    for (const item of changes) mergeRecord(merged, models, first, item.previous, true);
+    const nextHints = hints.slice();
+    for (const item of changes) {
+      if (performance.now() >= deadline) return;
+      item.record = await contribution(item, today, signal, deadline);
+      if (!item.record || item.record.errors) return;
+      mergeRecord(merged, models, first, item.record);
+      nextHints[item.index] = hint(item);
+    }
+    const packed = packModels(models);
+    const delta = boundedDelta(memo.delta, changes);
+    if (packed && delta) return { merged, models, delta, parsed: changes.length,
+      offsets: { start, length, hints: nextHints, models: packed } };
+  } catch { signal?.throwIfAborted(); }
+  finally { if (fd) try { await fd.close(); } catch {} }
 }
 
 function summary(merged, tokensByModel, today, coverage) {
@@ -374,11 +575,11 @@ async function usageScanSnapshot(options) {
     files = history.files({ ...scope, tree }, incomplete);
   } catch { incomplete(); }
 
-  let until = performance.now() + 5;
+  let until = performance.now() + TURN_MS;
   for (const file of files) {
     if (performance.now() >= until) {
       await yieldTurn();
-      until = performance.now() + 5;
+      until = performance.now() + TURN_MS;
     }
     signal?.throwIfAborted();
     try {
@@ -409,28 +610,47 @@ async function usageScanSnapshot(options) {
   }
   coverage.files = candidates.length + coverage.skippedFiles;
   const identity = digest?.digest("hex");
-  if (recent && memo.identity === identity && !coverage.truncated && candidates.length) {
-    // Keep only the bounded, validated aggregate. Re-observe the selected
-    // files (including project ownership) and independently check every
-    // version before using it. Never trust directory mtime for appends.
-    let unchanged = true;
+  // A hot result still needs an independent check of the exact files
+  // selected today. A directory timestamp cannot prove an append.
+  async function unchanged() {
     for (const item of candidates) {
       if (performance.now() >= until) {
         await yieldTurn();
         signal?.throwIfAborted();
-        until = performance.now() + 4;
+        until = performance.now() + TURN_MS;
       }
-      try { if (stamp(item.file) !== item.stamp) { unchanged = false; break; } }
-      catch { unchanged = false; break; }
+      try { if (stamp(item.file) !== item.stamp) return false; }
+      catch { return false; }
     }
-    if (unchanged && cacheStamp(cachePath) === original) {
-      Object.assign(snapshot, JSON.parse(memo.summary));
-      coverage.cacheHitFiles = candidates.length;
-      snapshot.cache = { hit: true, generatedFrom: "incremental" };
-      return ready();
+    return cacheStamp(cachePath) === original;
+  }
+  if (recent && memo.identity === identity && !coverage.truncated && candidates.length && await unchanged()) {
+    Object.assign(snapshot, JSON.parse(memo.summary));
+    coverage.cacheHitFiles = candidates.length;
+    snapshot.cache = { hit: true, generatedFrom: "incremental" };
+    return ready();
+  }
+
+  if (recent && !coverage.truncated && memo.offsets) {
+    const update = await updateCounters(memo, candidates, { cachePath, identityKey, today, deadline, signal, scopeId, maxFileBytes });
+    if (update && await unchanged()) {
+      const next = { ...coverage, parsedFiles: update.parsed, cacheHitFiles: candidates.length - update.parsed };
+      const data = summary(update.merged, update.models, today, next);
+      const cache = { hit: true, generatedFrom: "incremental" };
+      const candidate = { ...snapshot, ...data, coverage: next, cache };
+      if (!next.truncated && usageSnapshot.is(candidate) &&
+          Buffer.byteLength(JSON.stringify(candidate)) <= PROTOCOL.limits.usageSnapshotMaxBytes) {
+        Object.assign(snapshot, data, { cache });
+        Object.assign(coverage, next);
+        const result = ready();
+        Object.assign(memo, { identity, offsets: update.offsets, delta: update.delta,
+          since: memo.since || Date.now(), summary: JSON.stringify(data) });
+        return result;
+      }
     }
   }
-  const cache = disk ? await readCache(cachePath, snapshot.timezone, original, signal) : new Map();
+  const remember = identityKey && candidates.length >= MIN_INDEX && !coverage.truncated;
+  const cache = disk ? await readCache(cachePath, snapshot.timezone, original, signal, remember) : new Map();
   const checked = { dates: new Set(), models: new Set() };
   if (recent && memo.delta) for (const [key, entry] of memo.delta) cache.set(key, entry);
   const pending = [];
@@ -442,7 +662,7 @@ async function usageScanSnapshot(options) {
     if (performance.now() >= until) {
       await yieldTurn();
       signal?.throwIfAborted();
-      until = performance.now() + 4;
+      until = performance.now() + TURN_MS;
     }
     if (item.size > maxFileBytes) { skip(1); continue; }
     item.key = hash([scopeId, item.file]);
@@ -462,28 +682,69 @@ async function usageScanSnapshot(options) {
       else skip(1);
     } catch { skip(1); }
   };
-  for (let i = 0; i < pending.length;) {
+  let reader, attempted = false;
+  if (pending.length >= WORKER_THRESHOLD) {
+    await yieldTurn();
     signal?.throwIfAborted();
-    if (performance.now() >= deadline) { skip(pending.length - i); break; }
-    // Overlap small asynchronous reads. Parse large transcripts alone to
-    // keep the maximum retained line buffer independent of concurrency.
-    const batch = [];
-    do { batch.push(parse(pending[i++])); }
-    while (i < pending.length && batch.length < 4 && pending[i - 1].size < 65536 && pending[i].size < 65536);
-    await Promise.all(batch);
   }
+  try {
+    for (let i = 0; i < pending.length;) {
+      signal?.throwIfAborted();
+      if (performance.now() >= deadline) { skip(pending.length - i); break; }
+      if ((reader || (!attempted && pending.length - i >= WORKER_THRESHOLD)) && pending[i].size <= SMALL_LOG) {
+        let end = i, bytes = 0;
+        while (end < pending.length && end - i < WORKER_BATCH && pending[end].size <= SMALL_LOG &&
+            bytes + pending[end].size <= WORKER_BYTES) bytes += pending[end++].size;
+        if (!attempted && end - i >= 16) {
+          attempted = true;
+          reader = beginReader(today, signal, deadline);
+        }
+        if (reader) {
+          const entries = await reader.read(pending.slice(i, end));
+          signal?.throwIfAborted();
+          if (!Array.isArray(entries) || entries.length !== end - i) {
+            // Retry unfinished work through the regular path.
+            reader.close();
+            reader = null;
+            continue;
+          }
+          for (const entry of entries) {
+            if (entry) accept(pending[i], entry, false);
+            else skip(1);
+            i++;
+          }
+          continue;
+        }
+      }
+      // Overlap small asynchronous reads. Parse large transcripts alone to
+      // keep the maximum retained line buffer independent of concurrency.
+      const batch = [];
+      do { batch.push(parse(pending[i++])); }
+      while (i < pending.length && batch.length < 4 && pending[i - 1].size < 65536 && pending[i].size < 65536);
+      await Promise.all(batch);
+    }
+  } finally { reader?.close(); }
   signal?.throwIfAborted();
   const merged = {}, tokensByModel = {}, start = shiftDay(today, 1 - WINDOW);
-  for (const item of candidates) {
+  const positions = remember && !coverage.truncated ? offsets(candidates.length) : null;
+  for (let index = 0; index < candidates.length; index++) {
+    const item = candidates[index];
     if (!item.record) continue;
     if (performance.now() >= until) {
       await yieldTurn();
-      until = performance.now() + 5;
+      until = performance.now() + TURN_MS;
     }
     signal?.throwIfAborted();
     try { if (stamp(item.file) !== item.stamp) { skip(1); continue; } }
     catch { skip(1); continue; }
-    records.push([item.key, item.record]);
+    if (positions) {
+      item.index = index;
+      const line = item.record[LINE] || 0;
+      positions.start[index] = Math.floor(line / LINE_SPAN);
+      positions.length[index] = line % LINE_SPAN;
+      positions.hints[index] = hint(item);
+    }
+    records.push(item);
     mergeRecord(merged, tokensByModel, start, item.record);
     if (item.reused) coverage.cacheHitFiles++;
     else coverage.parsedFiles++;
@@ -503,23 +764,19 @@ async function usageScanSnapshot(options) {
   // Avoid replacing a multi-megabyte cache on each refresh of a live
   // session. A restart just re-parses the affected files. A bounded set
   // of counters survives until the next checkpoint, never their content.
-  if (recent && cachedFiles >= 512 && cachedFiles === records.length && !coverage.truncated &&
+  if (recent && cachedFiles >= MIN_INDEX && cachedFiles === records.length && !coverage.truncated &&
       coverage.parsedFiles > 0 && coverage.parsedFiles <= 64 && (!memo.since || Date.now() - memo.since < DELTA_AGE)) {
-    delta = new Map(memo.delta);
-    since = memo.since || Date.now();
-    for (const item of pending) delta.set(item.key, item.record);
-    let bytes = 0;
-    for (const [key, row] of delta) {
-      bytes += key.length + Buffer.byteLength(JSON.stringify(row));
-      if (delta.size > 128 || bytes > DELTA_LIMIT) { delta = undefined; break; }
-    }
+    delta = boundedDelta(memo.delta, pending);
+    if (delta) since = memo.since || Date.now();
   }
   if (disk && !delta && (coverage.parsedFiles || cachedFiles !== records.length || memo?.delta)) {
-    saved = await writeCache(cachePath, snapshot.timezone, records, original, signal);
+    saved = await writeCache(cachePath, snapshot.timezone, records, original, signal, positions);
   }
   const result = ready();
   if (identity && saved && !coverage.truncated) {
-    Object.assign(memo, { key: identityKey, identity, stamp: saved, delta, since: delta ? since : undefined,
+    const models = positions && packModels(tokensByModel);
+    Object.assign(memo, { key: identityKey, identity, stamp: saved, offsets: models ? { ...positions, models } : undefined,
+      delta, since: delta ? since : undefined,
       summary: JSON.stringify(data) });
   }
   return result;
@@ -529,7 +786,8 @@ function cancel(ctl, frame) {
   const active = ctl.usageRead;
   if (!active) return;
   if (frame) {
-    if (frame.deviceId !== ctl.deviceId || active.socket !== ctl.ws || !active.requests.delete(frame.requestId)) return;
+    if (!usageCancel.is(frame) || frame.deviceId !== ctl.deviceId || active.socket !== ctl.ws ||
+        !active.requests.delete(frame.requestId)) return;
     if (active.requests.size) return;
   }
   ctl.usageRead = null;
@@ -540,7 +798,7 @@ function refresh(ctl, frame) {
   const { deviceId } = ctl;
   if (!ctl.authed || frame.deviceId !== deviceId || !requestId.is(frame.requestId)) return;
   const reply = (id, status) => ctl.send({ type: "usage_snapshot", requestId: id, deviceId, ...status });
-  if (Object.keys(frame).some(key => !["type", "requestId", "deviceId"].includes(key))) {
+  if (!usageRefresh.is(frame)) {
     reply(frame.requestId, { ok: false, code: "bad_args" });
     return;
   }

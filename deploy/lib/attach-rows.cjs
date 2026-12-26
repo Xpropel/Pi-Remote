@@ -3,6 +3,7 @@
 // One bounded JSONL reader for on-demand content search and usage. Callers
 // supply a locally observed file identity. The wire never contains an inode.
 const fs = require("node:fs");
+const { isMainThread } = require("node:worker_threads");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const CHUNK = 64 * 1024;
 
@@ -18,14 +19,17 @@ async function scanRows(record, options, visit) {
   signal?.throwIfAborted();
   const { file, stamp: expected } = record;
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
-  const input = await fs.promises.open(file, flags);
+  // Only a short-lived usage worker may use blocking reads. The main
+  // attach thread and ordinary on-demand readers always remain asynchronous.
+  const direct = !isMainThread && options.workerRead === true;
+  const input = direct ? fs.openSync(file, flags) : await fs.promises.open(file, flags);
   try {
-    const inspect = async () => {
-      const st = await input.stat({ bigint: true });
+    const inspect = st => {
       if (st.nlink !== 1n || version(st) !== expected) throw new Error("Session changed");
       return Number(st.size);
     };
-    const size = await inspect();
+    const stat = () => direct ? fs.fstatSync(input, { bigint: true }) : input.stat({ bigint: true });
+    const size = inspect(await stat());
     const end = Math.min(size, maxBytes);
     const parts = [];
     let bytes = 0, length = 0, invalid = 0, discarded = 0;
@@ -61,7 +65,8 @@ async function scanRows(record, options, visit) {
     while (!stop && bytes < end && performance.now() < deadline) {
       signal?.throwIfAborted();
       const chunk = Buffer.allocUnsafe(Math.min(CHUNK, end - bytes));
-      const { bytesRead } = await input.read(chunk, 0, chunk.length, bytes);
+      const bytesRead = direct ? fs.readSync(input, chunk, 0, chunk.length, bytes) :
+        (await input.read(chunk, 0, chunk.length, bytes)).bytesRead;
       if (!bytesRead) throw new Error("Short session read");
       signal?.throwIfAborted();
       bytes += bytesRead;
@@ -84,11 +89,12 @@ async function scanRows(record, options, visit) {
       }
     }
     signal?.throwIfAborted();
-    await inspect();
+    inspect(await stat());
     if (stamp(file) !== expected) throw new Error("Session replaced");
     return { bytes, invalid, discarded, partial: stop || bytes < size || discarded > 0 || invalid > 0 };
   } finally {
-    await input.close();
+    if (direct) fs.closeSync(input);
+    else await input.close();
   }
 }
 

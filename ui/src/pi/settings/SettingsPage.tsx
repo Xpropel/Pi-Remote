@@ -227,9 +227,11 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
                 aria-label={t("Search settings")}
                 placeholder={t("Search settings")}
                 value={navQuery}
+                data-settings-local-escape={navQuery ? "" : undefined}
                 onChange={(event) => setNavQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Escape" && navQuery) {
+                    event.preventDefault()
                     event.stopPropagation()
                     setNavQuery("")
                   }

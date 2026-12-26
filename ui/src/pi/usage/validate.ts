@@ -231,3 +231,14 @@ export function piUsageEmptySnapshot(options: { deviceId?: string; timezone?: Us
     cache: { hit: false, generatedFrom: "full" },
   }
 }
+
+// The wire object is immutable. Reuse its calendar check and normalized
+// day array when a revalidation changes only the freshness metadata.
+const checked = new WeakMap<UsageSnapshotV1, ReturnType<typeof validateUsageSnapshot>>()
+export function checkedUsage(snapshot: UsageSnapshotV1) {
+  const known = checked.get(snapshot)
+  if (known) return known
+  const result = validateUsageSnapshot(snapshot)
+  if (result.ok) checked.set(snapshot, result)
+  return result
+}

@@ -148,6 +148,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
     result.accountId = accountId;
     result.auth = socket._state.auth;
+    // Applies to new relay transcript writes. Existing files, computer
+    // history, metadata and temporary storage errors have separate state.
+    result.transcriptPersistence = store.persist === true;
     result.requireAdminForCommands = !!config.requireAdminForCommands;
     result.cleanupPending = !!rooms.cleanup?.pending.size;
     result.inbox = rooms.inboxSnapshotFor(socket);

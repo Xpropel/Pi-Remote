@@ -4122,5 +4122,6 @@ export const KO: Record<string, string> = {
   "Next day": "다음 날짜",
   "Go to today": "오늘로 이동",
   "{0} (device time)": "{0} (기기 시간)",
-  "Weeks start on Monday": "월요일이 한 주의 시작입니다"
+  "Weeks start on Monday": "월요일이 한 주의 시작입니다",
+  "Status on this page": "이 페이지의 상태"
 }

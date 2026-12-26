@@ -17,6 +17,7 @@ import type { Channel } from "../src/pi/team/useTeam"
 // Mount the normal project reader with a local member and several pages of hits.
 // Any extra lookup is visible to the test even when it returns the same data.
 const sessions = [{ id: "plans", title: "发布计划" }, { id: "notes", title: "Project notes" }]
+const archive = { id: "retrospective", title: "回顾 · Retrospective" }
 const reads: string[] = []
 Object.assign(window, { reads })
 const paragraph = "交付时间 · Review the dates and confirm the estimates. **最新进展** 🧑🏽‍💻\n\n"
@@ -38,7 +39,9 @@ const client = {
   account: { role: "member" },
   drafts: new TeamDrafts(),
   resource: (key: string, { projectId }: { projectId: string }) => ({
-    key, read: async () => key === "threads" ? { projectId, items: sessions, page: {} } : { total: 0, pending: [] },
+    key, read: async () => key === "threads"
+      ? { projectId, items: projectId === "Archive" ? [archive] : sessions, page: {} }
+      : { total: 0, pending: [] },
   }),
   transcript: (id: string, project: string) => ({ key: id, read: async () => history(id, project, messages.length) }),
   matchedPage: async (id: string, project: string, hit: { seq: number }) => {
@@ -72,7 +75,7 @@ export function Reader() {
       <PiLayerProvider>
         <div className="pt-app"><div className="pt-shell">
           <header className="pt-header">
-            <button className="pt-link" onClick={() => change("Archive")}>Switch project</button>
+            <button className="pt-link" onClick={() => { change("Archive"); select(archive) }}>Switch project</button>
           </header>
           <ProjectView key={project.id} client={client} project={project} channel={channel} phone={!device.desktop}
             thread={thread} select={select} inbox={false} clearInbox={() => {}} />

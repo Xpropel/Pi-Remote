@@ -54,6 +54,7 @@ test("an offline personal copy restores viewer and computer identities, sharing,
   const deviceKeys = genDeviceKeys(), viewerKeys = genViewerKeys();
   try {
     const peer = await app.connect();
+    assert.equal(peer.auth.transcriptPersistence, true);
     const admin = { send: peer.send, type: (type, match) => peer.next(m => m.type === type && match(m)) };
     await pairDeviceWithKeys(app.relay, admin, deviceId, deviceKeys);
     assert.ok((await registerViewer(admin, { keys: viewerKeys, viewerId, id: "viewer1", admin: true })).ok);
@@ -108,7 +109,8 @@ test("an offline personal copy restores viewer and computer identities, sharing,
   const reopened = await openDataRelay({ ...config, dataDir: join(out, "rooms"), accountsDir: join(out, "accounts") });
   try {
     const login = await viewerKeyAuth(reopened.relay, viewerId, viewerKeys);
-    assert.equal(login.authResult?.viewerAdmin ?? login.result?.viewerAdmin, true);
+    assert.equal(login.result.viewerAdmin, true);
+    assert.equal(login.result.transcriptPersistence, true);
     login.conn.close();
     const host = await deviceKeyAuth(reopened.relay, deviceId, deviceKeys);
     assert.equal(host.result.deviceId, deviceId);
@@ -121,6 +123,32 @@ test("an offline personal copy restores viewer and computer identities, sharing,
     assert.equal(reopened.relay.store.recent("file-one").messages[0].content, "A private test conversation");
   } finally { await reopened.close(); }
   assert.deepEqual(inventory(data), source, "using the restored directory never changes the original");
+});
+
+test("a personal viewer receives the effective current transcript setting, independent of older files", async t => {
+  const { openDataRelay } = await import("./helpers/data-relay.mjs");
+  const { rooms, accounts, marker } = fixture(t);
+  const previous = await openDataRelay({ dataDir: rooms, accountsDir: accounts, persistTranscripts: true });
+  try {
+    assert.ok(previous.relay.store.bindTranscript("existing", {
+      accountId: "admin", deviceId: "desk", platform: "linux", cwd: "/work", project: "/work",
+    }));
+    previous.relay.store.seedOrMerge("existing", [{ role: "user", content: marker }]);
+    previous.relay.store.flushAll();
+  } finally { await previous.close(); }
+  const history = inventory(rooms);
+  assert.ok(history.some(([name]) => name.endsWith("existing.jsonl")));
+  for (const persistTranscripts of [false, true, false]) {
+    const app = await openDataRelay({ dataDir: rooms, accountsDir: accounts, persistTranscripts });
+    try {
+      const viewer = await app.connect(["prefs.sync"]);
+      assert.equal(viewer.auth.transcriptPersistence, persistTranscripts);
+      assert.equal(JSON.stringify(viewer.auth).includes(marker), false);
+      const health = await (await fetch("http://127.0.0.1:" + app.relay.viewerPort + "/healthz")).json();
+      assert.equal(Object.hasOwn(health, "transcriptPersistence"), false);
+    } finally { await app.close(); }
+    assert.deepEqual(inventory(rooms), history);
+  }
 });
 
 test("backup holds both directory leases, honors configured split paths and leaves setup alone", t => {
