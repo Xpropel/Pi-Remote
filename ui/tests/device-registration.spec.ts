@@ -289,3 +289,74 @@ for (const keyed of [false, true]) {
     }
   })
 }
+
+test("a second scan replaces the pairing review even on the same native login", async ({ page }) => {
+  const { sign } = await import("node:crypto")
+  const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
+  const load = createRequire(import.meta.url)
+  const { genDeviceKeys, client } = load("../../test/helpers/key-room.cjs")
+  const { newPairCode } = load("../../relay/pairing.js")
+  const host = await openDataRelay()
+  const { relay } = host
+  const devices = [client(relay.localPort), client(relay.localPort)]
+  const origin = "http://127.0.0.1:" + relay.viewerPort + "/"
+  const seen: string[] = []
+  try {
+    const tickets = await Promise.all(devices.map(async (device, i) => {
+      await device.opened
+      const code = newPairCode(new Map())
+      const { signPriv, signPub, boxPub } = genDeviceKeys()
+      const keys = { signPub, boxPub, pop: sign(null, Buffer.from(code), signPriv).toString("base64") }
+      device.send({ type: "pair_request", proto: 5, code, keys,
+        device: { id: "scan-" + i, name: "Computer " + i, platform: "linux" } })
+      const ticket = await device.type("pair_request_result")
+      expect(ticket.ok).toBe(true)
+      return ticket
+    }))
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.addInitScript(() => {
+      localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
+      Object.assign(window, {
+        androidBridge: { postMessage() {} },
+        Capacitor: {
+          PluginHeaders: [{ name: "App", methods: [
+            { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
+            { name: "getLaunchUrl", rtype: "promise" },
+          ] }],
+          nativeCallback(plugin: string, method: string, opts: { eventName: string }, callback: unknown) {
+            if (plugin === "App" && method === "addListener" && opts.eventName === "appUrlOpen") {
+              Object.assign(window, { scan: callback })
+            }
+            return opts.eventName
+          },
+          async nativePromise() { return {} },
+        },
+      })
+    })
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, socket => {
+      const server = socket.connectToServer()
+      socket.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.op?.startsWith("pairings.")) seen.push(frame.op)
+        server.send(raw)
+      })
+    })
+    const token = relay.cfg.viewerToken
+    await page.goto(origin + "#" + new URLSearchParams({ t: token, pair: tickets[0].code }))
+    await expect(page.getByText("Computer 0", { exact: true })).toBeVisible()
+    await page.getByLabel("Admin token", { exact: true }).fill("first-draft")
+    await page.waitForFunction(() => typeof Reflect.get(window, "scan") === "function")
+    await page.evaluate(url => Reflect.get(window, "scan")({ url }),
+      "pi-remote://connect?" + new URLSearchParams({ url: origin, token, pair: tickets[1].code }))
+    await expect(page.getByText("Computer 1", { exact: true })).toBeVisible()
+    await expect(page.getByText("Computer 0", { exact: true })).toHaveCount(0)
+    await expect(page.getByText(tickets[1].checkDigits.split("").join(" "), { exact: true })).toBeVisible()
+    await expect(page.getByLabel("Admin token", { exact: true })).toHaveValue("")
+    expect(seen).toEqual(["pairings.lookup", "pairings.lookup"])
+    for (const device of devices) expect(device.frames.some((f: { type: string }) => f.type === "pair_result")).toBe(false)
+  } finally {
+    await page.close()
+    for (const device of devices) device.close()
+    await host.close()
+  }
+})

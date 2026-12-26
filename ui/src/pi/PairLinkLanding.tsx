@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { Check, KeyRound } from "@/components/kit/icons"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
@@ -46,31 +46,35 @@ export function PairLinkLanding({
   // Admin token: in memory for this tab only
   const [adminDraft, setAdminDraft] = useState("")
   const [adminEditing, setAdminEditing] = useState(false)
+  const { authed, lookupPairLink } = relay
   const signed = relay.viewerGrant.mode === "signature"
   const adminSaved = relay.viewerGrant.mode === "token"
   const adminReady = signed || (adminSaved && !adminEditing)
   // Reset to true on mount (matches PairingContainer StrictMode handling)
   const alive = useRef(true)
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true
     return () => {
       alive.current = false
     }
   }, [])
 
+  // Parent layout effects first commit the authenticated viewer grant. A
+  // lookup dispatched from the child's layout phase would still see the
+  // previous grant on the first render after signing in.
   useEffect(() => {
-    if (!relay.authed || !code || phase !== "lookup") return
+    if (!authed || !code || phase !== "lookup") return
     const controller = new AbortController()
     const { signal } = controller
-    void relay.lookupPairLink(code, signal).then(
+    void lookupPairLink(code, signal).then(
       next => {
-        if (signal.aborted) return
+        if (!alive.current || signal.aborted) return
         setInfo(next)
         setError(null)
         setPhase(pairLinkExpired(next.expiresAt, Date.now()) ? "expired" : "confirm")
       },
       cause => {
-        if (signal.aborted) return
+        if (!alive.current || signal.aborted) return
         const mapped = pairLinkError(cause)
         if (mapped.kind === "invalid") setPhase("invalid")
         else if (mapped.kind === "expired") setPhase("expired")
@@ -78,7 +82,7 @@ export function PairLinkLanding({
       },
     )
     return () => controller.abort()
-  }, [relay.authed, relay.lookupPairLink, code, phase, lookupNonce])
+  }, [authed, lookupPairLink, code, phase, lookupNonce])
 
   const submitCode = () => {
     const next = normalizePairCodeInput(codeDraft)
@@ -130,7 +134,7 @@ export function PairLinkLanding({
         <p className="m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">Pi-Remote</p>
         <h1 className="mt-1 mb-0 text-(length:--cw-text-xl) leading-(--cw-leading-tight) font-semibold text-(--cw-text)">{t("Link a new device")}</h1>
 
-        {!relay.authed ? (
+        {!authed ? (
           <LoginSection relay={relay} onExit={onExit} />
         ) : phase === "lookup" ? (
           <section className="mt-4 flex flex-col gap-3">

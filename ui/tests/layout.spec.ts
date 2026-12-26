@@ -77,3 +77,16 @@ test("layout hysteresis survives a return into the same width band", async ({ pa
     await expect(page.locator("#metrics")).toHaveText(width + "-" + expected)
   }
 })
+
+test("the dual-pane drawer never reopens on a round trip through another room, login or layout", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?dual")
+  const drawer = page.getByRole("button", { name: "Drawer" })
+  for (const context of ["layout", "room", "account"]) {
+    await drawer.click()
+    await expect(drawer).toHaveAttribute("aria-expanded", "true")
+    for (let n = 0; n < 2; n++) {
+      await page.getByText("Change " + context).click()
+      await expect(drawer).toHaveAttribute("aria-expanded", "false")
+    }
+  }
+})

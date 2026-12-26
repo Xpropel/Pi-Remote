@@ -160,7 +160,8 @@ describe("wiring (source checks): PiApp computes waiting; faviconBadge skips tit
     assert.ok(waitingAt > 0, "has waiting branch")
     const waitingBranch = badge.slice(waitingAt, badge.indexOf("return", waitingAt))
     assert.doesNotMatch(waitingBranch, /document\.title =/, "does not mutate title while waiting")
-    assert.match(badge, /if \(!kind \|\| kind === "waiting"\) return/, "does not attach MutationObserver while waiting")
+    const restoreAt = badge.indexOf("return restoreFavicon", waitingAt)
+    assert.ok(restoreAt > waitingAt && restoreAt < badge.indexOf("new MutationObserver("), "waiting exits before observing titles")
     // Title prefix "? " lives in presence.pageTitle
     const presence = read("ui/src/relay/presence.ts")
     assert.match(presence, /if \(input\.waiting\) return `\? \$\{base\}`/)

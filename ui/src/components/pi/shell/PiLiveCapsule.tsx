@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { useState, useSyncExternalStore } from "react"
 import { useNow } from "@/pi/hooks/useNow"
 import { ArrowUpRight, Check, AlertTriangle, HelpCircle, X, XCircle } from "lucide-react"
 import {
@@ -121,27 +121,22 @@ function MilestoneProgressBar({ snap }: { snap: LiveCapsuleSnapshot }) {
  * failed, or running a live preview demo. Tapping smoothly expands between compact pill
  * and rich 3-task / live-detail card with milestone progress dots and quick session jump.
  */
-export function PiLiveCapsule({
-  onOpenRoom,
-  currentRoomId,
-  className,
-}: {
+type CapsuleProps = {
   onOpenRoom?: (roomId: string) => void
   currentRoomId?: string
   className?: string
-}) {
+}
+
+export function PiLiveCapsule(props: CapsuleProps) {
   const snap = useSyncExternalStore(subscribeLiveCapsule, getLiveCapsuleSnapshot, getLiveCapsuleSnapshot)
+  if (snap.phase === "idle") return null
+  return <ActiveCapsule key={snap.roomId} {...props} snap={snap} />
+}
+
+function ActiveCapsule({ snap, onOpenRoom, currentRoomId, className }: CapsuleProps & { snap: LiveCapsuleSnapshot }) {
   const [expanded, setExpanded] = useState(false)
-  const visible = snap.phase !== "idle"
   const animated = isAnimatedPhase(snap.phase)
-  const now = useNow(visible && animated ? 1000 : 0)
-
-  useEffect(() => {
-    if (!visible) setExpanded(false)
-  }, [visible])
-
-  if (!visible) return null
-
+  const now = useNow(animated ? 1000 : 0)
   const titleText = cleanWord(snap.title, "Working")
   const chipText = cleanWord(snap.chip, "Working")
   const timerText = formatTimer(snap.startedAt || now, now)

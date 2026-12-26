@@ -50,7 +50,10 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
   // Consume both fragments before useRelay can restore another server's
   // credentials. Browser join and pair links belong to the serving origin.
   const [hashJoinToken, setHashJoinToken] = useState(() => takeViewerTokenFromLocation())
-  const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
+  const [pairEntry, setPairEntry] = useState(() => {
+    const entry = takePairLinkFromLocation()
+    return entry && { ...entry, visit: 0 }
+  })
   const origin = resolveRelayWsUrl("", location, null)
   const device = usePiDevice()
   const [phoneEntry] = useState(() => device.viewport === "phone" ? parseMobileRoute(location.search) : undefined)
@@ -351,11 +354,15 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
         }
         const parsed = parseRelayInput(url)
         if ("error" in parsed) return
-        androidStateRef.current.relay.switchServer?.(parsed.wsUrl, {
+        const selected = androidStateRef.current.relay.switchServer?.(parsed.wsUrl, {
           ...(parsed.token ? { token: parsed.token } : {}),
           ...(parsed.name ? { name: parsed.name } : {}),
         })
-        if (parsed.pairCode) setPairEntry({ code: parsed.pairCode })
+        if (!selected?.ok) return
+        // A second scan can target the same login. Retire the first review
+        // without exposing the pairing code in a component key.
+        const code = parsed.pairCode
+        setPairEntry(previous => code ? { code, visit: (previous?.visit ?? 0) + 1 } : null)
       },
     })
   }, [act])
@@ -390,7 +397,7 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
       <>
         {tunnelBadge}
         <PairLinkLanding
-          key={relay.settingsSession.id}
+          key={JSON.stringify([relay.settingsSession.id, pairEntry.visit])}
           relay={relay}
           initialCode={pairEntry.code}
           onExit={() => setPairEntry(null)}

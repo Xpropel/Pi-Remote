@@ -2101,7 +2101,7 @@ test("completion signal wiring: emitted on busy true->false, errors distinguisha
   assert.match(badge, /window\.addEventListener\("blur", update\)/)
   assert.match(badge, /document\.getElementById\("app-favicon"\)/)
   assert.match(badge, /link\.setAttribute\("href", originalFaviconHref\)/, "restore writes back captured original href")
-  assert.match(badge, /current === lastAppliedRef\.current/, "restore overwrites only what it last applied so new room title is not reverted")
+  assert.match(badge, /document\.title === lastApplied/, "restore overwrites only what it last applied so new room title is not reverted")
   assert.match(badge, /stripTitleMark\(document\.title\)/, "strip old mark before applying")
   assert.match(badge, /new MutationObserver\(apply\)/, "keeps badge without stacking when usePageTitle updates title later")
   assert.match(badge, /signal\.seq === consumedRef\.current/, "each completion signal consumed once so re-blurring doesn't reshow old badge")

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { PiCommandPalette, type PiPaletteBodySection, type PiPaletteRun } from "@/components/pi/composer"
 import { PALETTE_RECENT, PI_PALETTE_COMMANDS, paletteOfflineReasonOf, paletteSessionsOf } from "@/pi/model/palette"
 import { openSessionRow } from "@/pi/model/sidebarSource"
@@ -25,18 +25,18 @@ const COMMAND_DIALOG: Record<string, string> = {
 }
 
 export function CommandPaletteContainer(props: PiContainerProps) {
-  const { relay, ui, act, variant } = props
-  const open = ui.paletteOpen
+  if (!props.ui.paletteOpen) return null
+  return <OpenCommandPalette key={props.relay.settingsSession?.id} {...props} />
+}
+
+function OpenCommandPalette(props: PiContainerProps) {
+  const { relay, act, variant } = props
   const [paletteQuery, setPaletteQuery] = useState("")
-  useEffect(() => {
-    if (!open) setPaletteQuery("")
-  }, [open ])
-  const bodySearch = useBodySearch(relay, paletteQuery, open)
-  const older = useOlderSessionSearch(relay, open ? paletteQuery : null)
+  const bodySearch = useBodySearch(relay, paletteQuery, true)
+  const older = useOlderSessionSearch(relay, paletteQuery)
   const now = useNow(30_000)
   const { retention } = usePiSettingsPrefs()
   const sessions = useMemo(() => {
-    if (!open) return []
     const attention = attentionItemsOf({
       currentRoomId: relay.roomId,
       rooms: relay.rooms,
@@ -53,7 +53,7 @@ export function CommandPaletteContainer(props: PiContainerProps) {
     })
     return filterSessionsByRetention(matches.map(item => ({ ...item, online: item.row.online, busy: item.row.busy })),
       retention, now, relay.roomId)
-  }, [open, relay.roomId, relay.selectedDeviceId, relay.rooms, relay.dialogs, relay.uiPrompt, relay.turnEnd, relay.roomTurnEnds, relay.inbox, relay.selectedDevice, relay.devices, older.sessionsByDevice, paletteQuery, retention, now])
+  }, [relay.roomId, relay.selectedDeviceId, relay.rooms, relay.dialogs, relay.uiPrompt, relay.turnEnd, relay.roomTurnEnds, relay.inbox, relay.selectedDevice, relay.devices, older.sessionsByDevice, paletteQuery, retention, now])
   const windowed = useSearchWindow(sessions, paletteQuery, relay.selectedDeviceId)
   const choices = useMemo(() => windowed.rows.map(item => ({
     ...item, id: sidebarSessionKeyOf(item.deviceId, item.id),
@@ -69,7 +69,6 @@ export function CommandPaletteContainer(props: PiContainerProps) {
   const body: PiPaletteBodySection | undefined = section && (section.note || hits.length)
     ? { label: tpl`Body matches ${section.deviceName ? ` · ${section.deviceName}` : ""}`, hits, note: section.note }
     : undefined
-  if (!open) return null
   const reason = paletteOfflineReasonOf({
     authed: relay.authed,
     browserOnline: relay.browserOnline,

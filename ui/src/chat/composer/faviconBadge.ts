@@ -9,9 +9,10 @@
  *  Pure logic (badge shapes / title prefix / priority) lives in ./badgeMarks.ts with zero dependencies for node --test.
  */
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef } from "react"
 import {
   BADGE_COLOR,
+  BADGE_MARK,
   badgeKindOf,
   badgeTitle,
   completionBadgeSvg,
@@ -107,125 +108,81 @@ export interface UseCompletionBadgeOptions {
 
 export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseCompletionBadgeOptions = {}) {
   const { enabled = true, waitingEnabled = true, doneEnabled = true, errorEnabled = true, onlyWhenAway = true } = options
-  const [away, setAway] = useState(pageAway)
-  const [completionKind, setCompletionKind] = useState<Exclude<CompletionBadgeKind, "waiting"> | null>(null)
+  const signal = relay.turnEnd?.roomId === relay.roomId ? relay.turnEnd : null
+  const waitingCount = enabled && waitingEnabled ? waiting : 0
   const consumedRef = useRef(0)
-  const activeRef = useRef<CompletionBadgeKind | null>(null)
-  const baseTitleRef = useRef("")
-  /** Last full document.title string written by this hook: only overwrite our own version when restoring. */
-  const lastAppliedRef = useRef("")
+  const pending = useRef(false)
 
+  // A tab badge only affects browser chrome. Focus and interaction events
+  // should not cause the entire application to render again.
   useEffect(() => {
-    const update = () => setAway(pageAway())
-    document.addEventListener("visibilitychange", update)
-    window.addEventListener("focus", update)
-    window.addEventListener("blur", update)
-    return () => {
+    const seen = signal && signal.seq === consumedRef.current
+    if (signal && !seen) {
+      consumedRef.current = signal.seq
+      pending.current = true
+    }
+    const allowed = enabled && signal && (signal.error ? errorEnabled : doneEnabled)
+    let kind: CompletionBadgeKind | null = null
+    let restore: (() => void) | undefined
+    const detach = () => {
       document.removeEventListener("visibilitychange", update)
       window.removeEventListener("focus", update)
       window.removeEventListener("blur", update)
+      window.removeEventListener("pointerdown", update)
+      window.removeEventListener("keydown", update)
     }
-  }, [])
-
-  const signal = relay.turnEnd && relay.turnEnd.roomId === relay.roomId ? relay.turnEnd : null
-
-  // Keep the completion signal state machine inside an effect (never read ref during render):
-  // Light up when unfocused/hidden; consume immediately when visible so refocus/blur later won't show a stale badge.
-  // P13: "Always notify" lights up even when focused and consumes immediately; disabled prefs/event types consume silently.
-  useEffect(() => {
-    if (!signal) {
-      setCompletionKind(null)
-      return
+    const update = (event?: Event) => {
+      const acknowledged = event?.type === "focus" || event?.type === "pointerdown" || event?.type === "keydown"
+      if (!allowed || (!pageAway() && (onlyWhenAway || acknowledged))) pending.current = false
+      if (event && !pending.current) detach()
+      const completionKind = pending.current ? (signal?.error ? "error" : "done") : null
+      const next = badgeKindOf({ waiting: waitingCount, completion: completionKind })
+      if (next === kind) return
+      restore?.()
+      kind = next
+      restore = kind ? displayBadge(kind) : undefined
     }
-    if (signal.seq === consumedRef.current) return
-    const eventEnabled = signal.error ? errorEnabled : doneEnabled
-    const visible = enabled && eventEnabled && (away || !onlyWhenAway)
-    if (!visible) {
-      consumedRef.current = signal.seq
-      setCompletionKind(null)
-      return
+    update()
+    if (!pending.current) return restore
+    document.addEventListener("visibilitychange", update)
+    window.addEventListener("focus", update)
+    window.addEventListener("blur", update)
+    if (!onlyWhenAway) {
+      window.addEventListener("pointerdown", update)
+      window.addEventListener("keydown", update)
     }
-    setCompletionKind(signal.error ? "error" : "done")
-    if (!away) consumedRef.current = signal.seq
-  }, [signal, away, enabled, doneEnabled, errorEnabled, onlyWhenAway])
-
-  // Clear badges lit while focused under "Always notify" on the next click / keydown / focus (user has seen it).
-  useEffect(() => {
-    if (!completionKind || away || onlyWhenAway) return
-    const clear = () => setCompletionKind(null)
-    window.addEventListener("pointerdown", clear)
-    window.addEventListener("keydown", clear)
-    window.addEventListener("focus", clear)
     return () => {
-      window.removeEventListener("pointerdown", clear)
-      window.removeEventListener("keydown", clear)
-      window.removeEventListener("focus", clear)
+      detach()
+      restore?.()
     }
-  }, [completionKind, away, onlyWhenAway])
+  }, [signal, enabled, doneEnabled, errorEnabled, onlyWhenAway, waitingCount])
+}
 
-  // Effective badge kind: waiting always wins (highest priority); otherwise use the completion badge behavior.
-  const waitingCount = enabled && waitingEnabled ? waiting : 0
-  const kind = badgeKindOf({ waiting: waitingCount, completion: completionKind })
-
-  useEffect(() => {
-    if (kind) {
-      if (activeRef.current !== kind) {
-        // Re-baseline from the clean title: usePageTitle may have just written a ● / ✓ / ? prefix
-        baseTitleRef.current = stripTitleMark(document.title) || "pi"
-        paintFavicon(kind)
-      }
-      activeRef.current = kind
-      if (kind === "waiting") {
-        // usePageTitle owns the "? " prefix (it runs first): leave document.title alone to avoid "? ?" / "? ●" duplicates
-        lastAppliedRef.current = ""
-        return
-      }
-      const desired = badgeTitle(baseTitleRef.current, kind)
-      if (document.title !== desired) {
-        document.title = desired
-        lastAppliedRef.current = desired
-      }
-      return
+function displayBadge(kind: CompletionBadgeKind) {
+  paintFavicon(kind)
+  if (kind === "waiting") {
+    // usePageTitle owns the question mark, including while switching tabs.
+    return restoreFavicon
+  }
+  let baseTitle = stripTitleMark(document.title) || "pi"
+  let lastApplied = ""
+  const apply = () => {
+    // The title can change before the old observer is disconnected.
+    if (document.title.startsWith(BADGE_MARK.waiting)) return
+    baseTitle = stripTitleMark(document.title) || baseTitle
+    const desired = badgeTitle(baseTitle, kind)
+    if (document.title !== desired) {
+      document.title = desired
+      lastApplied = desired
     }
-    if (activeRef.current) {
-      activeRef.current = null
-      const current = document.title
-      // usePageTitle may have switched to a new session title while badged: only overwrite the exact version we wrote,
-      // never reverting a new title back to an old room name. Keep any title we didn't write (including new busy / ? prefixes).
-      if (lastAppliedRef.current && current === lastAppliedRef.current) {
-        document.title = baseTitleRef.current || stripTitleMark(current) || "pi"
-      }
-      lastAppliedRef.current = ""
-      restoreFavicon()
-    }
-  }, [kind])
-
-  // usePageTitle also rewrites the title on busy / waiting changes; re-apply the completion prefix from the clean title.
-  // Do not observe while waiting (usePageTitle exclusively owns the title to avoid stacking).
-  useEffect(() => {
-    if (!kind || kind === "waiting") return
-    const titleEl = document.querySelector("title")
-    if (!titleEl) return
-    const apply = () => {
-      const clean = stripTitleMark(document.title)
-      if (clean) baseTitleRef.current = clean
-      const desired = badgeTitle(baseTitleRef.current, kind)
-      if (document.title !== desired) {
-        document.title = desired
-        lastAppliedRef.current = desired
-      }
-    }
-    const observer = new MutationObserver(apply)
-    observer.observe(titleEl, { childList: true, characterData: true, subtree: true })
-    apply()
-    return () => observer.disconnect()
-  }, [kind])
-
-  useEffect(
-    () => () => {
-      activeRef.current = null
-      restoreFavicon()
-    },
-    [],
-  )
+  }
+  const observer = new MutationObserver(apply)
+  const titleEl = document.querySelector("title")
+  if (titleEl) observer.observe(titleEl, { childList: true, characterData: true, subtree: true })
+  apply()
+  return () => {
+    observer.disconnect()
+    if (lastApplied && document.title === lastApplied) document.title = baseTitle
+    restoreFavicon()
+  }
 }
