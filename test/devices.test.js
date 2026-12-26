@@ -1751,7 +1751,8 @@ test("cross-account viewer isolation: blocks actions, switches, broadcasts, inbo
   }
   assert.equal(roomAdmin.dialogRemoteAnswer, true);
   assert.equal(roomAdmin.askUserEnabled, true);
-  assert.equal(roomAdmin.approvalGateSwitch.enabled, true);
+  assert.equal((await adminExt.type("approval_gate_switch")).enabled, true);
+  assert.equal(roomAdmin.approvalGateSwitch, undefined);
   assert.equal(roomBob.dialogRemoteAnswer, undefined);
   assert.equal(roomBob.askUserEnabled, undefined);
   assert.equal(roomBob.approvalGateSwitch, undefined);
@@ -1859,3 +1860,42 @@ test("an unavailable device registry pauses token login and rotation without era
   assert.ok(restored.auth.ok);
   assert.equal(relay.index.credentials.readPending, false);
 });
+
+for (const registry of ["account", "device"]) {
+  test("a running relay recovers " + registry + " registrations on the same paired login after a storage error", async t => {
+    const relay = await boot();
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+    });
+    const viewer = await authedViewer(relay);
+    t.after(() => viewer.close());
+    const { result } = await pairDevice(relay, viewer, { id: DEV });
+    assert.equal(result.ok, true);
+    const online = await tokenLocal(relay, DEV, result.deviceToken);
+    t.after(() => online.c.close());
+    assert.ok(online.auth.ok);
+    registerDevice(online.c, { id: DEV });
+    await online.c.type("room_list", msg => msg.devices.some(d => d.id === DEV && d.online));
+    const file = registry === "device" ? relay.index._devicesFile("admin") : path.join(relay.index.dir, "index.jsonl");
+    const good = fs.readFileSync(file);
+    const marker = "LOCAL_SAMPLE_DO_NOT_DISCLOSE";
+    fs.appendFileSync(file, JSON.stringify({ kind: registry, name: marker }) + "\n");
+    const broken = fs.readFileSync(file);
+    const retry = await tokenLocal(relay, DEV, result.deviceToken);
+    t.after(() => retry.c.close());
+    assert.equal(retry.auth.ok, false);
+    assert.equal(retry.auth.code, "server_error");
+    assert.equal(retry.auth.retryable, true);
+    assert.equal(JSON.stringify(retry.auth).includes(marker), false);
+    assert.ok(relay.index.credentials.readPending);
+    assert.deepEqual(fs.readFileSync(file), broken);
+    fs.writeFileSync(file, good);
+    const same = await tokenLocal(relay, DEV, result.deviceToken);
+    t.after(() => same.c.close());
+    assert.ok(same.auth.ok);
+    assert.equal(relay.index.credentials.readPending, false);
+    assert.equal(relay.index.sessionPolicy("admin", DEV).mode, "all");
+    assert.deepEqual(fs.readFileSync(file), good);
+  });
+}

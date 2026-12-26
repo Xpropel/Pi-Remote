@@ -3169,7 +3169,7 @@ test("O2 switch delivery: relay caches switch value and re-sends it with gate st
   assert.equal(reSwitch.enabled, true, "bridge reconnect receives saved switch automatically");
 });
 
-test("G1/G2 switch delivery: relay saves current values (full approval gate config) and re-sends on bridge reconnect", async (t) => {
+test("G1 remains an account preference and G2 is a validated live action without replay", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const first = await local(relay);
@@ -3184,20 +3184,25 @@ test("G1/G2 switch delivery: relay saves current values (full approval gate conf
   const fwdAsk = await first.c.type("ask_user_switch");
   assert.equal(fwdAsk.enabled, true, "online bridge receives G1 switch immediately");
 
-  v.send({ type: "approval_gate_switch", id: "gate1", room: ROOM, enabled: true, tier: "list", tools: ["bash", 42, ""] });
+  for (const [i, args] of [{}, { enabled: "off" }, { enabled: false, tier: "bogus" },
+    { enabled: true, tier: "list", tools: ["bash", 42, ""] }].entries()) {
+    const id = "invalid-" + i;
+    v.send({ type: "approval_gate_switch", id, room: ROOM, ...args });
+    assert.equal((await v.type("ack", f => f.id === id)).code, "bad_args");
+  }
+  v.send({ type: "approval_gate_switch", id: "gate1", room: ROOM, enabled: true, tier: "list", tools: ["bash"] });
   const ack2 = await v.type("ack", (f) => f.id === "gate1");
   assert.equal(ack2.ok, true);
   const fwdGate = await first.c.type("approval_gate_switch");
   assert.equal(fwdGate.enabled, true);
   assert.equal(fwdGate.tier, "list");
-  assert.deepEqual(fwdGate.tools, ["bash"], "keeps only valid non-empty strings in tools");
-
-  // Invalid tier is stripped before forwarding; saved value updates accordingly.
-  v.send({ type: "approval_gate_switch", id: "gate2", room: ROOM, enabled: false, tier: "bogus" });
+  assert.deepEqual(fwdGate.tools, ["bash"]);
+  assert.equal(fwdGate.room, ROOM);
+  v.send({ type: "approval_gate_switch", id: "gate2", room: ROOM, enabled: false });
   await v.type("ack", (f) => f.id === "gate2");
   const fwdGate2 = await first.c.type("approval_gate_switch");
   assert.equal(fwdGate2.enabled, false);
-  assert.equal(fwdGate2.tier, undefined, "invalid tier stripped by relay");
+  assert.equal(fwdGate2.tier, undefined);
 
   // Missing room returns no_room just like dialog_answer_switch.
   v.send({ type: "ask_user_switch", id: "askX", room: "no-such-room", enabled: true });
@@ -3205,16 +3210,17 @@ test("G1/G2 switch delivery: relay saves current values (full approval gate conf
   assert.equal(ackX.ok, false);
   assert.equal(ackX.code, "no_room");
 
-  // Bridge reconnects: relay re-sends both saved frames.
+  // A new Pi process must retain its own configured approval setting.
   first.c.close();
   await v.type("room_offline");
   const second = await local(relay);
   t.after(() => second.c.close());
   const reAsk = await second.c.type("ask_user_switch");
   assert.equal(reAsk.enabled, true, "G1 re-sent on reconnect");
-  const reGate = await second.c.type("approval_gate_switch");
-  assert.equal(reGate.enabled, false, "G2 re-sent with latest saved value");
-  assert.equal(reGate.tier, undefined);
+  v.send({ type: "approval_gate_switch", id: "gate3", room: ROOM, enabled: true });
+  assert.ok((await v.type("ack", f => f.id === "gate3")).ok);
+  assert.equal((await second.c.type("approval_gate_switch")).enabled, true);
+  assert.equal(second.c.frames.filter(f => f.type === "approval_gate_switch").length, 1);
 });
 
 test("O2 receipt fallback: bridge disconnects after answer forward -> waiting viewer receives dialog_gone immediately", async (t) => {

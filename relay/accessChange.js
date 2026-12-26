@@ -2,7 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { ACCESS_FILE } = require("./access");
-const { allows, nextPolicy } = require("./sessionAccess");
+const { allows, nextPolicy, sourceChanged } = require("./sessionAccess");
 const { hostDisconnected } = require("./commands");
 const { send, errorFrame } = require("./wire");
 const { log, safeEqual, safeId } = require("./util");
@@ -67,13 +67,6 @@ function withdraw(context, entry, policy) {
   const { config, rooms, store, host, usage, fileCache } = context;
   const { id: deviceId, accountId } = entry;
   usage.withdraw(accountId, deviceId);
-  if (policy) {
-    rooms.schedule?.store.restrict(accountId, deviceId);
-    // Inbox entries are notifications, not a permanent message archive.
-    // Prune only those that no longer have a visible target.
-    if (rooms.inbox?.purgeSessions(accountId, item =>
-      (!item.deviceId || item.deviceId === deviceId) && !rooms.sharedTarget(item).shared)) rooms._flushInbox();
-  }
   rooms.archiveCache.drop(entry);
   fileCache.withdraw(accountId, deviceId);
   for (const viewer of rooms.viewers) {
@@ -99,7 +92,7 @@ function withdraw(context, entry, policy) {
   }
   for (const room of rooms.map.values()) {
     if (room.accountId !== accountId || room.deviceId !== deviceId) continue;
-    if (policy && allows(policy, room.cwd, room.platform)) continue;
+    if (policy && allows(policy, room.cwd, room.platform) && !sourceChanged(policy, room.cwd)) continue;
     const socket = room.local;
     room.local = null;
     room.online = false;
@@ -111,13 +104,21 @@ function withdraw(context, entry, policy) {
     rooms.reapShell(room.id);
     store.releaseCache?.(room.id);
   }
+  if (policy) {
+    rooms.schedule?.store.restrict(accountId, deviceId);
+    // Inbox entries are notifications, not a permanent message archive.
+    // Prune only those that no longer have a visible target.
+    if (rooms.inbox?.purgeSessions(accountId, item =>
+      (!item.deviceId || item.deviceId === deviceId) && !rooms.sharedTarget(item).shared)) rooms._flushInbox();
+  }
   entry.activeRoomId = null;
   entry.libraryRev = (entry.libraryRev || 0) + 1;
 }
 
 // Validate and persist a policy before accepting this connection as the
 // sole publisher. The public revision comes from the relay, never the
-// frame. Only a new authenticated connection may change the policy.
+// frame. Only a new authenticated connection may change the project
+// grant. The same publisher may update its effective history locations.
 function register(context, socket, device, registration) {
   const { index, config, rooms } = context;
   const { accountId, id } = device;
@@ -132,7 +133,10 @@ function register(context, socket, device, registration) {
       socket.close(4003, "The local profile restricts this device");
       return false;
     }
-    if (device.conn === socket && prior !== proposed) {
+    // The installer pins project access, not the locations of the
+    // project settings files. A source notification cannot widen it.
+    if (device.conn === socket && prior !== proposed &&
+        nextPolicy(prior, { ...registration, sessionSources: undefined }) !== prior) {
       send(socket, errorFrame("access_changed"), config);
       socket.close(4009, "Reconnect to change shared projects");
       return false;

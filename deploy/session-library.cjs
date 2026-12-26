@@ -276,8 +276,9 @@ function readArchive(file, options = {}) {
   return stream.collect(archiveSteps(file, options));
 }
 
-function readLibraryMetadata(file, current, index) {
-  return stream.collectAsync(archiveSteps(file, { requireHeader: true, metadataOnly: true, index }), current);
+function readLibraryMetadata(file, current, index, observed, admit) {
+  const steps = archiveSteps(file, { requireHeader: true, metadataOnly: true, index, observed, admit });
+  return observed && observed.size <= 65536n ? stream.collect(steps) : stream.collectAsync(steps, current);
 }
 
 function readLibraryPreview(file, current, index) {
@@ -296,11 +297,18 @@ function readFirstExcerpt(file, stat, entry) {
 function* archiveSteps(file, options) {
   const budget = options.textBudget || TEXT_BUDGET;
   const perMessage = options.perMessage || PER_MESSAGE;
-  const stat = fs.lstatSync(file);
+  const stat = options.observed ?? fs.lstatSync(file);
   if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
-  const parsed = stat.size > stream.LARGE
-    ? yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage, index: options.index })
-    : parseSessionRaw(yield* stream.contents(file, stat), { strict: false });
+  let parsed;
+  if (stat.size > stream.LARGE) {
+    parsed = yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage,
+      index: options.index, admit: options.admit });
+    if (!parsed) return null;
+  } else {
+    const raw = yield* stream.contents(file, stat, false, options.admit);
+    if (raw === null) return null;
+    parsed = parseSessionRaw(raw, { strict: false });
+  }
   const { header, entries, byId, leafId, name } = parsed;
   if (options.requireHeader && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
     throw diskError("bad_args", "Missing Pi session header");
@@ -322,26 +330,32 @@ function* archiveSteps(file, options) {
     messageCount++;
     if (!options.metadataOnly) messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
   }
-  const idFromName = sessionIdFromFileName(file);
+  const mtime = Number(stat.mtimeMs);
   const headerTs = header ? parseTimestampMs(header.timestamp) : undefined;
   const metadata = {
-    id: header && header.id ? String(header.id) : idFromName,
-    path: file,
+    id: header && header.id ? String(header.id) : sessionIdFromFileName(file),
+    path: options.metadataOnly ? "" : file,
     cwd: header && header.cwd ? String(header.cwd) : "",
     name: name || null,
     firstMessage,
     messageCount,
-    modified: new Date(stat.mtimeMs).toISOString(),
-    updatedAt: stat.mtimeMs,
-    sizeBytes: stat.size,
-    createdAt: headerTs !== undefined ? headerTs : stat.mtimeMs,
+    ...(!options.metadataOnly && { modified: new Date(mtime).toISOString() }),
+    updatedAt: mtime,
+    sizeBytes: Number(stat.size),
+    createdAt: headerTs !== undefined ? headerTs : mtime,
     parentSession: header && header.parentSession ? String(header.parentSession) : null,
     ...(lastModel ? { lastModel } : {}),
     ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
   // A cached index can reread the first user record for the excerpt.
   // Read the remaining selected records only for an actual preview.
-  if (options.metadataOnly) return JSON.parse(JSON.stringify(metadata));
+  if (options.metadataOnly) {
+    // Do not retain a slice of a large user message or duplicate the
+    // already-owned absolute path in every confirmed observation.
+    const detached = JSON.parse(JSON.stringify(metadata));
+    detached.path = file;
+    return detached;
+  }
   let used = 0;
   let start = messages.length;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -696,7 +710,8 @@ function* forkSteps(file, options) {
 
 /** Strip only a Pi date/time prefix. Underscores can be part of an id. */
 function sessionIdFromFileName(file) {
-  const base = String(file || "").split(/[\\/]/).pop().replace(/\.jsonl$/i, "");
+  const value = String(file || "");
+  const base = value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1).replace(/\.jsonl$/i, "");
   const id = base.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
   return /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) ? id : "";
 }
@@ -717,11 +732,12 @@ function filesInFolder(dir, onIncomplete, cache) {
     return previous.files;
   }
   const files = [];
+  const prefix = path.join(dir, path.sep);
   let valid = true;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.name.endsWith(".jsonl")) continue;
     if (!entry.isFile()) { valid = false; onIncomplete?.(); continue; }
-    files.push(path.join(dir, entry.name));
+    files.push(prefix === "." + path.sep ? entry.name : prefix + entry.name);
   }
   if (cache && valid && readStamp() === version) cache.next.set(dir, { version, files });
   return files;

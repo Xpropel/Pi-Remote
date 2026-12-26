@@ -1090,13 +1090,13 @@ class Rooms {
     this.dialogAnswerWaiters = new Map(); // aid -> { ws, origId, room, dialogId, timer } (O2 receipt correlation)
     this.dedupe = new Map();         // `${room}|${dedupeKey}` -> CommandEntry
     // Last viewer-set values of the three conversation switches (dialog
-    // remote answer / ask_user / approval gate), account-wide. Settings
+    // remote answer / ask_user), account-wide. Settings
     // surfaces present the trio as one global set, so an explicit set
     // applies to every room: viewer.js stamps the value onto all known
     // rooms, and this record covers rooms that register afterwards.
     // Memory only, like the per-room copies: a relay restart resets
     // every switch to the bridge defaults.
-    this.accountSwitches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined, approvalGateSwitch: undefined };
+    this.accountSwitches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined };
     this.accountSwitchesByAccount = new Map();
     this.deviceSnapshot = () => [];
     // Phase 4 T-1: account ackFp consensus lookup (acktrack.knownAckFp),
@@ -1118,7 +1118,7 @@ class Rooms {
     const key = typeof accountId === "string" && accountId ? accountId : DEFAULT_ACCOUNT;
     let switches = this.accountSwitchesByAccount.get(key);
     if (!switches) {
-      switches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined, approvalGateSwitch: undefined };
+      switches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined };
       this.accountSwitchesByAccount.set(key, switches);
     }
     return switches;

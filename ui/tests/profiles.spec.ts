@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openDataRelay } from "../../test/helpers/data-relay.mjs"
+import { decryptEnvelopeJson } from "../src/relay/contentDecrypt"
+import { openKeyedRoom } from "./keyedRoom"
 
 const load = createRequire(import.meta.url)
 const { respond } = load("../../deploy/lib/attach-profile.cjs")
@@ -188,6 +190,96 @@ for (const phone of [false, true]) {
       await expect(toggle).toBeDisabled()
       await expect(field).toHaveValue("")
       await expect(toggle).not.toBeChecked()
+    } finally {
+      await close()
+    }
+  })
+}
+
+for (const phone of [false, true]) {
+  test((phone ? "phone" : "desktop") + " session policy is sealed, read on demand and saved only after explicit review", async ({ page }) => {
+    const { host, room, roomKey, show, close, sealAckText, viewer } = await openKeyedRoom(page, phone)
+    const grant = { scope: "read-only", revision: "a".repeat(32), allowlist: ["first-rule"] }
+    const remote = { ...grant, revision: "b".repeat(32), allowlist: ["other-rule"] }
+    const key = await crypto.subtle.importKey("raw", roomKey, "AES-GCM", false, ["decrypt"])
+    const operations: string[] = []
+    const panel = page.locator("[data-session-policy]")
+    const phase = (value: string) => expect(panel).toHaveAttribute("data-session-policy", value)
+    const policy = async (command: string) => {
+      const frame = await host.type("command", (candidate: { command: string }) => candidate.command === command, 6000)
+      expect(frame.args.enc).toBe(1)
+      const { binding, ct } = frame.args
+      const request = await decryptEnvelopeJson(key, ct) as { type: string; room: string; command: string; binding: string; args: unknown }
+      expect(request).toMatchObject({ type: "room.command", room, command, binding })
+      return {
+        args: request.args,
+        result(data: object) {
+          const sealed = sealAckText(roomKey, JSON.stringify({ type: "room.result", room, command, binding, data }))
+          host.send({ type: "command_result", room, id: frame.id, ok: true, data: { enc: 1, binding, ct: sealed } })
+        },
+        conflict() {
+          host.send({ type: "command_result", room, id: frame.id, ok: false, code: "revision_conflict", error: "Changed" })
+        },
+      }
+    }
+
+    try {
+      host.ws.on("message", (raw: Buffer) => {
+        const msg = JSON.parse(String(raw))
+        if (msg.type === "command" && msg.command.endsWith("_approval_policy")) operations.push(msg.command)
+      })
+      await show()
+      await expect(page.locator('[data-cw-id="pi-composer-input"]:visible').first()).toBeVisible()
+      if (phone) {
+        await page.setViewportSize({ width: 320, height: 760 })
+        await page.getByRole("button", { name: "Home", exact: true }).first().click()
+      }
+      await page.getByRole("button", { name: "Settings", exact: true }).click()
+      expect(operations).toEqual([])
+      await page.getByRole("button", { name: /Approval & execution/ }).first().click()
+      const initial = await policy("get_approval_policy")
+      expect(initial.args).toEqual({})
+      initial.result(grant)
+      await phase("ready")
+      await expect(panel.locator('input[value="read-only"]')).toBeChecked()
+      await expect(panel.getByLabel("Full access", { exact: true })).toBeDisabled()
+      const entry = panel.getByLabel("Add auto-approve command")
+      const add = panel.getByRole("button", { name: "Add", exact: true })
+      const save = panel.getByRole("button", { name: "Save session policy" })
+      await expect(save).toBeDisabled()
+      await entry.fill("first-rule")
+      await add.click()
+      await expect(panel.getByRole("alert")).toContainText("already on the list")
+      await entry.fill("second-rule")
+      await add.click()
+      expect(operations).toEqual(["get_approval_policy"])
+      await save.click()
+      const first = await policy("set_approval_policy")
+      const draft = { scope: "read-only", allowlist: ["first-rule", "second-rule"] }
+      expect(first.args).toEqual({ expectedRevision: grant.revision, ...draft })
+      first.conflict()
+      await phase("conflict")
+      await expect(save).toBeDisabled()
+      await panel.getByRole("button", { name: "Read latest policy" }).click()
+      const next = await policy("get_approval_policy")
+      next.result(remote)
+      await phase("review")
+      await expect(panel.locator(".policy-current code")).toHaveText("other-rule")
+      await expect(panel.locator(".policy-rules code")).toHaveText(draft.allowlist)
+      await panel.getByRole("button", { name: "Keep my draft" }).click()
+      await phase("ready")
+      expect(operations).toEqual(["get_approval_policy", "set_approval_policy", "get_approval_policy"])
+      await save.click()
+      const last = await policy("set_approval_policy")
+      expect(last.args).toEqual({ expectedRevision: remote.revision, ...draft })
+      last.result({ ok: true, revision: "c".repeat(32), ...draft })
+      await phase("saved")
+      await expect(save).toBeDisabled()
+      expect(viewer.policyAuth.filter(item => item.startsWith("set_approval_policy:")))
+        .toEqual(Array(2).fill("set_approval_policy:" + (phone ? "signature" : "none")))
+      expect(viewer.policyAuth.filter(item => item.startsWith("get_approval_policy:")))
+        .toEqual(["get_approval_policy:none", "get_approval_policy:none"])
+      expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
     } finally {
       await close()
     }

@@ -97,7 +97,9 @@ export const memberEdit = model("MemberEdit", union(
   object({ ...editGuard, account: object({ version: revision, role, active: literal(false) }) }),
 ))
 export const invitation = model("Invitation", object({ id, name, code: credential, expires: timestamp, grantCount: integer() }))
-export const enrollment = model("Enrollment", object({ id, name, device: name, code: credential, expires: timestamp }))
+export const enrollment = model("Enrollment", object({
+  id, name, device: name, code: credential, expires: timestamp, version: revision, projectRevision: revision,
+}))
 // Known labels are selectable by independent clients. Keep the stored
 // action open to historic entries and precise deny_<reason> codes.
 export const auditLabels = [

@@ -223,7 +223,7 @@ function windowState(add, root, profile, pair, env) {
 
 function checkRegistrations(add, root, config) {
   // Never run migrations or reveal an account, ID, path or error detail
-  // in a shareable report. Both files can be absent on a fresh install.
+  // in a shareable report. These files can be absent on a fresh install.
   const recover = "Keep a private copy of the data folder. Check access and free space. Restore complete registration records from a verified backup before pairing again.";
   let failed = false;
   try {
@@ -231,11 +231,19 @@ function checkRegistrations(add, root, config) {
     const { safeKey } = require("../../relay/index.js");
     const dir = path.resolve(root, config.accountsDir || "data/accounts", safeKey(normalizeAccount(config.accountId)));
     for (const [kind, name, label] of [
+      ["account", "../index.jsonl", "Account registrations"],
+      ["device", "devices.jsonl", "Computer registrations"],
       ["viewer", "viewers.jsonl", "Viewer registrations"],
       ["token", "device-tokens.jsonl", "Device credentials"],
     ]) {
       const result = inspectCredentials(path.join(dir, name), kind);
       if (result === "verified" || result === "absent") continue;
+      if (result === "interrupted") {
+        add(kind + "_records", "warn", "registration_interrupted",
+          label + " end with an interrupted activity record.",
+          "Keep a private backup. The next successful update will save the unfinished line separately.");
+        continue;
+      }
       failed = true;
       add(kind + "_records", "fail", "registration_" + result, label + " could not be verified.", recover);
     }

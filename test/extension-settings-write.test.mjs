@@ -8,6 +8,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { createJiti } from "jiti"
 import config from "../deploy/lib/config-bridge.cjs"
+import { approvalPolicy, approvalQuery, approvalReceipt, approvalUpdate } from "../deploy/lib/contract.generated.mjs"
 import { editProfileFiles } from "../deploy/lib/config-io.cjs"
 
 const { AttachCommandError, validateProfilePatch, applyProfilePatch } = config
@@ -395,18 +396,20 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
   const ctxNoUi = { cwd: ws, hasUI: false }
 
   // 1. Default policy
-  assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), {
-    scope: "workspace",
-    allowlist: [],
-  })
+  const initial = await bridge.executeCommand("get_approval_policy", {})
+  assert.ok(approvalPolicy.is(initial))
+  assert.deepEqual(initial, { revision: initial.revision, scope: "workspace", allowlist: [] })
 
   // 2. read-only allows read-only tools and blocks write/exec even when the approval gate master switch is off
   const roRes = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: initial.revision,
     scope: "read-only",
     allowlist: ["git status", "npm test *"],
   })
+  assert.ok(approvalReceipt.is(roRes))
+  assert.notEqual(roRes.revision, initial.revision)
   assert.deepEqual(roRes, {
-    ok: true,
+    ok: true, revision: roRes.revision,
     scope: "read-only",
     allowlist: ["git status", "npm test *"],
   })
@@ -417,7 +420,9 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
   assert.equal(roBlockBash?.block, true, "bash stays blocked under read-only")
 
   // 3. workspace allows writes inside cwd and fails closed on escapes
-  await bridge.executeCommand("set_approval_policy", { scope: "workspace" })
+  const workspace = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: roRes.revision, scope: "workspace", allowlist: roRes.allowlist,
+  })
   assert.equal(
     await bridge.checkToolCallApproval({ toolName: "write", input: { path: path.join(ws, "ok.txt") } }, ctxNoUi),
     undefined,
@@ -454,26 +459,120 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
 
   // 5. full allows writes outside workspace (when gate is off) and rejects invalid scopes
   bridge.approvalGateEnabled = false
-  await bridge.executeCommand("set_approval_policy", { scope: "full" })
+  const full = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: workspace.revision, scope: "full", allowlist: workspace.allowlist,
+  })
   assert.equal(
     await bridge.checkToolCallApproval({ toolName: "write", input: { path: path.join(outside, "ok.txt") } }, ctxNoUi),
     undefined,
   )
   await assert.rejects(
-    () => bridge.executeCommand("set_approval_policy", { scope: "invalid-scope" }),
+    () => bridge.executeCommand("set_approval_policy", {
+      expectedRevision: full.revision, scope: "invalid-scope", allowlist: full.allowlist,
+    }),
     (e) => e.code === "bad_args",
   )
 })
 
-test("approval policy rejects a malformed combined update without changing the existing scope", async () => {
+function readApprovals(bridge) {
+  return bridge.executeCommand("get_approval_policy", {})
+}
+
+function saveApprovals(bridge, current, scope, allowlist) {
+  const args = { expectedRevision: current.revision, scope, allowlist }
+  assert.ok(approvalUpdate.is(args))
+  return bridge.executeCommand("set_approval_policy", args)
+}
+
+test("approval policy validates the whole reviewed change before publishing either field", async () => {
   const bridge = new ext.Bridge()
-  const expected = { scope: "read-only", allowlist: ["git status"] }
-  await bridge.executeCommand("set_approval_policy", expected)
-  for (const allowlist of [{}, [123], [""], ["bad\nentry"], ["x".repeat(161)], Array(65).fill("git status")]) {
-    await assert.rejects(
-      () => bridge.executeCommand("set_approval_policy", { scope: "workspace", allowlist }),
-      err => err.code === "bad_args",
-    )
-    assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), expected)
+  const first = await readApprovals(bridge)
+  const state = await saveApprovals(bridge, first, "read-only", ["Sample rule"])
+  assert.ok(approvalReceipt.is(state))
+  const expected = { revision: state.revision, scope: "read-only", allowlist: ["Sample rule"] }
+  const valid = { expectedRevision: state.revision, scope: "workspace", allowlist: [] }
+  for (const args of [null, [], { unknown: true }, { scope: state.scope }]) {
+    assert.equal(approvalQuery.is(args), false)
+    await assert.rejects(() => bridge.executeCommand("get_approval_policy", args), err => err.code === "bad_args")
   }
+  const badLists = [
+    {}, [123], [""], ["bad\nentry"], ["a".repeat(161)], Array.from({ length: 65 }, (_, i) => "rule " + i),
+    ["same", "same"], [" leading"], ["trailing "], ["line\u2028break"], ["a\u0085b"], ["a\u009fb"],
+  ]
+  for (const args of [
+    { scope: "workspace", allowlist: [] }, { ...valid, extra: false }, { ...valid, expectedRevision: "A".repeat(32) },
+    { expectedRevision: state.revision, scope: "workspace" }, { expectedRevision: state.revision, allowlist: [] },
+    { ...valid, scope: "other" }, ...badLists.map(allowlist => ({ ...valid, allowlist })),
+  ]) {
+    assert.equal(approvalUpdate.is(args), false)
+    await assert.rejects(() => bridge.executeCommand("set_approval_policy", args), err => err.code === "bad_args")
+    assert.deepEqual(await readApprovals(bridge), expected)
+  }
+})
+
+test("approval policy changes only on explicit save and concurrent reviewers cannot overwrite a newer policy", async () => {
+  const bridge = new ext.Bridge()
+  const a = await readApprovals(bridge)
+  const b = await readApprovals(bridge)
+  assert.ok(approvalPolicy.is(a))
+  assert.deepEqual(a, b)
+  assert.notEqual((await readApprovals(new ext.Bridge())).revision, a.revision)
+  const rules = ["Sample one", "示例二"]
+  const [success, conflict] = await Promise.allSettled([
+    saveApprovals(bridge, a, "read-only", rules),
+    saveApprovals(bridge, b, "workspace", []),
+  ])
+  assert.equal(success.status, "fulfilled")
+  assert.equal(conflict.status, "rejected")
+  assert.equal(conflict.reason.code, "revision_conflict")
+  const saved = success.value
+  assert.ok(approvalReceipt.is(saved))
+  assert.notEqual(saved.revision, a.revision)
+  rules.pop()
+  saved.allowlist.push("Changed copy")
+  const expected = { revision: saved.revision, scope: "read-only", allowlist: ["Sample one", "示例二"] }
+  const fresh = await readApprovals(bridge)
+  assert.deepEqual(fresh, expected)
+  fresh.allowlist.length = 0
+  assert.deepEqual(await readApprovals(bridge), expected)
+  const same = await saveApprovals(bridge, expected, expected.scope, expected.allowlist)
+  assert.deepEqual(same, { ok: true, ...expected })
+  const changed = await saveApprovals(bridge, same, expected.scope, [])
+  assert.notEqual(changed.revision, expected.revision)
+  assert.ok(approvalReceipt.is(changed))
+})
+
+test("approval policy keeps same-room decisions and starts each other session without temporary exemptions", async () => {
+  const bridge = new ext.Bridge()
+  const cwd = tempDir()
+  // Only local state transitions are exercised. No connection or tools.
+  for (const method of ["requestSync", "pushUsage", "noteSessionBound", "syncAskUserActivation"]) bridge[method] = () => {}
+  const bind = id => {
+    bridge.bindSession({ cwd, hasUI: false, sessionManager: { getSessionId: () => id, getCwd: () => cwd } })
+    assert.equal(bridge.roomId, id)
+  }
+  bind("session-one")
+  const first = await readApprovals(bridge)
+  const elevated = await saveApprovals(bridge, first, "full", ["Sample decision"])
+  bridge.approvalSessionAllow.add("sample")
+  bind("session-one")
+  assert.deepEqual(await readApprovals(bridge), {
+    revision: elevated.revision, scope: "full", allowlist: ["Sample decision"],
+  })
+  assert.equal(bridge.approvalSessionAllow.size, 1)
+  bind("session-two")
+  const second = await readApprovals(bridge)
+  assert.deepEqual(second, { revision: second.revision, scope: "workspace", allowlist: [] })
+  assert.notEqual(second.revision, elevated.revision)
+  assert.equal(bridge.approvalSessionAllow.size, 0)
+  bind("session-one")
+  const back = await readApprovals(bridge)
+  assert.notEqual(back.revision, second.revision)
+  assert.notEqual(back.revision, elevated.revision)
+  await assert.rejects(() => saveApprovals(bridge, elevated, "workspace", []), err => err.code === "revision_conflict")
+  const limited = await saveApprovals(bridge, back, "read-only", ["Sample rule"])
+  bind("session-three")
+  const third = await readApprovals(bridge)
+  assert.deepEqual(third, { revision: third.revision, scope: "read-only", allowlist: [] })
+  assert.notEqual(third.revision, limited.revision)
 })

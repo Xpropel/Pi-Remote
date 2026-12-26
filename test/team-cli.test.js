@@ -385,3 +385,104 @@ test("a dropped publication receipt is checked by reading the inventory and neve
   const audit = await f.owner.call("admin/audit");
   assert.equal(audit.items.filter(row => row.action === "publish_files").length, 1);
 });
+
+test("a noninteractive registration needs a private code file and can verify a lost receipt without the code", async t => {
+  const f = await service(t);
+  const dir = path.join(f.root, "recovery");
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Atlas", device: "Studio" });
+  const args = ["enroll", "--server", f.base, "--host-dir", dir];
+  assert.match(run(f.root, args, 1), /private_code_required/);
+  assert.match(run(f.root, [...args, "--share", "NOT_READ.md"], 1), /usage/);
+  assert.match(run(f.root, [...args, "--code", "not-a-credential"], 1), /usage/);
+  assert(!fs.existsSync(dir));
+
+  const command = async (extra, expected = 0) => {
+    const proc = spawn(process.execPath, ["--no-experimental-strip-types", cli, ...args, ...extra], {
+      env: { ...process.env, HOME: f.root, USERPROFILE: f.root }, timeout: 12000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    for (const stream of [proc.stderr, proc.stdout]) stream.on("data", buf => { output += buf; });
+    const [status] = await once(proc, "close");
+    assert.equal(status, expected);
+    assert(!/pt[miehs]1\.[0-9a-f]{32}\./i.test(output));
+    return output;
+  };
+  const source = path.join(f.root, "code.ptcode");
+  fs.writeFileSync(source, ticket.code, { mode: 0o600 });
+  assert.match(await command(["--code-file", source], 1), /confirmation_required/);
+  assert(!fs.existsSync(dir));
+  const output = await command(["--code-file", source, "--confirm", ticket.id]);
+  assert.match(output, /no initial access/);
+  assert.match(output, /--grant-owner/);
+  fs.unlinkSync(source);
+  const file = path.join(dir, "host.json");
+  const pending = path.join(dir, "host.pending.json");
+  fs.renameSync(file, pending);
+  const prior = fs.readFileSync(pending);
+  for (const option of [["--grant-owner"], ["--require-approval"], ["--code-file", source], ["--root", f.root], ["--confirm", ticket.id]]) {
+    assert.match(await command(["--resume", ...option], 1), /usage/);
+  }
+  assert(!fs.existsSync(file));
+  const version = (await f.owner.guard()).version;
+  assert.match(await command(["--resume"]), /Existing enrollment verified/);
+  assert(!fs.existsSync(pending));
+  assert(prior.equals(fs.readFileSync(file)));
+  assert.match(await command(["--resume"]), /Existing enrollment verified/);
+  assert.equal((await f.owner.guard()).version, version);
+  assert.equal((await f.owner.call("projects")).total, 0);
+  const device = (await f.owner.call("admin/projects")).items[0];
+  assert(device.enrolled && !device.approval && !device.owner);
+  await f.owner.call("admin/projects/" + device.id + "/replacements", {
+    ...await f.owner.guard(), projectRevision: device.revision,
+  });
+  fs.renameSync(file, pending);
+  assert.match(await command(["--resume"], 1), /enrollment_not_accepted/);
+  assert(prior.equals(fs.readFileSync(pending)));
+  assert(!fs.existsSync(file));
+});
+
+test("a terminal enrollment hides the code and rejects a pasted second line before allowing an explicit confirmation", {
+  skip: process.platform !== "linux" || !fs.existsSync("/usr/bin/script"),
+}, async t => {
+  const f = await service(t);
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Atlas", device: "Studio" });
+  const dir = path.join(f.root, "host");
+  // util-linux gives the child a genuine terminal. Nothing sensitive goes
+  // into the shell command, environment, typescript file or assertions.
+  const command = 'exec "$TEST_NODE" "$TEST_CLI" enroll --server "$TEST_SERVER" --host-dir "$TEST_HOST" --grant-owner';
+  async function register(early) {
+    const proc = spawn("/usr/bin/script", ["-qefc", command, "/dev/null"], {
+      env: { HOME: f.root, SHELL: "/bin/sh", PATH: process.env.PATH, TEST_NODE: process.execPath, TEST_CLI: cli,
+        TEST_SERVER: f.base, TEST_HOST: dir, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" },
+      stdio: ["pipe", "pipe", "pipe"], timeout: 12000,
+    });
+    let output = "", sent = false, answered = false;
+    for (const stream of [proc.stdout, proc.stderr]) stream.on("data", chunk => {
+      output += chunk;
+      if (!sent && output.includes("Paste the enrollment code")) {
+        sent = true;
+        proc.stdin.write(ticket.code + (early ? "\ryes\r" : "\r"));
+      }
+      if (!answered && output.includes("Type yes to confirm")) {
+        answered = true;
+        proc.stdin.write(early ? "no\r" : "yes\r");
+      }
+    });
+    const [status] = await once(proc, "close");
+    assert(sent);
+    assert(!/pt[miehs]1\.[0-9a-f]{32}\./i.test(output));
+    assert.equal(status, early ? 1 : 0);
+    if (!early) {
+      assert(answered);
+      assert(output.includes("all seven permissions") && output.includes("Owner") && output.includes("Atlas"));
+    }
+  }
+  await register(true);
+  assert(!fs.existsSync(dir));
+  assert.equal((await f.owner.call("projects")).total, 0);
+  await register(false);
+  assert(fs.existsSync(path.join(dir, "host.json")));
+  const project = (await f.owner.call("projects/" + ticket.id)).project;
+  assert.equal(project.bits, 127);
+  assert.equal(project.owner.id, f.owner.member.id);
+});

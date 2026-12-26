@@ -299,3 +299,77 @@ test("pending disk operations remain charged after the first cancelled worker st
   } finally { gate.resolve(); }
   assert.equal(await result, "AbortError");
 });
+
+function retentionFixture(t) {
+  const { dir, store, file } = open(t);
+  const rooms = { map: new Map(), peek(id) { return this.map.get(id); } };
+  const options = { dataDir: store.dir, rooms, store, retentionDays: 30 };
+  const old = (id, suffix) => {
+    const name = file(id, suffix);
+    fs.writeFileSync(name, header);
+    fs.utimesSync(name, 1, 1);
+    return name;
+  };
+  return { dir, file, store, options, rooms, old };
+}
+
+test("retention preserves an older sealed prefix when a current active file appears during the walk", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { store, file, old, options } = retentionFixture(t);
+  await store.prewarmReady();
+  const first = old("a", "0001.jsonl");
+  for (let i = 0; i < 240; i++) fs.writeFileSync(file("z" + i), header);
+  const stat = fs.statSync;
+  const lstat = fs.lstatSync;
+  let restored = false;
+  function stageRestore(fn, name, rest) {
+    const version = fn(name, ...rest);
+    if (name === first && !restored) {
+      restored = true;
+      queueMicrotask(() => fs.writeFileSync(file("a"), meta("new")));
+    }
+    return version;
+  }
+  t.mock.method(fs, "statSync", (name, ...rest) => stageRestore(stat, name, rest));
+  t.mock.method(fs, "lstatSync", (name, ...rest) => stageRestore(lstat, name, rest));
+  assert.equal(await sweepInBackground(options), 0);
+  assert.equal(restored, true);
+  assert.equal(fs.readFileSync(file("a"), "utf8"), meta("new"));
+  assert.equal(fs.readFileSync(first, "utf8"), header);
+});
+
+test("retention never separates a migration from its active generation or expires an active numbered room", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { dir, store, options, old, rooms } = retentionFixture(t);
+  await store.prewarmReady();
+  const protectedFiles = [];
+  for (const [i, kind] of ["migrate", "incoming", "append"].entries()) {
+    const id = "editing-" + i;
+    protectedFiles.push(old(id));
+    const marker = join(dir, "." + kind + "!" + id + "!aabbccddeeff" + (i ? "" : "!new") + ".tmp");
+    fs.writeFileSync(marker, "pending");
+    protectedFiles.push(marker);
+  }
+  protectedFiles.push(old("current.0001"));
+  rooms.map.set("current.0001", { online: true, viewers: new Set() });
+  const unrelated = old("archived");
+  assert.equal(await sweepInBackground(options), 1);
+  assert.equal(fs.existsSync(unrelated), false);
+  for (const name of protectedFiles) assert.equal(fs.existsSync(name), true);
+});
+
+test("a background expiry pass never synchronously lists workspaces or loses later batches to its own changes", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { dir, store, options, old } = retentionFixture(t);
+  await store.prewarmReady();
+  for (let i = 0; i < 177; i++) old("r" + i);
+  let syncReads = 0;
+  const original = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", function (folder, ...rest) {
+    if (folder === dir) syncReads++;
+    return original.call(this, folder, ...rest);
+  });
+  assert.equal(await sweepInBackground(options), 177);
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal(syncReads, 0);
+});

@@ -12,7 +12,7 @@ const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
-const { BASE, failure } = require("./protocol/models.mjs");
+const { BASE, failure, hasTeamCredential } = require("./protocol/models.mjs");
 const { sockets } = require("./protocol/events.mjs");
 const { openapi } = require("./protocol/openapi.cjs");
 const { resolve, execute } = require("./routes");
@@ -33,6 +33,7 @@ function serverOrigin(value) {
   try {
     const clean = value.trim().replace(/\/?\?team=1$/, "");
     const url = new URL(clean);
+    check(!hasTeamCredential(clean) && !hasTeamCredential(url.origin), "invalid_origin");
     check(originOK(url) && /^https?:\/\/[^/?#@\\\s]+\/?$/i.test(clean), "invalid_origin");
     return url.origin;
   } catch { throw new TeamError("invalid_origin"); }

@@ -2,7 +2,7 @@
 // as well as the request and result types consumed by the web application.
 import { array, bool, choice, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
 import {
-  BASE, VERSION, auditEntry, auditLabels, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
+  BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, memberEdit, receipt, rejectionReason, revision, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
   hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
@@ -116,6 +116,9 @@ export const operations = {
     version: revision, member: entry, project: granted,
   })),
   devices: read("admin/projects", "admin", object({ version: revision, ...collection(device) }), deviceQuery),
+  device: read("admin/projects/{projectId}", "admin", object({
+    version: revision, enrollmentVersion: nullable(revision), memberId: id, bits, project: device,
+  })),
   projectMembers: read("admin/projects/{projectId}/members", "admin", object({
     projectId: id, projectRevision: revision, version: revision, owner, ...collection(projectMember),
   }), directoryQuery),

@@ -919,47 +919,42 @@ export function bridgeSetApprovalGate(bridge: any, cfg: any) {
   }
 }
 
-/** Read or update extension-side approval policy for the current room (execution scope + bash allowlist). */
-export function bridgeGetApprovalPolicy(bridge: any) {
-  return { scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+/** Return a copy of the running session's policy, including its opaque revision. */
+export function bridgeGetApprovalPolicy(bridge: any, args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
+    throw new RemoteError("bad_args", "Approval settings take an empty query");
+  }
+  const { revision, scope, allowlist } = bridge.approvalPolicy;
+  return { revision, scope, allowlist: [...allowlist] };
 }
 
 export function bridgeSetApprovalPolicy(bridge: any, args: any) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 3 ||
+      !Object.hasOwn(args, "expectedRevision") || !Object.hasOwn(args, "scope") || !Object.hasOwn(args, "allowlist") ||
+      typeof args.expectedRevision !== "string" || !/^[a-f0-9]{32}$/.test(args.expectedRevision) ||
+      !(APPROVAL_SCOPES as readonly string[]).includes(args.scope) ||
+      !Array.isArray(args.allowlist) || args.allowlist.length > 64) {
+    throw new RemoteError("bad_args", "Save the complete approval policy with its reviewed revision");
   }
-  // Validate the entire change before publishing either field. A rejected
-  // combined update must not relax a previously active restriction.
-  let scope = bridge.approvalScope;
-  let allowlist = bridge.approvalCommandAllowlist;
-  if (args.scope !== undefined) {
-    if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
-      throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
+  const scope: ApprovalPolicyScope = args.scope;
+  const allowlist: string[] = args.allowlist;
+  const seen = new Set<string>();
+  for (const entry of allowlist) {
+    if (typeof entry !== "string" || !entry || entry.length > 160 || entry.trim() !== entry ||
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(entry) || seen.has(entry)) {
+      throw new RemoteError("bad_args", "Each approval entry must be a unique single line of 1–160 characters");
     }
-    scope = args.scope as ApprovalPolicyScope;
+    seen.add(entry);
   }
-  if (args.allowlist !== undefined) {
-    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
-    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "Too many allowlist entries (limit: 64)");
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const rawItem of args.allowlist) {
-      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "Each allowlist entry must be a string");
-      const text = rawItem.trim();
-      if (!text || text.length > 160 || /[\u0000-\u001f\u007f]/.test(text)) {
-        throw new RemoteError("bad_args", "Invalid allowlist command (must be 1-160 characters with no control characters)");
-      }
-      if (!seen.has(text)) {
-        seen.add(text);
-        out.push(text);
-      }
-    }
-    allowlist = out;
+  const prior = bridge.approvalPolicy;
+  if (args.expectedRevision !== prior.revision) {
+    throw new RemoteError("revision_conflict", "Approval settings changed. Review the current policy before saving.");
   }
-  bridge.approvalScope = scope;
-  bridge.approvalCommandAllowlist = allowlist;
-  log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
-  return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+  if (scope !== prior.scope || allowlist.length !== prior.allowlist.length ||
+      allowlist.some((entry, i) => entry !== prior.allowlist[i])) {
+    bridge.replaceApprovalPolicy(scope, allowlist);
+  }
+  return { ok: true, ...bridgeGetApprovalPolicy(bridge, {}) };
 }
 
 /** tool_call approval verdict (section 4): return undefined to allow, or { block:true, reason } to block.

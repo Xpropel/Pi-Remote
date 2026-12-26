@@ -1,7 +1,7 @@
 "use strict";
 const { hash } = require("node:crypto");
 const { safeId } = require("./util");
-const { validate, allows } = require("./sessionAccess");
+const { validate, allows, sourceChanged } = require("./sessionAccess");
 const { normalizeSession, tombstone, sameLibrary, observedPath } = require("./catalogRows");
 const { openDatabase, transaction, revision, putRows, unpack, prepareWriter, fileInfo, unavailable } = require("./catalogDatabase");
 
@@ -108,15 +108,15 @@ class CatalogStore {
     if (policy.revision !== this.access) {
       const tag = revision();
       transaction(this.db, () => {
-        if (this.access !== policy.previous) {
+        if (this.access !== policy.previous || policy.sourceChanges === true || policy.sources?.root === null) {
           this.sql("UPDATE entries SET visible=0 WHERE visible=1").run();
         } else {
           if (this.access) this.sql("UPDATE entries SET visible=0 WHERE visible=1 AND gone=1").run();
-          if (policy.mode === "projects") {
+          if (policy.mode === "projects" || policy.sourceChanges?.length || policy.sources?.overrides.length) {
             const blocked = [];
             for (const row of this.sql(`SELECT id, json_extract(body,'$.cwd') AS cwd,
               json_extract(body,'$.fileRevision') AS source FROM entries WHERE visible=1 AND gone=0`).iterate()) {
-              if (!row.source || !allows(policy, row.cwd)) blocked.push(row.id);
+              if (!row.source || !allows(policy, row.cwd) || sourceChanged(policy, row.cwd)) blocked.push(row.id);
             }
             if (blocked.length) {
               this.sql("UPDATE entries SET visible=0 WHERE id IN (SELECT value FROM json_each(?))")
@@ -353,7 +353,7 @@ class CatalogStore {
 
     for (const item of sessions) {
       seen.add(item.id);
-      if (this.policy?.mode === "projects" && !allows(this.policy, item.cwd)) return missing("session_outside_root");
+      if (this.policy && !allows(this.policy, item.cwd)) return missing("session_outside_root");
       const record = fresh ? null : this.stored(item.id);
       const previous = unpack(record);
       const withheld = record?.visible === 0;

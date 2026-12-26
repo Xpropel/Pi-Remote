@@ -55,9 +55,9 @@ export class RelayActions {
     return /^action-[0-9]+$/.test(id) && !this.pending.has(id)
   }
 
-  send<F extends RelayAction>(
+  async send<F extends RelayAction>(
     ws: SocketLike | null,
-    channel: Pick<CommandChannel, "acceptsFrame">,
+    channel: Pick<CommandChannel, "acceptsFrame" | "authorizeGate">,
     frame: F,
     signal?: AbortSignal,
   ): Promise<Reply<F>> {
@@ -65,7 +65,10 @@ export class RelayActions {
     if (!ws || ws.readyState !== 1) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
     const id = "action-" + ++this.seq
     let data: string
-    try { data = JSON.stringify({ ...frame, id }) }
+    const request = { ...frame, id }
+    const approved = request.type === "approval_gate_switch" ? await channel.authorizeGate(ws, request) : request
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
+    try { data = JSON.stringify(approved) }
     catch { return Promise.reject(new RelayError("bad_args", t("Request failed"))) }
     if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
     const timer = setTimeout(() => {

@@ -2789,6 +2789,141 @@
     "AccessRevision": {
       "$ref": "#/$defs/Token32"
     },
+    "ApprovalGate": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tier": {
+          "enum": [
+            "high-risk",
+            "all-non-readonly",
+            "list"
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^(?!\\s)(?!.*\\s$)[^\\p{Cc}\\u2028\\u2029]+$"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalQuery": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "ApprovalPolicy": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "$ref": "#/$defs/Token32"
+        },
+        "scope": {
+          "enum": [
+            "read-only",
+            "workspace",
+            "full"
+          ]
+        },
+        "allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^(?!\\s)(?!.*\\s$)[^\\p{Cc}\\u2028\\u2029]+$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "revision",
+        "scope",
+        "allowlist"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalUpdate": {
+      "type": "object",
+      "properties": {
+        "expectedRevision": {
+          "$ref": "#/$defs/Token32"
+        },
+        "scope": {
+          "enum": [
+            "read-only",
+            "workspace",
+            "full"
+          ]
+        },
+        "allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^(?!\\s)(?!.*\\s$)[^\\p{Cc}\\u2028\\u2029]+$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "expectedRevision",
+        "scope",
+        "allowlist"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalReceipt": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "revision": {
+          "$ref": "#/$defs/Token32"
+        },
+        "scope": {
+          "enum": [
+            "read-only",
+            "workspace",
+            "full"
+          ]
+        },
+        "allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^(?!\\s)(?!.*\\s$)[^\\p{Cc}\\u2028\\u2029]+$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "ok",
+        "revision",
+        "scope",
+        "allowlist"
+      ],
+      "additionalProperties": false
+    },
     "Cursor": {
       "type": "string",
       "minLength": 1,
@@ -8423,6 +8558,62 @@
         "maxParts",
         "maxRows",
         "maxBytes"
+      ],
+      "additionalProperties": false
+    },
+    "CatalogSources": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "anyOf": [
+            {
+              "const": null
+            },
+            {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]+$"
+            }
+          ]
+        },
+        "overrides": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "project": {
+                "type": "string",
+                "minLength": 64,
+                "maxLength": 64,
+                "pattern": "^[0-9a-f]+$"
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "const": null
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64,
+                    "pattern": "^[0-9a-f]+$"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "project",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 1024
+        }
+      },
+      "required": [
+        "root",
+        "overrides"
       ],
       "additionalProperties": false
     },

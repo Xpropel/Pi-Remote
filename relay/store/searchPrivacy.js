@@ -6,7 +6,8 @@ const { forArchive, selected, sameDirectory } = require("./roomDirectory");
 const { stamp, sameVersion } = require("./pressure");
 const { encMetaOf, safeRoomId, ROOM_FILE_MAX_BYTES } = require("./codec");
 const { limits } = require("../protocol.json");
-const { projectKey } = require("../sessionAccess");
+const { projectKey, validate } = require("../sessionAccess");
+const { sourceFor } = require("../sessionSources");
 
 // A plaintext search, preview or export cannot rely on the host preference
 // alone. Previous generations can be encrypted, even with a plain first
@@ -149,7 +150,9 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
       proof.protected = true;
       continue;
     }
-    const target = { deviceId, accountId, platform, cwd: row.cwd, project };
+    const source = device.sessionPolicy && sourceFor(validate(device.sessionPolicy), project);
+    if (source === null) { proof.protected = true; continue; }
+    const target = { deviceId, accountId, platform, cwd: row.cwd, project, source };
     // Include flat, unclassified, grouped and exact native locations.
     // A currently pinned file can still be finishing its first flush.
     for (const dir of [store._ownedDir(target), store._groupedDir(target),

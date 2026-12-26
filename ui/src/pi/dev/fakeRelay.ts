@@ -53,6 +53,7 @@ function defaults(): Relay {
     sessionsByDevice: {},
     sessionsLoading: false,
     sessionPages: {},
+    locateSession: async () => null,
     loadMoreSessions: noop,
     retrySessions: noop,
     searchOlderSessions: undefined,

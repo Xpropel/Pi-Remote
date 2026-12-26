@@ -56,20 +56,23 @@ Open the team origin in a browser or enter its address in the app. The server ac
 
 ## Add the first project
 
-1. As an administrator, open **Manage members → Projects → Register project**. Choose a device label and project name. Confirm using your own member key. Send the one-time **enrollment code** to the device owner. It cannot be used for member login.
-2. On the device, use a dedicated restricted OS account. In a separate checkout run `npm ci` and install Pi with `npm install -g @earendil-works/pi-coding-agent`. The worker requires Pi 1.10.0 or newer installed by npm on PATH. Pi 1.10.0 requires at least Node 22.19. Save the enrollment code in a private file outside the project. On Unix use mode 0600.
-3. Register the directory. Check the team, requester, device, project and snapshots shown on the local terminal before typing `yes`. Use a fresh host directory per project. Keep this directory private. The example uses the requesting administrator as the initial project owner.
+1. As an administrator, choose **Set up projects** on an empty home screen. If nothing has been registered, the registration form opens directly. Otherwise use **Manage members → Projects → Register project**. Choose a device label and project name. Confirm using your own member key. Send the one-time **enrollment code** privately to the device owner. It cannot be used for member login.
+2. On the device, use a dedicated restricted OS account. In a separate checkout run `npm ci` and install Pi with `npm install -g @earendil-works/pi-coding-agent`. The worker requires Pi 1.10.0 or newer installed by npm on PATH. Pi 1.10.0 requires at least Node 22.19.
+3. Use a new private host directory for this project. Run the command below. Check the displayed server address, then paste the code at the hidden prompt and press Enter. Verify the team, requesting administrator, device, project, files and initial permissions. Only then type `yes` and press Enter. Both inputs are hidden.
 
 ```sh
 npm run team -- enroll --server https://group.example.net \
-  --root "$HOME/work/atlas" --host-dir "$HOME/team-hosts/atlas" \
-  --code-file "$HOME/atlas.ptcode" --grant-owner
+  --host-dir "$HOME/team-hosts/atlas"
 ```
 
-- `--grant-owner` designates the **requesting administrator** as contact and gives that member all seven rights on this project. Omit it to start with no grants. If you are the only administrator you cannot grant yourself access in the editor. The local device owner can grant it at enrollment.
-- `--share README.md` optionally shares that text file as a snapshot. Repeat for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. Check files manually for other sensitive information. Local edits stay private until you publish an update.
+- **Nobody gets project access by default.** An administrator can grant access to other people. If there is only one administrator and they should get full access, the device owner can add `--grant-owner` to this command. Verify the requester’s name first. This assigns the **requesting administrator** as contact and grants all seven permissions on this project.
+- No workspace directory is needed for text chat. To share a snapshot, add `--root "$HOME/work/atlas" --share README.md`. Repeat `--share` for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. Check files manually for other sensitive information. Local edits stay private until you publish an update.
 - Add `--require-approval` to require a different authorized reviewer for every message, including scheduled ones. Have at least two members with the right grants before enabling it.
-- If a code is lost or expires, choose **New enrollment code**. In a noninteractive setup `--confirm PROJECT_ID` must match the verified registration. Delete the spent code file after enrollment.
+- For automation, place the code in a private file outside the workspace, with mode 0600 on Unix. Add `--code-file "$HOME/atlas.ptcode" --confirm PROJECT_ID` using the exact verified project ID. Delete the spent file after enrollment. Never put a code in the command line or shell history. If an unused code is lost or expires, choose **New enrollment code**.
+
+**Device setup command** shows a copyable command for a POSIX shell or PowerShell. It uses a new private directory under the device user’s home folder and excludes the code and optional permission flags. If the device is on a different computer, replace a loopback address with the trusted team HTTPS address.
+
+Keep the registration window open to follow the result. If another administrator issues a replacement code or retires the project, the old code disappears. After the device is verified, **Open project** appears only if your current account has access. The worker can still be offline until Pi is configured and started.
 
 ### Update shared files on the enrolled device
 
@@ -89,7 +92,14 @@ To withdraw all snapshots, use `snapshots --host-dir "$HOME/team-hosts/atlas" --
 
 ### Recover an interrupted enrollment
 
-The worker saves a private `host.pending.json` before asking the server to consume the enrollment code. If confirmation fails, keep that directory and repeat the same enroll command with the same server and code file. A successful check activates the original key. Do not share the pending file. Upgrade the worker and server together.
+The worker saves a private `host.pending.json` before asking the server to consume the enrollment code. If the result is uncertain, keep the private directory intact and run the following verification. Use the original server address. No code is required.
+
+```sh
+npm run team -- enroll --server https://group.example.net \
+  --host-dir "$HOME/team-hosts/atlas" --resume
+```
+
+This checks whether the same team and project have already accepted the stored key. On success the worker activates that key locally. The check cannot enroll a new device, grant permissions or publish files. If the server cannot confirm the device, check with the administrator. A never-accepted enrollment can be retried with the original code and settings. Keep the private files confidential and upgrade the worker and server together.
 
 If the host directory has been lost, an administrator can use **Projects → Replace device**, verify their own member key, and give the replacement enrollment code to the device owner privately. This preserves shared conversations, disconnects the old worker, stops unfinished work and clears grants and file snapshots. Verify the new host, then regrant access deliberately. **Revoke project** retires the project instead.
 

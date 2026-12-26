@@ -59,9 +59,15 @@ export function sidebarRowForKey(
   const at = key.lastIndexOf("::")
   const deviceId = at >= 0 ? key.slice(0, at) : null
   const id = at >= 0 ? key.slice(at + 2) : key
+  return entryForAddress(sidebarSessionsOf(devices, rooms, sessionsByDevice), id, deviceId)
+}
+
+/** A bare session ID can match two computers. Only a unique, scoped
+ * address can identify the intended entry. */
+export function entryForAddress(sessions: readonly PiDeviceListedSession[], id: string, deviceId?: string | null) {
   if (!id) return null
   let match: PiDeviceListedSession | null = null
-  for (const row of sidebarSessionsOf(devices, rooms, sessionsByDevice)) {
+  for (const row of sessions) {
     if (row.id !== id || (deviceId && row.deviceId !== deviceId)) continue
     if (match) return null
     match = row

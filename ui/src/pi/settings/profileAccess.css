@@ -49,3 +49,19 @@
 .profile-access-row > button:disabled { cursor: default; opacity: .55; }
 .profile-access-row > button:focus-visible { outline: 2px solid var(--st-accent); }
 .profile-access-row > button:not(:disabled):hover { background: var(--st-tint-hover); }
+
+/* The initial prompt may require host tool privileges before it starts.
+ * This form lives in the composer, outside the settings theme root. */
+.profile-access.is-composer {
+  --st-divider: var(--cw-divider);
+  --st-tint-bg: var(--cw-surface);
+  --st-raised-bg: var(--cw-bg);
+  --st-text-1: var(--cw-text);
+  --st-text-2: var(--cw-text-2);
+  --st-text-3: var(--cw-text-3);
+  --st-tint-hover: var(--cw-surface);
+  --st-accent: var(--cw-blue);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.profile-access.is-composer .profile-access-row > button { min-height: 44px; }

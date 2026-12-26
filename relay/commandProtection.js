@@ -7,6 +7,13 @@ const { sameEncMeta } = require("./store/codec");
 const { validCiphertext, validBinding } = require("./protectedPayload");
 const { hasCap } = require("./wire");
 const { terminalRequest, terminalReply } = require("./terminal");
+const { approvalQuery, approvalPolicy, approvalUpdate, approvalReceipt } = require("./api/contract.mjs");
+
+function validPlainApproval(command, args) {
+  if (command === "get_approval_policy") return approvalQuery.is(args ?? {});
+  if (command === "set_approval_policy") return approvalUpdate.is(args);
+  return true;
+}
 
 const protectedCommands = new Set(sealedRoomCommands);
 const argumentFields = new Set(["enc", "binding", "cid", "ct"]);
@@ -41,7 +48,7 @@ function commandProtection(keys, viewer, room, frame, meta) {
   }
   if (!meta) {
     if (args?.enc != null || args?.ct != null || room.contentKeyHost) return { code: "crypto_required" };
-    return { plain: true };
+    return command === "set_approval_policy" ? { plain: true, update: args } : { plain: true };
   }
   if (!hasCap(viewer, "crypto.content") || args?.enc !== 1 || !viewer._state?.ackFp ||
       !keys.current(viewer) || (room.local && !canSend(keys, viewer, room))) return { code: "crypto_required" };
@@ -82,6 +89,16 @@ function commandReply(entry, frame, store, config) {
   if (grant?.terminal) return terminalReply(entry, frame, store);
   if (grant?.plain) {
     if (entry.room.contentKeyHost || entry.room.sealing || store.encInfo(entry.room.id)) return safeFailure("crypto_required");
+    if (entry.command === "get_approval_policy" || entry.command === "set_approval_policy") {
+      if (entry.local !== entry.room.local || frame.room !== entry.room.id) return safeFailure("session_switched");
+      if (frame.ok === false) return safeFailure(frame.code);
+      const output = entry.command === "get_approval_policy" ? approvalPolicy : approvalReceipt;
+      if (frame.ok !== true || !output.is(frame.data)) return safeFailure("invalid_response");
+      const sent = grant.update;
+      if (sent && (frame.data.scope !== sent.scope || frame.data.allowlist.length !== sent.allowlist.length ||
+          frame.data.allowlist.some((item, index) => item !== sent.allowlist[index]))) return safeFailure("invalid_response");
+      return { ok: true, data: frame.data };
+    }
     return null;
   }
   if (!grant) {
@@ -102,4 +119,4 @@ function commandReply(entry, frame, store, config) {
   return { ok: true, data };
 }
 
-module.exports = { commandProtection, commandReply, canDispatch };
+module.exports = { commandProtection, commandReply, canDispatch, canSend, validPlainApproval };

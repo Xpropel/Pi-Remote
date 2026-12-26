@@ -44,7 +44,7 @@ export function useMessageRetry(relay: Relay) {
     void (async () => {
       try {
         const expected = relay.lazySession ? item.expectedSelection ?? {} : await prepareInitialPrompt({
-          ...item.expectedSelection, roomId, run: relay.runCommand, active: ticket.active,
+          ...item.expectedSelection, roomId, run: relay.runCommand, active: ticket.active, canSetTools: relay.adminAccess !== "required",
         })
         if (expected && ticket.active()) {
           if (item.cid) relay.retractNoticeScope(`first-send:${item.cid}`)

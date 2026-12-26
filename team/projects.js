@@ -54,6 +54,13 @@ function snapshotChanges(current, proposed, same = (a, b) => a.bytes === b.bytes
 }
 
 class Projects extends Membership {
+  registration(issuer, project) {
+    return {
+      id: project.id, name: project.name, device: project.device,
+      version: this.db.team().version, projectRevision: project.revision,
+      ...this.issueCode(issuer, project.id, "enrollment"),
+    };
+  }
   propose(actor, body) {
     exact(body, ["version","proof","device","name"]);
     return this.db.write(() => {
@@ -66,7 +73,7 @@ class Projects extends Membership {
       this.db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,?,?,1,1)", id, device, name);
       this.bump();
       this.db.audit(actor.id, "register_project", id);
-      return { id, name, device, ...this.issueCode(actor.id, id, "enrollment") };
+      return this.registration(actor.id, { id, name, device, revision: 1 });
     });
   }
   renewProject(actor, id, body) {
@@ -78,7 +85,7 @@ class Projects extends Membership {
       this.checkRevision(p, body.projectRevision);
       this.bump();
       this.db.audit(actor.id, "renew_registration", id);
-      return { id, name: p.name, device: p.device, ...this.issueCode(actor.id, id, "enrollment") };
+      return this.registration(actor.id, p);
     });
   }
   resetHost(actor, id, body, outcome = {}) {
@@ -94,7 +101,7 @@ class Projects extends Membership {
       this.unbind(id, false, outcome);
       this.bump();
       this.db.audit(actor.id, "reset_host", id);
-      return { id, name: p.name, device: p.device, ...this.issueCode(actor.id, id, "enrollment") };
+      return this.registration(actor.id, { ...p, revision: p.revision + 1 });
     });
   }
   unbind(id, revoke, outcome) {

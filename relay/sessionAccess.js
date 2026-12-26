@@ -4,6 +4,7 @@
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { normalizePlatform } = require("./devicePaths");
+const sources = require("./sessionSources");
 
 const VALID = new WeakSet();
 const KEYS = new WeakMap();
@@ -51,6 +52,7 @@ function validate(policy) {
       typeof policy.fenced !== "boolean" || (policy.mode === "projects" && !policy.fenced) ||
       !Array.isArray(policy.projects) || (policy.mode === "all" && policy.projects.length)) throw invalid();
   const entries = policy.mode === "projects" ? pinned(policy.projects, policy.platform) : [];
+  sources.install(policy);
   KEYS.set(policy, new Set(entries.map(([key]) => key)));
   Object.freeze(policy.projects);
   Object.freeze(policy);
@@ -64,23 +66,31 @@ function nextPolicy(previous, input) {
   if (!MODES.has(mode)) throw invalid();
   const platform = normalizePlatform(input.platform);
   const entries = mode === "projects" ? pinned(input.projects, platform) : [];
-  if (previous?.platform === platform && previous.mode === mode) {
+  const update = sources.transition(previous, input.sessionSources);
+  const changed = sources.changed(update);
+  if (!changed && !!previous?.sources === !!update.sources && previous?.platform === platform && previous.mode === mode) {
     const before = KEYS.get(previous);
     if (before.size === entries.length && entries.every(([key]) => before.has(key))) return previous;
   }
   return validate({
     mode, platform, projects: entries.map(([, value]) => value),
     revision: randomBytes(16).toString("hex"), previous: previous?.revision ?? null,
-    fenced: mode === "projects" || !!previous?.fenced,
+    ...update,
+    fenced: mode === "projects" || !!previous?.fenced || changed || update.sources?.root === null,
   });
 }
 
 function allows(policy, cwd, platform) {
   if (!policy) return false;
   validate(policy);
-  if (policy.mode === "all") return true;
+  if (policy.mode === "all" && !policy.sources) return true;
   if (platform && normalizePlatform(platform) !== policy.platform) return false;
-  return KEYS.get(policy).has(projectKey(cwd, policy.platform));
+  const project = projectKey(cwd, policy.platform);
+  return (policy.mode === "all" || KEYS.get(policy).has(project)) && sources.sourceFor(policy, project) !== null;
+}
+
+function sourceChanged(policy, cwd) {
+  return sources.changed(policy) && sources.resetFor(validate(policy), projectKey(cwd, policy.platform));
 }
 
 function projectFields(policy) {
@@ -89,4 +99,4 @@ function projectFields(policy) {
   return { sessionAccess: policy.mode, accessRevision: policy.revision };
 }
 
-module.exports = { allows, nextPolicy, validate, projectFields, projectKey };
+module.exports = { allows, nextPolicy, validate, projectFields, projectKey, sourceChanged };

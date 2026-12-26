@@ -177,7 +177,9 @@ const layoutMethods = {
   // write before the first message is needed. Do not infer provenance
   // for a legacy file from a matching session id.
   _ownedDir(target) {
-    const key = JSON.stringify([target.accountId, target.deviceId, target.platform, target.project]);
+    const identity = [target.accountId, target.deviceId, target.platform, target.project];
+    if (target.source) identity.push(target.source);
+    const key = JSON.stringify(identity);
     const tag = crypto.createHash("sha256").update(key).digest("hex");
     return path.join(this.dir, deviceSegment(target.deviceId), "v5-" + tag);
   },

@@ -50,6 +50,13 @@ export function teamOrigin(value: string) {
     return url.origin
   } catch { return "" }
 }
+// Only an authenticated origin and opaque registration identifiers belong
+// in a command. Never interpolate project names, credentials or local paths.
+export function hostSetupCommand(origin: string, projectId: string, version: number) {
+  if (!id.is(projectId) || !Number.isSafeInteger(version) || version < 1 || teamOrigin(origin) !== origin ||
+    !/^https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?$/.test(origin)) return ""
+  return 'npm run team -- enroll --server "' + origin + '" --host-dir "$HOME/.pi-remote-team-hosts/' + projectId + "-" + version + '"'
+}
 export function savedTeams(): string[] {
   try {
     const raw = JSON.parse(localStorage.getItem(savedKey) || "[]")

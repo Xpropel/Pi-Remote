@@ -18,7 +18,10 @@ function sameVersion(a, b) {
 }
 
 function check(fd, stat) {
-  if (!sameVersion(fs.fstatSync(fd), stat)) {
+  const precise = typeof stat.size === "bigint";
+  const current = fs.fstatSync(fd, precise ? { bigint: true } : undefined);
+  if (!sameVersion(current, stat) || (precise && (!current.isFile() || current.nlink !== 1n ||
+      current.mtimeNs !== stat.mtimeNs || current.ctimeNs !== stat.ctimeNs || current.birthtimeNs !== stat.birthtimeNs))) {
     throw Object.assign(new Error("The selected session file has changed. Refresh the list and try again."),
       { code: "session_switched", _structured: true });
   }
@@ -33,18 +36,53 @@ function open(file, stat) {
   return fd;
 }
 
-function* contents(file, stat, strict = false) {
+// A shared or project-specific directory may also contain unrelated
+// JSONL. Inspect only a bounded first line before admitting the rest of a
+// file. An approved small file can reuse the prefix and open descriptor.
+function readHeader(fd, size) {
+  const maximum = Math.min(64 * 1024, size);
+  let end = Math.min(512, maximum);
+  let bytes = Buffer.allocUnsafe(end);
+  let offset = 0;
+  while (offset < maximum) {
+    const read = fs.readSync(fd, bytes, offset, end - offset, offset);
+    if (!read) return null;
+    const newline = bytes.subarray(offset, offset + read).indexOf(10);
+    const length = offset + (newline >= 0 ? newline : read);
+    offset += read;
+    if (newline >= 0 || offset === size) {
+      let header;
+      try { header = JSON.parse(bytes.toString("utf8", 0, length).replace(/^\uFEFF/, "")); }
+      catch { return null; }
+      return header && typeof header === "object" ? { header, bytes, offset } : null;
+    }
+    if (offset === end && end < maximum) {
+      end = maximum;
+      const larger = Buffer.allocUnsafe(end);
+      bytes.copy(larger, 0, 0, offset);
+      bytes = larger;
+    }
+  }
+  return null;
+}
+
+function* contents(file, stat, strict = false, admit) {
   const fd = open(file, stat);
   try {
-    const bytes = Buffer.allocUnsafe(stat.size);
-    for (let offset = 0; offset < stat.size;) {
-      const n = fs.readSync(fd, bytes, offset, Math.min(CHUNK, stat.size - offset), offset);
+    const size = Number(stat.size);
+    const first = admit ? readHeader(fd, size) : null;
+    if (admit && !admit(first?.header ?? null)) return null;
+    let offset = first?.offset ?? 0;
+    const bytes = first?.bytes.length === size ? first.bytes : Buffer.allocUnsafe(size);
+    if (offset && first.bytes !== bytes) first.bytes.copy(bytes, 0, 0, offset);
+    while (offset < size) {
+      const n = fs.readSync(fd, bytes, offset, Math.min(CHUNK, size - offset), offset);
       if (!n) throw new Error("Session changed during read");
       offset += n;
-      if (offset < stat.size) yield;
+      if (offset < size) yield;
     }
     check(fd, stat);
-    return new TextDecoder("utf-8", { fatal: strict, ignoreBOM: true }).decode(bytes);
+    return strict ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString("utf8");
   } finally { fs.closeSync(fd); }
 }
 
@@ -180,10 +218,13 @@ function* prefixMatches(fd, prior, hash) {
   return hash.copy().digest("hex") === prior.digest;
 }
 
-function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index }) {
+function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index, admit }) {
   if (strict) index = null;
   const prior = index?.prior;
-  if (index?.unchanged && prior && sameVersion(stat, prior.stat)) return prior.parsed;
+  if (index?.unchanged && prior && sameVersion(stat, prior.stat)) {
+    if (admit && !admit(prior.parsed.header)) return null;
+    return prior.parsed;
+  }
   // A first preview needs line offsets only. Hash a changing file when
   // it may benefit from reuse on a later append, never a static library.
   let hash = index && !index.unchanged ? createHash("sha256") : null;
@@ -242,6 +283,7 @@ function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index }) {
   let carry = [], span = 0, start = 0, last = 0;
   const fd = open(file, stat);
   try {
+    if (admit && !admit(readHeader(fd, stat.size)?.header ?? null)) return null;
     if (hash && prior?.digest && prior.parsed.endsWithNewline && stat.size > prior.stat.size &&
         stat.dev === prior.stat.dev && stat.ino === prior.stat.ino) {
       if (yield* prefixMatches(fd, prior, hash)) {
@@ -310,4 +352,4 @@ async function collectAsync(iterator, current = () => true) {
   } finally { iterator.return(); }
 }
 
-module.exports = { SessionIndexes, LARGE, sameVersion, check, open, contents, readEntry, scan, collect, collectAsync };
+module.exports = { SessionIndexes, LARGE, sameVersion, check, open, readHeader, contents, readEntry, scan, collect, collectAsync };

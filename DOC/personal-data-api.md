@@ -93,6 +93,14 @@ Only the registered attach process publishes that computer's catalog. One transa
 
 A complete observation of at least 256 records may revalidate a previously committed digest with `session_catalog_check`. `session_catalog_patch` can replace at most 64 existing observations against one exact base. Additions, removals or an unknown baseline require an ordinary upload. The local Pi extension can signal `session_changed`. It does not replace the catalog writer.
 
+### A project changes its Pi history directory
+
+The computer sends `device.sessionSources` on registration and refreshes the registration on the same socket when a scan discovers a different effective location. A registration on that socket cannot change the workspace grant. The object contains `root` and `overrides`. A null root suspends the entire library. Each override has a `project` tag and a nullable `source` tag. Use null to suspend just that project. Send the full set of exceptions ordered by ascending, unique project tags. The limit is 1,024 exceptions. Exceeding it suspends the library until a bounded set can be verified.
+
+Tags are lowercase SHA-256 hex digests over UTF-8. For a project, hash the native normalized project key. For a project-specific folder, hash `JSON.stringify(["project", realFolder])`. The root tag hashes `JSON.stringify([kind, root, relative])` where `kind` is `tree`, `environment`, `global` or `relative`, and the absent relative setting serializes as null. Use the tags only to detect a change. The computer still validates each selected file and its workspace before reading.
+
+A change advances the public `accessRevision`, retires outstanding requests, and clears the computer's usage, file and preview caches on the relay. The relay immediately withholds observations for changed projects, or the entire old catalog after a root change. A newly permitted location requires fresh observations before any withheld rows can reappear. Changing a source cannot authorize deletion, and the original files remain on the computer. An explicit `PI_CODING_AGENT_SESSION_DIR` keeps precedence over project overrides.
+
 ### Catalogs larger than one transaction
 
 A single transaction still has a maximum of 16,384 rows, 8 MiB and 128 parts. When a complete observation exceeds that budget the sender can split the sorted rows into an inventory. The relay can certify 256 to 262,144 rows across 2 to 16,384 pages. A clipped, partial or unverifiable scan can publish individually confirmed observations without asking for a digest.

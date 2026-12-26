@@ -14,7 +14,7 @@ function inspect(scope, device, reader, key, rows, submit) {
   if (!scope.store?.persist || !rows.length) return submit(new Map());
   let state = inspecting.get(scope.store);
   if (!state) inspecting.set(scope.store, state = { active: 0, jobs: new Map() });
-  const id = JSON.stringify([scope.accountId, device.id, device.platform, key]);
+  const id = JSON.stringify([scope.accountId, device.id, device.platform, device.sessionPolicy?.revision, key]);
   let batch = state.jobs.get(id);
   if (!batch) {
     if (state.active >= MAX_ACTIVE) throw new ReadFailure("busy", 250);

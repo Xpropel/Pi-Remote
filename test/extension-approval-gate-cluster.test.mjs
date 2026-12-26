@@ -256,7 +256,8 @@ test("ext_status carries device-side switch state and re-emits when switches cha
   const first = frames.filter((f) => f.type === "ext_status").at(-1)
   assert.deepEqual(first.switches, { dialogRemoteAnswer: true, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
 
-  await b.handle({ type: "approval_gate_switch", enabled: true, tier: "list" })
+  b.authed = true
+  await b.handle({ type: "approval_gate_switch", room: b.roomId, enabled: true, tier: "list" })
   const afterGate = frames.filter((f) => f.type === "ext_status").at(-1)
   assert.deepEqual(afterGate.switches.approvalGate, { enabled: true, tier: "list" }, "re-emits truth after approval gate switch")
 
@@ -288,7 +289,8 @@ test("approval gate dispatch chain (round 2): approval_gate_switch enables hold 
 
   // The viewer's explicit toggle arrives as the switch frame; the
   // bridge flips and re-reports, which is what viewers adopt.
-  await b.handle({ type: "approval_gate_switch", enabled: true, tier: "high-risk" })
+  b.authed = true
+  await b.handle({ type: "approval_gate_switch", room: b.roomId, enabled: true, tier: "high-risk" })
   const status = frames.filter((f) => f.type === "ext_status").at(-1)
   assert.equal(status.switches.approvalGate.enabled, true, "ext_status reports gate ON after switch")
 
@@ -336,4 +338,63 @@ test("ext_status delivery re-arm: registration sends full snapshot; request repl
   await b.handle({ type: "ext_status_request", room: "other-room" })
   assert.equal(frames.filter((f) => f.type === "ext_status").length, before + 1, "other-room request is ignored")
   b.clearTimers()
+})
+
+function sessionGateState(t, enabled, tier, tools) {
+  const startup = {
+    PI_REMOTE_APPROVAL_GATE: enabled ? "1" : "0",
+    PI_REMOTE_APPROVAL_GATE_TIER: tier,
+    PI_REMOTE_APPROVAL_GATE_TOOLS: tools,
+  }
+  for (const [key, value] of Object.entries(startup)) {
+    const previous = process.env[key]
+    process.env[key] = value
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+  const b = new ext.Bridge()
+  const frames = []
+  for (const name of ["requestSync", "pushUsage", "noteSessionBound", "syncAskUserActivation"]) b[name] = () => {}
+  b.emitEvent = event => frames.push(event)
+  b.authed = true
+  const state = () => [b.approvalGateEnabled, b.approvalGateTier, [...b.approvalGateList]]
+  const bind = room => {
+    const cwd = os.tmpdir()
+    b.bindSession({ cwd, hasUI: false, sessionManager: { getSessionId: () => room, getCwd: () => cwd } })
+    assert.equal(b.roomId, room)
+  }
+  return { b, frames, state, bind }
+}
+
+test("approval gate keeps a same-room selection and restores the computer settings on session changes", async t => {
+  const { b, frames, state, bind } = sessionGateState(t, true, "list", "sample-one, sample-two")
+  const defaults = [true, "list", ["sample-one", "sample-two"]]
+  bind("room-a")
+  assert.deepEqual(state(), defaults)
+  const change = { type: "approval_gate_switch", room: "room-a", enabled: false, tier: "high-risk", tools: ["temporary"] }
+  await b.handle(change)
+  assert.deepEqual(state(), [false, "high-risk", ["temporary"]])
+  bind("room-a")
+  assert.deepEqual(state(), [false, "high-risk", ["temporary"]])
+  bind("room-b")
+  assert.deepEqual(state(), defaults)
+  const count = frames.length
+  await b.handle(change)
+  assert.deepEqual(state(), defaults)
+  assert.equal(frames.length, count)
+  bind("room-a")
+  assert.deepEqual(state(), defaults)
+})
+
+test("approval gate retains an explicitly enabled stricter tier without moving room-specific names", async t => {
+  const { b, state, bind } = sessionGateState(t, false, "high-risk", "")
+  bind("sample-one")
+  await b.handle({ type: "approval_gate_switch", room: b.roomId, enabled: true, tier: "all-non-readonly" })
+  bind("sample-two")
+  assert.deepEqual(state(), [true, "all-non-readonly", []])
+  await b.handle({ type: "approval_gate_switch", room: b.roomId, enabled: true, tier: "list", tools: ["temporary"] })
+  bind("sample-three")
+  assert.deepEqual(state(), [true, "high-risk", []])
 })

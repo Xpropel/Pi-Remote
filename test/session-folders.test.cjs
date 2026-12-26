@@ -356,3 +356,86 @@ test("an in-place Pi file replacement retires only its prior ID and keeps scanni
   assert.deepEqual([...ctl.publishedSessions.keys()], ["after"]);
   assert.equal(ctl.libraryIncomplete, false);
 });
+
+test("ordinary project catalogs read the header and index from a single file open at every size", async t => {
+  const { ctl, cwd, profile, save } = setup(t);
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const folder = path.join(profile, "sessions", encodeCwdDir(cwd));
+  ctl.sessionAccess = "projects";
+  const files = new Map();
+  for (const [id, size] of [["note", 80], ["long-header", 1024], ["medium", 300000], ["transcript", 2200000]]) {
+    const file = save(folder, id);
+    if (id === "long-header") {
+      const data = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+      data[0] = JSON.stringify({ ...JSON.parse(data[0]), sample: "项目".repeat(150) });
+      fs.writeFileSync(file, "\uFEFF" + data.join("\r\n") + "\r\n");
+    }
+    fs.appendFileSync(file, JSON.stringify({
+      type: "message", id: "b", parentId: "a", message: { role: "assistant", content: "x".repeat(size) },
+    }) + "\n");
+    files.set(file, 0);
+  }
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (files.has(file)) files.set(file, files.get(file) + 1);
+    return open(file, ...args);
+  });
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, files.size);
+  for (const [file, count] of files) {
+    assert.equal(count, 1);
+    const { row } = ctl.publishedFiles.get(file);
+    assert.equal(row.messageCount, 2);
+    assert.equal(row.firstMessage, "Personal note");
+    assert.equal(row.sizeBytes, fs.statSync(file).size);
+    assert.equal(row.path, file);
+  }
+  await ctl.rescanOnce();
+  assert.ok([...files.values()].every(count => count === 1));
+});
+
+for (const mode of ["all", "projects"]) {
+  test(mode + " simultaneous room updates inspect only their own project settings", async t => {
+    const { ctl, profile, cwd, other, base, save, frames } = setup(t);
+    const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+    const selected = [cwd, other];
+    const projects = [...selected];
+    for (let i = 0; i < 30; i++) {
+      const dir = path.join(base, "project-" + i);
+      fs.mkdirSync(dir);
+      projects.push(dir);
+    }
+    ctl.projects = projects;
+    ctl.sessionAccess = mode;
+    const active = selected.map((project, i) => {
+      const id = "active-" + i;
+      const file = save(path.join(profile, "sessions", encodeCwdDir(project)), id, project);
+      return { file, id };
+    });
+    await ctl.publishLibrary();
+    assert.equal(ctl.publishedSessions.size, active.length);
+    const lstat = fs.lstatSync, touched = new Set();
+    t.mock.method(fs, "lstatSync", (file, ...args) => {
+      if (typeof file === "string" && file.endsWith(path.join(".pi", "settings.json"))) touched.add(file);
+      return lstat(file, ...args);
+    });
+    const read = t.mock.method(fs, "readdirSync");
+    for (let turn = 1; turn <= 3; turn++) {
+      frames.length = 0;
+      touched.clear();
+      for (const { id, file } of active) {
+        fs.appendFileSync(file, JSON.stringify({
+          type: "message", id: "turn-" + turn, parentId: turn === 1 ? "a" : "turn-" + (turn - 1),
+          message: { role: "assistant", content: "Reply " + turn },
+        }) + "\n");
+        for (let i = 0; i < 5; i++) library.changed(ctl, id);
+      }
+      await library.runScan(ctl, false, null, null, true);
+      assert.equal(read.mock.callCount(), 0);
+      assert.deepEqual([...touched].sort(), selected.map(p => path.join(p, ".pi", "settings.json")).sort());
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].sessions.length, active.length);
+      assert.ok(frames[0].sessions.every(row => row.messageCount === 1 + turn));
+    }
+  });
+}

@@ -216,7 +216,7 @@ export const SETTINGS_CONTENT_WIDTH_MAX = 1120
 export const SETTINGS_CONTENT_WIDTH_DEFAULT = 860
 export const SETTINGS_APPROVAL_SCOPES = ["read-only", "workspace", "full"] as const
 export type SettingsApprovalScope = (typeof SETTINGS_APPROVAL_SCOPES)[number]
-export const SETTINGS_APPROVAL_ALLOWLIST_DEFAULT = ["git status", "cat *", "npm run test"] as const
+export const SETTINGS_APPROVAL_ALLOWLIST_DEFAULT: readonly string[] = []
 export const SETTINGS_MONTHLY_TOKEN_BUDGET_MAX = 1_000_000_000_000
 
 /* ------------------------------------------------------------------ */

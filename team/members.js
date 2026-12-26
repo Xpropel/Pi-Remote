@@ -18,6 +18,13 @@ const grantedProject = row => ({ ...projectInfo(row), bits: row.bits, owner: pro
 const approveGrant = `(g.bits&${required.approve})=${required.approve}`;
 const reviewerSource = `FROM grants g JOIN members m ON m.id=g.member
   WHERE m.active=1 AND m.key_hash IS NOT NULL AND ${approveGrant}`;
+const deviceFields = projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
+  CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
+    (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`;
+const deviceSource = "FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'";
+const deviceEntry = row => ({
+  ...projectInfo(row), enrolled: !!row.enrolled, expires: row.expires, owner: projectOwner(row), reviewers: row.reviewers,
+});
 const reviewing = `p.approval=1 AND ${approveGrant}`;
 const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.revision
   AND j.state='approval' AND j.member!=g.member`;
@@ -257,19 +264,27 @@ class Membership {
     const enrolled = query.enrolled === "true";
     const result = page(this.db, actor, query, {
       kind: "projects", target: ["devices", enrolled],
-      fields: projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
-        CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
-          (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`,
-      source: `FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'
-        WHERE p.active=1` + (enrolled ? " AND p.host_hash IS NOT NULL" : "") + filter.sql,
+      fields: deviceFields,
+      source: deviceSource + " WHERE p.active=1" + (enrolled ? " AND p.host_hash IS NOT NULL" : "") + filter.sql,
       args: filter.args,
     });
-    return {
-      ...result, version: this.db.team().version,
-      items: result.items.map(row => ({
-        ...projectInfo(row), enrolled: !!row.enrolled, expires: row.expires, owner: projectOwner(row), reviewers: row.reviewers,
-      })),
-    };
+    return { ...result, version: this.db.team().version, items: result.items.map(deviceEntry) };
+  }
+
+  device(actor, projectId) {
+    requireAdmin(actor);
+    // The issue and its audit entry commit together. Distinguish renewals
+    // even within one millisecond, independently of directory pagination.
+    const row = this.db.one(`SELECT ${deviceFields},coalesce(mine.bits,0) AS bits,
+      (SELECT version FROM audit WHERE target=p.id AND action IN ('register_project','renew_registration','reset_host')
+        ORDER BY seq DESC LIMIT 1) AS issued
+      ${deviceSource} LEFT JOIN grants mine ON mine.project=p.id AND mine.member=?
+      WHERE p.id=? AND p.active=1`, actor.id, projectId);
+    check(row, "missing", 404);
+    const project = deviceEntry(row);
+    if (project.expires && project.expires <= Date.now()) project.expires = null;
+    return { version: this.db.team().version, enrollmentVersion: row.issued, memberId: actor.id,
+      bits: project.enrolled ? row.bits : 0, project };
   }
 
   projectMembers(actor, projectId, query = {}) {

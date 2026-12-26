@@ -1,7 +1,7 @@
 import { historyRevision } from "./sessionAccess.ts"
 import { hiddenFor, withoutDeletedSessions, type SessionOwner } from "../deletedSessions.ts"
 import { deviceErrorText, UNREGISTERED_DEVICE_ID, type Device, type SessionEntry } from "../devices.ts"
-import { readSessionMatches, readSessionWindow, redactWindow, type IndexWindow, type WindowRequest } from "../sessionPages.ts"
+import { readSessionMatches, readSessionWindow, redactWindow, toEntry, type IndexWindow, type WindowRequest } from "../sessionPages.ts"
 import { createPurgedSessionTable, purgedIdsOf, rememberPurgedSessions, restoreSessions, type SessionRemoved } from "../sessionRemoved.ts"
 import { readContentPage, type ContentRequest, type SearchAccess } from "./contentSearch.ts"
 import type { Query } from "./queryClient.ts"
@@ -223,6 +223,23 @@ export class SessionLibrary {
       entry.searchVersion++
     }
     this.publish()
+  }
+
+  /** Resolve an explicit address without expanding the visible window.
+   * The lookup cannot revive a hidden row or cross a page owner change. */
+  readonly locate = async (deviceId: string, sessionId: string, signal: AbortSignal) => {
+    const entry = this.libraries.get(deviceId)
+    const owner = this.owner
+    const version = entry?.searchVersion
+    const current = () => this.connected && this.owner === owner && this.selected === deviceId &&
+      this.libraries.get(deviceId) === entry && entry?.searchVersion === version && !signal.aborted
+    if (!entry || !current()) throw new DOMException("Aborted", "AbortError")
+    const { accessRevision } = entry
+    const result = await this.query("sessions.get", { deviceId, sessionId, accessRevision }, { signal })
+    if (!current()) throw new DOMException("Aborted", "AbortError")
+    if (result.deviceId !== deviceId || result.session.id !== sessionId ||
+        !this.visible(deviceId, [result.session]).length) return null
+    return { ...toEntry(result.session), deviceId, accessRevision }
   }
 
   readonly search = async (deviceId: string, term: string, cursor: string, signal: AbortSignal) => {

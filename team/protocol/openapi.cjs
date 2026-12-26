@@ -37,6 +37,9 @@ for (const [operationId, route] of Object.entries(operations)) {
       },
     },
     "x-replayable": route.durable,
+    ...(operationId === "device" ? {
+      description: "Read one registered project as an administrator. Compare enrollmentVersion to the version of the displayed enrollment code. The returned bits apply only to the authenticated member. No credential or project contents are returned.",
+    } : {}),
     ...(operationId === "editMember" ? {
       description: "Submit the observed memberRevision and impact. Each grant binds the projectRevision, ownerId and prior mask (before) to the desired mask (bits). Account changes also require the directory version. Any stale input rejects the whole edit. Read again before retrying.",
     } : {}),

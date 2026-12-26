@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
+import { parseMobileRoute } from "@/mobile/model"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
 import { usePiTheme } from "@/pi/hooks/usePiTheme"
 import { usePiUiState } from "@/pi/hooks/usePiUiState"
@@ -51,9 +52,13 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
   const [hashJoinToken, setHashJoinToken] = useState(() => takeViewerTokenFromLocation())
   const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
   const origin = resolveRelayWsUrl("", location, null)
-  const relay = useRelay(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined)
   const device = usePiDevice()
+  const [phoneEntry] = useState(() => device.viewport === "phone" ? parseMobileRoute(location.search) : undefined)
+  const relay = useRelay(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined, phoneEntry)
   const [ui, act] = usePiUiState({
+    // Pin the list until navigation resolves a deliberate destination. A
+    // fast initial roster can arrive before the phone shell is mounted.
+    seed: phoneEntry ? { phonePage: "list" } : undefined,
     onPersistError: () => relay.pushNotice({
       level: "warning", dedupeKey: "local-prefs-save",
       title: t("This change may be lost on reload. Check browser storage and the app version."),

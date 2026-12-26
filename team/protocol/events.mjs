@@ -33,7 +33,7 @@ export const progressData = object(progressFields)
 export const progressRecipient = object(recipientFields)
 const progress = model("Progress", object({ ...progressFields, ...recipientFields }))
 const change = model("Change", union(
-  object({ type: literal("change"), seq, resource: choice("directory", "audit", "projects", "logins") }),
+  object({ type: literal("change"), seq, resource: choice("directory", "workload", "audit", "projects", "logins") }),
   object({ type: literal("change"), seq, resource: choice("project", "threads", "tasks", "files"), projectId: id }),
   object({ type: literal("change"), seq, resource: choice("messages", "removed"), projectId: id, threadId: id, tasks: bool }),
 ))

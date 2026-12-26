@@ -92,7 +92,7 @@ const { createDraftActions, bindNewSessionDraft, newSessionDraftOf, keepStarting
 
 test("first prompt requires confirmed provider, model, reasoning and restricted tool list in the original room", async () => {
   const model = { provider: "local", modelId: "one", name: "Friendly" }
-  const input = { model, roomId: "start", thinkingLevel: "high", askOnly: true, active: () => true }
+  const input = { model, roomId: "start", thinkingLevel: "high", askOnly: true, canSetTools: true, active: () => true }
   const ack = { set_model: { model }, set_thinking_level: { level: "high" }, set_active_tools: { tools: ["read"] } }
   const correct = { model: { provider: "local", modelId: "one" }, thinkingLevel: "high", askOnly: true }
   const calls = []
@@ -138,7 +138,7 @@ test("selection, return to the same session, or newer text during any startup aw
     const ticket = actions.capture()
     const seen = []
     const result = await prepareInitialPrompt({
-      roomId: "one", active: ticket.unchanged, model, thinkingLevel: "high", askOnly: true,
+      roomId: "one", active: ticket.unchanged, model, thinkingLevel: "high", askOnly: true, canSetTools: true,
       run: async (command, _, room) => {
         assert.equal(room, "one")
         if (seen.length === at) {

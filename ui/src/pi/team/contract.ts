@@ -52,6 +52,10 @@ function credential(value: string, prefix: string, team?: string) {
   const [kind, issuer, code, ...rest] = value.split(".")
   return !rest.length && kind === prefix && issuer === team && /^[a-zA-Z0-9_-]{43}$/.test(code)
 }
+function enrollment(data: Result<"registerProject">, context: Context, projectRevision: number) {
+  return data.projectRevision === projectRevision && typeof context.body?.version === "number" &&
+    data.version === context.body.version + 1 && credential(data.code, credentialKinds.enrollment, context.team)
+}
 
 // Committed rows are immutable. Reuse the exact byte count from wire
 // validation when advancing the visible history without retaining old rows.
@@ -183,6 +187,11 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
     grant(data.project, true) && (data.member.active || data.project.bits === 0),
   devices: (data, c) => pageValid(data, c) && unique(data.items) &&
     data.items.every(row => (!c.query.enrolled || row.enrolled) && (row.reviewers !== null) === (row.approval && row.enrolled)),
+  device: ({ memberId, project, bits, version, enrollmentVersion }, c) =>
+    c.account?.role === "admin" && memberId === c.account.id && project.id === c.params.projectId &&
+    (enrollmentVersion === null || enrollmentVersion <= version) && grant({ bits }, true) &&
+    (project.reviewers !== null) === (project.approval && project.enrolled) &&
+    (project.enrolled ? project.expires === null : !bits && !project.online && !project.owner),
   projectMembers: (data, c) => data.projectId === c.params.projectId &&
     pageValid(data, c) && unique(data.items) && data.items.every(row => grant(row)),
   assignOwner: (data, c) => data.projectId === c.params.projectId && (data.owner?.id ?? null) === c.body?.ownerId,
@@ -214,9 +223,10 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
       credential(invitation.code, credentialKinds.invite, c.team))
   },
   resetMember: (data, c) => data.id === c.params.memberId && credential(data.code, credentialKinds.invite, c.team),
-  registerProject: (data, c) => credential(data.code, credentialKinds.enrollment, c.team),
-  renewProject: (data, c) => data.id === c.params.projectId && credential(data.code, credentialKinds.enrollment, c.team),
-  replaceHost: (data, c) => data.id === c.params.projectId && credential(data.code, credentialKinds.enrollment, c.team),
+  registerProject: (data, c) => enrollment(data, c, 1) && typeof c.body?.name === "string" && typeof c.body.device === "string" &&
+    data.name === c.body.name.trim().normalize("NFC") && data.device === c.body.device.trim().normalize("NFC"),
+  renewProject: (data, c) => data.id === c.params.projectId && enrollment(data, c, Number(c.body?.projectRevision)),
+  replaceHost: (data, c) => data.id === c.params.projectId && enrollment(data, c, Number(c.body?.projectRevision) + 1),
 }
 
 export function validReply<K extends Operation>(

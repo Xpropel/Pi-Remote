@@ -27,7 +27,7 @@ const { roomSwitch } = require("./api/sessionFiles");
 const { coldTarget } = require("./transcriptTarget");
 const { checkRoom, deviceFileTarget } = require("./fileTarget");
 const { fileGrant } = require("./fileProtection");
-const { commandProtection, canDispatch } = require("./commandProtection");
+const { validPlainApproval, commandProtection, canDispatch, canSend: canSendProtected } = require("./commandProtection");
 const { allows } = require("./sessionAccess");
 const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
@@ -38,8 +38,15 @@ const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess,
 /** O2 dialog answer receipt timeout: bridges normally reply immediately; fail as timeout so viewers do not hang. */
 const DIALOG_ANSWER_RESULT_TIMEOUT_MS = 15000;
 
-/** G2 approval gate tiers (matching bridge APPROVAL_GATE_TIERS); invalid values are omitted. */
-const APPROVAL_GATE_TIERS = ["high-risk", "all-non-readonly", "list"];
+const { approvalGate } = require("./api/contract.mjs");
+
+// Authorize the complete on-wire frame, then discard its proof before
+// inspecting sealed fields, deduplicating or dispatching to any host.
+function withoutAdminProof(frame) {
+  const command = { ...frame };
+  for (const field of ["adminToken", "adminSig", "adminBy", "adminTs", "adminNonce"]) delete command[field];
+  return command;
+}
 
 /** prefs_set per-connection token bucket (storm backstop): 5 tokens/second
  *  sustained, burst capacity 10. Legitimate prefs traffic — a human toggling
@@ -1307,7 +1314,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (rejectChangedTarget(socket, frame, room, origId)) return;
             const roomCmdName = String(frame.command || "");
             if (rejectPolicyBlockedCommand(socket, frame, roomCmdName, { room: room.id })) return;
-            if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
+            if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName)) {
+              if (rejectAdminAny(socket, frame)) break;
+              frame = withoutAdminProof(frame);
+            }
             const extra = {};
             const cmdEnc = store.encInfo(room.id);
             extra.encrypted = !!cmdEnc;
@@ -1340,6 +1350,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 send(socket, ackFrame(origId, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
                 return;
               }
+            }
+            if (!cmdEnc && !validPlainApproval(roomCmdName, frame.args)) {
+              send(socket, ackFrame(origId, false, { room: room.id, code: "bad_args", error: PROTOCOL.errors.bad_args.message }), config);
+              return;
             }
             if (roomCmdName === "queue_cancel") {
               // A matching positive response from the same computer can
@@ -1426,25 +1440,25 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "approval_gate_switch": {
-            // G2 approval gate switch: persists enabled + valid tier + tool list; invalid tier/tools omitted.
+            // This is a live action for the selected Pi session. Never
+            // retain or replay it into another room or a new process.
             const room = ownRoom(frame.room);
-            const origId = frame.id ? String(frame.id) : null;
-            if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
-            if (rejectChangedTarget(socket, frame, room, origId)) return;
-            const stored = { enabled: frame.enabled === true };
-            if (APPROVAL_GATE_TIERS.includes(frame.tier)) stored.tier = frame.tier;
-            if (Array.isArray(frame.tools)) {
-              stored.tools = frame.tools.filter((toolName) => typeof toolName === "string" && toolName && toolName.length <= 128).slice(0, 64);
-            }
-            const accountId = viewerAccount();
-            // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
-            rooms.accountSwitchesFor(accountId).approvalGateSwitch = stored;
-            for (const anyRoom of rooms.map.values()) {
-              if ((anyRoom.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
-              anyRoom.approvalGateSwitch = stored;
-              if (anyRoom.local) send(anyRoom.local, { type: "approval_gate_switch", room: anyRoom.id, ...stored }, config);
-            }
-            send(socket, ackFrame(origId, true, { room: room.id }), config);
+            const id = frame.id ? String(frame.id) : null;
+            const deny = code => send(socket, ackFrame(id, false, { code, room: room?.id }), config);
+            if (!room) return deny("no_room");
+            if (rejectChangedTarget(socket, frame, room, id)) return;
+            if (config.requireAdminForCommands && rejectAdminAny(socket, frame)) return;
+            const gate = { enabled: frame.enabled };
+            if (frame.tier !== undefined) gate.tier = frame.tier;
+            if (frame.tools !== undefined) gate.tools = frame.tools;
+            if (!approvalGate.is(gate)) return deny("bad_args");
+            if (!room.online || !room.local || room.sealing) return deny("offline");
+            if (store.encInfo(room.id)) {
+              if (!hasCap(socket, "crypto.content") ||
+                  !canSendProtected(relayContext.contentKeys, socket, room)) return deny("crypto_required");
+            } else if (room.contentKeyHost || plaintextPolicy() !== "allow") return deny("unsupported");
+            if (!send(room.local, { type: "approval_gate_switch", room: room.id, ...gate }, config)) return deny("busy");
+            send(socket, ackFrame(id, true, { room: room.id }), config);
             break;
           }
           case "prefs_set": {

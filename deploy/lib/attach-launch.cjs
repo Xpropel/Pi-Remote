@@ -11,6 +11,7 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 
+const { readHeader } = require("./session-stream.cjs");
 const { manifestRow, sessionIdFromFileName } = require("../session-library.cjs");
 const {
   agentDirectory,
@@ -40,7 +41,11 @@ function sessionRootFromEnv(environ = process.env) {
  * D:\pi-myself -> --D--pi-myself--; /Users/user/CLI/Pi-Remote -> --Users-user-CLI-Pi-Remote-- (using realpath, so /tmp -> --private-tmp--).
  */
 function encodeCwdDir(cwd, platform = HOST_PLATFORM) {
-  const resolved = realDir(cwd, platform);
+  return encodePinnedCwd(realDir(cwd, platform));
+}
+
+// Use only with a directory already verified by realpathSync.native.
+function encodePinnedCwd(resolved) {
   const body = resolved.replace(/^[\\/]+/, "").replace(/[\\/:]/g, "-");
   return `--${body}--`;
 }
@@ -189,25 +194,7 @@ function readSessionHeader(file) {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const info = fs.fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1) return null;
-    const maximum = Math.min(64 * 1024, info.size);
-    let buf = Buffer.allocUnsafe(Math.min(512, maximum));
-    let length = 0;
-    while (length < maximum) {
-      const read = fs.readSync(fd, buf, length, buf.length - length, length);
-      if (!read) return null;
-      const newline = buf.subarray(length, length + read).indexOf(10);
-      length += newline >= 0 ? newline : read;
-      if (newline >= 0) break;
-      if (length === maximum && length < info.size) return null;
-      if (length === buf.length && length < maximum) {
-        const larger = Buffer.allocUnsafe(maximum);
-        buf.copy(larger, 0, 0, length);
-        buf = larger;
-      }
-    }
-    const line = buf.subarray(0, length).toString("utf8");
-    const header = JSON.parse(line.replace(/^\uFEFF/, ""));
-    return header && typeof header === "object" ? header : null;
+    return readHeader(fd, info.size)?.header ?? null;
   } catch {
     return null;
   } finally {
@@ -416,8 +403,7 @@ function archiveBody(archive) {
 function sealAckText(ack, text) {
   const nonce = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", ack, nonce);
-  const ct = Buffer.concat([cipher.update(String(text), "utf8"), cipher.final()]);
-  return Buffer.concat([nonce, ct, cipher.getAuthTag()]).toString("base64");
+  return Buffer.concat([nonce, cipher.update(String(text), "utf8"), cipher.final(), cipher.getAuthTag()]).toString("base64");
 }
 
 // Only authenticated bytes can reach JSON parsing. Callers must still
@@ -938,6 +924,7 @@ module.exports = {
   LIVE_PI_NAME_RE,
   sessionRootFromEnv,
   encodeCwdDir,
+  encodePinnedCwd,
   parseHarnessArgs,
   loadSessionManager,
   listSessionsCached,

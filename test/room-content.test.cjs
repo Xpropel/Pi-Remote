@@ -844,3 +844,51 @@ test("encrypted delivery metadata belongs only to one user end and never enters 
   assert.deepEqual(stored.filter(row => !row.remote), [message, message]);
   assert.equal(JSON.stringify(stored).includes(delivery.ct), false);
 });
+
+test("the optional admin requirement covers sealed session settings and live approval without forwarding any proof", async t => {
+  const { ADMIN_TOKEN, genViewerKeys, signP256, registerViewer, viewerKeyAuth } = require("./helpers/key-room.cjs");
+  const { adminPayload } = require("../relay/pairing.js");
+  const { relay, host, admin, pointer, call, request, receive, reply, result } =
+    await setup(t, true, { requireAdminForCommands: true });
+  const keys = genViewerKeys(), viewerId = "settings-admin";
+  assert.ok((await registerViewer(admin, { viewerId, keys, admin: true, id: "register-operator" })).ok);
+  const { conn: operator } = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => operator.close());
+  await reportKey(operator, pointer.ackFp);
+  function authorize(frame) {
+    const signed = { ...frame, adminBy: viewerId, adminNonce: crypto.randomUUID(), adminTs: Date.now() };
+    return { ...signed, adminSig: signP256(keys, adminPayload(signed)) };
+  }
+  const noProof = wire => {
+    for (const field of ["adminBy", "adminToken", "adminNonce", "adminTs", "adminSig"]) assert.ok(!Object.hasOwn(wire, field));
+  };
+  for (const name of ["set_approval_policy", "set_active_tools"]) {
+    const payload = name === "set_active_tools" ? { tools: ["read"] } :
+      { scope: "read-only", allowlist: [], expectedRevision: random() };
+    const denied = request(name, payload);
+    assert.equal((await call(denied)).code, "admin_required");
+    assert.equal((await call(denied, operator)).code, "admin_required");
+    assert.ok(!host.frames.some(f => f.args?.binding === denied.args.binding));
+    for (const method of ["signed", "temporary"]) {
+      const command = request(name, payload);
+      const frame = method === "signed" ? authorize(command) : { ...command, adminToken: ADMIN_TOKEN };
+      const sent = call(frame, operator);
+      const wire = await receive(command);
+      noProof(wire);
+      reply(wire, result(wire, { ok: true }));
+      assert.ok((await sent).ok);
+      if (method === "signed") assert.equal((await call({ ...frame, id: random() }, operator)).code, "admin_required");
+    }
+  }
+  const gate = { type: "approval_gate_switch", id: random(), room, enabled: true, tier: "all-non-readonly", ...address };
+  assert.equal((await call(gate)).code, "admin_required");
+  assert.ok(!host.frames.some(f => f.type === "approval_gate_switch"));
+  const approved = authorize(gate);
+  assert.ok((await call(approved, operator)).ok);
+  const action = await host.type("approval_gate_switch");
+  assert.equal(action.room, room);
+  assert.equal(action.tier, gate.tier);
+  noProof(action);
+  assert.equal((await call(approved, operator)).code, "admin_required");
+  assert.equal([...relay.rooms.dedupe.values()].some(entry => JSON.stringify(entry.result || {}).includes(ADMIN_TOKEN)), false);
+});

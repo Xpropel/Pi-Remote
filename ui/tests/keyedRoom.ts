@@ -13,6 +13,7 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
   // frames, transport signatures or application content in the trace.
   const attempts: string[] = []
   const authority: string[] = []
+  const policyAuth: string[] = []
   const access: boolean[] = []
   const failures: string[] = []
   let viewerId = ""
@@ -25,6 +26,13 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
       const { type } = frame
       if (type === "auth") attempts.push(frame.keyFp ? "key" : "token")
       if (type === "viewer_register") viewerId = frame.viewerId
+      if (type === "approval_gate_switch" || (type === "command" &&
+          ["get_active_tools", "get_all_tools", "get_approval_policy", "set_active_tools", "set_approval_policy"].includes(frame.command))) {
+        const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId &&
+          Number.isSafeInteger(frame.adminTs) && !!frame.id && !("adminToken" in frame)
+        policyAuth.push((frame.command ?? type) + ":" + (signed ? "signature" :
+          ("adminToken" in frame || "adminSig" in frame) ? "other" : "none"))
+      }
       if (type === "list_viewers" || type === "viewer_revoke") {
         const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId && Number.isSafeInteger(frame.adminTs)
         authority.push(type + ":" + (signed && !("adminToken" in frame) ? "signature" :
@@ -63,7 +71,7 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
   await expect.poll(() => requests.filter(t => t === "content_key_request").length).toBe(1)
   await expect(page.getByText(/waiting for the account content key/).first()).toBeVisible()
   return {
-    requests, received, open, attempts, authority, access, failures, viewerId,
+    requests, received, open, attempts, authority, access, failures, policyAuth, viewerId,
     holdNextList: () => { holdList = true },
     held: () => !!resume,
     release: () => { resume?.(); resume = undefined },
@@ -87,11 +95,11 @@ export async function restoreBackup(page: Page, ack = randomBytes(32)) {
 
 /** Real disposable authenticated host and viewer. No remote Pi or
  * machine profile is needed for browser protocol tests. */
-export async function openKeyedRoom(page: Page) {
+export async function openKeyedRoom(page: Page, requireAdminForCommands = false) {
   const load = createRequire(import.meta.url)
   const { boot, control, genDeviceKeys, pairDeviceWithKeys, deviceKeyAuth, reportKey, keyBarrier } = load("../../test/helpers/key-room.cjs")
   const { sealAckText } = load("../../deploy/lib/attach-launch.cjs")
-  const relay = await boot({ viewerHost: "127.0.0.1", localHost: "127.0.0.1", persistTranscripts: true })
+  const relay = await boot({ viewerHost: "127.0.0.1", localHost: "127.0.0.1", persistTranscripts: true, requireAdminForCommands })
   const cleanup: Array<() => void> = []
   const room = "notebook", deviceId = "laptop"
   try {

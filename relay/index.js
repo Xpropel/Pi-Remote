@@ -16,7 +16,7 @@
  * Stop the relay before any offline repair.
  */
 const { Catalogs } = require("./catalogStore");
-const { CredentialFiles, rosterInfo } = require("./credentialFiles");
+const { CredentialFiles, rosterInfo, preserveFragment, verifiedRows } = require("./credentialFiles");
 const { nextPolicy, validate: validatePolicy } = require("./sessionAccess");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -34,7 +34,9 @@ function safeKey(id) {
   return sanitized + "-" + hash;
 }
 
-function readMap(file) {
+// Only old session catalogs have row-level recovery. Account, device and
+// viewer records carry permissions and are always verified as a whole.
+function legacySessions(file) {
   const map = new Map();
   let text = "";
   try {
@@ -212,7 +214,7 @@ class AccountIndex {
    * @param {string} accountsDir index root directory (contains index.jsonl and <accountId>/)
    */
   constructor(accountsDir) {
-    this.dir = accountsDir;
+    this.dir = path.resolve(accountsDir);
     this.catalogs = new Catalogs();
     /** @type {Map<string, Map<string, object>>} accountId -> (token hash -> row); memory-resident, write-through */
     this.tokenCache = new Map();
@@ -238,10 +240,14 @@ class AccountIndex {
 
   /** Cached merged map for a file. Non-ENOENT read errors propagate without caching. */
   _map(file) {
-    if (path.basename(file) === "viewers.jsonl") return this.credentials.load(file, "viewer", this.fileCache, file);
+    if (file === path.join(this.dir, "index.jsonl")) return this.credentials.load(file, "account", this.fileCache, file);
+    if (path.dirname(path.dirname(file)) === this.dir) {
+      if (path.basename(file) === "viewers.jsonl") return this.credentials.load(file, "viewer", this.fileCache, file);
+      if (path.basename(file) === "devices.jsonl") return this.credentials.load(file, "device", this.fileCache, file);
+    }
     let map = this.fileCache.get(file);
     if (!map) {
-      map = readMap(file);
+      map = legacySessions(file);
       this.fileCache.set(file, map);
     }
     return map;
@@ -251,10 +257,15 @@ class AccountIndex {
   _append(file, rows) {
     const map = this._map(file);
     if (rows.length) {
-      appendRows(file, rows, () => {
-        this.fileCache.delete(file);
-      });
+      if (preserveFragment(file, map)) {
+        this._replace(file, map, rows);
+        return;
+      }
+      const end = appendRows(file, rows, () => {
+        if (!this.credentials.versions.has(map)) this.fileCache.delete(file);
+      }, undefined, this.credentials.versions.get(map));
       for (const row of rows) map.set(row.id, row);
+      if (this.credentials.versions.has(map)) this.credentials.committed(map, end);
     }
     this._compactIfLarge(file);
   }
@@ -264,16 +275,21 @@ class AccountIndex {
    * activity still uses the append path. */
   _commitRoster(file, row) {
     const map = this._map(file);
+    preserveFragment(file, map);
+    this._replace(file, map, [row]);
+  }
+
+  _replace(file, map, changes) {
     const next = new Map(map);
-    next.set(row.id, row);
+    for (const row of changes) next.set(row.id, row);
     const progress = {};
     try { rewriteFromMap(file, next, progress, this.credentials.versions.get(map)); }
     finally {
       // If the directory sync fails after rename, the new file is
       // already visible. Never reuse a cache of the pre-rename grants.
       if (progress.installed) {
-        map.set(row.id, row);
-        if (row.kind === "viewer") this.credentials.committed(map);
+        for (const row of changes) map.set(row.id, row);
+        this.credentials.committed(map);
       }
     }
   }
@@ -295,7 +311,15 @@ class AccountIndex {
         if (r && r.deleted && now - num(r.updatedAt, now) > COMPACT_TOMBSTONE_KEEP_MS) continue;
         keep.set(id, r);
       }
-      rewriteFromMap(file, keep);
+      const progress = {};
+      const tracked = this.credentials.versions.has(map);
+      try { rewriteFromMap(file, keep, progress, this.credentials.versions.get(map)); }
+      finally {
+        if (tracked && progress.installed) {
+          this.fileCache.set(file, keep);
+          this.credentials.committed(keep);
+        }
+      }
     });
   }
 
@@ -315,7 +339,8 @@ class AccountIndex {
    * Renames the source file as a backup instead of deleting it.
    */
   _mergeJsonlInto(from, to, stamp) {
-    const sourceRows = readMap(from);
+    const sourceRows = path.dirname(path.dirname(to)) === this.dir && path.basename(to) === "devices.jsonl"
+      ? verifiedRows(from, "device") : legacySessions(from);
     const targetRows = this._map(to);
     const rows = [];
     for (const [id, row] of sourceRows) {
@@ -331,7 +356,7 @@ class AccountIndex {
   _migrateLegacyNames() {
     let accounts = [];
     try {
-      accounts = [...readMap(path.join(this.dir, "index.jsonl")).values()].filter(
+      accounts = [...verifiedRows(path.join(this.dir, "index.jsonl"), "account").values()].filter(
         (row) => row && row.kind === "account" && typeof row.id === "string" && row.id,
       );
     } catch {
@@ -363,7 +388,7 @@ class AccountIndex {
     const accountDir = to;
     let devices = [];
     try {
-      devices = [...readMap(path.join(accountDir, "devices.jsonl")).values()];
+      devices = [...verifiedRows(path.join(accountDir, "devices.jsonl"), "device").values()];
     } catch {
       return;
     }
@@ -388,7 +413,7 @@ class AccountIndex {
     const fromDevices = path.join(from, "devices.jsonl");
     let devices = [];
     try {
-      devices = [...readMap(fromDevices).values()];
+      devices = [...verifiedRows(fromDevices, "device").values()];
     } catch {
       devices = [];
     }
@@ -549,7 +574,7 @@ class AccountIndex {
       // Clamp untrusted client timestamps so future dates cannot pin the device at the top
       lastAttachAt: Math.min(num(device.lastAttachAt, num(prev.lastAttachAt, now)), now),
       // Irreversible pairing marker: revoking tokens must not let legacy auth spoof this device again
-      pairedAt: num(device.pairedAt, num(prev.pairedAt, 0)),
+      pairedAt: Number.isSafeInteger(device.pairedAt) && device.pairedAt > 0 ? device.pairedAt : prevPairedAt,
       firstSeenAt,
       updatedAt,
     };
@@ -649,6 +674,8 @@ class AccountIndex {
   checkCredentials(accountId) {
     // Mark each affected source independently. Unrelated devices and
     // operator-authorized recovery must remain available.
+    try { this.accountIds(); } catch {}
+    try { this._map(this._devicesFile(accountId)); } catch {}
     try { this._tokens(accountId); } catch {}
     try { this._map(this._viewersFile(accountId)); } catch {}
   }

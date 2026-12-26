@@ -2,7 +2,9 @@
 
 const fs = require("node:fs");
 const { TextDecoder } = require("node:util");
-const { sameRevision } = require("./metadata");
+const { sameRevision, syncParent } = require("./metadata");
+const { randomUUID } = require("node:crypto");
+const { validate: validatePolicy } = require("./sessionAccess");
 
 // Credentials are small append logs or atomic snapshots. If a row is
 // missing, an earlier grant could be mistaken for the current decision.
@@ -31,6 +33,58 @@ function rosterInfo(file) {
   return info;
 }
 
+// Uncommitted activity can end mid-line on a power loss. Credential
+// changes are atomic snapshots. Only a final unfinished activity object,
+// after a valid prefix and before any authority-bearing field, is eligible
+// for recovery. A malformed complete record never falls back to an older one.
+const fragments = new WeakMap();
+const registry = kind => kind === "device" || kind === "account";
+function interrupted(line) {
+  if (line.length > 64 * 1024) return false;
+  const text = line.toString("utf8").trim();
+  return /^\{\s*"(?:kind|name|id|lastSeenAt|lastAttachAt|firstSeenAt)"\s*:/.test(text) &&
+    !text.endsWith("}") &&
+    !/"(?:keys|pairedAt|pairRef|prevKeyFps|sessionPolicy|contentKeyEstablished|revokedAt|admin)"\s*:/.test(text);
+}
+
+function preserveFragment(file, rows) {
+  const partial = fragments.get(rows);
+  if (!partial) return false;
+  if (!partial.saved) {
+    const name = file + ".incomplete-" + randomUUID();
+    fs.writeFileSync(name, partial.bytes, { flag: "wx", mode: 0o600, flush: true });
+    syncParent(name);
+    partial.saved = true;
+  }
+  return true;
+}
+
+function registryItem(rows, kind, item, number) {
+  const reject = () => { throw invalid(kind, number); };
+  if (typeof item.id !== "string" || !item.id || item.id.trim() !== item.id ||
+      (item.updatedAt != null && (!Number.isFinite(item.updatedAt) || item.updatedAt < 0))) reject();
+  const prior = rows.get(item.id);
+  // Older rows from a merged installation never supersede newer records.
+  if (prior && item.updatedAt != null && prior.updatedAt > item.updatedAt) return;
+  if (kind === "account") {
+    if ((item.contentKeyEstablished !== undefined && typeof item.contentKeyEstablished !== "boolean") ||
+        (prior?.contentKeyEstablished && !item.contentKeyEstablished)) reject();
+  } else {
+    if ((item.pairedAt !== undefined && item.pairedAt !== 0 && !timestamp(item.pairedAt)) ||
+        (prior?.pairedAt && !item.pairedAt) || (prior?.sessionPolicy && !item.sessionPolicy) ||
+        (item.projects !== undefined && (!Array.isArray(item.projects) || item.projects.some(p => typeof p !== "string")))) reject();
+    if (item.sessionPolicy !== undefined) {
+      try { validatePolicy(item.sessionPolicy); } catch { reject(); }
+      if (prior?.sessionPolicy?.fenced && !item.sessionPolicy.fenced) reject();
+    }
+    const sign = item.keys?.sign;
+    if (item.keys !== undefined && (!sign || typeof sign.pub !== "string" || !sign.pub ||
+        (sign.revokedAt != null && !timestamp(sign.revokedAt)))) reject();
+    if (prior?.keys?.sign && (!sign || (prior.keys.sign.pub === sign.pub && prior.keys.sign.revokedAt && !sign.revokedAt))) reject();
+  }
+  rows.set(item.id, item);
+}
+
 function parse(source, kind) {
   const rows = new Map();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -46,11 +100,19 @@ function parse(source, kind) {
       const text = decoder.decode(line).trim();
       if (!text) continue;
       item = JSON.parse(text);
-    } catch { throw invalid(kind, number); }
+    } catch {
+      if (registry(kind) && newline === -1 && rows.size && interrupted(line)) {
+        fragments.set(rows, { bytes: Buffer.from(line), saved: false });
+        break;
+      }
+      throw invalid(kind, number);
+    }
     if (!item || item.kind !== kind || (item.revokedAt != null && !timestamp(item.revokedAt))) {
       throw invalid(kind, number);
     }
-    if (kind === "token") {
+    if (registry(kind)) {
+      registryItem(rows, kind, item, number);
+    } else if (kind === "token") {
       if (!field(item.deviceId) || !field(item.hash) || !timestamp(item.createdAt)) throw invalid(kind, number);
       const prior = rows.get(item.hash);
       if (prior && (prior.deviceId !== item.deviceId || prior.createdAt !== item.createdAt ||
@@ -125,15 +187,20 @@ class CredentialFiles {
       // or change live permissions. The directory has one authorized writer.
       // An operator can restore the last good file without restarting.
       if (previous) {
-        if (next.size !== previous.size) throw invalid(kind);
+        if (next.size !== previous.size || (fragments.has(next) &&
+            !fragments.get(next).bytes.equals(fragments.get(previous)?.bytes || Buffer.alloc(0)))) throw invalid(kind);
         for (const [id, row] of previous) {
           if (JSON.stringify(row) !== JSON.stringify(next.get(id))) throw invalid(kind);
         }
       }
-      this.versions.set(next, before);
-      cache.set(key, next);
+      // Keep the same frozen project grant when the verified state
+      // did not change. A restored file alone does not rotate authority.
+      const verified = previous || next;
+      if (!fragments.has(next)) fragments.delete(verified);
+      this.versions.set(verified, before);
+      cache.set(key, verified);
       this.pending.delete(file);
-      return next;
+      return verified;
     } catch (error) {
       this.pending.set(file, { cache, key, kind, before, invalid: error instanceof InvalidRecords, line: error.line });
       throw error;
@@ -141,6 +208,7 @@ class CredentialFiles {
   }
 
   committed(rows, revision) {
+    fragments.delete(rows);
     this.devices.delete(rows);
     if (revision) this.versions.set(rows, revision);
     else this.versions.delete(rows);
@@ -164,11 +232,14 @@ function inspectCredentials(file, kind) {
   try {
     const before = rosterInfo(file);
     if (!before) return "absent";
-    read(file, kind, before);
-    return "verified";
+    return fragments.has(read(file, kind, before)) ? "interrupted" : "verified";
   } catch (error) {
     return error instanceof InvalidRecords ? "invalid" : "unavailable";
   }
 }
 
-module.exports = { CredentialFiles, rosterInfo, inspectCredentials };
+function verifiedRows(file, kind) {
+  return read(file, kind, rosterInfo(file));
+}
+
+module.exports = { CredentialFiles, rosterInfo, inspectCredentials, preserveFragment, verifiedRows };

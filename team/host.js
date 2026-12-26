@@ -115,6 +115,59 @@ async function confirmed(base, pending) {
   }
 }
 
+// Only the private staging record can recover a committed key. Check both
+// the directory and the credential file again after asynchronous calls.
+// A receipt may arrive after the local operator moved or replaced a folder.
+function enrollmentState(dir, base, allowActive = false) {
+  const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const home = stat(dir);
+  check(home?.isDirectory(), "unsafe_directory");
+  const folder = privateDir(dir);
+  const agent = path.join(folder, "pi");
+  const profile = stat(agent);
+  check(profile?.isDirectory() && samePath(privateDir(agent), agent), "unsafe_directory");
+  const stage = path.join(folder, "host.pending.json");
+  const config = path.join(folder, "host.json");
+  const pending = stat(stage), active = stat(config);
+  check(!active || (allowActive && !pending), "host_dir_in_use");
+  const file = pending || active;
+  check(file, "invalid_host");
+  const content = readPrivate(pending ? stage : config);
+  let record;
+  try { record = JSON.parse(content); }
+  catch { throw new TeamError("invalid_host"); }
+  check(record && record.server === base, "host_dir_in_use");
+  check(/^[a-f0-9]{32}$/.test(record.team) && /^[a-f0-9]{32}$/.test(record.project) &&
+    /^[a-f0-9]{64}$/.test(record.ticket) && /^[a-f0-9]{64}$/.test(record.fingerprint) &&
+    secretHash("host", record.team, record.key), "invalid_host");
+  const identity = [home.dev, home.ino, profile.dev, profile.ino, file.dev, file.ino, digest(content)].join("/");
+  return { dir, base, record, identity, folder, agent, stage, config, active: !!active };
+}
+
+function verifyEnrollment(saved) {
+  const actual = enrollmentState(saved.dir, saved.base, saved.active);
+  check(samePath(actual.folder, saved.folder) && actual.active === saved.active && actual.identity === saved.identity, "enrollment_changed");
+}
+
+function activateEnrollment(saved) {
+  verifyEnrollment(saved);
+  if (!saved.active) fs.renameSync(saved.stage, saved.config);
+  syncFolder(saved.folder);
+  return { agent: saved.agent, project: saved.record.project };
+}
+
+// No enrollment code, files, permissions or second registration are sent.
+// A previously completed activation can be checked again after a lost exit.
+async function resumeEnrollment({ server, dir }) {
+  const base = serverOrigin(server);
+  const saved = enrollmentState(dir, base, true);
+  const { team } = await contact(base, "service");
+  check(team.id === saved.record.team, "wrong_team");
+  verifyEnrollment(saved);
+  check(await confirmed(base, saved.record), "enrollment_not_accepted");
+  return activateEnrollment(saved);
+}
+
 async function enrollHost({ server, dir, code, root, share = [], approval = false, grantOwner = false, confirm }) {
   const base = serverOrigin(server);
   const { team: info } = await contact(base, "service");
@@ -127,35 +180,35 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   const config = path.join(folder, "host.json");
   const agent = path.join(folder, "pi");
   const settings = path.join(agent, "settings.json");
-  const activate = id => {
-    check(!fs.existsSync(config), "host_dir_in_use");
-    fs.renameSync(stage, config);
-    syncFolder(folder);
-    return { agent, project: id };
-  };
-  let pending;
-  if (fs.existsSync(stage)) {
-    check(!fs.existsSync(config), "host_dir_in_use");
-    pending = JSON.parse(readPrivate(stage));
-    check(pending.server === base && pending.team === info.id && pending.ticket === ticket &&
-      /^[a-f0-9]{32}$/.test(pending.project) && secretHash("host", info.id, pending.key), "host_dir_in_use");
-    if (await confirmed(base, pending)) return activate(pending.project);
+  check(!fs.lstatSync(config, { throwIfNoEntry: false }), "host_dir_in_use");
+  let pending, saved;
+  if (fs.lstatSync(stage, { throwIfNoEntry: false })) {
+    saved = enrollmentState(dir, base);
+    pending = saved.record;
+    check(pending.team === info.id && pending.ticket === ticket, "host_dir_in_use");
+    if (await confirmed(base, pending)) return activateEnrollment(saved);
   }
   const inspected = await contact(base, "inspectHost", { code });
   const project = { ...inspected.project, operator: inspected.operator };
-  const files = collect(root, share, folder);
+  check(![info.name, project.name, project.device, project.operator].some(hasTeamCredential), "private_content");
+  check(root || !share.length, "invalid_root");
+  const files = root ? collect(root, share, folder) : [];
   const grant = grantOwner ? { name: project.operator, bits: 127 } : undefined;
   // The private staging-file fingerprint stays stable across software upgrades.
   const fingerprint = digest(JSON.stringify({ project: project.id, code, approval, files, grant }));
   if (pending) check(pending.project === project.id && pending.fingerprint === fingerprint, "host_dir_in_use");
   check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
   privateDir(folder);
-  if (!pending) {
+  if (saved) verifyEnrollment(saved);
+  else {
     check(!fs.readdirSync(folder).length, "host_dir_in_use");
     privateDir(agent);
     writePrivate(settings, { cacheWarming: "off", retry: { enabled: false } });
     pending = { server: base, team: info.id, project: project.id, key: issue("host", info.id), ticket, fingerprint };
     writePrivate(stage, pending);
+    saved = enrollmentState(dir, base);
+    check(saved.record.key === pending.key && saved.record.fingerprint === fingerprint &&
+      saved.record.team === info.id && saved.record.project === project.id && saved.record.ticket === ticket, "enrollment_changed");
   }
   try {
     const result = await contact(base, "enrollHost", { projectId: project.id, code, approval, files, grantOwner, hostKey: pending.key });
@@ -168,7 +221,7 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
       throw new TeamError("enrollment_pending");
     }
   }
-  return activate(pending.project);
+  return activateEnrollment(saved);
 }
 
 // Bound the number of transport frames even when a model emits one token
@@ -394,4 +447,4 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
   };
 }
 
-module.exports = { startHost, enrollHost, updateSnapshots, readPrivate, collect, samePath };
+module.exports = { startHost, enrollHost, resumeEnrollment, updateSnapshots, readPrivate, collect, samePath };

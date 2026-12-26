@@ -20,6 +20,7 @@ import { useMissingFolders } from "@/pi/model/folderExistence"
 import { clearSessionLaunching, markSessionLaunching } from "@/pi/model/sessionLaunch"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { HARNESS_START_TIMEOUT_MS, SESSION_ONLINE_WATCH_MS, pendingStartHint } from "@/relay/devices"
+import { AdminTokenForm } from "@/pi/settings/ProfileAccess"
 import { prepareInitialPrompt } from "@/relay/initialPrompt"
 import { keepStartingDraft, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
 import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceModelData } from "./cShared"
@@ -61,6 +62,7 @@ type Starting = {
   cwd: string
   text: string
   prevRoomId: string
+  askOnly: boolean
   at: number
   phase: "select" | "start" | "send" | "existing"
   launchId?: string
@@ -176,7 +178,7 @@ function useSelection(relay: Relay, state: NewState) {
   const knownFolders = device ? knownFoldersOf(device, sessions, missing) : []
   const scopeLabel = device ? deviceScopeLabel(device, relay.devices) : ""
   const browse = browseAccessOf(device)
-  return { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms }
+  return { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms, askOnly: prefs.newSessionMode === "ask" }
 }
 
 /** A directory match alone cannot prove that a room was newly created.
@@ -243,7 +245,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     }
     relay.setDraft(original)
     const draft = relay.captureDraft()
-    const askOnly = piSettings.newSessionMode === "ask"
+    const askOnly = s.askOnly
     const autoTitle = piSettings.newSessionAutoTitle ? firstLineTitleOf(s.text) : ""
     setStore({ starting: null, error: null, draft: "", deviceId: null, folder: null, model: null, thinking: null })
     markSessionLaunching(id)
@@ -252,7 +254,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       try {
         const expected = await prepareInitialPrompt({
           run: relay.runCommand, roomId: id, active: draft.unchanged,
-          model: s.model ?? s.defaultModel, thinkingLevel: s.thinking, askOnly,
+          model: s.model ?? s.defaultModel, thinkingLevel: s.thinking, askOnly, canSetTools: relay.adminAccess !== "required",
         })
         if (!expected || !draft.unchanged()) return
         await relay.sendText(s.text, undefined, {
@@ -355,7 +357,8 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const now = useNow(1000)
   const state = useNewState()
   const draft = useSyncExternalStore(subscribeNewSessionDraft, newSessionDraftOf, newSessionDraftOf)
-  const { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms } = useSelection(relay, state)
+  const { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms, askOnly } = useSelection(relay, state)
+  const needsAdmin = !isStatic && askOnly && relay.adminAccess === "required"
   useStartFlow(p, state)
   // Freeze preselection seen on visit when not manually chosen; wait until this device's session list arrives (avoid freezing to home dir)
   const sessionsKnown = !!device && relay.sessionsByDevice[device.id] !== undefined
@@ -411,7 +414,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>{t("Pair a new device…")}</MenuItem>
   const start = () => {
     const text = draft.trim()
-    if (!device || !folder || !text || !device.online || starting || store.starting) return
+    if (!device || !folder || !text || !device.online || starting || store.starting || needsAdmin) return
     keepStartingDraft()
     setStore({
       error: null,
@@ -420,6 +423,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         cwd: folder,
         text,
         prevRoomId: relay.roomId,
+        askOnly,
         at: Date.now(),
         phase: "select",
         knownRoomIds: relay.rooms.map((room) => room.id),
@@ -446,6 +450,12 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
           {startingText(relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device"), starting.at, now)}
         </p>
         {now - starting.at >= 4000 && <LaunchHelp key={starting.at} session={starting.tmuxSession} />}
+      </div>
+    )
+  } else if (needsAdmin) {
+    note = (
+      <div className="profile-access is-composer" data-ask-authorization="" key={relay.viewerGrant.owner}>
+        <AdminTokenForm phone={phone} relay={relay} prompt={t("Admin access is required to start in Ask only mode.")} />
       </div>
     )
   } else if (state.error) {
@@ -541,6 +551,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         }
         below={below}
         sending={!!starting}
+        sendDisabled={needsAdmin}
         hideSuggestedPrompts={phone}
         className={cn(starting && "opacity-90")}
       />

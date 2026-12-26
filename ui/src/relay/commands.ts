@@ -15,6 +15,7 @@ import { validPromptArgs } from "./promptArgs.generated.ts"
 import { expectedSession } from "./sessionTarget.ts"
 import type { WithdrawHistory } from "./data/sessionAccess.ts"
 import type { Authorize } from "./adminAccess.ts"
+import { ADMIN_DEVICE_COMMANDS, ADMIN_ROOM_COMMANDS } from "./data/contract.generated.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import { t } from "../i18n/index.ts"
 
@@ -57,14 +58,8 @@ export type CommandChannelOptions = {
   graceMs?: number
 }
 
-/** Mirrors relay/commands.js ADMIN_ONLY_COMMANDS. */
-export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([
-  "set_prevent_sleep",
-  "harness_restart",
-  "update_pi",
-  "restart_host",
-  "update_components",
-])
+export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([...ADMIN_DEVICE_COMMANDS, ...ADMIN_ROOM_COMMANDS])
+type PinRoom = (room: string) => () => boolean
 
 /** The inbound WebSocket limit is on the entire serialized UTF-8 payload.
  * JSON escaping, CJK text and image bytes all count. */
@@ -112,6 +107,7 @@ export class CommandChannel {
   private readonly slackMs: number
   private readonly graceMs: number
   private authorize?: Authorize
+  private pinRoom?: PinRoom
 
   constructor(opts: CommandChannelOptions = {}) {
     this.acceptTimeoutMs = opts.acceptTimeoutMs ?? 10000
@@ -119,16 +115,29 @@ export class CommandChannel {
     this.graceMs = opts.graceMs ?? 20000
   }
 
-  private async privileged(
-    id: string, command: string, target: Address, frame: string, lostMessage: string, deadlineAt: number | null,
-  ) {
+  /** Assign request IDs and seal content before signing. Switching
+   * grants or navigating away while signing invalidates the operation. */
+  private async authorized<T extends Record<string, unknown>>(ws: SocketLike | null, frame: T, current?: () => boolean) {
     const authorize = this.authorize
-    const ws = this.ws
-    if (!authorize || ws?.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
-    const granted = await authorize(JSON.parse(frame))
+    if (!authorize || !ws || ws !== this.ws || ws.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
+    if (current && !current()) throw coded("session_switched", t("Session access changed. Review the list and try again."))
+    const granted = await authorize(frame)
     if (this.authorize !== authorize || this.ws !== ws || ws.readyState !== OPEN) {
       throw coded("offline", t("Connection unavailable"))
     }
+    if (current && !current()) throw coded("session_switched", t("Session access changed. Review the list and try again."))
+    return granted
+  }
+
+  authorizeGate<T extends Record<string, unknown> & { type: "approval_gate_switch"; room: string; id: string }>(ws: SocketLike, frame: T) {
+    return this.authorized(ws, frame, this.pinRoom?.(frame.room))
+  }
+
+  private async privileged(
+    id: string, command: string, target: Address, frame: string, lostMessage: string, deadlineAt: number | null,
+    current = target.room ? this.pinRoom?.(target.room) : undefined,
+  ) {
+    const granted = await this.authorized(this.ws, JSON.parse(frame), current)
     // A management signature authorizes the exact command once. Neither a
     // retry nor an automatic lookup can carry it onto a new connection.
     return this.start(id, command, target, () => JSON.stringify(granted), false, lostMessage, deadlineAt)
@@ -179,6 +188,8 @@ export class CommandChannel {
   ): Promise<unknown> {
     const ws = this.ws
     const keyOf = this.roomKey
+    const privileged = ADMIN_ONLY_COMMANDS.has(command)
+    const current = privileged ? this.pinRoom?.(room) : undefined
     if (!ws || ws.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
     if (!keyOf) throw keyUnavailable()
     const request = await protectRoomCommand({ room, command, target, args, dedupeKey }, keyOf)
@@ -187,8 +198,10 @@ export class CommandChannel {
     const address = { room, deviceId: target.deviceId, authority: target, sealedFor: request.current }
     // Receipt lookups reuse the original ciphertext and binding. No
     // automatic retry can rebuild it against a later room or identity.
-    const reply = await this.start(id, command, address,
-      () => roomFrame(id, room, command, request.args, dedupeKey, target), true, lost, null)
+    const encode = () => roomFrame(id, room, command, request.args, dedupeKey, target)
+    const reply = await (privileged && this.authorize
+      ? this.privileged(id, command, address, encode(), lost, null, current)
+      : this.start(id, command, address, encode, !privileged, lost, null))
     const result = await request.open(reply)
     if (result && request.current()) return result.data
     throw isReadOnlyCommand(command)
@@ -214,7 +227,7 @@ export class CommandChannel {
       return this.privileged(id, command, address, frame(), lostMessage, null)
     }
     // Preview bindings and decryption keys belong to one authenticated connection.
-    const retry = command !== "get_file" && command !== "get_image"
+    const retry = !ADMIN_ONLY_COMMANDS.has(command) && command !== "get_file" && command !== "get_image"
     return this.start(id, command, address, frame, retry, lostMessage, null)
   }
 
@@ -239,7 +252,7 @@ export class CommandChannel {
 
   /** Non-command frame (relay acks directly without dedupe): send once, never resend */
   raw(frame: Record<string, unknown>, lostMessage = t("No response received")): Promise<unknown> {
-    if (frame.type === "message" || frame.type === "command") return Promise.reject(coded("bad_args", t("Request failed"), false))
+    if (frame.type === "message" || frame.type === "command" || frame.type === "approval_gate_switch") return Promise.reject(coded("bad_args", t("Request failed"), false))
     const id = this.nextId("r")
     return this.start(id, String(frame.type || ""), {}, () => JSON.stringify({ ...frame, id }), false, lostMessage, null)
   }
@@ -347,6 +360,7 @@ export class CommandChannel {
   disconnected(): void {
     this.ws = null
     this.authorize = undefined
+    this.pinRoom = undefined
     for (const p of [...this.pending.values()]) {
       if (!p.retry) {
         this.fail(p, p.sent && !isReadOnlyCommand(p.command)
@@ -365,8 +379,9 @@ export class CommandChannel {
   }
 
   /** Re-auth succeeded (boot = relay process instance id) */
-  connected(boot: string, supportsLookup = false, maxPayloadBytes?: unknown, authorize?: Authorize): void {
+  connected(boot: string, supportsLookup = false, maxPayloadBytes?: unknown, authorize?: Authorize, pinRoom?: PinRoom): void {
     this.authorize = authorize
+    this.pinRoom = pinRoom
     this.maxPayloadBytes = typeof maxPayloadBytes === "number" && Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes > 0
       ? maxPayloadBytes : DEFAULT_PAYLOAD_BYTES
     this.supportsLookup = supportsLookup
@@ -389,6 +404,7 @@ export class CommandChannel {
   dispose(reason = t("Connection closed")): void {
     this.ws = null
     this.authorize = undefined
+    this.pinRoom = undefined
     for (const p of [...this.pending.values()]) this.fail(p, coded("closed", reason))
   }
 

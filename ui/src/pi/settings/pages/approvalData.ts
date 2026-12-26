@@ -1,39 +1,13 @@
 /**
  * Settings > Approval & Execution - pure data adapter (no React / no DOM / no side effects), directly loadable by node --test.
  *
- *   - When to ask / scope / high-risk unlock / allowlist: synced live to current session (set_approval_policy);
+ *   - Session access scope and command rules are edited together in the session policy.
  *   - Project trust: current project trust read from get_state.projectTrusted; default policy written to profile.update.defaultProjectTrust;
  *   - Available tools: read via get_active_tools + get_all_tools, write via set_active_tools,
  *     **scoped to current session** (writes defaultTools when no session is open).
  */
 import { toolNamesOf } from "../../model/dialogsData.ts"
 import { t } from "../../../i18n/index.ts"
-
-/* ------------------------------------------------------------------ */
-/* Behavior notes                                                      */
-/* ------------------------------------------------------------------ */
-
-export const APPROVAL_BRIEF =
-  t("pi doesn't have Codex-style permission levels; this page enforces boundaries through the extension's tool_call permission gate and project trust. “When to ask / What it can access (scope) / High-risk unlock / Commands exempt from approval” syncs in real time with the current session.")
-
-/* ------------------------------------------------------------------ */
-/* When to ask                                                         */
-/* ------------------------------------------------------------------ */
-
-export const APPROVAL_ASK_OPTIONS = [
-  { value: "ask", label: t("Ask every time"), description: t("Ask for confirmation before commands and tool calls") },
-  { value: "allowlist", label: t("Auto-approve allowlisted commands"), description: t("Run allowlisted commands directly; ask about all others") },
-  {
-    value: "never",
-    label: t("Never ask"),
-    description: t("Run everything directly"),
-    note: t("High risk; only recommended in a trusted environment"),
-  },
-] as const
-
-export type ApprovalAskMode = (typeof APPROVAL_ASK_OPTIONS)[number]["value"]
-
-export const APPROVAL_ASK_DEFAULT: ApprovalAskMode = "ask"
 
 /* ------------------------------------------------------------------ */
 /* Project trust (partial)                                             */
@@ -74,42 +48,19 @@ export function projectTrustOf(value: unknown): ApprovalProjectTrust {
 export const APPROVAL_SCOPE_OPTIONS = [
   { value: "read-only", label: t("Read-only"), description: t("Can read but not make changes") },
   { value: "workspace", label: t("Can edit within workspace"), description: t("Can edit files in the current workspace") },
-  { value: "full", label: t("Full access"), description: t("Can modify any file on the device"), note: t("Must be unlocked below first") },
+  { value: "full", label: t("Full access"), description: t("Can modify any file on the device") },
 ] as const
-
-export type ApprovalScope = (typeof APPROVAL_SCOPE_OPTIONS)[number]["value"]
-
-export const APPROVAL_SCOPE_DEFAULT: ApprovalScope = "workspace"
-
-/* ------------------------------------------------------------------ */
-/* High-risk unlock                                                    */
-/* ------------------------------------------------------------------ */
-
-export const APPROVAL_UNLOCK_LABEL = t("Allow “Full Access” and “Never Ask”")
-export const APPROVAL_UNLOCK_DESCRIPTION = t("When enabled, the high-risk levels in the two groups above become selectable, to prevent accidental activation")
-
-/* ------------------------------------------------------------------ */
-/* Auto-approve command list                                           */
-/* ------------------------------------------------------------------ */
-
-export const APPROVAL_ALLOWLIST = ["git status", "cat *", "npm run test"] as const
-
-export const APPROVAL_ALLOWLIST_NOTE = t("Commands on the list are automatically approved according to the policy above, and are still recorded in the session.")
-
-export function approvalAskModeOf(approvalGateEnabled: boolean, useAllowlist: boolean): ApprovalAskMode {
-  if (!approvalGateEnabled) return "never"
-  return useAllowlist ? "allowlist" : "ask"
-}
 
 const SHELL_COMPOUND_RE = /&&|\|\||[;|`<>]|&\s*$|\$\(|[\r\n]/
 
 export function validateAllowlistCommand(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const value = raw.trim()
+  const value = raw
+  if (value !== value.trim()) return { ok: false, error: t("Remove leading and trailing spaces.") }
   if (!value) return { ok: false, error: t("Enter a command pattern (e.g. git status or npm run test)") }
   if (value.length > 160) return { ok: false, error: t("Command pattern is too long (maximum 160 characters)") }
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0
-    if (code < 0x20 || code === 0x7f) return { ok: false, error: t("Command pattern cannot contain control characters or line breaks") }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) return { ok: false, error: t("Command pattern cannot contain control characters or line breaks") }
   }
   if (SHELL_COMPOUND_RE.test(value)) {
     return { ok: false, error: t("For security reasons, commands exempt from approval cannot use pipes, redirection, command substitution, or chaining symbols (|, &&, ||, ;, >, <, $())") }

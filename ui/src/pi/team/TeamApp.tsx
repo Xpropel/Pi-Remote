@@ -70,7 +70,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const [selected, setProject] = useState<{ id: string; revision: number; inbox: boolean }>()
   const [reviewsOnly, filterReviews] = useState(false)
   const [thread, setThread] = useState<SessionRef>()
-  const [admin, manage] = useState(false)
+  const [admin, manage] = useState<"members" | "projects">()
   const [devices, showDevices] = useState(false)
   const [confirmLeave, warn] = useState(false)
   const [lastSelf, setLastSelf] = useState<Self>()
@@ -83,7 +83,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
       setThread(undefined)
     }
   }
-  const channel = useTeamChannel(client, projectId, thread?.id ?? "", admin, devices, drop, id => {
+  const channel = useTeamChannel(client, projectId, thread?.id ?? "", !!admin, devices, drop, id => {
     if (thread?.id === id) setThread(undefined)
   })
   const selfState = useTeamData(client, channel.connected ? client.resource("me", {}) : undefined,
@@ -130,7 +130,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   }
   const back = () => {
     selectThread()
-    if (!phone || !thread) { manage(false); setProject(undefined) }
+    if (!phone || !thread) { manage(undefined); setProject(undefined) }
   }
   // Only the explicit Sign out button prompts. Expiry, revocation and
   // page exit always clear the login immediately.
@@ -182,7 +182,11 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
             </>
           ) : t("Connecting…")}
         </div>
-      ) : managing ? <Administration client={client} self={data} channel={channel} />
+      ) : managing ? <Administration client={client} self={data} channel={channel} setup={admin === "projects"}
+            openProject={({ id, revision }) => {
+              manage(undefined)
+              setProject({ id, revision, inbox: false })
+            }} />
         : project && ProjectView ? <ProjectView key={project.id + project.revision} client={client} project={project} files={files} filesError={details.error}
             inbox={!!selected?.inbox} clearInbox={() => setProject(item => item && { ...item, inbox: false })}
             channel={channel} thread={thread} select={selectThread} phone={phone} />
@@ -192,7 +196,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                 <div className="pt-row pt-projects-head">
                   <h1>{t("Shared projects")} <span aria-hidden className="pt-count">{home.data?.total ?? "…"}</span></h1>
                   {data.member.role === "admin" && (
-                    <button className="pt-link" title={t("Invitations, permissions, devices and activity")} onClick={() => manage(true)}>
+                    <button className="pt-link" title={t("Invitations, permissions, devices and activity")} onClick={() => manage("members")}>
                       <UsersRound size={17} />{t("Manage members")}
                     </button>
                   )}
@@ -232,6 +236,11 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                     <span className="pt-symbol"><LockKeyhole size={20} /></span>
                     <strong>{t("No shared projects yet")}</strong>
                     <p>{t("An administrator can grant project access. A device owner can grant initial access during enrollment.")}</p>
+                    {data.member.role === "admin" && (
+                      <button type="button" className="pt-action primary pt-setup-projects" onClick={() => manage("projects")}>
+                        {t("Set up projects")}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

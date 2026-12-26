@@ -1320,3 +1320,101 @@ test("a storage failure rolls back the entire account and grant edit, including 
   assert.deepEqual(after.impact, draft.impact);
   assert.deepEqual(after.grants, draft.grants);
 });
+
+test("one administrator registration tracks renewals, enrollment, replacement and revocation without returning secrets or bypassing grants", async t => {
+  const f = await service(t);
+  const teammate = await f.member("Member");
+  const manager = await f.member("Operator");
+  await f.owner.edit(manager.member.id, {}, { role: "admin" });
+  const admin = await f.login(manager.key);
+  const body = { ...await f.owner.guard(), name: "Test project", device: "Machine" };
+  const first = await f.owner.call("admin/projects", body);
+  const path = "admin/projects/" + first.id;
+  const status = (who = f.owner) => who.call(path);
+  await f.anonymous(path, undefined, 401);
+  await teammate.call(path, undefined, 403);
+  await admin.call(path + "?includeCode=true", undefined, 400);
+  const fresh = await status();
+  assert.equal(fresh.version, body.version + 1);
+  assert.equal(fresh.enrollmentVersion, first.version);
+  assert.equal(fresh.project.revision, first.projectRevision);
+  assert.equal(fresh.project.enrolled, false);
+  assert.equal(fresh.project.expires, first.expires);
+  assert.equal(fresh.memberId, f.owner.member.id);
+  assert.equal(fresh.bits, 0);
+  assert.equal((await f.owner.call("admin/projects", body, 409)).code, "conflict");
+  assert.deepEqual(await status(), fresh);
+  await f.member("Unrelated");
+  const newer = await status(admin);
+  assert(newer.version > first.version);
+  assert.equal(newer.enrollmentVersion, first.version);
+  assert.equal(newer.memberId, admin.member.id);
+  assert.equal(newer.bits, 0);
+  const second = await admin.call(path + "/enrollments", { ...await admin.guard(), projectRevision: first.projectRevision });
+  assert(second.version > first.version);
+  assert.equal(second.projectRevision, first.projectRevision);
+  assert.equal((await status()).enrollmentVersion, second.version);
+  await f.anonymous("hosts/inspections", { code: first.code }, 401);
+  const host = await f.enroll({ projectId: first.id, code: second.code, grantOwner: true, approval: true,
+    files: [{ name: "Private.txt", content: "Sensitive contents" }] });
+  const joined = await status(admin), owner = await status();
+  assert.equal(joined.enrollmentVersion, second.version);
+  assert.equal(joined.project.enrolled, true);
+  assert.equal(joined.project.expires, null);
+  assert.equal(joined.project.owner.id, admin.member.id);
+  assert.equal(joined.project.reviewers, 1);
+  assert.equal(joined.bits, 127);
+  assert.equal(owner.bits, 0);
+  assert.equal(owner.memberId, f.owner.member.id);
+  await f.owner.call("projects/" + first.id, undefined, 404);
+  await f.owner.edit(teammate.member.id, { [first.id]: 127 });
+  const authorized = await f.login(teammate.key);
+  await authorized.call("projects/" + first.id);
+  await authorized.call(path, undefined, 403);
+  const replacement = await f.owner.call(path + "/replacements", {
+    ...await f.owner.guard(), projectRevision: second.projectRevision,
+  });
+  const renewed = await status(admin);
+  assert.equal(renewed.enrollmentVersion, replacement.version);
+  assert.equal(renewed.project.revision, replacement.projectRevision);
+  assert.equal(renewed.project.revision, first.projectRevision + 1);
+  assert.equal(renewed.project.enrolled, false);
+  assert.equal(renewed.project.online, false);
+  assert.equal(renewed.project.owner, null);
+  assert.equal(renewed.bits, 0);
+  for (const snapshot of [fresh, newer, joined, owner, renewed]) {
+    const text = JSON.stringify(snapshot);
+    assert(Buffer.byteLength(text) < 1024);
+    for (const privateValue of [first.code, second.code, replacement.code, host.key, "Private.txt", "Sensitive contents"]) {
+      assert(!text.includes(privateValue));
+    }
+  }
+  await f.owner.edit(admin.member.id, {}, { role: "member" });
+  await admin.call(path, undefined, 401);
+  await (await f.login(manager.key)).call(path, undefined, 403);
+  await f.owner.call(path, { ...await f.owner.guard(), projectRevision: replacement.projectRevision }, 200, "DELETE");
+  await f.owner.call(path, undefined, 404);
+});
+
+test("current registration status remains readable after server restart but an expired code never becomes current", async t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  let original;
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    original = store.propose(actor, { version: db.team().version, proof: setup.first.key, device: "Desk", name: "Docs" });
+    db.run("UPDATE invitations SET expires=1 WHERE kind='enrollment' AND subject=?", original.id);
+  } finally { db.close(); }
+  const f = await service(t, setup);
+  const path = "admin/projects/" + original.id;
+  const expired = await f.owner.call(path);
+  assert.equal(expired.enrollmentVersion, original.version);
+  assert.equal(expired.project.expires, null);
+  assert.equal(expired.project.enrolled, false);
+  await f.anonymous("hosts/inspections", { code: original.code }, 401);
+  const issued = await f.owner.call(path + "/enrollments", { ...await f.owner.guard(), projectRevision: 1 });
+  const status = await f.owner.call(path);
+  assert(status.enrollmentVersion > expired.enrollmentVersion);
+  assert.equal(status.project.expires, issued.expires);
+});

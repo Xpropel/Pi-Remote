@@ -3,6 +3,7 @@ import test from "node:test"
 import { setImmediate as turn } from "node:timers/promises"
 import { CommandChannel, isReadOnlyCommand } from "../ui/src/relay/commands.ts"
 import { DATA_LIMITS, SEALED_ROOM_COMMANDS } from "../ui/src/relay/data/contract.generated.ts"
+import { RoomPolicyEditor, policyEdited } from "../ui/src/relay/data/roomPolicy.ts"
 import { isMessage } from "../ui/src/relay/data/roomCommands.ts"
 import { decryptEnvelopeJson, sealCtText } from "../ui/src/relay/contentDecrypt.ts"
 import { expectedSession } from "../ui/src/relay/sessionTarget.ts"
@@ -243,4 +244,121 @@ test("a prompt always has one receipt id and one validated payload, with or with
   await assert.rejects(channel.raw({ type: "message", room, text: marker }), { code: "bad_args" })
   await assert.rejects(channel.raw({ type: "command", room, command: "prompt", args: valid }), { code: "bad_args" })
   assert.equal(sent.length, count)
+})
+
+const initialPolicy = { scope: "read-only", allowlist: [], revision: "a".repeat(32) }
+const revisedPolicy = { scope: "workspace", allowlist: ["status"], revision: "b".repeat(32) }
+
+test("room policy is read on demand and never replayed by mounting or resolving a conflict", async () => {
+  const editor = new RoomPolicyEditor()
+  let actual = initialPolicy, commit
+  const saves = [], reads = []
+  const attach = () => editor.connect({
+    address: "room-a", grant: {}, current: () => true, denied: assert.fail,
+    read: async () => { reads.push(actual.revision); return actual },
+    save: update => new Promise((resolve, reject) => { saves.push(update); commit = { resolve, reject } }),
+  })
+  // A throw-away first mount must not issue a second request in development.
+  attach()()
+  const close = attach()
+  await turn()
+  assert.deepEqual(reads, [initialPolicy.revision])
+  assert.equal(editor.snapshot().phase, "ready")
+  await editor.save()
+  assert.equal(saves.length, 0)
+  for (const allowlist of [["status", "status"], [" a"], ["a\u0085b"], ["a\u2028b"], Array.from({ length: 65 }, (_, i) => "a" + i)]) {
+    assert.equal(editor.edit({ scope: "read-only", allowlist }), false)
+  }
+  const draft = { scope: "read-only", allowlist: ["inspect"] }
+  assert.equal(editor.edit(draft), true)
+  const first = editor.save()
+  await editor.save()
+  assert.equal(editor.edit({ scope: "full", allowlist: [] }), false)
+  assert.deepEqual(saves, [{ ...draft, expectedRevision: initialPolicy.revision }])
+  actual = revisedPolicy
+  commit.reject({ code: "revision_conflict" })
+  await first
+  assert.equal(editor.snapshot().phase, "conflict")
+  await editor.save()
+  assert.equal(saves.length, 1)
+  await editor.read()
+  assert.equal(editor.snapshot().phase, "review")
+  assert.deepEqual(editor.snapshot().draft, draft)
+  assert.deepEqual(editor.snapshot().confirmed, actual)
+  await editor.save()
+  assert.equal(saves.length, 1)
+  editor.resolve("draft")
+  assert.equal(editor.snapshot().phase, "ready")
+  assert.ok(policyEdited(editor.snapshot()))
+  assert.equal(saves.length, 1)
+  const confirmed = editor.save()
+  assert.deepEqual(saves[1], { ...draft, expectedRevision: revisedPolicy.revision })
+  commit.resolve({ ok: true, revision: "c".repeat(32), ...draft })
+  await confirmed
+  assert.equal(editor.snapshot().phase, "saved")
+  assert.equal(policyEdited(editor.snapshot()), false)
+  close()
+})
+
+test("lost or contradictory approval receipts require re-reading the session before another save", async () => {
+  const draft = { scope: "workspace", allowlist: ["inspect"] }
+  for (const answer of [undefined, { ok: true, ...revisedPolicy }, { ok: true, ...draft, revision: initialPolicy.revision }]) {
+    const editor = new RoomPolicyEditor()
+    let actual = initialPolicy, writes = 0
+    const close = editor.connect({
+      address: "same", grant: {}, current: () => true, denied: assert.fail,
+      read: async () => actual,
+      save: async () => {
+        writes++
+        actual = { ...draft, revision: "d".repeat(32) }
+        if (answer === undefined) throw { code: "result_unknown" }
+        return answer
+      },
+    })
+    await turn()
+    assert.equal(editor.edit(draft), true)
+    await editor.save()
+    assert.equal(editor.snapshot().phase, "unknown")
+    await editor.save()
+    assert.equal(writes, 1)
+    await editor.read()
+    assert.equal(editor.snapshot().phase, "ready")
+    assert.equal(policyEdited(editor.snapshot()), false)
+    assert.deepEqual(editor.snapshot().confirmed, actual)
+    assert.equal(writes, 1)
+    close()
+  }
+})
+
+test("a late policy response cannot cross a viewer grant, room change or disconnected editor", async () => {
+  const editor = new RoomPolicyEditor()
+  let release, denied = 0, writes = 0
+  const pending = new Promise(resolve => { release = resolve })
+  const scope = { address: "viewer-a:room-a", grant: {}, current: () => true, denied: () => denied++,
+    read: async () => initialPolicy, save: () => { writes++; return pending } }
+  const close = editor.connect(scope)
+  await turn()
+  const draft = { scope: "workspace", allowlist: ["private-rule"] }
+  editor.edit(draft)
+  const submit = editor.save()
+  close()
+  const reconnect = editor.connect({ ...scope, grant: {}, read: async () => revisedPolicy })
+  await turn()
+  assert.equal(editor.snapshot().phase, "review")
+  editor.resolve("current")
+  assert.deepEqual(editor.snapshot().draft.allowlist, ["status"])
+  await editor.save()
+  assert.equal(writes, 1)
+  reconnect()
+  const replacement = editor.connect({ ...scope, address: "viewer-b:room-a", grant: {}, read: async () => ({}) })
+  await turn()
+  release({ ok: true, ...draft, revision: "c".repeat(32) })
+  await submit
+  assert.equal(editor.snapshot().phase, "unavailable")
+  assert.equal(editor.snapshot().confirmed, undefined)
+  assert.equal(editor.snapshot().draft, undefined)
+  assert.equal(denied, 0)
+  replacement()
+  await editor.save()
+  assert.equal(writes, 1)
 })

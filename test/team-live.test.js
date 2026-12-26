@@ -94,7 +94,7 @@ test("project subscriptions separate public messages, private tasks and administ
   assert(directory.frames.length > 0);
   for (const entry of directory.frames) {
     assert.equal(entry.type, "change");
-    assert(["directory", "audit"].includes(entry.resource));
+    assert(["directory", "workload", "audit"].includes(entry.resource));
     assert.deepEqual(Object.keys(entry).sort(), ["resource", "seq", "type"]);
   }
 });
@@ -600,4 +600,33 @@ test("one-recipient delivery rechecks a revoked login and releases the last prev
   assert.deepEqual(viewer.socket.frames, []);
   assert.equal(viewer.socket.code, 4001);
   assert.equal(store.task(owner, obsolete.taskId).state, "done");
+});
+
+test("admin workload events carry no IDs and never ask a device directory to refresh on each turn", async t => {
+  const f = await service(t);
+  const p = await f.project("Design");
+  const session = await f.owner.start(p.id, { title: "Visible to granted members" });
+  const peer = await f.member("Observer");
+  const other = await f.connect(peer.session);
+  await other.watch();
+  const worker = await f.connect(p.key, true);
+  const admin = await f.connect(f.owner.session);
+  const sync = () => admin.watch(null, null, { administration: true });
+  await sync();
+  admin.frames.length = 0;
+  const { id } = await f.owner.submit(session.id, { message: "One task" });
+  await worker.wait("offer");
+  worker.send({ type: "claim", taskId: id });
+  await worker.wait("run");
+  worker.send({ type: "progress", taskId: id, offset: 0, text: "Progress" });
+  await finish(worker, id, "Result");
+  await sync();
+  const updates = admin.frames.filter(row => row.type === "change");
+  assert.equal(updates.filter(row => row.resource === "workload").length, 3);
+  assert(!updates.some(row => row.resource === "directory"));
+  for (const row of updates) assert.deepEqual(Object.keys(row).sort(), ["resource", "seq", "type"]);
+  await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Another", device: "Studio" });
+  await admin.wait("change", frame => frame.resource === "directory");
+  await other.watch();
+  assert(!other.frames.some(frame => frame.type === "change"));
 });

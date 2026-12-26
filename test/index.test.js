@@ -1079,3 +1079,106 @@ test("the verified device-token set is rebuilt on rotation and rejects a missing
     store.release();
   }
 });
+
+test("account and computer registrations cannot publish a partial decision or overwrite damaged data", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const live = new AccountIndex(dir);
+  live.touchAccount("admin", 1);
+  live.noteContentKey("admin");
+  live.upsertDevice("admin", { id: "desk", pairedAt: 2, platform: "linux", projects: ["/private"], sessionAccess: "projects" });
+  const account = path.join(dir, "index.jsonl");
+  const device = live._devicesFile("admin");
+  for (const file of [account, device]) {
+    const original = fs.readFileSync(file);
+    const saved = JSON.parse(original.toString().trim());
+    const probe = store => file === account ? store.hasContentKey("admin") : store.sessionPolicy("admin", "desk");
+    const write = store => file === account ? store.touchAccount("personal") :
+      store.upsertDevice("admin", { id: "other", name: "Other" });
+    const revised = file === account ? { ...saved, contentKeyEstablished: false } :
+      { ...saved, pairedAt: 0, sessionPolicy: undefined, updatedAt: saved.updatedAt + 1 };
+    assert.ok(probe(live));
+    const malformed = file === account ? { ...saved, contentKeyEstablished: "no" } :
+      { ...saved, sessionPolicy: { ...saved.sessionPolicy, revision: 1 } };
+    for (const suffix of [
+      "private diagnostic marker\n", '{"kind":"device","id":"desk","sessionPolicy":\n',
+      '{"id":"unfinished","keys":', Buffer.from([255, 10]), JSON.stringify(revised) + "\n",
+      JSON.stringify(malformed) + "\n", JSON.stringify({ ...saved, id: "" }) + "\n",
+      JSON.stringify({ ...saved, kind: "unexpected" }) + "\n",
+    ]) {
+      const broken = Buffer.concat([original, Buffer.from(suffix)]);
+      fs.writeFileSync(file, broken);
+      const reopened = new AccountIndex(dir);
+      for (const store of [live, reopened]) {
+        assert.throws(() => probe(store), e => /Cannot verify/.test(e.message) && !e.message.includes("diagnostic marker"));
+        assert.equal(store.credentials.readPending, true);
+        assert.throws(() => write(store));
+      }
+      await compactTick();
+      assert.deepEqual(fs.readFileSync(file), broken);
+      fs.writeFileSync(file, original);
+      for (const store of [live, reopened]) {
+        assert.equal(store.credentials.retry(), true);
+        assert.equal(store.credentials.readPending, false);
+        assert.equal(store.hasContentKey("admin"), true);
+        assert.equal(store.getDeviceRow("admin", "desk").pairedAt, 2);
+        assert.equal(store.sessionPolicy("admin", "desk").mode, "projects");
+      }
+      reopened.release();
+    }
+  }
+  live.release();
+});
+
+test("a cached registration refuses replacement by an earlier complete file until its committed state returns", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const index = new AccountIndex(dir);
+  index.touchAccount("admin");
+  index.upsertDevice("admin", { id: "desk", platform: "linux", sessionAccess: "all", name: "initial" });
+  const devices = index._devicesFile("admin");
+  const accounts = path.join(dir, "index.jsonl");
+  const previous = new Map([accounts, devices].map(f => [f, fs.readFileSync(f)]));
+  index.noteContentKey("admin");
+  index.upsertDevice("admin", { id: "desk", platform: "linux", sessionAccess: "projects", projects: [], pairedAt: 2 });
+  assert.equal(index.hasContentKey("admin"), true);
+  const policy = index.sessionPolicy("admin", "desk");
+  for (const file of [accounts, devices]) {
+    const committed = fs.readFileSync(file);
+    const old = previous.get(file);
+    fs.writeFileSync(file + ".restore", old);
+    fs.renameSync(file + ".restore", file);
+    const read = () => file === devices ? index.listDevices("admin") : index.hasContentKey("admin");
+    assert.throws(read, /Cannot verify/);
+    assert.equal(index.credentials.readPending, true);
+    if (file === devices) {
+      assert.throws(() => index.upsertDevice("admin", { id: "desk", name: "changed" }), /Cannot verify/);
+      assert.throws(() => index.findDevice("desk", { strict: true }), /Cannot verify/);
+    } else assert.throws(() => index.touchAccount("admin"), /Cannot verify/);
+    assert.deepEqual(fs.readFileSync(file), old);
+    fs.renameSync(file, file + ".aside");
+    assert.throws(read, /Cannot verify/);
+    fs.writeFileSync(file, committed);
+    assert.ok(index.credentials.retry());
+    assert.equal(index.credentials.readPending, false);
+    assert.deepEqual(index.sessionPolicy("admin", "desk"), policy);
+    assert.ok(index.hasContentKey("admin"));
+  }
+  index.release();
+});
+
+test("later device activity cannot clear the first pairing marker or the current grant", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new AccountIndex(dir);
+  const prior = store.upsertDevice("admin", { id: "desk", pairedAt: 2, platform: "linux",
+    projects: ["/work"], sessionAccess: "projects" });
+  const activity = store.upsertDevice("admin", { id: "desk", pairedAt: 0, name: "renamed" });
+  assert.equal(activity.row.pairedAt, 2);
+  assert.equal(activity.row.sessionPolicy.revision, prior.row.sessionPolicy.revision);
+  store.release();
+  const reopened = new AccountIndex(dir);
+  assert.equal(reopened.getDeviceRow("admin", "desk").pairedAt, 2);
+  assert.equal(reopened.sessionPolicy("admin", "desk").revision, prior.row.sessionPolicy.revision);
+  reopened.release();
+});

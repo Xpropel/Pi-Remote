@@ -110,47 +110,72 @@ function prepareIndex(ctl, record, tag, version) {
   return ctl.libraryIndexes.begin(record.file, record.stamp, version);
 }
 
-function observedVersion(file) {
+function observedFile(file) {
   const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!st || st.nlink !== 1n) return null;
-  return version(st);
+  return st?.nlink === 1n && st.isFile() ? st : null;
+}
+
+function observedVersion(file) {
+  const st = observedFile(file);
+  return st ? version(st) : null;
+}
+
+function unrelated(ctl, op, file, prior, project, refresh) {
+  if (refresh) return false;
+  // Do not publish unrelated JSONL documents. A previously known
+  // file with an unverified header does not prove a removal.
+  const id = sessionIdFromFileName(file);
+  if (prior || ctl.publishedSessions.has(id)) op.seen.set(prior?.id || id, null);
+  if (project === "" && (prior || id)) op.incomplete = true;
 }
 
 async function observe(ctl, op, scope, file, refresh) {
   const prior = ctl.publishedFiles.get(file);
-  const version = observedVersion(file);
-  if (!version) throw new Error("Session file disappeared");
-  const same = version === prior?.stamp;
-  op.versions.set(file, same ? prior.stamp : version);
+  const stat = observedFile(file);
+  if (!stat) throw new Error("Session file disappeared");
+  const currentStamp = version(stat);
+  const same = currentStamp === prior?.stamp;
+  op.versions.set(file, same ? prior.stamp : currentStamp);
   const owners = scope.flat.size ? scope.flat.get(path.dirname(file)) : undefined;
-  let project;
-  if (owners !== undefined || scope.allowed) {
-    project = same && prior.project && (!scope.allowed || scope.allowed.has(prior.project))
-      ? prior.project : history.projectOf(file, scope);
-    if (!project || (owners && !owners.has(project))) {
-      if (refresh) return false;
-      // Do not publish unrelated JSONL documents. A previously known
-      // file with an unverified header does not prove a removal.
-      const id = sessionIdFromFileName(file);
-      if (prior || ctl.publishedSessions.has(id)) op.seen.set(prior?.id || id, null);
-      if (project === "" && (prior || id)) op.incomplete = true;
-      return;
+  const observed = stat.size <= LARGE ? stat : undefined;
+  let project, admit;
+  if (owners !== undefined || scope.allowed || scope.destinations.size) {
+    if (same && prior.project && (!scope.allowed || scope.allowed.has(prior.project)) &&
+        history.containsSource(scope, file, prior.row.cwd)) project = prior.project;
+    else {
+      // Authorize the same opened file the parser will consume. Reject
+      // other projects before reading any more bytes.
+      admit = header => {
+        project = history.headerProject(file, scope, header);
+        return !!project && (!owners || owners.has(project));
+      };
+    }
+    if (!admit && (!project || (owners && !owners.has(project)))) {
+      return unrelated(ctl, op, file, prior, project, refresh);
     }
   }
 
   let record;
-  if (same && prior.contentTag === op.content.tag && prior.project === project &&
+  if (!admit && same && prior.contentTag === op.content.tag && prior.project === project &&
       !!prior.row.projectFile === !!owners) {
     record = prior;
   } else {
-    const index = op.commit ? null : prepareIndex(ctl, prior, op.content.tag, version);
-    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index);
-    if (!validId(archive.id) || version !== stamp(file)) throw new Error("Session changed while reading");
+    const index = op.commit ? null : prepareIndex(ctl, prior, op.content.tag, currentStamp);
+    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index, observed, admit);
+    if (!archive) return unrelated(ctl, op, file, prior, project, refresh);
+    // New records on the cold tree walk are still private until the
+    // independent membership check below verifies every path and stamp.
+    const defer = !prior && !refresh && op.full && op.coverage !== "listed";
+    if (!validId(archive.id) || (!defer && currentStamp !== stamp(file))) throw new Error("Session changed while reading");
+    if (defer) op.verifyNew = true;
     const row = ctl.manifestWire(archive, op.content.key);
-    row.fileRevision = sessionFileRevision(file, version, op.content.tag);
+    row.fileRevision = sessionFileRevision(file, currentStamp, op.content.tag);
     if (scope.allowed) {
-      if (!project || sessionProjectKey(archive.cwd, ctl.platform) !== project) throw new Error("Workspace changed");
-      row.cwd = scope.allowed.get(project);
+      const cwd = scope.allowed.get(project);
+      if (!cwd || (archive.cwd !== cwd && sessionProjectKey(archive.cwd, ctl.platform) !== project)) {
+        throw new Error("Workspace changed");
+      }
+      row.cwd = cwd;
       // A fork may refer to a parent in another workspace. Never publish
       // that path unless it is a verified sibling from the same project.
       if (row.parentSession) {
@@ -160,7 +185,7 @@ async function observe(ctl, op, scope, file, refresh) {
     }
     if (owners) row.projectFile = true;
     if (index && catalog.current(ctl, op)) index.commit();
-    record = { file, id: row.id, project, contentTag: op.content.tag, stamp: version, row };
+    record = { file, id: row.id, project, contentTag: op.content.tag, stamp: currentStamp, row };
   }
   const { id } = record;
   const active = op.online.has(id);
@@ -185,9 +210,12 @@ async function observe(ctl, op, scope, file, refresh) {
 // just the old list of filenames misses a settings or permission change.
 function sameScope(a, b) {
   const sameSet = (x, y) => x === y || (x && y && x.size === y.size && [...x].every(k => y.has(k)));
-  if (a.root !== b.root || a.tree !== b.tree || a.platform !== b.platform || a.incomplete !== b.incomplete ||
+  if (a.kind !== b.kind || a.relative !== b.relative || a.unavailable !== b.unavailable ||
+      a.destinations.size !== b.destinations.size ||
+      a.root !== b.root || a.tree !== b.tree || a.platform !== b.platform || a.incomplete !== b.incomplete ||
       a.allowed?.size !== b.allowed?.size || a.flat.size !== b.flat.size ||
       !sameSet(a.excluded, b.excluded) || !sameSet(a.directories, b.directories)) return false;
+  for (const [key, dir] of a.destinations) if (b.destinations.get(key) !== dir) return false;
   if (a.allowed) for (const [key, dir] of a.allowed) if (b.allowed.get(key) !== dir) return false;
   for (const [dir, owners] of a.flat) if (!b.flat.has(dir) || !sameSet(owners, b.flat.get(dir))) return false;
   return true;
@@ -272,16 +300,27 @@ function verifiedMissing(ctl, scope, id) {
 }
 
 async function scan(ctl, op) {
-  const scope = op.hints?.size === 1
-    ? history.forRecord(ctl, ctl.publishedSessions.get(op.hints.values().next().value))
+  const scope = op.hints?.size
+    ? history.forRecords(ctl, Array.from(op.hints, id => ctl.publishedSessions.get(id)))
     : history.folders(ctl);
+  // A full workspace observation may change the effective history
+  // locations. Notify the relay before the first replacement page, even
+  // if every session in one project became unavailable. A hint covers
+  // only the named rooms and cannot describe all other source locations.
+  if (!op.hints && ctl.advertisedSources && ctl.advertisedSources !== JSON.stringify(history.sources(scope))) {
+    if (!ctl.send(ctl.registerFrame(scope))) {
+      ctl.advertisedSources = "retry";
+      op.recheck = true;
+      return;
+    }
+    ctl.catalogBaseline = null;
+    op.full = true;
+  }
   op.root = scope.root;
   op.coverage = history.coverage(scope);
   op.content = contentMode(ctl);
-  const policy = () => JSON.stringify([ctl.accountId, ctl.deviceId, ctl.platform, ctl.sessionAccess,
-    ctl.projects, history.environment(ctl)]);
-  op.policy = policy();
-  op.authorized = () => op.policy === policy() && contentMode(ctl).tag === op.content.tag;
+  op.policy = history.selection(ctl);
+  op.authorized = () => op.policy === history.selection(ctl) && contentMode(ctl).tag === op.content.tag;
   op.online = new Set(ctl.onlineRooms.map(room => String(room.id)));
   op.seen = new Map();
   op.versions = new Map();
@@ -334,7 +373,8 @@ async function scan(ctl, op) {
   // return before the commit succeeds. Verify absence again afterwards.
   op.hasMissing = !!missing.length;
   if (op.hasMissing) op.coverage = "listed";
-  if (op.full && (!op.incomplete || op.moving) && op.coverage !== "listed" && !await unchanged(ctl, op, scope, true)) {
+  const verifyAll = op.full && (!op.incomplete || op.moving) && op.coverage !== "listed";
+  if (verifyAll && !await unchanged(ctl, op, scope, true)) {
     op.recheck = true;
     return;
   }
@@ -345,6 +385,13 @@ async function scan(ctl, op) {
       await yieldTurn();
       if (!catalog.current(ctl, op)) return;
       slice = performance.now();
+    }
+    // A partial observation cannot use the independent full walk. Still
+    // check every new record before publishing any of the stable subset.
+    if (record && !verifyAll && op.verifyNew && !ctl.publishedFiles.has(record.file)) {
+      try {
+        if (stamp(record.file) !== record.stamp) { op.recheck = true; return; }
+      } catch { op.recheck = true; return; }
     }
     if (!record) uncertain.add(id);
     else if ((op.full && !op.moving) || ctl.publishedSessions.get(id) !== record) records.push(record);

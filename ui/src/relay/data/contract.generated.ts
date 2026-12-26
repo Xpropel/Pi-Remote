@@ -91,7 +91,7 @@ export const DATA_LIMITS = {
   modelImport: 200, modelPage: 100, modelBytes: 262144,
   requestId: 64, usageDays: 400, models: 8,
   minCatalogCheck: 256, catalogReplacements: 64, patchBytes: 98304, batchRows: 16384, batchParts: 128, removals: 200,
-  inventoryRows: 262144, inventoryParts: 16384,
+  inventoryRows: 262144, inventoryParts: 16384, sourceOverrides: 1024,
 } as const
 const bool = codec<boolean>({ type: "boolean" }, x => typeof x === "boolean")
 const count = integer()
@@ -103,6 +103,26 @@ const token32 = named("Token32", text(32, 32, /^[a-f0-9]+$/))
 export const sessionAccess = named("SessionAccess", choices("all", "projects"))
 export const accessRevision = named("AccessRevision", token32)
 export type SessionAccess = Value<typeof sessionAccess>
+// These settings apply to one live Pi bridge. Opening a second viewer
+// does not publish a policy. An explicit edit must replace the complete
+// revision the user reviewed, including its exact exempt commands.
+const approvals = list(text(1, 160, /^(?!\s)(?!.*\s$)[^\p{Cc}\u2028\u2029]+$/u), 64)
+const approvalFields = {
+  scope: choices("read-only", "workspace", "full"),
+  allowlist: codec<string[]>({ ...approvals.schema, uniqueItems: true },
+    value => approvals.is(value) && new Set(value).size === value.length),
+}
+export const approvalGate = named("ApprovalGate", object({
+  enabled: bool, tier: optional(choices("high-risk", "all-non-readonly", "list")),
+  tools: optional(list(text(1, 128, /^(?!\s)(?!.*\s$)[^\p{Cc}\u2028\u2029]+$/u), 64)),
+}))
+export const approvalQuery = named("ApprovalQuery", object({}))
+export const approvalPolicy = named("ApprovalPolicy", object({ revision: token32, ...approvalFields }))
+export const approvalUpdate = named("ApprovalUpdate", object({ expectedRevision: token32, ...approvalFields }))
+export const approvalReceipt = named("ApprovalReceipt", object({ ok: literal(true), revision: token32, ...approvalFields }))
+export type ApprovalPolicy = Value<typeof approvalPolicy>
+export type ApprovalUpdate = Value<typeof approvalUpdate>
+export type ApprovalReceipt = Value<typeof approvalReceipt>
 const deviceAccess = { deviceId: id, accessRevision }
 const cursor = named("Cursor", text(1, 128, /^[A-Za-z0-9_-]{16}\.[1-9][0-9]{0,14}$/))
 const revision = named("Revision", text(16, 16, /^[A-Za-z0-9_-]+$/))
@@ -809,6 +829,14 @@ const location = { root: text(1), coverage: choices("tree", "flat", "both", "lis
 // A proof is useful only for a complete observation. The relay checks
 // against its own last committed proof, never a sender-provided revision.
 const digest = text(64, 64, /^[0-9a-f]+$/)
+// The registered computer reports opaque identifiers for resolved
+// history locations. Null suspends the affected source. No contents of
+// the project settings file or additional native paths travel here.
+export const catalogSources = named("CatalogSources", object({
+  root: nullable(digest),
+  overrides: list(object({ project: digest, source: nullable(digest) }), DATA_LIMITS.sourceOverrides),
+}))
+export type CatalogSources = Value<typeof catalogSources>
 const certified = { ...transaction, ...location, batchId: generation, resyncId: optional(generation) }
 const atomic = { total: integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.batchRows) }
 const inventoryTotal = integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.inventoryRows)
@@ -881,6 +909,9 @@ export const SEALED_ROOM_COMMANDS = [
   "export_session",
   "follow_up",
   "fork",
+  "get_active_tools",
+  "get_all_tools",
+  "get_approval_policy",
   "get_children",
   "get_entries",
   "get_entry",
@@ -898,5 +929,9 @@ export const SEALED_ROOM_COMMANDS = [
   "queue_get",
   "queue_send",
   "regenerate",
+  "set_active_tools",
+  "set_approval_policy",
   "steer"
 ] as const
+export const ADMIN_ROOM_COMMANDS = ["set_active_tools","set_approval_policy"] as const
+export const ADMIN_DEVICE_COMMANDS = ["harness_restart","restart_host","set_prevent_sleep","update_components","update_pi"] as const

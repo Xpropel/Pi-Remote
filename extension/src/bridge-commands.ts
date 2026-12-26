@@ -181,7 +181,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
       bridge.sessionChanged();
       return { ok: true };
-    case "get_approval_policy": return bridge.getApprovalPolicy();
+    case "get_approval_policy": return bridge.getApprovalPolicy(args);
     case "set_approval_policy": return bridge.setApprovalPolicy(args);
     case "get_active_tools":
       return { tools: bridge.pi.getActiveTools ? bridge.pi.getActiveTools() : [] };

@@ -21,7 +21,7 @@ import {
   type PiPhoneLayer,
   type PiPhonePageKey,
 } from "@/pi/model/phoneRoute"
-import { openSessionRow, sidebarRowForKey } from "@/pi/model/sidebarSource"
+import { entryForAddress, openSessionRow } from "@/pi/model/sidebarSource"
 import { mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
 import { useMobileNavigation } from "@/mobile/useMobileNavigation"
 import { translate as __piT } from "../../i18n/index.ts"
@@ -356,7 +356,10 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   }, [tick, relay.historyEpoch, arrived, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
 
   // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
-  const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice } = relay
+  const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionDirectory, sessionPages, locateSession, selectListedSession } = relay
+  const address = opening?.deviceId
+  const windowPage = address ? sessionPages[address] : undefined
+  const row = opening && !arrived ? entryForAddress(sessionDirectory.sessions, opening.sessionId, address) : null
   useEffect(() => {
     if (!opening || !authed || arrived || grant.current !== relay.historyEpoch) return
     const wantDevice = opening.deviceId
@@ -364,7 +367,6 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       if (devices.some((d) => d.id === wantDevice)) relay.selectDevice(wantDevice)
       return
     }
-    const row = sidebarRowForKey(devices, rooms, sessionsByDevice, wantDevice ? `${wantDevice}::${opening.sessionId}` : opening.sessionId)
     if (row) {
       const key = `${row.deviceId}:${row.id}:${row.openable ? 1 : 0}:${row.accessRevision ?? ""}`
       if (triedRef.current === key) return
@@ -375,7 +377,23 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (!deviceMode && rooms.some((r) => r.id === opening.sessionId)) relay.selectRoom(opening.sessionId)
     // relay method references are stable; relay itself is a fresh object every render, omit from deps
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opening, authed, arrived, relay.historyEpoch, roomId, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice])
+  }, [opening, authed, arrived, relay.historyEpoch, roomId, deviceMode, selectedDeviceId, devices, rooms, row])
+
+  const beyondPage = !!windowPage && (windowPage.hasMore || !!windowPage.error)
+  const epoch = relay.historyEpoch
+  const needsLookup = !row && !arrived && authed && !!address && address === selectedDeviceId && beyondPage
+  useEffect(() => {
+    if (!needsLookup || !opening || !address || grant.current !== epoch) return
+    const controller = new AbortController()
+    const active = () => !controller.signal.aborted && grant.current === epoch &&
+      samePhoneRoute(routeRef.current, routeOfTarget(opening))
+    void locateSession(address, opening.sessionId, controller.signal).then(found => {
+      if (!active()) return
+      if (!found) setUnavailable(true)
+      else selectListedSession(found)
+    }, () => { if (active()) setUnavailable(true) })
+    return () => controller.abort()
+  }, [needsLookup, opening, address, epoch, windowPage?.accessRevision, windowPage?.searchVersion, locateSession, selectListedSession])
 
   // 5s rule: no change to room, current session, or manifest for 5s without finding it -> unavailable (resets on change; cleared when found)
   const { sessionsLoading } = relay

@@ -284,3 +284,99 @@ test("a keyed computer returns only its sealed file envelope, including folder-o
   fs.writeFileSync(path.join(cwd, "note.txt"), "\x01".repeat(1200 * 1024));
   assert.equal((await read(args)).code, "payload_too_large", "escaped UTF-8 JSON bytes must fit the envelope");
 });
+
+for (const mode of ["all", "projects"]) for (const layout of ["global", "tree"]) {
+  test(mode + " / " + layout + " project storage changes affect one workspace across the host, relay and two viewers", async t => {
+    const { openDataRelay } = await import("./helpers/data-relay.mjs");
+    const { authenticate } = require("../deploy/lib/attach-library.cjs");
+    const { cwd, collision, ctl, save } = fixture(t, layout, mode);
+    // The two workspaces have the same encoded folder name. Neither
+    // name alone can decide which project may reuse a cached preview.
+    ctl.projects = [cwd, collision];
+    const original = save("one", cwd);
+    save("two", collision);
+    const dir = path.join(cwd, ".pi");
+    const local = path.join(dir, "settings.json");
+    fs.mkdirSync(dir, { recursive: true });
+    const app = await openDataRelay({ rateBurst: 300 });
+    t.after(app.close);
+    const host = await app.connect(["session.batch", "session.preview"], "local");
+    const deviceId = ctl.deviceId;
+    ctl.ws = host.socket;
+    assert.ok(authenticate(ctl, host.auth));
+    const served = [];
+    const accepted = new Set(["session_manifest_applied", "session_preview", "session_preview_cancel", "usage_refresh", "usage_cancel"]);
+    host.socket.on("message", raw => {
+      const frame = JSON.parse(raw);
+      if (accepted.has(frame.type)) {
+        served.push(frame.type);
+        void ctl.handleMessage(frame);
+      }
+    });
+    assert.ok(ctl.send(ctl.registerFrame()));
+    await host.next(frame => frame.type === "room_list");
+    await ctl.publishLibrary();
+    const [reader, peer] = await Promise.all([app.connect(), app.connect()]);
+    const library = async viewer => {
+      await viewer.call("roster.get");
+      const page = await viewer.call("sessions.list", { deviceId });
+      return page.sessions.map(row => row.id).sort();
+    };
+    const counts = async () => {
+      const result = await peer.call("usage.get", { deviceId });
+      assert.equal(result.available, true);
+      return result.snapshot.coverage.files;
+    };
+    const previewOf = async id => {
+      const response = await reader.call("sessions.preview", { deviceId, sessionId: "one" }, id);
+      if (response.state !== "loading") return response;
+      const event = await reader.next(m => m.type === "update" && m.id === id);
+      assert.equal(event.ok, true, event.error?.code);
+      return event.data;
+    };
+    assert.deepEqual(await library(reader), ["one", "two"]);
+    assert.equal(await counts(), 2);
+    assert.ok(JSON.stringify(await previewOf("first")).includes("body-one"));
+    assert.ok(app.relay.rooms.archiveCache.bytes > 0);
+    const access = reader.grants.get(deviceId);
+    const revision = ctl.publishedSessions.get("one").row.fileRevision;
+    fs.writeFileSync(local, "{");
+    assert.equal((await ctl.sessionLookup("two")).cwd, collision);
+    assert.equal(await ctl.sessionLookup("one"), null);
+    assert.equal(history.covers(history.forRecord(ctl, ctl.publishedSessions.get("one")), ctl.publishedSessions.get("one")), false);
+    await ctl.rescanOnce();
+    assert.deepEqual(await library(reader), ["two"]);
+    assert.deepEqual(await library(peer), ["two"]);
+    assert.notEqual(reader.grants.get(deviceId), access);
+    assert.equal(app.relay.rooms.archiveCache.bytes, 0);
+    assert.equal((await previewOf("hidden")).code, "not_found");
+    assert.equal(served.filter(s => s === "session_preview").length, 1);
+    assert.equal(await counts(), 1);
+    assert.equal(app.relay.index.sessionCatalog("admin", deviceId).stored("one").gone, 0);
+    assert.ok(!ctl.publishedSessions.has("one"));
+
+    const folder = path.join(cwd, "current");
+    fs.mkdirSync(folder);
+    fs.writeFileSync(local, JSON.stringify({ sessionDir: "current" }));
+    await ctl.rescanOnce();
+    assert.deepEqual(await library(reader), ["two"]);
+    const newFile = save("one", cwd, {}, folder);
+    fs.writeFileSync(newFile, fs.readFileSync(newFile, "utf8").replace("body-one", "different conversation"));
+    await ctl.rescanOnce();
+    assert.deepEqual(await library(reader), ["one", "two"]);
+    assert.notEqual(ctl.publishedSessions.get("one").row.fileRevision, revision);
+    assert.equal((await ctl.sessionLookup("one")).path, newFile);
+    const next = JSON.stringify(await previewOf("new"));
+    assert.ok(next.includes("different conversation"));
+    assert.ok(!next.includes("body-one"));
+    assert.ok(fs.readFileSync(original, "utf8").includes("body-one"));
+    fs.unlinkSync(local);
+    await ctl.rescanOnce();
+    assert.deepEqual(await library(peer), ["one", "two"]);
+    assert.deepEqual(await library(reader), ["one", "two"]);
+    assert.ok(JSON.stringify(await previewOf("restored")).includes("body-one"));
+    assert.equal((await ctl.sessionLookup("one")).path, original);
+    assert.equal(app.relay.rooms.cleanup.pending.size, 0);
+    assert.equal(host.messages.find(m => m.type === "error")?.code, undefined);
+  });
+}

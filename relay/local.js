@@ -755,7 +755,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   const deviceIssue = (id, checkTokens = false, fallbackAccount = activeAccount) => {
     if (!id) return null;
     try {
-      const account = devices.get(id)?.accountId || index.findDevice(id, { strict: true })?.accountId || fallbackAccount;
+      const known = devices.get(id)?.accountId;
+      // An online device shortcut must not skip validation of the
+      // owning account's registry on a second login.
+      if (known) index.accountIds();
+      const account = known || index.findDevice(id, { strict: true })?.accountId || fallbackAccount;
       index.getDeviceRow(account, id);
       if (checkTokens) index.hasDeviceToken(account, id);
       return null;
@@ -1181,18 +1185,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (typeof room.dialogRemoteAnswer === "boolean") {
       send(socket, { type: "dialog_answer_switch", room: room.id, enabled: room.dialogRemoteAnswer }, config);
     }
-    // G1/G2 switch replay (same rule as dialog_answer_switch).
+    // G1 shares the dialog switch rule. Execution approval belongs to Pi.
     if (roomSwitches && typeof room.askUserEnabled !== "boolean" && typeof roomSwitches.askUserEnabled === "boolean") {
       room.askUserEnabled = roomSwitches.askUserEnabled;
     }
     if (typeof room.askUserEnabled === "boolean") {
       send(socket, { type: "ask_user_switch", room: room.id, enabled: room.askUserEnabled }, config);
-    }
-    if (roomSwitches && !room.approvalGateSwitch && roomSwitches.approvalGateSwitch) {
-      room.approvalGateSwitch = roomSwitches.approvalGateSwitch;
-    }
-    if (room.approvalGateSwitch) {
-      send(socket, { type: "approval_gate_switch", room: room.id, ...room.approvalGateSwitch }, config);
     }
     // D-4: this live registration supersedes the empty shells
     // earlier attach runs left for the same device + workspace.
@@ -1587,13 +1585,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const dev = devices.get(id) || blankDevice(accountId, id);
             const lastAttachAt = Date.now();
             const projects = device.sessionAccess === "projects" ? device.projects : cleanProjects(device.projects);
+            const oldAccess = dev.sessionPolicy;
             if (!registerAccess({ ...relayContext, rooms, store, config }, socket, dev, {
               id, name, platform, projects, sessionAccess: device.sessionAccess, lastAttachAt,
+              sessionSources: device.sessionSources,
               pairedAt: state.boundDeviceId ? lastAttachAt : undefined,
             })) {
               if (dev.accessFailed) devices.set(id, dev);
               return;
             }
+            if (dev.conn === socket && oldAccess !== dev.sessionPolicy) catalog.discard();
             devices.set(id, dev);
             if (dev.conn && dev.conn !== socket) {
               const old = dev.conn;

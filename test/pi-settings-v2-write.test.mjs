@@ -467,7 +467,8 @@ test("desktop five pages: disabled while saving, success/failure feedback, and n
   assert.equal((DESKTOP_PAGES.ExtensionsPage.match(/status="bridge"/g) ?? []).length, 0)
   // Approval page: policy and tools wired; dead reserved toggles removed.
   assert.match(DESKTOP_PAGES.ApprovalPage, /defaultProjectTrustPatch/)
-  assert.match(DESKTOP_PAGES.ApprovalPage, /approvalScope/)
+  assert.match(DESKTOP_PAGES.ApprovalPage, /<SessionPolicy \/>/)
+  assert.doesNotMatch(DESKTOP_PAGES.ApprovalPage, /act\.setPref\("approval/)
   assert.equal((DESKTOP_PAGES.ApprovalPage.match(/status="reserved"/g) ?? []).length, 0)
 })
 

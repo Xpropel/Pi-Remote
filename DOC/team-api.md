@@ -265,6 +265,7 @@ All `admin/` operations require a current administrator login. Directory writes 
 | `PATCH admin/members/{memberId}` | Send the observed `memberRevision` and exact `impact`. Include `grants`, `account`, or both. Submit up to 512 explicit project changes. Unseen grants remain intact on active accounts. |
 | `POST admin/members/{memberId}/invitations` | Send `impact` to replace a pending invitation or reset an activated member’s key. The account retains its role and grants. |
 | `GET admin/projects` | View enrollment, expiry, revision, contact and presence. Use `?enrolled=true` to select eligible workspaces. On enrolled approval projects, `reviewers` counts activated members with approval rights. Otherwise it is null. |
+| `GET admin/projects/{projectId}` | Read the device status, directory version, latest enrollment version and the authenticated administrator’s own member ID and permission mask. Retired projects return 404. |
 | `GET admin/projects/{projectId}/members` | List activated grant holders and the assigned owner. |
 | `PATCH admin/projects/{projectId}` | Add `projectRevision` and `ownerId`. Choose a current grant holder or null. Ownership identifies a contact and adds no grant. |
 | `POST admin/projects` | Add `device` and `name` to register a project and receive a 24-hour enrollment code. |
@@ -274,6 +275,14 @@ All `admin/` operations require a current administrator login. Directory writes 
 | `GET admin/audit` | Inspect ordered activity with actor, action, target, related member, directory version and request ID where available. |
 
 The `impact` object includes `queued`, `running` and a work `revision`. Compare all three. A replaced task can leave both counts unchanged. On a conflict, reload before confirming again. Keep at least one active administrator with an activated key. An administrator cannot self-grant or reset their own key here. Disable an account to withdraw its invitation and clear its grants, administrator role, key and logins. Re-enabling issues a new invitation. Role and grant edits end all of that member’s logins. These changes apply to tasks authored or approved by the affected member.
+
+### Follow device enrollment
+
+Registering a project, renewing its code or replacing a worker returns an enrollment ticket with the directory `version` at issuance and the selected `projectRevision`. Keep the code in memory only. Before showing it, read `GET admin/projects/{projectId}` with the same administrator login. An earlier response can arrive after a code has been replaced or consumed.
+
+Compare `enrollmentVersion` with the ticket’s `version` and `project.revision` with `projectRevision`. The current top-level `version` can already be higher due to unrelated administration. The service derives `enrollmentVersion` from the latest registration, renewal or replacement in activity. A missing historical entry produces null. A pending code is usable only when both versions match, the project is unenrolled, and `project.expires` matches the ticket's expiry. Discard superseded, expired or consumed codes. Stop showing them if authority is lost or status cannot be verified.
+
+After enrollment, `memberId` and `bits` describe the requesting viewer. Other administrators may see different masks. Only offer to open the project when the viewer has the view grant. The ordinary project endpoint checks current access again. The administrative read contains no code, member keys, host keys, file contents or conversation data. Refresh an open enrollment on `directory` changes or reconnection. Progress and workload changes do not require this read.
 
 ### Edit one member
 
@@ -347,7 +356,7 @@ Every subsequent server frame advances `seq` by exactly one, including `pulse` a
 | `access` | On `revoked=true` clear that project’s views, requests, preview and drafts immediately. Refresh the project list. |
 | `pulse` | Record liveness. It carries no project data. |
 
-The remaining `change.resource` values are `projects`, `project`, `files`, `threads`, `tasks`, `logins`, `directory` and `audit`. Administrative notices carry no project content. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
+The remaining `change.resource` values are `projects`, `project`, `files`, `threads`, `tasks`, `logins`, `directory`, `workload` and `audit`. Administrative notices carry no project content. A `workload` notice tells administrators to refresh visible work counts, permission reviews and activity. It does not invalidate device listings or registration codes. A `directory` notice invalidates all of those views. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
 
 A `files` change goes to viewers subscribed to this project with file access. It includes only the project ID alongside the event metadata. Immediately hide stale file text and cancel pending file and project reads. Fetch `GET projects/{projectId}` again. Reject responses from before the change, including when multiple changes arrive during a slow read. An unchanged file keeps its ID. If the name now points to another ID, offer a fresh read. Do the same access check after reconnection.
 
@@ -358,6 +367,8 @@ A new or withdrawn review can trigger `projects` for eligible home subscriptions
 Only a local, non-browser worker can call `hosts/` operations or open the worker channel. Requests with an Origin header are rejected. Verify the team via `GET service`, then call `POST hosts/inspections` with `code`. Show the returned `operator`, project, device, team, snapshot names, approval policy and proposed initial grant to the device owner.
 
 After local confirmation, generate a `pth1` host key and persist it in a private staging file. Send `POST hosts/enrollments` with `projectId`, `code`, `hostKey`, `approval`, `grantOwner` and `files`. A true `grantOwner` grants all rights and assigns the requesting administrator as contact. The local operator can decline that initial grant. If the response is lost, verify the staged key via `POST hosts/confirmations` with `projectId` and `key` before retrying enrollment.
+
+The CLI’s `enroll --resume` checks the private record and original origin before connecting. It checks `GET service` for the expected team before sending the host key. A successful confirmation must return the original project ID. Revalidate the local directory and staged record before activation. A confirmation alone cannot grant access, consume a code, submit snapshots or rebind a project.
 
 A snapshot contains a unique approved basename and UTF-8 text. The limits are 16 files, 96 KiB each and 384 KiB total. Select and inspect them locally. Hidden paths, links, common credential filenames and recognizable private key material are rejected. Manually review all content. Files are static snapshots and are excluded from automatic Pi context.
 

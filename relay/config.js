@@ -43,7 +43,7 @@ const DEFAULT_CONFIG = {
   adminToken: "",
   // Optional server-only privilege separation (default false in personal mode for convenience).
   // Set true to require adminToken / adminSig for host-mutating commands (settings_set, model/MCP writes,
-  // set_prevent_sleep, harness_restart, update_pi, restart_host, update_components) or STT config/test writes.
+  // tool selection, approval policy and gate, set_prevent_sleep, harness_restart, update_pi, restart_host, update_components) or STT config/test writes.
   requireAdminForCommands: false,
   requireAdminForStt: false,
   // Optional server-only remote execution switches (default true in personal mode for convenience).

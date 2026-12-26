@@ -6,7 +6,7 @@ import { LoginSession } from "../ui/src/relay/loginSession.ts"
 import { adminTokenReady } from "../ui/src/relay/devices.ts"
 import { parseRelayInput, saveServerProfile } from "../ui/src/relay/relayEndpoint.ts"
 import { changeRelayAddress } from "../ui/src/relay/loginForm.ts"
-import { adjust, enterTeam, has, rejectedWrite, rights, TeamClient, TeamError, teamOrigin } from "../ui/src/pi/team/api.ts"
+import { adjust, enterTeam, has, hostSetupCommand, rejectedWrite, rights, TeamClient, TeamError, teamOrigin } from "../ui/src/pi/team/api.ts"
 import access from "../team/access.js"
 import { appendProgress, TeamPreview } from "../ui/src/pi/team/stream.ts"
 import { plainParagraph, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
@@ -1023,4 +1023,64 @@ test("a member edit confirms the exact target and outcome, and a grant alone nev
   assert.equal((await edit(same)).changed, false)
   payload = released
   await assert.rejects(edit(same), invalid)
+})
+
+test("device setup commands use only canonical origins and opaque registration identifiers", () => {
+  const id = thread.projectId
+  for (const server of ["http://127.0.0.1:8443", "http://[::1]", "https://team.example"]) {
+    assert.equal(hostSetupCommand(server, id, 4),
+      'npm run team -- enroll --server "' + server + '" --host-dir "$HOME/.pi-remote-team-hosts/' + id + '-4"')
+  }
+  for (const address of ["https://localhost/path", "https://example.org?team=1", "http://example.org",
+    "https://$HOME", 'https://host";echo', 'https://thing.example&&other', "https://" + access.issue("enrollment", team.id)]) {
+    assert.equal(hostSetupCommand(address, id, 2), "")
+  }
+  for (const value of ["short", id + "/unsafe", "$(anything)", key]) assert.equal(hostSetupCommand("https://test", value, 2), "")
+  for (const version of [0, -1, "8"]) assert.equal(hostSetupCommand("https://test", id, version), "")
+})
+
+test("registration replies and single-device views are bound to the authenticated administrator and exact issuance", async t => {
+  let payload
+  const origin = await endpoint(t, (_req, send) => send(200, payload))
+  const app = clientAt(t, origin)
+  const projectId = thread.projectId
+  const name = "Board", device = "Desk"
+  const code = access.issue("enrollment", team.id)
+  const ticket = { id: projectId, name, device, version: 9, projectRevision: 1, code, expires: Date.now() + 60000 }
+  const submit = () => app.write("registerProject", {}, { name, device, version: 8, proof: key })
+  const invalid = err => err instanceof TeamError && err.message === "invalid_response"
+  payload = ticket
+  assert.equal((await submit()).id, projectId)
+  for (const change of [
+    { name: "Other" }, { device: "Other" }, { projectRevision: 2 }, { version: 8 },
+    { code: access.issue("invite", team.id) }, { code: access.issue("enrollment", access.opaqueId()) },
+  ]) {
+    payload = { ...ticket, ...change }
+    await assert.rejects(submit(), invalid)
+  }
+  const params = { projectId }
+  const guard = { projectRevision: 1, version: 8, proof: key }
+  payload = ticket
+  assert.equal((await app.write("renewProject", params, guard)).version, 9)
+  await assert.rejects(app.write("replaceHost", params, guard), invalid)
+  payload = { ...ticket, projectRevision: 2 }
+  await assert.rejects(app.write("renewProject", params, guard), invalid)
+  assert.equal((await app.write("replaceHost", params, guard)).projectRevision, 2)
+  const project = { id: projectId, name, device, revision: 1, enrolled: false, expires: ticket.expires, approval: false,
+    online: false, owner: null, reviewers: null }
+  const view = { project, version: 9, enrollmentVersion: 9, memberId: member.id, bits: 0 }
+  payload = view
+  assert.deepEqual(await app.read("device", params), view)
+  for (const change of [
+    { enrollmentVersion: 12 }, { memberId: access.opaqueId() }, { bits: 1 }, { code }, { project: { ...project, online: true } },
+    { project: { ...project, id: access.opaqueId() } }, { project: { ...project, enrolled: true } },
+    { project: { ...project, enrolled: true, expires: null }, bits: 4 },
+  ]) {
+    payload = { ...view, ...change }
+    await assert.rejects(app.read("device", params), invalid)
+  }
+  payload = view
+  const ordinary = new TeamClient(origin, team.id, session, { ...member, role: "member" }, true)
+  t.after(() => ordinary.close(false))
+  await assert.rejects(ordinary.read("device", params), invalid)
 })

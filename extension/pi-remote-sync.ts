@@ -88,6 +88,7 @@ const PROTOCOL = {
   "proto": 5,
   "minProto": 5,
   "messageDelivery": "All new prompt, steer and follow_up commands require a string request id and a cid (1 to 64 ASCII letters, digits, _ or -). Plain frames use args.message and args.cid. Encrypted frames bind the same cid inside and outside the envelope. A missing identifier, unknown field or invalid image rejects the entire send. Bare message, history and abort frames are not recognized. All remote message echoes and final events require a cid. A correlated user message_end has the same cid at event level. In an encrypted room the event also includes delivery {enc:1,ct} sealing {type:message.delivery,room,cid,bodyHash}, where bodyHash is the lowercase hex SHA-256 digest of message.ct in ASCII. A local message_end has neither field. Snapshot finalFrames carry one of delivered, failed, canceled or unknown. Unknown means that the computer could not verify the injection. Keep the echo for manual review, stop any affected timer and never retry automatically. A later definite receipt can replace unknown once. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to all subscribed viewers. While previous outcomes cannot be read, a message with no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
+  "approvalPolicy": "get_approval_policy takes an empty object and returns the current room's {revision,scope,allowlist}. Only an explicit edit may call set_approval_policy with {expectedRevision,scope,allowlist}. Return {ok:true,revision,scope,allowlist} or revision_conflict. A revision identifies one policy on one live bridge. Both commands and their results use room encryption in sealed rooms.",
   "caps": {
     "err.v5": "All failures carry a code: ack.code / error.code / command_result.code are required",
     "command.lookup": "An authenticated viewer may set lookupOnly:true on command retries. Return a cached result or join a matching pending command, fail with result_unknown on a miss and never forward a new command to the host.",
@@ -595,6 +596,10 @@ const PROTOCOL = {
         "shell_resize",
         "steer",
         "switch_session"
+      ],
+      "admin": [
+        "set_active_tools",
+        "set_approval_policy"
       ]
     },
     "device": {
@@ -625,6 +630,9 @@ const PROTOCOL = {
     "export_session",
     "follow_up",
     "fork",
+    "get_active_tools",
+    "get_all_tools",
+    "get_approval_policy",
     "get_children",
     "get_entries",
     "get_entry",
@@ -642,6 +650,8 @@ const PROTOCOL = {
     "queue_get",
     "queue_send",
     "regenerate",
+    "set_active_tools",
+    "set_approval_policy",
     "steer"
   ]
 } as const;
@@ -7084,47 +7094,42 @@ export function bridgeSetApprovalGate(bridge: any, cfg: any) {
   }
 }
 
-/** Read or update extension-side approval policy for the current room (execution scope + bash allowlist). */
-export function bridgeGetApprovalPolicy(bridge: any) {
-  return { scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+/** Return a copy of the running session's policy, including its opaque revision. */
+export function bridgeGetApprovalPolicy(bridge: any, args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
+    throw new RemoteError("bad_args", "Approval settings take an empty query");
+  }
+  const { revision, scope, allowlist } = bridge.approvalPolicy;
+  return { revision, scope, allowlist: [...allowlist] };
 }
 
 export function bridgeSetApprovalPolicy(bridge: any, args: any) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 3 ||
+      !Object.hasOwn(args, "expectedRevision") || !Object.hasOwn(args, "scope") || !Object.hasOwn(args, "allowlist") ||
+      typeof args.expectedRevision !== "string" || !/^[a-f0-9]{32}$/.test(args.expectedRevision) ||
+      !(APPROVAL_SCOPES as readonly string[]).includes(args.scope) ||
+      !Array.isArray(args.allowlist) || args.allowlist.length > 64) {
+    throw new RemoteError("bad_args", "Save the complete approval policy with its reviewed revision");
   }
-  // Validate the entire change before publishing either field. A rejected
-  // combined update must not relax a previously active restriction.
-  let scope = bridge.approvalScope;
-  let allowlist = bridge.approvalCommandAllowlist;
-  if (args.scope !== undefined) {
-    if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
-      throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
+  const scope: ApprovalPolicyScope = args.scope;
+  const allowlist: string[] = args.allowlist;
+  const seen = new Set<string>();
+  for (const entry of allowlist) {
+    if (typeof entry !== "string" || !entry || entry.length > 160 || entry.trim() !== entry ||
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(entry) || seen.has(entry)) {
+      throw new RemoteError("bad_args", "Each approval entry must be a unique single line of 1–160 characters");
     }
-    scope = args.scope as ApprovalPolicyScope;
+    seen.add(entry);
   }
-  if (args.allowlist !== undefined) {
-    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
-    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "Too many allowlist entries (limit: 64)");
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const rawItem of args.allowlist) {
-      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "Each allowlist entry must be a string");
-      const text = rawItem.trim();
-      if (!text || text.length > 160 || /[\u0000-\u001f\u007f]/.test(text)) {
-        throw new RemoteError("bad_args", "Invalid allowlist command (must be 1-160 characters with no control characters)");
-      }
-      if (!seen.has(text)) {
-        seen.add(text);
-        out.push(text);
-      }
-    }
-    allowlist = out;
+  const prior = bridge.approvalPolicy;
+  if (args.expectedRevision !== prior.revision) {
+    throw new RemoteError("revision_conflict", "Approval settings changed. Review the current policy before saving.");
   }
-  bridge.approvalScope = scope;
-  bridge.approvalCommandAllowlist = allowlist;
-  log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
-  return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+  if (scope !== prior.scope || allowlist.length !== prior.allowlist.length ||
+      allowlist.some((entry, i) => entry !== prior.allowlist[i])) {
+    bridge.replaceApprovalPolicy(scope, allowlist);
+  }
+  return { ok: true, ...bridgeGetApprovalPolicy(bridge, {}) };
 }
 
 /** tool_call approval verdict (section 4): return undefined to allow, or { block:true, reason } to block.
@@ -9945,8 +9950,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.closeActiveShell("session_switched");
       resetLiveUsage(bridge);
       bridge._lastUsagePayload = "";
-      // "Allow for this session" approval entries live only within this session (section 4.3)
+      // A reconnect to the same room keeps its reviewed policy. A new
+      // session starts without exemptions or temporary full access. A
+      // read-only restriction stays in force across the transition.
+      bridge.replaceApprovalPolicy(bridge.approvalScope === "read-only" ? "read-only" : "workspace", []);
       bridge.approvalSessionAllow.clear();
+      bridge.resetApprovalGateForSession();
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
       // only ever refers to the room it was started for.
@@ -10866,8 +10875,9 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "approval_gate_switch") {
-    // G2 switch update: enabled required; tier (high-risk|all-non-readonly|list) and tools optional
-    bridge.setApprovalGate({ enabled: msg.enabled === true, tier: msg.tier, tools: msg.tools });
+    // A delayed switch can arrive after Pi has bound a different session.
+    if (!bridge.authed || !bridge.roomId || msg.room !== bridge.roomId || typeof msg.enabled !== "boolean") return;
+    bridge.setApprovalGate({ enabled: msg.enabled, tier: msg.tier, tools: msg.tools });
     return;
   }
   if (msg.type === "dialog_answer") {
@@ -12927,7 +12937,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
       bridge.sessionChanged();
       return { ok: true };
-    case "get_approval_policy": return bridge.getApprovalPolicy();
+    case "get_approval_policy": return bridge.getApprovalPolicy(args);
     case "set_approval_policy": return bridge.setApprovalPolicy(args);
     case "get_active_tools":
       return { tools: bridge.pi.getActiveTools ? bridge.pi.getActiveTools() : [] };
@@ -15495,6 +15505,14 @@ export function bridgeEmitTaskList(bridge: any, tasks: TaskItem[], source: TaskS
 }
 
 // ================ [source: extension/src/bridge.ts] ================
+function nextApprovalPolicy(scope: ApprovalPolicyScope, allowlist: readonly string[]) {
+  return Object.freeze({
+    revision: crypto.randomBytes(16).toString("hex"),
+    scope,
+    allowlist: Object.freeze([...allowlist]),
+  });
+}
+
 export class Bridge {
 
   /** Path rules and reported platform identifier follow this; tests may override */
@@ -15677,18 +15695,39 @@ export class Bridge {
 
   _askConflictLogged = false;
 
-  approvalGateEnabled = process.env.PI_REMOTE_APPROVAL_GATE === "1";
+  private readonly startupApprovalGate = Object.freeze({
+    enabled: process.env.PI_REMOTE_APPROVAL_GATE === "1",
+    tier: (APPROVAL_GATE_TIERS as readonly string[]).includes(process.env.PI_REMOTE_APPROVAL_GATE_TIER || "")
+      ? (process.env.PI_REMOTE_APPROVAL_GATE_TIER as string)
+      : "high-risk",
+    tools: Object.freeze((process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map(s => s.trim()).filter(Boolean)),
+  });
 
-  approvalGateTier: string = (APPROVAL_GATE_TIERS as readonly string[]).includes(process.env.PI_REMOTE_APPROVAL_GATE_TIER || "")
-    ? (process.env.PI_REMOTE_APPROVAL_GATE_TIER as string)
-    : "high-risk";
+  approvalGateEnabled = this.startupApprovalGate.enabled;
 
-  approvalGateList: string[] = (process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  approvalGateTier: string = this.startupApprovalGate.tier;
 
-  /** Approval scope (read-only / workspace / full) and bash command allowlist (in-memory only, synced from browser preferences). */
-  approvalScope: ApprovalPolicyScope = "workspace";
+  approvalGateList = [...this.startupApprovalGate.tools];
 
-  approvalCommandAllowlist: string[] = [];
+  resetApprovalGateForSession() {
+    const startup = this.startupApprovalGate;
+    const keepAll = this.approvalGateEnabled && this.approvalGateTier === "all-non-readonly";
+    this.approvalGateEnabled = startup.enabled || this.approvalGateEnabled;
+    this.approvalGateTier = keepAll ? "all-non-readonly" : startup.tier;
+    this.approvalGateList = [...startup.tools];
+  }
+
+  /** The live Pi session owns this policy. A browser can change it only
+   *  after the user reviews the current revision and explicitly saves. */
+  approvalPolicy = nextApprovalPolicy("workspace", []);
+
+  get approvalScope() { return this.approvalPolicy.scope; }
+
+  get approvalCommandAllowlist() { return this.approvalPolicy.allowlist; }
+
+  replaceApprovalPolicy(scope: ApprovalPolicyScope, allowlist: readonly string[]) {
+    this.approvalPolicy = nextApprovalPolicy(scope, allowlist);
+  }
 
   /** Tools allowed for this session (in-memory only, cleared on session switch, never persisted; section 4.3) */
   approvalSessionAllow = new Set<string>();
@@ -16023,7 +16062,7 @@ export class Bridge {
   private async executeAskMulti(title: string, options: string[], p: any, ui: any, opts: any): Promise<any> { return bridgeExecuteAskMulti(this, title, options, p, ui, opts); }
   private async askMultiLocalFallback(ui: any, title: string, display: string[], max: number, opts: any): Promise<string[]> { return bridgeAskMultiLocalFallback(this, ui, title, display, max, opts); }
   setApprovalGate(cfg: any) { return bridgeSetApprovalGate(this, cfg); }
-  getApprovalPolicy() { return bridgeGetApprovalPolicy(this); }
+  getApprovalPolicy(args: unknown) { return bridgeGetApprovalPolicy(this, args); }
   setApprovalPolicy(args: any) { return bridgeSetApprovalPolicy(this, args); }
   async checkToolCallApproval(event: any, ctx: any): Promise<any> { return bridgeCheckToolCallApproval(this, event, ctx); }
   private async approvalSelectHeldOrLocal(ctx: any, title: string): Promise<{ picked: any; settleReason: string }> { return bridgeApprovalSelectHeldOrLocal(this, ctx, title); }

@@ -302,6 +302,23 @@
 .pt-modal::backdrop { background: rgba(10, 17, 16, .38); backdrop-filter: blur(4px); }
 .pt-modal > .pt-row { margin-bottom: 14px; }
 .pt-modal label { cursor: pointer; }
+.pt-enrollment .pt-scroll { min-height: 112px; }
+.pt-enrollment .pt-scroll > * { flex-shrink: 0; }
+.pt-enrollment.pt-modal > .pt-row:last-child { margin: 15px 0 0; flex-wrap: wrap; }
+.pt-enrollment h2 { min-width: 0; }
+.pt-enrollment small code, .pt-enroll-flag { font-size: 12px; }
+.pt-enroll-flag { white-space: nowrap; }
+.pt-enroll-command {
+  display: block;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--pt-tint);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.pt-enrollment .pt-row .pt-action { flex: auto; }
+.pt-enrollment .pt-link { min-height: 44px; }
 .pt-modal .pt-checks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px 12px; }
 .pt-checks label { display: flex; align-items: center; gap: 8px; font-size: 13px; min-height: 34px; }
 .pt-checks input { width: 17px; height: 17px; accent-color: var(--pt-brand); flex-shrink: 0; }

@@ -53,7 +53,7 @@ const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_deliver
 const MUTATING_ROOM_COMMANDS = new Set(commands.room.write);
 const ROOM_COMMANDS = new Set([...commands.room.read, ...MUTATING_ROOM_COMMANDS]);
 const READONLY_DEVICE_COMMANDS = new Set(commands.device.read);
-const ADMIN_ONLY_COMMANDS = new Set(commands.device.admin);
+const ADMIN_ONLY_COMMANDS = new Set([...commands.device.admin, ...commands.room.admin]);
 const DEVICE_COMMANDS = new Set([...commands.device.read, ...commands.device.write, ...commands.device.admin]);
 
 const DEVICE_ERRORS = {

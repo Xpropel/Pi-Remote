@@ -247,6 +247,7 @@ import { useRoomCommandKey } from "./useRoomCommandKey.ts"
 import { keyUnavailable } from "./data/roomCommands.ts"
 import { useRelayDeviceAdmin } from "./useRelayDeviceAdmin"
 import { useRelayOutbox } from "./useRelayOutbox"
+import { hasQueuedWork } from "./outboxCleanup"
 import { useRelayTerminals } from "./useRelayTerminals"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
@@ -301,7 +302,7 @@ export function lastAssistantMessageStopped(messages: readonly AgentMessage[]): 
   return false
 }
 
-export function useRelay(landing?: RelayLanding) {
+export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: string; sessionId?: string }) {
   const {
     session: loginSession, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
     acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer,
@@ -640,6 +641,8 @@ export function useRelay(landing?: RelayLanding) {
       : "offline" as const,
     owner: JSON.stringify([loginId, server.accountId, server.viewerId, server.viewerAdmin, server.boot]),
   }), [authed, registered, viewerId, viewerAccount, viewerAdmin, server, adminToken, loginId])
+  const grantRef = useRef(viewerGrant)
+  useLayoutEffect(() => { grantRef.current = viewerGrant }, [viewerGrant])
 
   useLayoutEffect(() => {
     const pending = viewerListWaitersRef.current
@@ -2554,9 +2557,17 @@ export function useRelay(landing?: RelayLanding) {
           rosterRef.current = syncRoster
           library.connect({ relayId, accountId: info.accountId, loginId: login }, readDeletedSessions(deletedStorage(), Date.now()))
           const { list, openCapped, nextDevices, withdrawn } = publishRoster(roster)
-          // An established tab may wait for the host to rejoin. A reloaded tab
-          // has only a locator, so it cannot hydrate a draft until verified.
-          const saved = restoreRef.current
+          // Let mobile navigation own a scoped link, including on reload.
+          // A second, independent restore could open a different room or
+          // apply an archived selection after the owner has gone back.
+          const previous = restoreRef.current
+          const destination = previous && phoneEntry?.sessionId ? phoneEntry : undefined
+          const linkedDevice = destination?.deviceId
+          if (linkedDevice && nextDevices.some(d => d.id === linkedDevice)) {
+            selectedDeviceRef.current = linkedDevice
+            setSelectedDeviceId(linkedDevice)
+          }
+          const saved = linkedDevice || (destination && destination.sessionId !== (previous?.room || previous?.lazy?.id)) ? null : previous
           const stored = saved?.lazy
           let restoring = false
           if (saved?.room && !withdrawn) {
@@ -2607,14 +2618,23 @@ export function useRelay(landing?: RelayLanding) {
             }
           } else {
             restoreRef.current = null
-            if (!lazySessionRef.current) safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
+            if (!destination && !lazySessionRef.current) safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
           }
           const viewed = roomRef.current
           if (viewed && !lazySessionRef.current && !openCapped?.online && lastRoomRef.current === viewed) waitingForRoom = viewed
           applyRoster(list, nextDevices)
           // Command replay must see the new roster and all withdrawn
           // grants, including a restart that reuses the previous boot ID.
-          channel.connected(info.boot, hasCap(info, "command.lookup"), msg.maxPayloadBytes, authorize)
+          channel.connected(info.boot, hasCap(info, "command.lookup"), msg.maxPayloadBytes, authorize, room => {
+            const policy = serverRef.current
+            const grant = grantRef.current
+            const target = commandTarget(room)
+            const version = () => roomsRef.current.find(entry => entry.id === room)?.hostRevision
+            const host = version()
+            return () => !!target && currentConnection() && authedRef.current && serverRef.current === policy && grantRef.current === grant &&
+              roomRef.current === room && !lazySessionRef.current && onlineRef.current && host === version() &&
+              sameTarget(target, commandTarget(room))
+          })
           noteCleanup(roster.cleanupPending)
           if (withdrawn || restoring) return
           if (lazySessionRef.current) {
@@ -2640,7 +2660,14 @@ export function useRelay(landing?: RelayLanding) {
             scheduleOffline(waitingForRoom)
           } else {
             const device = devicesRef.current.find((item) => item.id === selectedDeviceRef.current)
-            const openId = pickLoginRoom(list, selectedDeviceRef.current, roomRef.current, !!device?.online)
+            // A phone starts on the list. Implicitly opening the first
+            // live room can mark it read, apply switches and transfer a
+            // large history in the background before any user selection.
+            const defer = phoneEntry && !roomRef.current && !lastRoomRef.current &&
+              !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current &&
+              !Object.keys(armingRef.current).length && !Object.keys(pendingWatchRef.current).length &&
+              (!!destination || (!Object.keys(outboxRef.current.byRoom).length && !hasQueuedWork(login)))
+            const openId = defer ? null : pickLoginRoom(list, selectedDeviceRef.current, roomRef.current, !!device?.online)
             if (openId) {
               subscribeRef.current(openId, true)
               resubscribed = true
@@ -3060,7 +3087,7 @@ export function useRelay(landing?: RelayLanding) {
       setExtStatus(null)
     })
   }, [
-    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
@@ -4461,6 +4488,7 @@ export function useRelay(landing?: RelayLanding) {
       if (expectedSelection) {
         const expected = await prepareInitialPrompt({
           run: commandSendRef.current, roomId: send.sessionId, active: isStillActive, ...expectedSelection,
+          canSetTools: adminAccess(serverRef.current, identityCoreRef.current?.snapshot(), adminTokenRef.current) !== "required",
         })
         if (!expected || !isStillActive()) return
         args.expectedSelection = expected
@@ -4495,7 +4523,7 @@ export function useRelay(landing?: RelayLanding) {
         setFailurePulse(true)
       }
     }
-  }, [clearLazyTimers, noteLocalEchoCid, setLazySend, dispatch, noteSendAccepted, setNotice, commandTarget])
+  }, [clearLazyTimers, noteLocalEchoCid, setLazySend, dispatch, noteSendAccepted, setNotice, commandTarget, identityCoreRef])
 
   /** Target room confirmed online: advance waiting -> sending and schedule one submit (also applies staged model/thinking even without queued send). */
   const markLazyRoomReady = useCallback((roomId: string, deviceId: string) => {
@@ -4742,6 +4770,7 @@ export function useRelay(landing?: RelayLanding) {
     sessionsByDevice: previewSessionsByDevice,
     sessionsLoading,
     sessionPages,
+    locateSession: library.locate,
     loadMoreSessions: library.more,
     retrySessions: library.retry,
     searchOlderSessions: authed ? library.search : undefined,

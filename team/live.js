@@ -74,7 +74,8 @@ class TeamLive {
     this.tick = setInterval(() => {
       try {
         const { invitations, missed } = store.expire();
-        if (invitations || missed.length) this.admin("directory");
+        if (invitations) this.admin("directory");
+        else if (missed.length) this.admin("workload");
         this.affected(missed);
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
         this.pump();
@@ -336,7 +337,7 @@ class TeamLive {
       if (resource === "removed" && peer.thread === audience.thread) peer.thread = peer.cursor = null;
       event(peer, frame);
     });
-    if (admin) this.admin(resource === "threads" || resource === "files" ? "audit" : "directory");
+    if (admin) this.admin(resource === "threads" || resource === "files" ? "audit" : "workload");
   }
 
   // Keep at most one UTF-8 preview per running worker, never per viewer.

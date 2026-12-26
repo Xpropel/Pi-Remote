@@ -1056,12 +1056,17 @@ test("personal diagnostics identify damaged local registrations without creating
   fs.writeFileSync(token, '{"hash":"' + marker);
   fs.writeFileSync(viewers, JSON.stringify({ kind: "viewer", id: marker, viewerId: "different" }));
   const snapshot = file => [fs.readFileSync(file, "hex"), fs.statSync(file).mtimeMs];
-  const before = [snapshot(token), snapshot(viewers)];
+  const computers = path.join(dir, "devices.jsonl");
+  const accounts = path.join(dir, "..", "index.jsonl");
+  fs.writeFileSync(computers, JSON.stringify({ kind: "device", id: marker, pairedAt: false }) + "\n");
+  fs.writeFileSync(accounts, JSON.stringify({ kind: "account", id: "admin", contentKeyEstablished: marker }));
+  const roster = [token, viewers, computers, accounts];
+  const before = roster.map(snapshot);
   const result = await verify();
   assert.equal(result.ok, false);
   assert.deepEqual(result.checks.filter(c => c.code === "registration_invalid").map(c => c.id).sort(),
-    ["token_records", "viewer_records"]);
+    ["account_records", "device_records", "token_records", "viewer_records"]);
   assert.equal(JSON.stringify(result).includes(marker), false);
   assert.equal(JSON.stringify(result).includes(root), false);
-  assert.deepEqual([snapshot(token), snapshot(viewers)], before);
+  assert.deepEqual(roster.map(snapshot), before);
 });

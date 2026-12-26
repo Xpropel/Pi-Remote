@@ -83,6 +83,10 @@ const handlers = {
   audit: ({ store, actor, query }) => store.auditPage(actor, query),
   members: ({ store, actor, query }) => store.members(actor, query),
   devices: ({ store, actor, query, live }) => presence(live, store.devices(actor, query)),
+  device({ store, actor, params, live }) {
+    const data = store.device(actor, params.projectId);
+    return { ...data, project: online(live, data.project) };
+  },
   projectMembers: ({ store, actor, params, query }) => store.projectMembers(actor, params.projectId, query),
   assignOwner: ({ store, actor, params, body }) => store.assignOwner(actor, params.projectId, body),
   grants: ({ store, actor, params, query, live }) => presence(live, store.grants(actor, params.memberId, query)),

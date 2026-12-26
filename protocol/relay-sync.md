@@ -252,6 +252,18 @@ a final attempt and reports an error if unsaved writes remain.
 
 The command names under `sealedRoomCommands` in [v5.json](v5.json) carry protected request and result envelopes in encrypted rooms. A binding ties the operation to the target, command, deduplication key and expected session identity. A replay must preserve the original envelope. A failed protected command returns a protocol code without private host diagnostics.
 
+### Session approval policy
+
+`get_approval_policy` takes `{}` and returns `{revision,scope,allowlist}`. Call it when reviewing a running session. Connecting or navigating must never write policy. Only an explicit save sends `set_approval_policy` with `{expectedRevision,scope,allowlist}`. A successful response contains `{ok:true,revision,scope,allowlist}`. Verify the returned fields against the submitted draft.
+
+A revision is a random 32-character lowercase hexadecimal string. A concurrent edit or session switch invalidates older revisions, including when the policy later returns to identical values. On `revision_conflict` or an uncertain result, keep the draft, read fresh state and require a new decision. Never automatically retry it against a newer revision. Both commands and successful results use the sealed command envelope in encrypted rooms.
+
+Scopes are `read-only`, `workspace` and `full`. The list has at most 64 distinct nonempty strings of up to 160 UTF-16 code units. Reject control characters, line separators and leading or trailing whitespace. Validate the entire replacement before changing either field. Switching to a different Pi session clears temporary exemptions, preserves a read-only limit and resets full access to workspace scope. The separate `approval_gate_switch` action targets only the selected online session and applies immediately. It needs a boolean `enabled`. If provided, `tier` and the entire `tools` list must be valid. The relay never stores a switch to replay to future sessions.
+
+When `requireAdminForCommands` is enabled, `set_approval_policy`, `set_active_tools` and `approval_gate_switch` require one administrator proof per action. Sign the final frame, including any sealed arguments. The relay verifies the proof, removes the credential fields and forwards only the operation. A retry must never reuse the proof. Treat an uncertain result as a prompt to read the latest settings. Tool lists and updates use the same sealed transport as approval policies in encrypted rooms.
+
+### Terminal input
+
 Every `shell_open` creates a new input stream even when reattaching to a running shell. Use the returned `shellId` and `inputId`, then send a positive sequence starting at 1. A successful input receipt must match all three values. The first character is sent immediately. Pending keystrokes can share the next packet only while the same stream remains active. Discard unsent keys on a missing, ambiguous or mismatched receipt. Never blindly replay keystrokes or paste a delayed clipboard value into a replacement terminal.
 
 ## 7. Verification

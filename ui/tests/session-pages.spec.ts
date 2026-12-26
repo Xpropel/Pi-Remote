@@ -571,3 +571,148 @@ for (const mobile of [false, true]) {
     }
   })
 }
+
+// A list landing must not download, mark as viewed or configure a live
+// conversation that the owner has never opened.
+async function mobileLanding(page: Page) {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme: "light", mobileNav: "list" })))
+  const host = await library(page)
+  const subscriptions: string[] = [], lookups: string[] = [], previews: string[] = []
+  const commands: string[] = [], pages: string[] = []
+  let hold = false, release: (() => void) | undefined
+  const url = "http://127.0.0.1:" + host.relay.viewerPort + "/"
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+    const server = client.connectToServer()
+    client.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.type === "subscribe") subscriptions.push(frame.room)
+      if (frame.type === "query" && frame.op === "sessions.get") lookups.push(frame.params.sessionId)
+      if (frame.type === "query" && frame.op === "sessions.preview") previews.push(frame.params.sessionId)
+      if (frame.type === "query" && frame.op === "sessions.list") pages.push(frame.params.cursor || "first")
+      if (frame.type === "command") commands.push(frame.command)
+      server.send(raw)
+    })
+    server.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      if (hold && frame.type === "result" && frame.op === "sessions.get") {
+        hold = false
+        release = () => client.send(raw)
+      } else client.send(raw)
+    })
+  })
+  const live = async (id: string) => {
+    const peer = await host.connect([], "local")
+    peer.send({ type: "room_register", room: {
+      id, deviceId: "desk", name: "Live " + id, cwd: "/work", platform: "linux", epoch: 1, instance: id,
+    } })
+    expect((await peer.next(msg => msg.type === "room_registered" || msg.type === "error")).type).toBe("room_registered")
+  }
+  const visit = (n: number) => page.goto(url + "?device=desk&session=session-" + String(n).padStart(5, "0"))
+  return {
+    ...host, subscriptions, commands, pages, lookups, previews, live, visit,
+    hold: () => { hold = true }, waiting: () => !!release, release: () => release?.(),
+  }
+}
+
+test("phone list requests only the chosen live room, then restores it on reload", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.live("session-00000")
+    await host.live("session-00001")
+    await host.login()
+    const chosen = page.locator('[data-pi-row-key="session-00001"]:visible').first()
+    await expect(chosen).toBeVisible()
+    expect(host.subscriptions).toEqual([])
+    expect(host.commands).not.toContain("set_approval_policy")
+    await chosen.click()
+    await expect.poll(() => host.subscriptions.at(-1)).toBe("session-00001")
+    expect(host.subscriptions).toEqual(["session-00001"])
+    await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+    await page.reload()
+    await expect.poll(() => host.subscriptions.slice(-2)).toEqual(["session-00001", "session-00001"])
+    expect(host.lookups).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a phone link to a later history page performs one scoped lookup", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    await host.visit(258)
+    await expect.poll(() => host.previews, { timeout: 7000 }).toEqual(["session-00258"])
+    expect(host.lookups).toEqual(["session-00258"])
+    expect(host.subscriptions).toEqual([])
+    expect(host.pages.every(id => id === "first")).toBe(true)
+    await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+    await expect(page.locator('[data-pi-opening]')).toHaveCount(0)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("going back abandons a deferred phone link without selecting the late history result", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    host.hold()
+    await host.visit(254)
+    await expect.poll(host.waiting).toBe(true)
+    await page.getByRole("button", { name: "Back to session list", exact: true }).first().click()
+    await expect(page.locator('[data-load-older-sessions]:visible').first()).toContainText("100 / 259")
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+    // The relay may already have finished its local read. Late delivery
+    // cannot activate that row or supersede the next explicit selection.
+    host.release()
+    await page.locator('[data-pi-row-key="session-00000"]:visible').first().click()
+    await expect.poll(() => host.previews).toEqual(["session-00000"])
+    expect(host.subscriptions).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a mobile link to a different room wins over the remembered selection", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.live("session-00000")
+    await host.live("session-00001")
+    await host.login()
+    await page.locator('[data-pi-row-key="session-00000"]:visible').first().click()
+    await expect.poll(() => host.subscriptions).toEqual(["session-00000"])
+    await host.visit(1)
+    await expect.poll(() => host.subscriptions).toEqual(["session-00000", "session-00001"])
+    await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+    expect(host.lookups).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("leaving an archived phone link during reload also abandons the saved selection", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    await host.visit(258)
+    await expect.poll(() => host.previews).toEqual(["session-00258"])
+    host.hold()
+    await page.reload()
+    await expect.poll(host.waiting).toBe(true)
+    await page.getByRole("button", { name: "Back to session list", exact: true }).first().click()
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+    host.release()
+    await page.locator('[data-pi-row-key="session-00000"]:visible').first().click()
+    await expect.poll(() => host.previews).toEqual(["session-00258", "session-00000"])
+    expect(host.lookups).toEqual(["session-00258", "session-00258"])
+    expect(host.subscriptions).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})

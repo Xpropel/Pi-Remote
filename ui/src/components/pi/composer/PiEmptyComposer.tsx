@@ -48,6 +48,7 @@ export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "child
   menusAsSheet?: boolean
   /** First message sent, starting pi: swap black circle button to spinner and disable */
   sending?: boolean
+  sendDisabled?: boolean
   /** Hide built-in quick prompt pills below the composer (used on phone where the page renders its own pills) */
   hideSuggestedPrompts?: boolean
 }
@@ -105,6 +106,7 @@ export function PiEmptyComposer({
   modelMenu,
   menusAsSheet,
   sending = false,
+  sendDisabled = false,
   hideSuggestedPrompts = false,
   className,
   ...rest
@@ -117,7 +119,7 @@ export function PiEmptyComposer({
   const [innerOpen, setInnerOpen] = useState<PiEmptyMenu | null>(null)
   const current = isStatic ? (open ?? null) : onOpenChange ? (open ?? null) : innerOpen
   const setOpen = (next: PiEmptyMenu | null) => (onOpenChange ? onOpenChange(next) : setInnerOpen(next))
-  const canSend = folder != null && value.trim().length > 0 && !device?.offline && !sending
+  const canSend = folder != null && value.trim().length > 0 && !device?.offline && !sending && !sendDisabled
   const selectorSize = phone ? "lg" : "md"
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)

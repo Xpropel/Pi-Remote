@@ -10,6 +10,7 @@ import { sharedInput } from "./sharedInput"
 import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
 import { ProjectAccess } from "./ProjectAccess"
 import { Invitation } from "./Invitation"
+import { DeviceEnrollment } from "./DeviceEnrollment"
 import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 import { usePager } from "./Pager"
@@ -29,29 +30,42 @@ function projectStatus(project: Device) {
   return project.online ? t("Online") : t("Offline")
 }
 
-export function Administration({ client, self, channel }: { client: TeamClient; self: Self; channel: Channel }) {
-  const [tab, setTab] = useState(0)
+export function Administration({ client, self, channel, setup, openProject }: {
+  client: TeamClient; self: Self; channel: Channel; setup: boolean; openProject: (project: Device) => void
+}) {
+  const [tab, setTab] = useState(setup ? 1 : 0)
+  const firstVisit = useRef(setup)
   const frame = useRef<HTMLElement>(null)
   const [draft, setDraft] = useState<Draft>()
   const [inviting, invite] = useState<{ version: number; scope?: Device }>()
   const [ticket, setTicket] = useState<Ticket>()
+  const enrollment = ticket && "device" in ticket ? ticket : undefined
   const [access, viewAccess] = useState<{ project: Device; version: number; memberId?: string }>()
   const people = usePager(), projects = usePager()
   const members = useTeamData(client, tab === 0 && channel.projectReady ?
-    client.resource("members", {}, people.query) : undefined, channel.directory, { onData: people.received })
-  const devices = useTeamData(client, tab === 1 && channel.projectReady ?
-    client.resource("devices", {}, projects.query) : undefined, channel.directory, { onData: projects.received })
+    client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received })
+  const devices = useTeamData(client, tab === 1 && channel.projectReady && !enrollment ?
+    client.resource("devices", {}, projects.query) : undefined, channel.directory, {
+      onData: value => {
+        projects.received(value)
+        if (!firstVisit.current) return
+        firstVisit.current = false
+        if (!value.items.length && !projects.filter && !projects.position) {
+          setDraft({ action: { type: "register" }, version: value.version, administrators: 0 })
+        }
+      },
+    })
   const version = members.data?.version ?? devices.data?.version
   const error = members.error || devices.error
   const open = (action: Action) => {
     if (version) setDraft({ action, version, administrators: members.data?.administrators ?? 0 })
   }
-  const device = ticket && "device" in ticket ? ticket.device : undefined
   const completed = (issued?: Ticket) => {
     setDraft(undefined)
     invite(undefined)
     if (issued?.code) setTicket(issued)
-    channel.changed("", "directory")
+    if (issued && "device" in issued) channel.flushChanges()
+    else channel.changed("", "directory")
   }
   return (
     <main className="pt-scroll" ref={frame}>
@@ -66,7 +80,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
         </div>
         <nav className="pt-tabs">
           {[t("Members"), t("Projects"), t("Activity")].map((label, i) =>
-            <button key={label} aria-pressed={tab === i} onClick={() => setTab(i)}>{label}</button>)}
+            <button key={label} aria-pressed={tab === i} onClick={() => { firstVisit.current = false; setTab(i) }}>{label}</button>)}
         </nav>
         {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
         {tab === 0 && (
@@ -141,19 +155,19 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
           invite={() => { viewAccess(undefined); invite({ version: access.version, scope: access.project }) }}
           close={() => { viewAccess(undefined); channel.changed("", "directory") }} />
       ))}
-      {ticket && (
-        <Dialog title={device ? t("Device enrollment") : t("Member invitation")} close={() => setTicket(undefined)}>
+      {enrollment && (
+        <DeviceEnrollment key={enrollment.version} client={client} channel={channel} ticket={enrollment}
+          forget={() => setTicket(item => item === enrollment && item.code ? { ...item, code: "" } : item)}
+          close={() => { channel.flushChanges(); setTicket(undefined) }} open={openProject} />
+      )}
+      {ticket && "grantCount" in ticket && (
+        <Dialog title={t("Member invitation")} close={() => setTicket(undefined)}>
           <div className="pt-stack">
-            <strong><bdi>{[device, ticket.name].filter(Boolean).join(" · ")}</bdi></strong>
-            {"grantCount" in ticket && <small>{tpl`Projects · ${ticket.grantCount}`}</small>}
+            <strong><bdi>{ticket.name}</bdi></strong>
+            <small>{tpl`Projects · ${ticket.grantCount}`}</small>
             <small>{client.origin}</small>
-            {device ? (
-              <>
-                <p>{t("Give this code to the device owner. Save it in a private file and run the team enrollment command on that device.")}</p>
-                <small>{t("Project ID")} <code>{ticket.id}</code></small>
-              </>
-            ) : <p>{t("Privately send the address, name and code to this member. They can claim a key from the Team sign-in screen.")}</p>}
-            <KeyField label={device ? t("Enrollment code") : t("Invitation code")} value={ticket.code} readOnly />
+            <p>{t("Privately send the address, name and code to this member. They can claim a key from the Team sign-in screen.")}</p>
+            <KeyField label={t("Invitation code")} value={ticket.code} readOnly />
             <small>{t("Single use")} · {t("Expires")} {new Date(ticket.expires).toLocaleString()}</small>
             <button className="pt-action primary" onClick={() => setTicket(undefined)}>{t("Done")}</button>
           </div>
@@ -171,7 +185,7 @@ function ProjectGrant({ client, self, channel, project, memberId, completed, clo
 }) {
   const [first, capture] = useState<Result<"grant">>()
   const { data, error } = useTeamData(client, client.resource("grant", { memberId, projectId: project.id }),
-    channel.directory, { onData: value => capture(old => old ?? value) })
+    channel.workload, { onData: value => capture(old => old ?? value) })
   const stale = first && (first.project.revision !== project.revision || first.project.owner?.id !== project.owner?.id ||
     !first.member.active || first.member.id === self.member.id)
   if (!first || stale) {
@@ -243,7 +257,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [assigned, onlyAssigned] = useState(false)
   const query = { ...pager.query, ...(assigned || resetting ? { access: "granted" as const } : {}) }
   const grants = useTeamData(client, (edit || resetting) && member && !scope ?
-    client.resource("grants", { memberId: member.id }, query) : undefined, channel.directory, { onData: pager.received })
+    client.resource("grants", { memberId: member.id }, query) : undefined, channel.workload, { onData: pager.received })
   const current = member && entries?.find(item => item.id === member.id)
   // Permission-only writes use the member and selected projects, not the
   // version of unrelated invitations or registrations. The server checks

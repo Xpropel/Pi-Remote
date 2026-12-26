@@ -1028,13 +1028,28 @@ describe("stream English status and compact terminal card regressions", () => {
     assert.match(approvalCard, /disabled=\{sending \|\| \(kind === "input" && !text\.trim\(\)\)\}/)
     const approvalContainer = code(read("ui/src/pi/containers/ApprovalContainer.tsx"))
     assert.match(approvalContainer, /onEnableRemoteAnswer=\{canEnableRemoteAnswer \? \(\) => writePrefs\(\{ dialogRemote: true \}\) : undefined\}/)
+  })
+
+  test("mounting settings and reconnecting to a new room never apply another room's approval policy", async () => {
     const settingsHost = code(read("ui/src/pi/hooks/PiSettingsHost.tsx"))
-    const effect = settingsHost.match(/\}, \[(canSync,[^\]]+)\]\)/)
-    assert.ok(effect)
-    const deps = new Set(effect[1].split(",").map(k => k.trim()))
-    for (const field of ["canSync", "runCommand", "relay.roomId", "revision", "effectiveScope", "allowlistKey"]) {
-      assert.ok(deps.has(field), "reflect a different room, host process or approval preference: " + field)
-    }
-    assert.match(settingsHost, /sent\.current\.get\(revision\)\?\.policy === current\.policy/)
+    assert.doesNotMatch(settingsHost, /(?:get|set)_approval_policy/)
+    const { RoomPolicyEditor } = await import("../ui/src/relay/data/roomPolicy.ts")
+    const editor = new RoomPolicyEditor()
+    const calls = []
+    const link = (address, scope) => ({
+      address, grant: {}, current: () => true, denied: () => assert.fail("unexpected denial"),
+      read() { calls.push(address); return { revision: address.repeat(32), scope, allowlist: [] } },
+      save() { assert.fail("automatic policy update") },
+    })
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    const leave = editor.connect(link("a", "workspace"))
+    await settle()
+    assert.ok(editor.edit({ scope: "full", allowlist: ["draft only"] }))
+    leave()
+    editor.connect(link("b", "read-only"))
+    await settle()
+    assert.deepEqual(calls, ["a", "b"])
+    assert.deepEqual(editor.snapshot().draft, { scope: "read-only", allowlist: [] })
+    assert.equal(editor.snapshot().phase, "ready")
   })
 })

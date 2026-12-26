@@ -566,9 +566,9 @@ class AttachController {
     this.completePendingOperation();
   }
 
-  registerFrame() {
+  registerFrame(scope = history.folders(this)) {
     this.advertisedTrash = hasTrashCommand(this.platform, this.env);
-    return deviceRegisterFrame({
+    const frame = deviceRegisterFrame({
       accountId: this.accountId,
       deviceId: this.deviceId,
       deviceName: this.deviceName,
@@ -584,6 +584,9 @@ class AttachController {
       windowExpiresAt: null,
       platform: this.platform,
     });
+    frame.device.sessionSources = history.sources(scope);
+    this.advertisedSources = JSON.stringify(frame.device.sessionSources);
+    return frame;
   }
 
   writeState() {

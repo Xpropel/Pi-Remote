@@ -71,6 +71,7 @@ sessionArchive.js
 sessionChanges.js
 sessionCleanup.js
 sessionPages.js
+sessionSources.js
 store.js
 store/active-file.js
 store/codec.js

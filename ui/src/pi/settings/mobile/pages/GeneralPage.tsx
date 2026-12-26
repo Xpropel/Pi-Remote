@@ -110,6 +110,8 @@ export function GeneralPage() {
   const conversation = useSettingsPrefs(p)
   const writeConversation = usePrefsWriter(p)
   const switchesPending = relay.switchSyncView.mode === "pending" && !!relay.roomId
+  const gateDisabled = switchesPending || !relay.roomId || !!relay.lazySession || !relay.authed || !relay.online ||
+    !relay.browserOnline || relay.adminAccess === "required"
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const settingsDoc = useSettingsDocument(relay)
   const writer = useSettingsWriter(relay, settingsDoc)
@@ -289,7 +291,7 @@ export function GeneralPage() {
             <MobileSwitch
               label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
             />
           )}
@@ -308,7 +310,7 @@ export function GeneralPage() {
           >
             <MobileOptionList
               label={t("Which tools should the approval gate ask about?")}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               value={conversation.approvalGateTier}
               options={APPROVAL_TIER_OPTIONS}
               onChange={(value) => writeConversation({ approvalGateTier: value })}

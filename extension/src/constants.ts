@@ -75,6 +75,7 @@ const PROTOCOL = {
   "proto": 5,
   "minProto": 5,
   "messageDelivery": "All new prompt, steer and follow_up commands require a string request id and a cid (1 to 64 ASCII letters, digits, _ or -). Plain frames use args.message and args.cid. Encrypted frames bind the same cid inside and outside the envelope. A missing identifier, unknown field or invalid image rejects the entire send. Bare message, history and abort frames are not recognized. All remote message echoes and final events require a cid. A correlated user message_end has the same cid at event level. In an encrypted room the event also includes delivery {enc:1,ct} sealing {type:message.delivery,room,cid,bodyHash}, where bodyHash is the lowercase hex SHA-256 digest of message.ct in ASCII. A local message_end has neither field. Snapshot finalFrames carry one of delivered, failed, canceled or unknown. Unknown means that the computer could not verify the injection. Keep the echo for manual review, stop any affected timer and never retry automatically. A later definite receipt can replace unknown once. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to all subscribed viewers. While previous outcomes cannot be read, a message with no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
+  "approvalPolicy": "get_approval_policy takes an empty object and returns the current room's {revision,scope,allowlist}. Only an explicit edit may call set_approval_policy with {expectedRevision,scope,allowlist}. Return {ok:true,revision,scope,allowlist} or revision_conflict. A revision identifies one policy on one live bridge. Both commands and their results use room encryption in sealed rooms.",
   "caps": {
     "err.v5": "All failures carry a code: ack.code / error.code / command_result.code are required",
     "command.lookup": "An authenticated viewer may set lookupOnly:true on command retries. Return a cached result or join a matching pending command, fail with result_unknown on a miss and never forward a new command to the host.",
@@ -582,6 +583,10 @@ const PROTOCOL = {
         "shell_resize",
         "steer",
         "switch_session"
+      ],
+      "admin": [
+        "set_active_tools",
+        "set_approval_policy"
       ]
     },
     "device": {
@@ -612,6 +617,9 @@ const PROTOCOL = {
     "export_session",
     "follow_up",
     "fork",
+    "get_active_tools",
+    "get_all_tools",
+    "get_approval_policy",
     "get_children",
     "get_entries",
     "get_entry",
@@ -629,6 +637,8 @@ const PROTOCOL = {
     "queue_get",
     "queue_send",
     "regenerate",
+    "set_active_tools",
+    "set_approval_policy",
     "steer"
   ]
 } as const;

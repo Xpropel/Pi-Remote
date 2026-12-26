@@ -93,7 +93,7 @@ export function useTeamData<T>(
 }
 
 type Selection = { project: string; thread: string; admin: boolean; devices: boolean }
-const initial = { home: 0, project: 0, files: 0, directory: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
+const initial = { home: 0, project: 0, files: 0, directory: 0, workload: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
 type Revision = keyof typeof initial
 const all = Object.keys(initial) as Revision[]
 
@@ -153,9 +153,10 @@ export function useTeamChannel(
       if (!active.project && !active.admin && tasks) keys.add("home")
     }
     if (resource === "logins") keys.add("logins")
-    else if (resource === "directory" || resource === "audit") {
+    else if (resource === "directory" || resource === "workload" || resource === "audit") {
       if (active.admin) {
         keys.add("audit")
+        if (resource !== "audit") keys.add("workload")
         if (resource === "directory") keys.add("directory")
       }
     } else if (resource === "projects") keys.add("home")

@@ -219,8 +219,12 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.closeActiveShell("session_switched");
       resetLiveUsage(bridge);
       bridge._lastUsagePayload = "";
-      // "Allow for this session" approval entries live only within this session (section 4.3)
+      // A reconnect to the same room keeps its reviewed policy. A new
+      // session starts without exemptions or temporary full access. A
+      // read-only restriction stays in force across the transition.
+      bridge.replaceApprovalPolicy(bridge.approvalScope === "read-only" ? "read-only" : "workspace", []);
       bridge.approvalSessionAllow.clear();
+      bridge.resetApprovalGateForSession();
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
       // only ever refers to the room it was started for.
@@ -1140,8 +1144,9 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "approval_gate_switch") {
-    // G2 switch update: enabled required; tier (high-risk|all-non-readonly|list) and tools optional
-    bridge.setApprovalGate({ enabled: msg.enabled === true, tier: msg.tier, tools: msg.tools });
+    // A delayed switch can arrive after Pi has bound a different session.
+    if (!bridge.authed || !bridge.roomId || msg.room !== bridge.roomId || typeof msg.enabled !== "boolean") return;
+    bridge.setApprovalGate({ enabled: msg.enabled, tier: msg.tier, tools: msg.tools });
     return;
   }
   if (msg.type === "dialog_answer") {

@@ -70,6 +70,11 @@ test("v5 schema, relay and browser validators are generated from the checked API
   for (const c of [browser, server, computer]) assert.deepEqual(c.SEALED_ROOM_COMMANDS, protocol.sealedRoomCommands)
   const names = [...protocol.commands.room.read, ...protocol.commands.room.write]
   assert.ok(protocol.sealedRoomCommands.every(command => names.includes(command)))
+  for (const c of [browser, server, computer]) {
+    assert.deepEqual(c.ADMIN_ROOM_COMMANDS, protocol.commands.room.admin)
+    assert.deepEqual(c.ADMIN_DEVICE_COMMANDS, protocol.commands.device.admin)
+    assert.ok(c.ADMIN_ROOM_COMMANDS.every(command => protocol.commands.room.write.includes(command)))
+  }
   const check = spawnSync(process.execPath, ["protocol/build-data.cjs", "--check"], {
     cwd: new URL("..", import.meta.url), encoding: "utf8",
   })
@@ -165,5 +170,35 @@ test("preview reader, cancellation and reply frames have one closed shape on eve
     }
     assert.equal(c.previewReply.is({ ...rejected, code: "internal_detail" }), false)
     assert.equal(c.previewReply.is({ ...archive, session: { ...archive.session, name: "public", text: "copy" } }), false)
+  }
+})
+
+test("a live approval edit carries the exact reviewed policy revision and returns a bounded policy", () => {
+  const current = { revision: "4".repeat(32), scope: "read-only", allowlist: ["status", "local notes"] }
+  const { revision: expectedRevision, ...policy } = current
+  const change = { expectedRevision, ...policy }
+  for (const api of implementations) {
+    assert.equal(api.approvalQuery.is({}), true)
+    assert.equal(api.approvalQuery.is({ scope: "full" }), false)
+    assert.equal(api.approvalPolicy.is(current), true)
+    assert.equal(api.approvalUpdate.is(change), true)
+    assert.equal(api.approvalReceipt.is({ ...current, ok: true }), true)
+    assert.equal(api.approvalReceipt.is(current), false)
+    assert.equal(api.approvalReceipt.is({ ...current, ok: true, detail: "unrelated" }), false)
+    for (const wrong of [policy, current, { ...change, scope: "unknown" }, { ...change, extra: 1 },
+      { ...change, expectedRevision: "zero" }, { ...change, expectedRevision: "A".repeat(32) },
+      { ...change, allowlist: ["twice", "twice"] }, { ...change, allowlist: Array.from({ length: 65 }, (_, i) => "x" + i) },
+      ...["x".repeat(161), "", " ", "leading ", " trailing", 2, null,
+        ...["\0", "\t", "\n", "\r", "\u007f", "\u0085", "\u009f", "\u2028", "\u2029"].map(c => "a" + c + "b"),
+      ].map(item => ({ ...change, allowlist: [item] }))]) {
+      assert.equal(api.approvalUpdate.is(wrong), false)
+    }
+    for (const scope of ["read-only", "workspace", "full"]) {
+      assert.equal(api.approvalUpdate.is({ ...change, scope, allowlist: [] }), true)
+      assert.equal(api.approvalUpdate.is({ ...change, scope, allowlist: ["x".repeat(160)] }), true)
+    }
+  }
+  for (const command of ["get_approval_policy", "set_approval_policy"]) {
+    assert.ok(protocol.sealedRoomCommands.includes(command))
   }
 })

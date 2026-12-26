@@ -4,7 +4,7 @@ import { once } from "node:events"
 import fs from "node:fs"
 import { purgeSessions } from "../relay/purge.js"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
-import { randomUUID } from "node:crypto"
+import { hash, randomUUID } from "node:crypto"
 import { loadConfig } from "../relay/config.js"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -674,4 +674,203 @@ test("an incompatible manifest scope receives a correlated refusal and a correct
   const ok = await pc.write.submit(pc.write.make([rows[0]], { coverage: "listed", full: true }))
   assert.equal(ok.ok, true)
   assert.equal(ok.sequence, invalid.sequence)
+})
+
+function sources(project = "", source = null, root = "a".repeat(64)) {
+  return { root, overrides: project ? [{ project: hash("sha256", project), source }] : [] }
+}
+
+function reportSources(pc, sessionSources, projects = folders, sessionAccess = "projects") {
+  pc.messages.length = 0
+  pc.send({ type: "device_register", device: {
+    id: deviceId, sessionAccess, projects, platform: "linux", name: "private computer",
+    requiresSealedContent: false, sessionSources,
+  } })
+  return pc.next(m => active(m) || m.type === "error")
+}
+
+for (const mode of ["all", "projects"]) {
+  test(mode + " sharing rechecks changed Pi storage settings without removing the user's history", async t => {
+    const opts = await files(t)
+    let app = await server(t, opts)
+    const allowed = mode === "projects" ? folders : undefined
+    const pc = await app.host(allowed, deviceId, { sessionSources: sources() })
+    await pc.sync(rows)
+    const viewer = await app.connect()
+    const page = await list(viewer, { limit: 1 })
+    const marker = "body from the former directory"
+    const preview = await viewer.call("sessions.preview", missing, "preview-old")
+    assert.equal(preview.state, "loading")
+    const read = await pc.next(m => m.type === "session_preview")
+    pc.send({ type: "session_archive", deviceId, previewId: read.previewId, fileRevision: read.fileRevision,
+      session: { id: read.sessionId, messages: [{ id: "user", role: "user", text: marker }] } })
+    assert.ok(JSON.stringify(await viewer.next(m => m.id === "preview-old")).includes(marker))
+    assert.ok(JSON.stringify(await viewer.call("sessions.preview", missing)).includes(marker))
+    const usage = viewer.request("usage.get", target)
+    const job = await pc.next(m => m.type === "usage_refresh")
+    pc.send({ ...job, type: "usage_snapshot", ok: true, snapshot: usageEmptySnapshot({ deviceId }) })
+    assert.equal((await usage).data.available, true)
+
+    const update = await reportSources(pc, sources(B), folders, mode)
+    assert.equal(update.type, "room_list", update.code)
+    const revision = update.devices.find(d => d.id === deviceId).accessRevision
+    assert.notEqual(revision, pc.revision)
+    assert.ok(!JSON.stringify(update).includes(hash("sha256", B)))
+    assert.equal(app.relay.rooms.archiveCache.bytes, 0)
+    await viewer.call("roster.get")
+    assert.equal((await list(viewer)).total, 2)
+    assert.equal((await viewer.request("sessions.list", { ...target, cursor: page.nextCursor })).error.code, "stale_cursor")
+    assert.equal((await viewer.call("sessions.preview", missing)).code, "not_found")
+    assert.equal((await viewer.request("sessions.get", missing)).error.code, "session_not_found")
+    assert.equal((await viewer.request("sessions.export", identity)).error.code, "session_not_found")
+    assert.equal((await room(app, rows[2])).result.code, "session_outside_root")
+    const stale = pc.write.make([rows[2]], { coverage: "listed" })
+    const denied = await pc.write.submit(stale)
+    assert.equal(denied.code, "session_outside_root")
+    assert.equal(app.index.sessionCatalog(accountId, deviceId).stored(rows[2].id).gone, 0)
+    assert.equal(app.relay.rooms.cleanup.pending.size, 0)
+    const pending = viewer.request("usage.get", target)
+    const next = await pc.next(m => m.type === "usage_refresh")
+    assert.notEqual(next.requestId, job.requestId)
+    pc.send({ ...next, type: "usage_snapshot", ok: true, snapshot: usageEmptySnapshot({ deviceId }) })
+    assert.equal((await pending).data.available, true)
+    await app.close()
+
+    app = await server(t, opts)
+    const offline = await app.connect()
+    assert.equal(offline.grants.get(deviceId), revision)
+    assert.equal((await list(offline)).total, 2)
+    const same = await app.host(allowed, deviceId, { sessionSources: sources(B) })
+    assert.equal(same.revision, revision)
+    const fresh = await reportSources(same, sources(B, "c".repeat(64)), folders, mode)
+    assert.equal(fresh.type, "room_list", fresh.code)
+    await offline.call("roster.get")
+    assert.equal((await list(offline)).total, 2)
+    await same.sync([{ ...rows[2], name: "new directory" }], { full: false })
+    const visible = await list(offline)
+    assert.equal(visible.total, 3)
+    assert.equal(visible.sessions.find(r => r.id === rows[2].id).name, "new directory")
+    assert.ok(visible.sessions.every(row => !row.clearedAt))
+  })
+}
+
+test("a location update never widens the project grant on an existing connection", async t => {
+  const app = await server(t)
+  const pc = await app.host([A], deviceId, { sessionSources: sources() })
+  await pc.sync([rows[0]])
+  const next = await reportSources(pc, sources(A, "d".repeat(64)), [A, B])
+  assert.equal(next.code, "access_changed")
+  assert.equal(app.index.sessionPolicy(accountId, deviceId).revision, pc.revision)
+  assert.equal(app.index.sessionPolicy(accountId, deviceId).projects.length, 1)
+})
+
+test("a new root and a restored project each require fresh observations", async t => {
+  const app = await server(t, await files(t))
+  const pc = await app.host(folders, deviceId, { sessionSources: sources() })
+  await pc.sync(rows)
+  const viewer = await app.connect()
+  const previous = await room(app, rows[0])
+  assert.equal(previous.result.type, "room_registered")
+  const id = rows[0].id
+  app.relay.store.seedOrMerge(id, [{ role: "user", content: "from source A" }])
+  app.relay.store.flushAll()
+  const file = app.relay.store.rooms.get(id).file
+  assert.ok(fs.statSync(file).size > 0)
+  const other = sources(A, "d".repeat(64))
+  const changed = await reportSources(pc, other)
+  assert.equal(changed.type, "room_list", changed.code)
+  await viewer.call("roster.get")
+  assert.equal((await list(viewer)).total, 2)
+  assert.equal(app.relay.rooms.peek(id) ?? null, null)
+  await pc.sync([rows[0]], { full: false })
+  const current = await room(app, rows[0])
+  assert.equal(current.result.type, "room_registered", current.result.code)
+  assert.equal(app.relay.store.info(id).msgCount, 0)
+  assert.notEqual(app.relay.store._roomDir(id), join(file, ".."))
+  assert.ok(fs.readFileSync(file, "utf8").includes("from source A"))
+  const stopped = await reportSources(pc, sources("", null, null))
+  assert.equal(stopped.type, "room_list")
+  await viewer.call("roster.get")
+  assert.equal((await list(viewer)).total, 0)
+  const resumed = await reportSources(pc, sources())
+  assert.equal(resumed.type, "room_list")
+  await viewer.call("roster.get")
+  assert.equal((await list(viewer)).total, 0)
+  await pc.sync([rows[0]], { full: false })
+  assert.equal((await room(app, rows[0])).result.type, "room_registered")
+  assert.equal(app.relay.store.info(id).msgCount, 1)
+  assert.equal(app.relay.store.rooms.get(id).file, file)
+})
+
+test("the source declaration is bounded, canonical and cannot be cleared by an unrelated roster write", () => {
+  const entry = { sessionAccess: "all", platform: "linux", projects: [] }
+  const current = nextPolicy(null, { ...entry, sessionSources: sources(A) })
+  assert.ok(!allows(current, A))
+  assert.ok(allows(current, B))
+  const copy = JSON.parse(JSON.stringify(current))
+  assert.equal(nextPolicy(copy, entry), copy)
+  assert.ok(!allows(copy, A))
+  const item = sources(A).overrides[0]
+  for (const value of [null, false, [], {}, { ...sources(), extra: true }, { ...sources(A), root: null },
+    { ...sources(), overrides: [item, item] }, { ...sources(), overrides: [{ ...item, source: "missing" }] },
+    { ...sources(), overrides: [{ ...item, project: "F".repeat(64) }] }, { ...sources(), overrides: Array(1025).fill(item) }]) {
+    assert.throws(() => nextPolicy(current, { ...entry, sessionSources: value }), { code: "invalid_session_access" })
+  }
+})
+
+test("approval reads and updates keep only complete validated state for the selected live room", async t => {
+  const app = await server(t, { cryptoPlaintextRooms: "allow" })
+  const pc = await app.host([A])
+  await pc.sync([rows[0]])
+  const { socket: writer } = await room(app, rows[0])
+  const reader = await app.connect()
+  const approval = { revision: "f".repeat(32), scope: "workspace", allowlist: ["status"] }
+  const next = { expectedRevision: approval.revision, scope: "read-only", allowlist: [] }
+  const send = (name, args) => {
+    const id = randomUUID()
+    reader.send({ type: "command", id, room: rows[0].id, expectedAccessRevision: pc.revision, command: name, args })
+    return reader.next(m => m.type === "ack" && m.id === id)
+  }
+  const query = "get_approval_policy", update = "set_approval_policy"
+  assert.equal((await send(update, { scope: "full" })).code, "bad_args")
+  assert.equal((await send(query, { unused: "extra" })).code, "bad_args")
+  assert.equal((await send(update, { ...next, allowlist: ["  "] })).code, "bad_args")
+  assert.equal(writer.messages.some(m => m.type === "command"), false)
+  async function respond(name, args, data, error) {
+    const result = send(name, args)
+    const request = await writer.next(m => m.type === "command")
+    assert.equal(request.command, name)
+    assert.deepEqual(request.args, args)
+    writer.send({ type: "command_result", id: request.id, room: request.room,
+      ...(error ? { ok: false, code: "revision_conflict", error } : { ok: true, data }) })
+    return await result
+  }
+  assert.deepEqual((await respond(query, {}, approval)).data, approval)
+  assert.equal((await respond(query, {}, { ...approval, unexpected: 1 })).code, "invalid_response")
+  assert.equal((await respond(update, next, { ...approval, ok: true })).code, "invalid_response")
+  const denied = await respond(update, next, null, "sensitive local detail")
+  assert.equal(denied.code, "revision_conflict")
+  assert.equal(JSON.stringify(denied).includes("sensitive local detail"), false)
+  const accepted = { ok: true, revision: "e".repeat(32), scope: next.scope, allowlist: [] }
+  assert.deepEqual((await respond(update, next, accepted)).data, accepted)
+})
+
+test("an approval switch reaches just the selected running session of a private account", async t => {
+  const app = await server(t)
+  const pc = await app.host([A, B])
+  const first = await room(app, rows[0])
+  const second = await room(app, rows[2])
+  assert.equal(first.result.type, "room_registered")
+  assert.equal(second.result.type, "room_registered")
+  const viewer = await app.connect()
+  viewer.send({ type: "approval_gate_switch", id: "only-first", room: rows[0].id,
+    enabled: true, tier: "high-risk", expectedAccessRevision: pc.revision })
+  assert.ok((await viewer.next(m => m.type === "ack" && m.id === "only-first")).ok)
+  const forwarded = await first.socket.next(m => m.type === "approval_gate_switch")
+  assert.deepEqual(forwarded, { type: "approval_gate_switch", room: rows[0].id, enabled: true, tier: "high-risk" })
+  const roundTrip = once(second.socket.socket, "pong")
+  second.socket.socket.ping()
+  await roundTrip
+  assert.equal(second.socket.messages.some(m => m.type === "approval_gate_switch"), false)
+  assert.equal(app.relay.rooms.accountSwitchesFor(accountId).approvalGateSwitch, undefined)
 })

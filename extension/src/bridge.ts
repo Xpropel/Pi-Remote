@@ -21,6 +21,14 @@ import { bridgeBashCwdAllowed, bridgeBuildUsage, bridgeCmdAbortBash, bridgeCmdBa
 import { bridgeCmdGetForkMessages, bridgeCmdGetTree, bridgeJailSessionPath, bridgeLoadPiPackage, bridgeNavigateTreeError, bridgeNavigateTreeWithSummary, bridgeNormalizeOpArgs, bridgeNotifyRemote, bridgeNotifySafe, bridgeParseSessionFile, bridgeResolveNavigateTree, bridgeResolveSession, bridgeRunManualOp, bridgeRunSessionOp, bridgeSessionDir, bridgeSettleBeforeSessionOp } from "./bridge-sessions";
 import { updateBridgePidRoom, bridgeAppendDelta, bridgeArmAttachWatch, bridgeArmAuthDeadline, bridgeArmCoalesce, bridgeArmExactExpiry, bridgeArmLiveness, bridgeBeginImageAddressWait, bridgeBranchTaskList, bridgeCapDeltaEvent, bridgeCheckLiveness, bridgeClearAuthDeadline, bridgeClearExactExpiry, bridgeClearTimers, bridgeConnect, bridgeDetachSocket, bridgeDropPendingImageAddress, bridgeEmitEvent, bridgeEmitEventNow, bridgeEmitTaskList, bridgeEvaluateGate, bridgeFinishImageAddress, bridgeFlushPending, bridgeGateOpen, bridgeNoteStreamTruncated, bridgePersistedMessageEntry, bridgePushTaskList, bridgePushTaskListFromEntry, bridgePushTaskListFromTool, bridgeReconnectForBacklog, bridgeReleaseAttachWatch, bridgeResolveImageAddress, bridgeReviveConnection, bridgeScheduleImageAddressResolve, bridgeScheduleReconnect, bridgeSend, bridgeSendEvent, bridgeSendRaw, bridgeSocketGone, bridgeStart, bridgeStop, bridgeSuspendConnection, bridgeTryResolveImageAddress } from "./bridge-transport";
 
+function nextApprovalPolicy(scope: ApprovalPolicyScope, allowlist: readonly string[]) {
+  return Object.freeze({
+    revision: crypto.randomBytes(16).toString("hex"),
+    scope,
+    allowlist: Object.freeze([...allowlist]),
+  });
+}
+
 export class Bridge {
 
   /** Path rules and reported platform identifier follow this; tests may override */
@@ -203,18 +211,39 @@ export class Bridge {
 
   _askConflictLogged = false;
 
-  approvalGateEnabled = process.env.PI_REMOTE_APPROVAL_GATE === "1";
+  private readonly startupApprovalGate = Object.freeze({
+    enabled: process.env.PI_REMOTE_APPROVAL_GATE === "1",
+    tier: (APPROVAL_GATE_TIERS as readonly string[]).includes(process.env.PI_REMOTE_APPROVAL_GATE_TIER || "")
+      ? (process.env.PI_REMOTE_APPROVAL_GATE_TIER as string)
+      : "high-risk",
+    tools: Object.freeze((process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map(s => s.trim()).filter(Boolean)),
+  });
 
-  approvalGateTier: string = (APPROVAL_GATE_TIERS as readonly string[]).includes(process.env.PI_REMOTE_APPROVAL_GATE_TIER || "")
-    ? (process.env.PI_REMOTE_APPROVAL_GATE_TIER as string)
-    : "high-risk";
+  approvalGateEnabled = this.startupApprovalGate.enabled;
 
-  approvalGateList: string[] = (process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  approvalGateTier: string = this.startupApprovalGate.tier;
 
-  /** Approval scope (read-only / workspace / full) and bash command allowlist (in-memory only, synced from browser preferences). */
-  approvalScope: ApprovalPolicyScope = "workspace";
+  approvalGateList = [...this.startupApprovalGate.tools];
 
-  approvalCommandAllowlist: string[] = [];
+  resetApprovalGateForSession() {
+    const startup = this.startupApprovalGate;
+    const keepAll = this.approvalGateEnabled && this.approvalGateTier === "all-non-readonly";
+    this.approvalGateEnabled = startup.enabled || this.approvalGateEnabled;
+    this.approvalGateTier = keepAll ? "all-non-readonly" : startup.tier;
+    this.approvalGateList = [...startup.tools];
+  }
+
+  /** The live Pi session owns this policy. A browser can change it only
+   *  after the user reviews the current revision and explicitly saves. */
+  approvalPolicy = nextApprovalPolicy("workspace", []);
+
+  get approvalScope() { return this.approvalPolicy.scope; }
+
+  get approvalCommandAllowlist() { return this.approvalPolicy.allowlist; }
+
+  replaceApprovalPolicy(scope: ApprovalPolicyScope, allowlist: readonly string[]) {
+    this.approvalPolicy = nextApprovalPolicy(scope, allowlist);
+  }
 
   /** Tools allowed for this session (in-memory only, cleared on session switch, never persisted; section 4.3) */
   approvalSessionAllow = new Set<string>();
@@ -549,7 +578,7 @@ export class Bridge {
   private async executeAskMulti(title: string, options: string[], p: any, ui: any, opts: any): Promise<any> { return bridgeExecuteAskMulti(this, title, options, p, ui, opts); }
   private async askMultiLocalFallback(ui: any, title: string, display: string[], max: number, opts: any): Promise<string[]> { return bridgeAskMultiLocalFallback(this, ui, title, display, max, opts); }
   setApprovalGate(cfg: any) { return bridgeSetApprovalGate(this, cfg); }
-  getApprovalPolicy() { return bridgeGetApprovalPolicy(this); }
+  getApprovalPolicy(args: unknown) { return bridgeGetApprovalPolicy(this, args); }
   setApprovalPolicy(args: any) { return bridgeSetApprovalPolicy(this, args); }
   async checkToolCallApproval(event: any, ctx: any): Promise<any> { return bridgeCheckToolCallApproval(this, event, ctx); }
   private async approvalSelectHeldOrLocal(ctx: any, title: string): Promise<{ picked: any; settleReason: string }> { return bridgeApprovalSelectHeldOrLocal(this, ctx, title); }

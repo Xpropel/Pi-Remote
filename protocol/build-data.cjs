@@ -7,9 +7,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { dataSchema, DATA_PROTOCOL } = require("./personal.mts");
 
-const { sealedRoomCommands } = require("./v5.json");
+const { commands, sealedRoomCommands } = require("./v5.json");
 const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").replaceAll("\r\n", "\n") +
-  "\nexport const SEALED_ROOM_COMMANDS = " + JSON.stringify(sealedRoomCommands, null, 2) + " as const\n";
+  "\nexport const SEALED_ROOM_COMMANDS = " + JSON.stringify(sealedRoomCommands, null, 2) + " as const\n" +
+  "export const ADMIN_ROOM_COMMANDS = " + JSON.stringify(commands.room.admin) + " as const\n" +
+  "export const ADMIN_DEVICE_COMMANDS = " + JSON.stringify(commands.device.admin) + " as const\n";
 const banner = "// Generated from protocol/personal.mts and v5.json by protocol/build-data.cjs.\n";
 const generated = banner + source;
 // Load the TypeScript parser once at build time. Starting a local relay,

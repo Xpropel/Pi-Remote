@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { setTimeout: delay } = require("node:timers/promises");
 const { fixture, service, cleanup } = require("./helpers/team");
-const { startHost, enrollHost, collect, samePath } = require("../team/host");
+const { startHost, enrollHost, resumeEnrollment, collect, samePath } = require("../team/host");
 const { piOptions, findPiPackage, resolveBinEntry } = require("../team/pi");
 const { RESPONSE_BYTES } = require("../team/jobs");
 
@@ -465,4 +465,113 @@ test("replacing an enrolled host requires fresh administrator proof and preserve
   const newPeer = await f.connect(enrolled.key,true);
   const next = await send("next", enrolled.revision);
   assert.equal((await newPeer.wait("offer")).taskId,next.id);
+});
+
+test("lost enrollment verification binds the exact local record, target server, team and project", async t => {
+  const http = require("node:http");
+  const { once } = require("node:events");
+  const f = await service(t);
+  const other = await service(t);
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Board", device: "Studio" });
+  const dir = path.join(f.root, "pending");
+  const stage = path.join(dir, "host.pending.json"), config = path.join(dir, "host.json"), prior = path.join(dir, "prior");
+  let mode = "drop", checks = 0, writes = 0;
+  const proxy = http.createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    if (req.url.endsWith("/hosts/confirmations")) checks++;
+    if (req.url.endsWith("/hosts/enrollments")) writes++;
+    const remote = mode === "team" && req.url.endsWith("/service") ? other.base : f.base;
+    const response = await fetch(remote + req.url, { method: req.method, headers: { "Content-Type": "application/json" },
+      body: bytes.length ? Buffer.concat(bytes) : undefined });
+    const text = await response.text();
+    if (mode === "drop" && req.method === "POST" && !req.url.endsWith("/hosts/inspections")) return res.destroy();
+    if (mode === "moved" && req.url.endsWith("/hosts/confirmations")) {
+      fs.renameSync(stage, prior);
+      fs.copyFileSync(prior, stage);
+    }
+    res.writeHead(response.status, { "Content-Type": "application/json", "X-Request-Id": response.headers.get("X-Request-Id") });
+    res.end(text);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  cleanup(t, () => new Promise(resolve => { proxy.closeAllConnections(); proxy.close(resolve); }));
+  const server = "http://127.0.0.1:" + proxy.address().port;
+  await assert.rejects(enrollHost({ server, dir, code: ticket.code, confirm: () => true }), { code: "enrollment_pending" });
+  const contents = fs.readFileSync(stage);
+  const resume = () => resumeEnrollment({ server, dir });
+  assert.equal(checks, 1);
+  assert.equal(writes, 1);
+  await assert.rejects(resumeEnrollment({ dir, server: f.base }), { code: "host_dir_in_use" });
+  mode = "team";
+  await assert.rejects(resume(), { code: "wrong_team" });
+  assert.equal(checks, 1);
+  mode = "ready";
+  const another = await f.project("Different host");
+  fs.writeFileSync(stage, JSON.stringify({ ...JSON.parse(contents), project: another.id }));
+  await assert.rejects(resume(), { code: "enrollment_not_accepted" });
+  assert(!fs.existsSync(config));
+  fs.writeFileSync(stage, contents);
+  mode = "moved";
+  await assert.rejects(resume(), { code: "enrollment_changed" });
+  assert(!fs.existsSync(config));
+  assert(contents.equals(fs.readFileSync(prior)));
+  fs.unlinkSync(stage);
+  fs.renameSync(prior, stage);
+  mode = "ready";
+  assert.equal((await resume()).project, ticket.id);
+  assert(contents.equals(fs.readFileSync(config)));
+  assert(!fs.existsSync(stage));
+  assert.equal(writes, 1);
+  const rows = (await f.owner.call("admin/audit")).items;
+  assert.equal(rows.filter(row => row.target === ticket.id && row.action === "enroll").length, 1);
+  assert.equal(rows.filter(row => row.target === ticket.id && row.action === "host_grant").length, 0);
+});
+
+test("enrollment recovery refuses a second credential, unsafe private files and directory aliases", async t => {
+  const f = await service(t);
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Board", device: "Studio" });
+  const dir = path.join(f.root, "private");
+  const run = target => resumeEnrollment({ dir: target, server: f.base });
+  await assert.rejects(run(dir), { code: "unsafe_directory" });
+  assert(!fs.existsSync(dir));
+  await enrollHost({ dir, server: f.base, code: ticket.code, confirm: () => true });
+  const config = path.join(dir, "host.json"), stage = path.join(dir, "host.pending.json");
+  const prior = fs.readFileSync(config);
+  fs.copyFileSync(config, stage);
+  await assert.rejects(run(dir), { code: "host_dir_in_use" });
+  assert(prior.equals(fs.readFileSync(config)));
+  fs.unlinkSync(config);
+  const extra = path.join(f.root, "record");
+  fs.linkSync(stage, extra);
+  await assert.rejects(run(dir), { code: "private_file_required" });
+  fs.unlinkSync(extra);
+  if (process.platform !== "win32") {
+    const alias = path.join(f.root, "alias");
+    fs.symlinkSync(dir, alias);
+    await assert.rejects(run(alias), { code: "unsafe_directory" });
+    fs.renameSync(stage, extra);
+    fs.symlinkSync(extra, stage);
+    await assert.rejects(run(dir), { code: "private_file_required" });
+    fs.unlinkSync(stage);
+    fs.renameSync(extra, stage);
+    fs.symlinkSync(extra, config);
+    await assert.rejects(run(dir), { code: "host_dir_in_use" });
+    assert(fs.lstatSync(config).isSymbolicLink());
+    fs.unlinkSync(config);
+    const agent = path.join(dir, "pi");
+    fs.renameSync(agent, extra);
+    fs.symlinkSync(extra, agent);
+    await assert.rejects(run(dir), { code: "unsafe_directory" });
+    fs.unlinkSync(agent);
+    fs.renameSync(extra, agent);
+    fs.chmodSync(stage, 0o644);
+    await assert.rejects(run(dir), { code: "private_file_required" });
+    fs.chmodSync(stage, 0o600);
+    fs.chmodSync(dir, 0o755);
+    await assert.rejects(run(dir), { code: "private_directory_required" });
+    fs.chmodSync(dir, 0o700);
+  }
+  assert(prior.equals(fs.readFileSync(stage)));
+  assert.equal((await run(dir)).project, ticket.id);
 });

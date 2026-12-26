@@ -308,9 +308,12 @@ test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room a
   const ws = fakeSocket()
   ch.attach(ws, plainRoom)
   ch.connected("example", true, undefined, async frame => ({ ...frame, adminToken: "secret-admin-token" }))
-  const settings = ch.command("r", "set_prevent_sleep", { enabled: true })
-  await Promise.resolve()
+  const settings = ch.command("r", "set_active_tools", { tools: ["read"] })
+  await new Promise(resolve => setImmediate(resolve))
   const frame = ws.sent[0]
+  assert.equal(frame.command, "set_active_tools")
+  assert.equal(frame.room, "r")
+  assert.deepEqual(frame.args, { tools: ["read"] })
   assert.equal(frame.adminToken, "secret-admin-token")
   ch.ack({ id: frame.id, ok: true })
   await settings
@@ -320,7 +323,7 @@ test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room a
   ch.ack({ id: readFrame.id, ok: true })
   await read
   const device = ch.deviceCommand("device-1", "update_components", undefined, 1000, "lost")
-  await Promise.resolve()
+  await new Promise(resolve => setImmediate(resolve))
   const devFrame = ws.sent[2]
   assert.equal(devFrame.adminToken, "secret-admin-token")
   ch.ack({ id: devFrame.id, ok: true })

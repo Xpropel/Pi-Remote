@@ -325,6 +325,7 @@ function scopeKey(scope) {
   return hash([
     scope.tree, [...scope.flat].map(([dir, owners]) => [dir, owners ? [...owners].sort() : null]),
     [...scope.excluded].sort(), !!scope.incomplete, scope.allowed ? [...scope.allowed.keys()].sort() : null,
+    scope.destinations ? history.sources(scope) : null,
   ]);
 }
 
@@ -385,12 +386,13 @@ async function usageScanSnapshot(options) {
       if (!stat.isFile() || stat.nlink !== 1n) { skip(1); continue; }
       const stamp = version(stat);
       const owners = scope.flat.size ? scope.flat.get(path.dirname(file)) : undefined;
-      if (owners !== undefined || scope.allowed) {
+      if (owners !== undefined || scope.allowed || scope.destinations?.size) {
         // An exact, previously verified header can save a disk read. It
         // never grants access: check it against today's project pins and
         // the actual containing directory before accepting the owner.
         const known = indexed?.get(file);
         const owner = known?.stamp === stamp && known.file === file && known.project &&
+          history.containsSource(scope, file, known.row?.cwd) &&
           (!scope.allowed || scope.allowed.has(known.project)) ? known.project : history.projectOf(file, scope);
         if (!owner || (owners && !owners.has(owner))) continue;
       }

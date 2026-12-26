@@ -1,5 +1,6 @@
 "use strict";
 const { allows, projectKey } = require("./sessionAccess");
+const { sourceFor } = require("./sessionSources");
 const { safeId } = require("./util");
 
 // A room id identifies a Pi session, not its copy on a particular
@@ -9,7 +10,8 @@ function targetFor(accountId, deviceId, cwd, policy) {
   const platform = policy.platform;
   const project = projectKey(cwd, platform);
   if (!project) return null;
-  return { accountId, deviceId, cwd, platform, project };
+  const source = sourceFor(policy, project);
+  return { accountId, deviceId, cwd, platform, project, ...(source && { source }) };
 }
 
 function bindWriter({ index, store }, accountId, deviceId, claim, existing, policy) {

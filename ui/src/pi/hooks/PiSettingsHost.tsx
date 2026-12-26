@@ -50,7 +50,6 @@ import { useCompletionSound } from "@/chat/composer/sound"
 import type { PiUi, PiUiActions } from "@/pi/hooks/usePiUiState"
 import type { Relay } from "@/relay/useRelay"
 import { attentionItemsOf, attentionWaitingCountOf } from "@/relay/attention"
-import { settingsRoomReady } from "@/pi/settings/pages/settingsWrite.ts"
 import { SETTINGS_CONTENT_WIDTH_DEFAULT, type SettingsPrefs } from "@/pi/settings/types.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -439,51 +438,6 @@ function useAttentionState(relay: Relay): { waiting: number; waitingKeys: readon
 /* Host component                                                      */
 /* ------------------------------------------------------------------ */
 
-function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: boolean): void {
-  const effectiveScope =
-    prefs.approvalScope === "full" && !prefs.approvalUnlockHighRisk ? "workspace" : prefs.approvalScope
-  const allowlistKey = JSON.stringify(prefs.approvalUseAllowlist ? prefs.approvalAllowlist : [])
-  const canSync =
-    enabled &&
-    settingsRoomReady({
-      authed: relay.authed,
-      browserOnline: relay.browserOnline,
-      online: relay.online,
-      roomId: relay.roomId,
-      lazySession: relay.lazySession,
-    }) &&
-    typeof relay.runCommand === "function"
-
-  const runCommand = relay.runCommand
-  const revision = relay.rooms.find(room => room.id === relay.roomId)?.hostRevision
-  const sent = useRef(new Map<string, { policy: string }>())
-  const notify = relay.notify
-  useEffect(() => {
-    if (!relay.authed) sent.current.clear()
-    const live = new Set(relay.rooms.map(room => room.hostRevision))
-    for (const tag of sent.current.keys()) if (!live.has(tag)) sent.current.delete(tag)
-  }, [relay.authed, relay.rooms])
-  useEffect(() => {
-    if (!canSync || !relay.roomId || typeof runCommand !== "function") return
-    const allowlist = JSON.parse(allowlistKey) as string[]
-    // A preference write is not a metadata read. Do not send another
-    // copy simply because a user looked at this running session again.
-    const current = { policy: JSON.stringify([effectiveScope, allowlist]) }
-    if (revision && sent.current.get(revision)?.policy === current.policy) return
-    if (revision) sent.current.set(revision, current)
-    let active = true
-    void runCommand("set_approval_policy", { scope: effectiveScope, allowlist }, relay.roomId)
-      .catch((error: unknown) => {
-        if (revision && sent.current.get(revision) !== current) return
-        if (revision) sent.current.delete(revision)
-        if (active && (error as { code?: unknown } | null)?.code !== "unknown_command") {
-          notify(t("Approval settings were not confirmed. Check them before continuing."), "warn")
-        }
-      })
-    return () => { active = false }
-  }, [canSync, runCommand, relay.roomId, revision, effectiveScope, allowlistKey, notify])
-}
-
 export interface PiSettingsHostProps {
   relay: Relay
   ui: PiUi
@@ -515,7 +469,6 @@ export function PiSettingsHost({
   const away = usePageAway()
 
   useDefaultDeviceSelection(relay, prefs, defaultDevice)
-  useApprovalPolicySync(relay, prefs, relay.authed)
   useShortcutDispatch({ relay, ui, act, prefs, enabled: shortcuts, keyboardOpen })
 
   // Four notification consumers: disabled prefs suppress notices; privacyMode keeps session text out of the title.

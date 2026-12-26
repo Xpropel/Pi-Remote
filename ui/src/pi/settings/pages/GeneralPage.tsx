@@ -134,6 +134,8 @@ export function GeneralPage() {
   // intent unconditionally -- the switchSync push effects send it only
   // where it deviates from the device baseline.
   const switchesPending = relay.switchSyncView.mode === "pending" && !!relay.roomId
+  const gateDisabled = switchesPending || !relay.roomId || !!relay.lazySession || !relay.authed || !relay.online ||
+    !relay.browserOnline || relay.adminAccess === "required"
   // D-1: without a usable viewer identity no device report can ever
   // reach this viewer, so the pending state would never resolve and the
   // local values rendered under it would masquerade as device truth
@@ -320,7 +322,7 @@ export function GeneralPage() {
             <SettingsSwitch
               label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
             />
           )}
@@ -336,7 +338,7 @@ export function GeneralPage() {
           <SettingsRadioGroup
             label={t("Which tools should the approval gate ask about?")}
             tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
-            disabled={switchesPending}
+            disabled={gateDisabled}
             value={conversation.approvalGateTier}
             options={APPROVAL_TIER_OPTIONS}
             onChange={(value) => writeConversation({ approvalGateTier: value })}
