@@ -24,7 +24,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
+const { temporaryDirectories } = require("./helpers/temp-dirs.js");
 const path = require("node:path");
 const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
@@ -35,7 +35,7 @@ const VIEWER_TOKEN = "viewer-token-0123456789abcdef";
 const ADMIN_TOKEN = "admin-token-0123456789abcdef";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pi-crypto3r-"));
+const tmpDir = temporaryDirectories("pi-crypto3r-");
 
 let n = 0;
 const H = (label) => crypto.createHash("sha256").update(`h:${label}`).digest("hex");

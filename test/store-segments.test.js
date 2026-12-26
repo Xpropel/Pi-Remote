@@ -5,13 +5,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const { temporaryDirectories } = require("./helpers/temp-dirs.js");
 const path = require("node:path");
 const { RoomStore, encodeCwdSegment } = require("../relay/store");
 
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-seg-"));
-}
+const tmpDir = temporaryDirectories("pi-remote-seg-");
 function openStore(dir, opts = {}) {
   return new RoomStore(dir, { persist: true, prewarm: false, ...opts });
 }

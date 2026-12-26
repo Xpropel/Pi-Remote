@@ -3,16 +3,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
+const { temporaryDirectories } = require("./helpers/temp-dirs.js");
 const path = require("node:path");
 const { RoomStore, hashOf, cleanCid } = require("../relay/store.js");
 const { Rooms } = require("../relay/rooms.js");
 
 const LIMITS = { limit: 10000, maxBytes: 64 * 1024 * 1024 };
 
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-store-"));
-}
+const tmpDir = temporaryDirectories("pi-remote-store-");
 /** These tests assert transcript content on disk; persistence is off by default, so enable it explicitly here. */
 function openStore(dir = tmpDir()) {
   return new RoomStore(dir, { persist: true });
