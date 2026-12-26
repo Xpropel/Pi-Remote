@@ -95,10 +95,18 @@ export interface SttAuthParams {
 }
 
 type SttConfigListener = (config: SttConfigSnapshot) => void
-const sttListeners = new Set<SttConfigListener>()
+interface SttCacheEntry { key: string; snapshot: SttConfigSnapshot; write: number }
+const sttListeners = new Map<string | null, Set<SttConfigListener>>()
 const activeConfigReads = new Map<string, RequestReaders<SttConfigSnapshot>>()
+const observedConfigs = new Map<string, SttCacheEntry>()
+// Non-React callers can read before subscribing. Bound this to one entry
+// without ever evicting the snapshot of a mounted reader on another relay.
+let unobservedConfig: SttCacheEntry | undefined
 let writeSequence = 0
-let lastSttCache: { key: string; snapshot: SttConfigSnapshot; write: number } | null = null
+
+function cachedEntry(key: string) {
+  return observedConfigs.get(key) ?? (unobservedConfig?.key === key ? unobservedConfig : undefined)
+}
 
 function sttCacheKeyOf(relayUrl?: string | null, token?: string | null): string {
   const base = resolveSttHttpBase(relayUrl)
@@ -108,22 +116,37 @@ function sttCacheKeyOf(relayUrl?: string | null, token?: string | null): string 
 
 export function readCachedSttConfig(params: { relayUrl?: string | null; token?: string | null }): SttConfigSnapshot | null {
   const key = sttCacheKeyOf(params.relayUrl, params.token)
-  if (!key || !lastSttCache || lastSttCache.key !== key) return null
-  return lastSttCache.snapshot
+  return cachedEntry(key)?.snapshot ?? null
 }
 
 export function subscribeSttConfigChange(listener: SttConfigListener, scope?: Pick<SttAuthParams, "relayUrl" | "token">): () => void {
-  // A previous server's in-flight request can settle after a switch.
-  const key = scope ? sttCacheKeyOf(scope.relayUrl, scope.token) : null
-  const scoped = (next: SttConfigSnapshot) => {
-    if (key === null || (lastSttCache?.key === key && lastSttCache.snapshot === next)) listener(next)
+  return subscribeByKey(listener, scope ? sttCacheKeyOf(scope.relayUrl, scope.token) : null)
+}
+
+/** Resolve the endpoint once per account change, not on every keystroke. */
+export function sttConfigStore(relayUrl?: string | null, token?: string | null) {
+  const key = token ? sttCacheKeyOf(relayUrl, token) : ""
+  return {
+    snapshot: () => cachedEntry(key)?.snapshot ?? null,
+    subscribe: (listener: () => void) => key ? subscribeByKey(listener, key) : () => {},
   }
-  sttListeners.add(scoped)
+}
+
+function subscribeByKey(listener: SttConfigListener, key: string | null) {
+  const listeners = sttListeners.get(key) ?? new Set<SttConfigListener>()
+  if (unobservedConfig?.key === key) {
+    observedConfigs.set(key, unobservedConfig)
+    unobservedConfig = undefined
+  }
+  // Two registrations of the same callback own independent lifetimes.
+  const deliver = (next: SttConfigSnapshot) => listener(next)
+  listeners.add(deliver)
+  sttListeners.set(key, listeners)
   return () => {
-    sttListeners.delete(scoped)
-    // Do not keep the previous login's bearer credential alive after the
-    // settings view and dictation consumer have both detached.
-    if (!sttListeners.size) lastSttCache = null
+    if (!listeners.delete(deliver) || listeners.size) return
+    sttListeners.delete(key)
+    if (key) observedConfigs.delete(key)
+    if (!sttListeners.size) unobservedConfig = undefined
   }
 }
 
@@ -132,15 +155,20 @@ export function subscribeSttConfigChange(listener: SttConfigListener, scope?: Pi
  * implementation that ignores abort. Do not retain stale reads on error. */
 function publishConfig(config: SttConfigSnapshot, key: string, write = 0): SttConfigSnapshot {
   if (key) {
-    const previous = lastSttCache?.key === key ? lastSttCache : null
+    const previous = cachedEntry(key)
     if (previous && write && previous.write > write && config.updatedAt <= previous.snapshot.updatedAt) {
       return previous.snapshot
     }
-    lastSttCache = { key, snapshot: config, write: Math.max(write, previous?.write ?? 0) }
+    const entry = { key, snapshot: config, write: Math.max(write, previous?.write ?? 0) }
+    if (sttListeners.has(key)) observedConfigs.set(key, entry)
+    else unobservedConfig = entry
     activeConfigReads.get(key)?.resolve(config)
   }
-  for (const listener of sttListeners) {
-    try { listener(config) } catch { /* isolate subscribers */ }
+  for (const scope of [key, null]) {
+    if (scope === "") continue
+    for (const listener of sttListeners.get(scope) ?? []) {
+      try { listener(config) } catch { /* isolate subscribers */ }
+    }
   }
   return config
 }

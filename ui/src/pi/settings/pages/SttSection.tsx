@@ -6,7 +6,7 @@
  *   Chat Audio / DeepSeek ASR providers;
  * - All colors consume --st-* tokens; no literal color values, no direct localStorage writes.
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { Plus, RefreshCw } from "lucide-react"
 import { localizeServerMessage } from "@/i18n/serverMessages"
 import {
@@ -15,13 +15,14 @@ import {
   readCachedSttConfig,
   saveSttConfig,
   sttProtocolLabelOf,
-  subscribeSttConfigChange,
   testSttProvider,
   type SttConfigSnapshot,
   type SttProtocol,
   type SttProviderSummary,
   type SttUpsertProviderInput,
 } from "@/relay/stt"
+import { useSttConfig } from "@/pi/hooks/useSttConfig"
+import { settingsSessionKey } from "./useSettingsOperationTarget"
 import { SettingsModal } from "../ConfigModals"
 import { useSettings } from "../SettingsContext"
 import {
@@ -82,63 +83,55 @@ function endpointHostOf(url: string): string {
   }
 }
 
+function useSpeechSession() {
+  const { p: { relay } } = useSettings()
+  const ready = Boolean(relay.authed && relay.browserOnline && relay.token)
+  // Login IDs are opaque. Never put bearer credentials in a React key.
+  return JSON.stringify([settingsSessionKey(relay), relay.transportUrl ?? relay.relayUrl, ready])
+}
+
 function useSttSettingsState() {
   const { p, act } = useSettings()
   const { relay } = p
   const relayUrl = relay.transportUrl ?? relay.relayUrl
   const requests = useRef<AbortController | null>(null)
   const ready = Boolean(relay.authed && relay.browserOnline && relay.token)
-  const [config, setConfig] = useState<SttConfigSnapshot | null>(() =>
-    readCachedSttConfig({ relayUrl, token: relay.token }),
-  )
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const config = useSttConfig(relayUrl, ready ? relay.token : null)
+  const [loading, setLoading] = useState(ready)
+  const [failure, setFailure] = useState<{ at: SttConfigSnapshot | null; message: string } | null>(null)
+  const error = failure?.at === config ? failure.message : null
   const [savingActive, setSavingActive] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testNotes, setTestNotes] = useState<Record<string, string>>({})
   const [modal, setModal] = useState<{ open: boolean; provider: SttProviderSummary | null }>({ open: false, provider: null })
 
-  const reload = useCallback(async () => {
-    const signal = requests.current?.signal
-    if (!relay.token || !signal || signal.aborted) {
-      setConfig(null)
-      setError(null)
-      return
-    }
-    setLoading(true)
-    setError(null)
-    try {
-      // The scoped subscription is the sole writer, including on GET.
-      await fetchSttConfig({ relayUrl, token: relay.token, signal })
-    } catch (err) {
-      if (!signal.aborted) setError(errorTextOf(err))
-    } finally {
+  const load = useCallback((signal: AbortSignal) => {
+    const scope = { relayUrl, token: relay.token }
+    return fetchSttConfig({ ...scope, signal }).catch(err => {
+      if (!signal.aborted) setFailure({ at: readCachedSttConfig(scope), message: errorTextOf(err) })
+    }).finally(() => {
       if (!signal.aborted) setLoading(false)
-    }
+    })
   }, [relayUrl, relay.token])
 
   useLayoutEffect(() => {
-    const scope = { relayUrl, token: relay.token }
+    if (!ready) return
     const controller = new AbortController()
     requests.current = controller
-    setConfig(ready ? readCachedSttConfig(scope) : null)
-    setTestNotes({})
-    setTestingId(null)
-    setSavingActive(false)
-    setLoading(false)
-    setError(null)
-    setModal({ open: false, provider: null })
-    const unsubscribe = ready ? subscribeSttConfigChange(next => {
-      setError(null)
-      setConfig(next)
-    }, scope) : undefined
-    if (ready) void reload()
+    void load(controller.signal)
     return () => {
       requests.current = null
       controller.abort()
-      unsubscribe?.()
     }
-  }, [ready, reload, relayUrl, relay.token])
+  }, [ready, load])
+
+  const reload = () => {
+    const signal = requests.current?.signal
+    if (!signal || signal.aborted || loading) return
+    setLoading(true)
+    setFailure(null)
+    void load(signal)
+  }
 
   const selectActive = async (providerId: string) => {
     const signal = requests.current?.signal
@@ -280,7 +273,6 @@ function ProviderDescription({ provider, testNote }: { provider: SttProviderSumm
 }
 
 function SttProviderModal({
-  open,
   provider,
   isCurrentActive,
   onClose,
@@ -288,7 +280,6 @@ function SttProviderModal({
   onDelete,
   onTest,
 }: {
-  open: boolean
   provider: SttProviderSummary | null
   isCurrentActive: boolean
   onClose: () => void
@@ -306,55 +297,26 @@ function SttProviderModal({
 }) {
   const isEdit = Boolean(provider)
   const isBuiltin = Boolean(provider?.builtin)
-  const [id, setId] = useState("")
-  const [name, setName] = useState("")
-  const [protocol, setProtocol] = useState<SttProtocol>("openai_whisper")
-  const [baseUrl, setBaseUrl] = useState("")
-  const [modelSelect, setModelSelect] = useState("")
-  const [customModel, setCustomModel] = useState("")
+  const presetModels = provider?.models ?? []
+  const model = provider?.model ?? ""
+  const preset = presetModels.includes(model)
+  const [id, setId] = useState(provider?.id ?? "")
+  const [name, setName] = useState(provider?.name ?? "")
+  const [protocol, setProtocol] = useState<SttProtocol>(provider?.protocol ?? "openai_whisper")
+  const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "")
+  const [modelSelect, setModelSelect] = useState(preset ? model : presetModels.length ? CUSTOM_MODEL_VALUE : "")
+  const [customModel, setCustomModel] = useState(preset ? "" : model)
   const [apiKey, setApiKey] = useState("")
   const [clearApiKey, setClearApiKey] = useState(false)
-  const [prompt, setPrompt] = useState("")
-  const [setActive, setSetActive] = useState(false)
+  const [prompt, setPrompt] = useState(provider?.prompt ?? "")
+  const [activate, setActivate] = useState<boolean | null>(null)
+  const setActive = activate ?? (isCurrentActive || !isEdit)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testFeedback, setTestFeedback] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-
-  const presetModels = useMemo(() => provider?.models ?? [], [provider])
-
-  useEffect(() => {
-    if (!open) return
-    const nextProto: SttProtocol = provider?.protocol ?? "openai_whisper"
-    const nextModel = provider?.model ?? ""
-    const presets = provider?.models ?? []
-    setId(provider?.id ?? "")
-    setName(provider?.name ?? "")
-    setProtocol(nextProto)
-    setBaseUrl(provider?.baseUrl ?? "")
-    if (presets.length > 0 && presets.includes(nextModel)) {
-      setModelSelect(nextModel)
-      setCustomModel("")
-    } else if (presets.length > 0) {
-      setModelSelect(CUSTOM_MODEL_VALUE)
-      setCustomModel(nextModel)
-    } else {
-      setModelSelect("")
-      setCustomModel(nextModel)
-    }
-    setApiKey("")
-    setClearApiKey(false)
-    setPrompt(provider?.prompt ?? "")
-    setSetActive(isCurrentActive || !isEdit)
-    setSaving(false)
-    setDeleting(false)
-    setConfirmDelete(false)
-    setTesting(false)
-    setTestFeedback(null)
-    setError(null)
-  }, [open, provider, isEdit, isCurrentActive])
 
   const busy = saving || deleting || testing
   const effectiveModel =
@@ -446,7 +408,7 @@ function SttProviderModal({
 
   return (
     <SettingsModal
-      open={open}
+      open
       title={isEdit ? tpl`Configure speech provider · ${provider?.name}` : t("Add custom speech provider")}
       subtitle={
         isEdit
@@ -627,7 +589,7 @@ function SttProviderModal({
             <input
               type="checkbox"
               checked={setActive}
-              onChange={(e) => setSetActive(e.target.checked)}
+              onChange={(e) => setActivate(e.target.checked)}
               disabled={busy}
             />
             <span>{t("Set as default speech recognition provider after saving")}</span>
@@ -666,6 +628,11 @@ function SttProviderModal({
 
 /** Cloud speech provider config row inside Desktop Settings > General > Voice input. */
 export function DesktopSttSettingsRows() {
+  const session = useSpeechSession()
+  return <DesktopSpeechRows key={session} />
+}
+
+function DesktopSpeechRows() {
   const stt = useSttSettingsState()
   const providers = stt.config?.providers ?? []
 
@@ -735,7 +702,7 @@ export function DesktopSttSettingsRows() {
       </SettingsActionBar>
 
       {stt.ready && stt.modal.open && <SttProviderModal
-        open
+        key={stt.modal.provider?.id ?? ""}
         provider={stt.modal.provider}
         isCurrentActive={Boolean(stt.modal.provider && stt.config?.activeProviderId === stt.modal.provider.id)}
         onClose={() => stt.setModal({ open: false, provider: null })}
@@ -749,6 +716,11 @@ export function DesktopSttSettingsRows() {
 
 /** Cloud speech provider config row inside Mobile Settings > General > Voice input. */
 export function MobileSttSettingsRows() {
+  const session = useSpeechSession()
+  return <MobileSpeechRows key={session} />
+}
+
+function MobileSpeechRows() {
   const stt = useSttSettingsState()
   const providers = stt.config?.providers ?? []
 
@@ -808,7 +780,7 @@ export function MobileSttSettingsRows() {
       </MobileActionBar>
 
       {stt.ready && stt.modal.open && <SttProviderModal
-        open
+        key={stt.modal.provider?.id ?? ""}
         provider={stt.modal.provider}
         isCurrentActive={Boolean(stt.modal.provider && stt.config?.activeProviderId === stt.modal.provider.id)}
         onClose={() => stt.setModal({ open: false, provider: null })}

@@ -165,7 +165,7 @@ describe("H-14 & M-17: voice dictation language, lifecycle guards, and overlay/t
   test("ComposerContainer aborts dictation on room switch and send, and blocks shortcut on palette/search", () => {
     const composer = read("ui/src/pi/containers/ComposerContainer.tsx")
     assert.match(composer, /overlayBlocked: !!ui\.menu \|\| !!ui\.sheet \|\| !!ui\.dialog \|\| ui\.paletteOpen \|\| ui\.search !== null/)
-    assert.match(composer, /useEffect\(\(\) => \{\s*abortDictation\(\)\s*\}, \[roomId, abortDictation\]\)/)
+    assert.match(composer, /useVoiceDictation\(\{\s*roomId,\s*sessionId: relay\.settingsSession\?\.id/)
     assert.match(composer, /onSend=\{\(\) => \{\s*dictation\.abort\(\)/)
   })
 })

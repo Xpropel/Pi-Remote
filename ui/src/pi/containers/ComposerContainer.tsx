@@ -1114,6 +1114,8 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const settingsPrefs = usePiSettingsPrefs({ storage: isStatic ? null : undefined })
   const dictationAllowed = !isStatic && !!roomId && settingsPrefs.speechToText && ui.blockedBy !== "approval" && state !== "S7"
   const dictation = useVoiceDictation({
+    roomId,
+    sessionId: relay.settingsSession?.id,
     enabled: dictationAllowed,
     draft,
     onDraftChange: relay.setDraft,
@@ -1126,10 +1128,6 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     relayAuthed: relay.authed,
     onNotify: notify,
   })
-  const abortDictation = dictation.abort
-  useEffect(() => {
-    abortDictation()
-  }, [roomId, abortDictation])
 
   const voiceHoldRef = useRef<{ active: boolean; stopOnUp: boolean; downAt: number; startY: number; slideCancel: boolean }>({
     active: false,
@@ -1140,6 +1138,15 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   })
   const [voiceSlideCancel, setVoiceSlideCancel] = useState(false)
   const [voiceHolding, setVoiceHolding] = useState(false)
+
+  useLayoutEffect(() => {
+    if (!dictationAllowed) return
+    return () => {
+      voiceHoldRef.current.active = false
+      setVoiceHolding(false)
+      setVoiceSlideCancel(false)
+    }
+  }, [dictationAllowed, roomId, relay.settingsSession?.id, dictation.mode])
 
   const onMicPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     event.preventDefault()

@@ -281,3 +281,87 @@ test("large discovery results require explicit selections and skip already added
   await dialog.getByRole("button", { name: "Clear selection" }).click()
   await expect(dialog.locator("button[type=submit]")).toBeDisabled()
 })
+
+const speechConfig = {
+  configured: true, activeProviderId: "first", updatedAt: 100,
+  providers: [{ id: "first", name: "Provider", protocol: "openai_whisper", baseUrl: "http://127.0.0.1/",
+    model: "standard", models: ["standard"], prompt: "", builtin: false, hasApiKey: true }],
+}
+
+for (const action of ["Turn off", "Block", "Switch room", "Log in again"]) {
+  test(action + " retires the old recognizer before the new screen can receive speech", async ({ page }) => {
+    await page.goto("http://127.0.0.1/?case=voice")
+    await page.getByText("Listen", { exact: true }).click()
+    await expect(page.locator("#listening")).toHaveText("true")
+    await page.getByText(action, { exact: true }).click()
+    await expect(page.locator("#draft")).toHaveText("")
+    await expect(page.locator("#listening")).toHaveText("false")
+    expect(await page.evaluate(() => Reflect.get(window, "abortCount")())).toBe(1)
+  })
+}
+
+test("the first frame for another viewer never shows the previous speech provider", async ({ page }) => {
+  await page.route("**/api/stt/config", route => route.fulfill({
+    json: route.request().headers().authorization?.includes("other")
+      ? { configured: false, providers: [] } : speechConfig,
+  }))
+  await page.goto("http://127.0.0.1/?case=voice")
+  await expect(page.locator("#provider")).toHaveText("Provider")
+  await page.evaluate(() => { Reflect.get(window, "snapshots").length = 0 })
+  await page.getByText("Change viewer").click()
+  await expect(page.locator("#provider")).toBeEmpty()
+  expect(await page.evaluate(() => Reflect.get(window, "snapshots"))).toEqual([""])
+})
+
+for (const step of ["permission", "stop", "same room"]) {
+  test("Android dictation uploads only for its original room – " + step, async ({ page }) => {
+    let uploads = 0
+    await page.route("**/api/stt/config", route => route.fulfill({ json: speechConfig }))
+    await page.route("**/api/stt/transcribe*", route => {
+      uploads++
+      return route.fulfill({ json: { ok: true, text: "old room", model: "standard", latencyMs: 1, providerId: "first" } })
+    })
+    await page.goto("http://127.0.0.1/?case=voice-android")
+    await expect(page.locator("#provider")).toHaveText("Provider")
+    await page.getByText("Listen", { exact: true }).click()
+    expect(await page.evaluate(() => Reflect.get(window, "native").starts)).toBe(1)
+    if (step !== "permission") {
+      await page.evaluate(() => Reflect.get(window, "allow")())
+      await expect(page.locator("#listening")).toHaveText("true")
+      await page.getByText("Stop", { exact: true }).click()
+      expect(await page.evaluate(() => Reflect.get(window, "native").stops)).toBe(1)
+    }
+    if (step === "same room") {
+      await page.evaluate(() => Reflect.get(window, "release")())
+      await expect(page.locator("#draft")).toHaveText("old room")
+      expect(uploads).toBe(1)
+      return
+    }
+    await page.getByText("Switch room").click()
+    await page.evaluate(async step => {
+      Reflect.get(window, step === "stop" ? "release" : "allow")()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, step)
+    if (step === "permission") expect(await page.evaluate(() => Reflect.get(window, "native").cancels)).toBe(1)
+    await expect(page.locator("#listening")).toHaveText("false")
+    await expect(page.locator("#draft")).toBeEmpty()
+    expect(uploads).toBe(0)
+  })
+}
+
+for (const view of ["stt", "stt-phone"]) {
+  test(view + " keeps provider drafts across active changes and clears them at logout", async ({ page }) => {
+    await page.route("**/api/stt/config", route => route.fulfill({ json: speechConfig }))
+    await page.goto("http://127.0.0.1/?case=" + view)
+    await page.getByTitle("Configure Provider", { exact: true }).click()
+    const name = page.getByLabel("Display name", { exact: true })
+    const active = page.getByLabel("Set as default speech recognition provider after saving")
+    await expect(active).toBeChecked()
+    await name.fill("Working")
+    await page.getByText("Change default", { exact: true }).evaluate((button: HTMLButtonElement) => button.click())
+    await expect(active).not.toBeChecked()
+    await expect(name).toHaveValue("Working")
+    await page.getByText("New login", { exact: true }).evaluate((button: HTMLButtonElement) => button.click())
+    await expect(name).toHaveCount(0)
+  })
+}

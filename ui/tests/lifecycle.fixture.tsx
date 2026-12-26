@@ -1,4 +1,5 @@
 import { StrictMode, useLayoutEffect, useMemo, useState } from "react"
+import { Dictation, SpeechSettings } from "./voice.fixture"
 import { Configuration } from "./settings-dialogs.fixture"
 import { createRoot } from "react-dom/client"
 import type { Relay } from "../src/relay/useRelay"
@@ -162,7 +163,9 @@ Object.assign(window, { pending, counts, gate, firstView })
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <PiLayerProvider>
-      {scenario === "restart" ? <RestartControls /> : scenario?.startsWith("diag")
+      {scenario?.startsWith("voice") ? <Dictation />
+        : scenario?.startsWith("stt") ? <SpeechSettings mobile={scenario === "stt-phone"} />
+        : scenario === "restart" ? <RestartControls /> : scenario?.startsWith("diag")
         ? <Diagnostics mobile={scenario === "diag-phone"} /> : scenario ? <Configuration kind={scenario} /> : <Settings />}
     </PiLayerProvider>
   </StrictMode>,

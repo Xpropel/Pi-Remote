@@ -731,6 +731,29 @@ test("speech reads are scoped by endpoint and viewer, cancel when the last liste
   assert.equal(readCachedSttConfig(params), deletion)
 })
 
+test("simultaneous speech viewers keep independent snapshots until their own last unsubscribe", async t => {
+  const alpha = scope("alpha"), beta = scope("beta")
+  const received = []
+  const stop = subscribeSttConfigChange(snapshot => received.push(snapshot), alpha)
+  const second = subscribeSttConfigChange(() => {}, alpha)
+  const leave = subscribeSttConfigChange(() => {}, beta)
+  t.after(() => { stop(); second(); leave() })
+  const load = (owner, name) => fetchSttConfig({ ...owner, fetchImpl: () => response(sttSnapshot(name, 5)) })
+  const a = await load(alpha, "a")
+  const b = await load(beta, "b")
+  assert.equal(readCachedSttConfig(alpha), a)
+  assert.equal(readCachedSttConfig(beta), b)
+  assert.deepEqual(received, [a])
+  stop()
+  stop()
+  assert.equal(readCachedSttConfig(alpha), a)
+  second()
+  assert.equal(readCachedSttConfig(alpha), null)
+  assert.equal(readCachedSttConfig(beta), b)
+  leave()
+  assert.equal(readCachedSttConfig(beta), null)
+})
+
 test("speech config rejects malformed success responses, stale writes, and post-abort admin fallback", async () => {
   const params = scope("bad-data")
   const first = Promise.withResolvers()
