@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { MANIFEST_COALESCE_MS, MANIFEST_THROTTLE_MS, MAX_MANIFEST_BATCH } from "./constants";
+import { MANIFEST_COALESCE_MS, MANIFEST_THROTTLE_MS, MAX_MANIFEST_BATCH, PROTOCOL } from "./constants";
 import { deviceIdentity, log } from "./diag";
 import { extractMessages, msgText } from "./event-projection";
 import { encryptAckText } from "./crypto";
@@ -58,9 +58,11 @@ export async function bridgeCollectSessions(bridge: any) {
   const lister = bridge.sessionLister || defaultSessionLister;
   const merged = new Map<string, any>();
   let ok = false;
+  let incomplete = false;
   for (const { cwd, dir } of projects) {
     try {
-      const list = (await lister(cwd, dir)) || [];
+      const list = await lister(cwd, dir);
+      if (!Array.isArray(list)) { incomplete = true; continue; }
       ok = true;
       for (const raw of list) {
         if (!raw || raw.deleted) continue;
@@ -70,11 +72,13 @@ export async function bridgeCollectSessions(bridge: any) {
         if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
       }
     } catch (e: any) {
+      incomplete = true;
       log("SessionManager.list failed:", cwd, e?.message);
     }
   }
   if (!ok) return null;
-  return [...merged.values()];
+  const rows = [...merged.values()];
+  return incomplete ? Object.assign(rows, { incomplete: true }) : rows;
 }
 
 export function bridgeLiveMessageCount(bridge: any) {
@@ -279,7 +283,9 @@ async function publishManifestJob(bridge: any) {
       }
     }
     sessions = sessions.map((s) => bridge.stampSession(s));
+    const pages = bridge.relayCaps?.has("session.batch");
     const frame = buildSessionManifest({
+      maxBatch: pages ? sessions.length : MAX_MANIFEST_BATCH,
       accountId: idn.accountId,
       deviceId: idn.deviceId,
       sessions,
@@ -288,28 +294,87 @@ async function publishManifestJob(bridge: any) {
       removed: [...job.removed],
       now: Date.now(),
     });
-    if (job.full && (superseded.size || listed == null)) frame.truncated = true;
+    if (job.full && (superseded.size || listed == null || listed.incomplete)) frame.truncated = true;
     else if (job.full && job.resyncId) frame.resyncId = job.resyncId;
-    rememberManifest(bridge, frame);
-    // Phase 3 (design section 4.1): a session row's firstMessage is a
-    // body slice, so once content encryption is ready it travels as an
-    // ACK-level envelope (firstMessageEnc) and the plaintext preview is
-    // dropped from the frame; the viewer decrypts it for the list.
-    // Without full content readiness the manifest keeps its legacy
-    // shape byte for byte.
-    if (bridge.contentReady()) {
-      const ack = bridge.accountAck();
-      if (ack) {
-        for (const row of frame.sessions) {
-          if (row && typeof row.firstMessage === "string" && row.firstMessage) {
-            row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
-            row.firstMessage = null;
-          }
-        }
+    // Preserve the active row in the bounded local cache even when
+    // an older file is outside the first page of a large project.
+    if (pages && frame.sessions.length > MAX_MANIFEST_BATCH) {
+      const active = frame.sessions.findIndex((row: any) => row.active);
+      if (active >= MAX_MANIFEST_BATCH) {
+        frame.sessions.splice(MAX_MANIFEST_BATCH - 1, 0, ...frame.sessions.splice(active, 1));
       }
     }
-    bridge.send(frame, { essential: true });
+    rememberManifest(bridge, { ...frame, sessions: frame.sessions.slice(0, MAX_MANIFEST_BATCH) });
+    const ack = bridge.contentReady() ? bridge.accountAck() : null;
+    const seal = (row: any) => {
+      if (ack && row && typeof row.firstMessage === "string" && row.firstMessage) {
+        row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
+        row.firstMessage = null;
+      }
+    };
+    if (!pages) {
+      for (const row of frame.sessions) seal(row);
+      bridge.send(frame, { essential: true });
+      return;
+    }
+    await publishManifestPages(bridge, frame, seal, () => {
+      if (!bridge.authed || !bridge.connected || bridge.closing || socket !== bridge.ws || generation !== bridge.gen) return false;
+      const active = bridge.contentReady() ? bridge.accountAck() : null;
+      if (active === ack || (active && ack && active.equals(ack))) return true;
+      // A key may arrive between pages. Start again using the current
+      // content mode instead of transmitting any more old projections.
+      bridge.enqueueManifest({ full: true, resyncId: frame.resyncId });
+      return false;
+    });
   } catch (e: any) {
     log("Session manifest report failed:", e?.message);
   }
+}
+
+// A bridge only observes its own projects. Each extra page is an upsert,
+// never evidence that another project's session disappeared. A repair
+// receipt belongs on the last successfully transmitted page only.
+async function publishManifestPages(bridge: any, frame: any, seal: (row: any) => void, current: () => boolean) {
+  const { sessions, removed, resyncId, ...header } = frame;
+  const maxBytes = Math.min(PROTOCOL.limits.manifestPageBytes, bridge.manifestPageBytes || Infinity);
+  const envelope = Buffer.byteLength(JSON.stringify({ ...header, sessions: [], removed, truncated: true, resyncId }));
+  const limit = maxBytes - envelope;
+  if (limit < 1) { log("Session manifest header exceeds the relay page limit"); return; }
+  let page: any[] = [];
+  let size = 0;
+  let first = true;
+  let partial = false;
+  const send = (last: boolean) => bridge.send({
+    ...header, sessions: page, removed: first ? removed : [],
+    ...(!last || !first || partial ? { truncated: true } : {}),
+    ...(last && !partial && resyncId ? { resyncId } : {}),
+  }, { essential: true });
+
+  for (const row of sessions) {
+    seal(row);
+    const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
+    if (bytes > limit) { partial = true; continue; }
+    if (page.length >= MAX_MANIFEST_BATCH || size + bytes > limit) {
+      if (!send(false)) return;
+      first = false;
+      page = [];
+      size = 0;
+      // Do not block interactive events or queue a whole library on a
+      // slow connection. Stop immediately if authentication changes.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      while (current() && bridge.ws.bufferedAmount > bridge.constructor.SEND_BACKLOG_BYTES) {
+        await new Promise<void>(resolve => setTimeout(resolve, 25));
+      }
+      if (!current()) return;
+    }
+    const pending = bridge.pendingManifest;
+    if (pending?.removed.has(row.id) || pending?.ids.has(row.id)) {
+      partial = true;
+      if (resyncId) { pending.full = true; pending.resyncId ??= resyncId; }
+      continue;
+    }
+    page.push(row);
+    size += bytes;
+  }
+  send(true);
 }

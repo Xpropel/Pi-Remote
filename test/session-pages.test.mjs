@@ -122,8 +122,12 @@ test("cursors are device-scoped, the socket owns the account and query failures 
 })
 
 test("byte-limited pages advance from the first unsent UTF-8 row, with a terminal error for an indivisible row", async t => {
-  const { relay, query, rows } = await setup(t, 27, { viewerMaxBufferBytes: 4800 })
+  const { relay, query, rows, connect } = await setup(t, 27, { viewerMaxBufferBytes: 4800 })
   relay.index.applyManifest("admin", "pc", { sessions: rows.map(r => ({ ...r, name: "你好".repeat(128) })), updatedAt: 100001 })
+  const old = await (await connect()).query()
+  assert.equal(old.type, "session_list")
+  assert.equal(old.truncated, true)
+  assert.ok(old.sessions.length > 0 && Buffer.byteLength(JSON.stringify(old)) <= 4800)
   const seen = []
   let cursor
   do {

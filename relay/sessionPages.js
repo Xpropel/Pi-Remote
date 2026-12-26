@@ -85,24 +85,23 @@ function sessionList(frame, { accountId, index, rooms, config, paged }) {
     const { rows, revision } = view;
     const total = rows.length;
     const response = { type: "session_list", id, deviceId };
-    if (!paged) {
-      return { ...response, sessions: rows.slice(0, max).map(row => publicRow(row, view, false)), truncated: total > max };
-    }
     const start = cursor ? Number(cursor[2]) : 0;
     if (cursor && (cursor[1] !== revision || start >= total)) return fail("stale_cursor");
-    const count = Math.min(max, limit);
+    const count = paged ? Math.min(max, limit) : max;
     const page = end => ({ ...response, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null });
-    const unchanged = frame.ifRevision === revision;
+    const unchanged = paged && frame.ifRevision === revision;
     if (unchanged && view.pageEnds.has(count)) return { ...page(view.pageEnds.get(count)), unchanged: true };
 
     // A smaller socket budget may require fewer than 'limit' rows.
     // Count UTF-8 bytes and keep the cursor at the first unsent row.
     const sessions = [];
     const budget = config.viewerMaxBufferBytes || Infinity;
-    const header = { ...page(total), truncated: false, nextCursor: revision + "." + total, sessions };
+    const header = paged
+      ? { ...page(total), truncated: false, nextCursor: revision + "." + total, sessions }
+      : { ...response, truncated: false, sessions };
     let bytes = Buffer.byteLength(JSON.stringify(header));
     for (let i = start; i < Math.min(total, start + count); i++) {
-      const row = publicRow(rows[i], view, true);
+      const row = publicRow(rows[i], view, paged);
       bytes += Buffer.byteLength(JSON.stringify(row)) + (sessions.length ? 1 : 0);
       if (bytes > budget) {
         if (!sessions.length) return fail("payload_too_large");
@@ -110,6 +109,7 @@ function sessionList(frame, { accountId, index, rooms, config, paged }) {
       }
       sessions.push(row);
     }
+    if (!paged) return { ...response, sessions, truncated: sessions.length < total };
     const end = start + sessions.length;
     if (!start) view.pageEnds.set(count, end);
     return { ...page(end), ...(unchanged ? { unchanged: true } : { sessions }) };

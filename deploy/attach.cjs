@@ -1116,6 +1116,7 @@ class AttachController {
       this.trackLaunch = Array.isArray(frame.caps) && frame.caps.includes("session.launch");
       this.resyncEnabled = Array.isArray(frame.caps) && frame.caps.includes("session.resync");
       this.previewOnDemand = Array.isArray(frame.caps) && frame.caps.includes("session.preview");
+      this.manifestBatch = Array.isArray(frame.caps) && frame.caps.includes("session.batch") ? frame.manifestBatch : null;
       this.legacyPreviews = false;
       this.authMode = typeof frame.auth === "string" ? frame.auth : null;
       // Write state on initial auth; on reconnect only overwrite if missing or owned by this window.

@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { rememberAssistantStart, rememberAssistantDelta } = require("./liveDraft");
 const { manifestRecovery } = require("./manifestRecovery");
+const { manifestBatch, batchPolicy } = require("./manifestBatch");
 const { cleanCid } = require("./store");
 const PROTOCOL = require("./protocol.json");
 const { safeId, safeEqual, log, keyFingerprint } = require("./util");
@@ -655,6 +656,7 @@ function clearAssistantDraft(room) {
 function startLocalServer(config, rooms, store, relayContext, onListening, onError) {
   const index = relayContext.index;
   const devices = relayContext.devices;
+  const manifestBudget = { bytes: 0 };
   // Out-of-page notifier (R2-2): observes the event exit below; disabled with zero change when webhook URL is unset.
   const notifier = createNotifier(config, { log });
   const clearActive = (room) => {
@@ -1382,11 +1384,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
   wss.on("connection", (socket, request) => {
     const catalog = manifestRecovery(socket, config);
+    const batch = manifestBatch(manifestBudget, catalog);
     const greeting = require("./readiness").socketGreeting(request, "local", config);
     if (greeting) send(socket, greeting, config);
     const source = requestSource(request);
     attachCommon(socket, config, {
-      onMessage(frame) {
+      onMessage(frame, frameBytes) {
         const state = socket._state;
         if (!state.authed) {
           if (frame.type === "pair") {
@@ -1433,6 +1436,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // (null while unknown or diverged) so the end can reconcile its own copy.
             authResult.ackFp = ackTrackerOf(relayContext).knownAckFp(pend.accountId);
             if (config.serverName) authResult.serverName = config.serverName;
+            authResult.manifestBatch = batchPolicy(socket, config);
             send(socket, authResult, config);
             log("local authenticated key", pend.deviceId, helloText(state));
             return;
@@ -1513,6 +1517,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, auth: state.auth };
           if (config.serverName) authResult.serverName = config.serverName;
           if (state.boundDeviceId) authResult.deviceId = state.boundDeviceId;
+          authResult.manifestBatch = batchPolicy(socket, config);
           send(socket, authResult, config);
           log("local authenticated", state.auth, state.boundDeviceId || "", helloText(state));
           return;
@@ -1656,6 +1661,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             try {
+              frame = batch.accept(frame, frameBytes, fromWindow && batchPolicy(socket, config),
+                () => index.sessionRevision(accountId, deviceId));
+              if (!frame) return;
               // P9 B: full manifests from attach include scope:"device" + root so relay reconciles missing rows under root.
               const deviceScope = fromWindow && frame.scope === "device" && typeof frame.root === "string" && frame.root
                 ? { root: frame.root, platform: dev ? dev.platform : "" }
@@ -1691,7 +1699,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }, Date.now(), deviceScope);
               if (result?.ok) catalog.published(frame);
               else if (result?.reason === "write_failed" || result?.reason === "cleanup_unavailable" ||
-                  (result?.stale && frame.resyncId)) catalog.failed(deviceId);
+                  (result?.stale && (frame.resyncId || (frame.full && frame.truncated && hasCap(socket, "session.batch"))))) {
+                catalog.failed(deviceId);
+              }
               if (result && result.stale) log("manifest_stale", deviceId, frame.updatedAt);
               else if (result && !result.ok) log("dropped session_manifest:", result.reason || "", deviceId);
               // Stop the timers and clear stale replays even if the append
@@ -1712,6 +1722,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }
               if (result?.ok || confirmed) rooms.broadcastRoomList();
             } catch (archiveWriteError) {
+              batch.discard();
               catalog.failed(deviceId);
               log("session_manifest write failed (forwarding unaffected):", archiveWriteError.message);
             }
@@ -2530,6 +2541,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
     socket.on("close", () => {
       if (socket._room?.local === socket) socket._room.replays?.flush();
+      batch.discard();
       catalog.cancel();
       relayContext.usage?.hostDisconnected(socket);
       // A disconnected keyed end no longer counts in ackFp reconciliation.

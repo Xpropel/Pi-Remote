@@ -5,6 +5,8 @@ import { msgText } from "./event-projection";
 import { canonicalJsonOf, contentKeyCandidates, contentKeyFingerprint, encryptTextBlocksDeep, encryptTextCt, heldContentKey, installContentKeyInKeyFile, remoteEchoMatchesText, remoteHashOf, sealBody, shrinkImagesWithBudget, storeRoomKeyInKeyFile, unwrapAckGrant, unwrapRoomKey, wrapAckGrant, wrapRoomKey } from "./crypto";
 
 export function bridgeApplyRelayCaps(bridge: any, msg: any) {
+  bridge.manifestPageBytes = Number.isSafeInteger(msg.manifestBatch?.pageBytes) && msg.manifestBatch.pageBytes > 0
+    ? msg.manifestBatch.pageBytes : undefined;
   if (!Array.isArray(msg.caps)) {
     bridge.relayCaps = null;
     bridge.relayAuth = null;

@@ -318,7 +318,7 @@ class AccountIndex {
     this.hotSessions = new Set();
     // Only live session maps own a sorted view. A replacement, eviction
     // or failed append also invalidates the order and its page cursors.
-    this.sortedSessions = new WeakMap();
+    this.sessionViews = new WeakMap();
     this.needsCompact = new Set();
     this.lastCompactAt = new Map();
     this.lastTokenCompactAt = new Map();
@@ -374,7 +374,7 @@ class AccountIndex {
         this.hotSessions.delete(file);
         this.needsCompact.delete(file);
       });
-      this.sortedSessions.delete(map);
+      this.sessionViews.delete(map);
       for (const row of rows) map.set(row.id, row);
       this.needsCompact.add(file);
     }
@@ -944,7 +944,14 @@ class AccountIndex {
     // Reconcile on a copy so cache stays untouched until disk append succeeds
     const map = new Map(this._map(file));
     const full = manifest.full === true;
-    const truncated = manifest.truncated === true;
+    // A malformed or duplicate row is not evidence of absence. Keep
+    // valid upserts but disable all implicit removals for this scan.
+    const reported = new Set();
+    const truncated = manifest.truncated === true || (full && manifest.sessions.some(row => {
+      if (!row || typeof row.id !== "string" || !row.id.trim() || reported.has(row.id)) return true;
+      reported.add(row.id);
+      return false;
+    }));
     const removed = Array.isArray(manifest.removed) ? manifest.removed : [];
     // deviceScope (P9 B): sent only on full non-truncated attach manifests. Rows under root missing from this frame
     // are tombstoned (mirroring deletions/moves on the device); rows outside root are left untouched.
@@ -956,7 +963,7 @@ class AccountIndex {
     const restoredIds = [];
     const tombstoned = [];
     let skipped = 0;
-    const seen = new Set();
+    const seen = reported;
 
     const take = (id, row, prev) => {
       const prevAt = num(prev && prev.updatedAt, 0);
@@ -969,13 +976,15 @@ class AccountIndex {
         // Refresh file actions and titles on peers without reloading the
         // library for every size, timestamp or streaming count update.
         if (!row.deleted && (!prev || prev.deleted || prev.path !== row.path || prev.name !== row.name ||
-            prev.cwd !== row.cwd || !!prev.firstMessage !== !!row.firstMessage)) libraryChanged = true;
+            prev.cwd !== row.cwd || prev.parentSession !== row.parentSession ||
+            prev.firstMessage !== row.firstMessage || !!prev.firstMessageEnc !== !!row.firstMessageEnc ||
+            prev.lastThinkingLevel !== row.lastThinkingLevel || !sameJson(prev.lastModel, row.lastModel))) libraryChanged = true;
       }
       map.set(id, row);
     };
 
     for (const reportedSession of manifest.sessions) {
-      if (!reportedSession || typeof reportedSession.id !== "string" || !reportedSession.id) {
+      if (!reportedSession || typeof reportedSession.id !== "string" || !reportedSession.id.trim()) {
         skipped += 1;
         continue;
       }
@@ -1123,17 +1132,32 @@ class AccountIndex {
     return { sessions: all.slice(0, cap), truncated: all.length > cap, total: all.length };
   }
 
+  _sessionView(map) {
+    let view = this.sessionViews.get(map);
+    if (!view) {
+      view = { revision: Symbol() };
+      this.sessionViews.set(map, view);
+    }
+    return view;
+  }
+
+  /** An incomplete scan must never replace a newer manifest from a
+   * different socket, even if their timestamps share a millisecond. */
+  sessionRevision(accountId, deviceId) {
+    return this._sessionView(this._map(this._sessionsFile(accountId, deviceId))).revision;
+  }
+
   /** Shared immutable ordering. Rows are replaced, never edited in place. */
   orderedSessions(accountId, deviceId) {
     const map = this._map(this._sessionsFile(accountId, deviceId));
-    let all = this.sortedSessions.get(map);
-    if (!all) {
-      all = [...map.values()].filter(row => row?.kind === "session" && !row.deleted);
+    const view = this._sessionView(map);
+    if (!view.rows) {
+      const all = [...map.values()].filter(row => row?.kind === "session" && !row.deleted);
       all.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) ||
         a.id.localeCompare(b.id) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      this.sortedSessions.set(map, Object.freeze(all));
+      view.rows = Object.freeze(all);
     }
-    return all;
+    return view.rows;
   }
 }
 

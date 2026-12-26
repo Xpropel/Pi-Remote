@@ -917,3 +917,60 @@ test("a pending full list cannot reverse a later deletion or rename", async t =>
   assert.equal(bridge.indexCache.has("gone"), false);
   assert.equal(bridge.indexCache.get("updated").name, "new name");
 });
+
+test("negotiated manifest uploads cover older sessions, keep previews sealed and fence the final repair receipt", async t => {
+  const saved = process.env.PI_REMOTE_DEVICE_ID;
+  process.env.PI_REMOTE_DEVICE_ID = "batch-owner";
+  t.after(() => { if (saved == null) delete process.env.PI_REMOTE_DEVICE_ID; else process.env.PI_REMOTE_DEVICE_ID = saved; });
+  const bridge = new ext.Bridge(), sent = [];
+  t.after(() => silence(bridge));
+  bridge.connected = bridge.authed = true;
+  bridge.ws = fakeWs(sent);
+  bridge.roomId = "entry-0";
+  bridge.collectSessions = async () => Array.from({ length: 803 }, (_, i) => ({
+    id: "entry-" + i, path: "/work/" + i + ".jsonl", cwd: "/work",
+    firstMessage: "sealed text 你好 " + i, updatedAt: i + 1000, messageCount: i,
+  }));
+  const key = Buffer.alloc(32, 41);
+  bridge.contentReady = () => true;
+  bridge.accountAck = () => key;
+  const resyncId = "ac".repeat(16);
+  const publish = () => {
+    bridge.enqueueManifest({ full: true, resyncId });
+    silence(bridge);
+    return bridge.flushManifest();
+  };
+  bridge.applyRelayCaps({ caps: ["session.batch", "session.resync"], manifestBatch: { pageBytes: 32 * 1024 } });
+  await publish();
+  const all = sent.flatMap(frame => frame.sessions);
+  assert.equal(all.length, 803);
+  assert.equal(new Set(all.map(row => row.id)).size, 803);
+  assert.ok(sent.length > 4);
+  assert.ok(sent.every(frame => frame.full && frame.truncated && frame.sessions.length <= ext.MAX_MANIFEST_BATCH));
+  assert.ok(sent.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 32 * 1024));
+  assert.equal(sent.at(-1).resyncId, resyncId);
+  assert.equal(sent.filter(frame => frame.resyncId).length, 1);
+  assert.equal(bridge.indexCache.size, 200);
+  assert.equal(bridge.sentStamp.size, 200);
+  assert.ok(bridge.indexCache.has("entry-0"));
+  for (const row of all) {
+    assert.equal(row.firstMessage, null);
+    assert.equal(ext.decryptAckText(key, row.firstMessageEnc), "sealed text 你好 " + row.id.slice(6));
+  }
+  assert.ok(!JSON.stringify(sent).includes("sealed text"));
+  sent.length = 0;
+  const replacement = [];
+  bridge.ws = { ...fakeWs(sent), send(raw) {
+    sent.push(JSON.parse(raw));
+    bridge.ws = fakeWs(replacement);
+  } };
+  await publish();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].resyncId, undefined);
+  assert.deepEqual(replacement, []);
+  bridge.applyRelayCaps({ caps: ["session.resync"] });
+  await publish();
+  assert.equal(replacement.length, 1);
+  assert.equal(replacement[0].sessions.length, 200);
+  assert.ok(replacement[0].sessions.some(row => row.id === "entry-0"));
+});

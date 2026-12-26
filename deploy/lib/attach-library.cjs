@@ -3,6 +3,7 @@
 // Directory observations are evidence of absence only when complete. Do
 // not forget a published id if the drive, a directory or a file vanished
 // during a scan, or when the socket closed before the frame was queued.
+const { randomBytes } = require("node:crypto");
 const path = require("node:path");
 const fs = require("node:fs");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
@@ -91,25 +92,49 @@ function sendRemoved(ctl, ids, origin) {
 }
 
 function sendFull(ctl, op, records, incomplete) {
+  const policy = ctl.manifestBatch;
+  const base = {
+    type: "session_manifest", deviceId: ctl.deviceId, scope: "device", root: op.root,
+    full: true, updatedAt: Date.now(),
+  };
+  const id = policy && randomBytes(16).toString("hex");
+  // Reserve the entire envelope, including the optional repair receipt.
+  const header = policy ? Buffer.byteLength(JSON.stringify({
+    ...base, truncated: true, sessions: [], resyncId: op.resyncId,
+    batch: { id, index: policy.maxParts, count: policy.maxParts, total: records.length },
+  })) : 0;
+  const limit = policy ? Math.min(PAGE_BYTES, policy.pageBytes) - header : PAGE_BYTES;
+  if (limit < 1) return false;
   const pages = [[]];
   let bytes = 0;
+  let totalBytes = 0;
   for (const record of records) {
     const size = Buffer.byteLength(JSON.stringify(record.row)) + 1;
-    if (size > PAGE_BYTES) { incomplete = true; continue; }
-    if (bytes + size > PAGE_BYTES) { pages.push([]); bytes = 0; }
+    if (size > limit) { incomplete = true; continue; }
+    if (bytes + size > limit) { pages.push([]); bytes = 0; }
     pages.at(-1).push(record);
     bytes += size;
+    totalBytes += size;
   }
   const truncated = incomplete || pages.length > 1;
-  for (const page of pages) {
+  // An incomplete observation, an unusually large scan or an older
+  // server stays on the non-destructive, upsert-only path.
+  const batch = !incomplete && op.root && policy && pages.length > 1 &&
+    pages.length <= policy.maxParts && records.length <= policy.maxRows &&
+    totalBytes + pages.length * header <= policy.maxBytes &&
+    records.every(record => /^[A-Za-z0-9._-]{1,128}$/.test(record.id) && record.id !== "." && record.id !== "..");
+  for (const [index, page] of pages.entries()) {
     if (!ctl.send({
-      type: "session_manifest", deviceId: ctl.deviceId, scope: "device", root: op.root,
-      full: true, ...(truncated ? { truncated: true } : {}),
-      ...(op.resyncId && !incomplete && page === pages.at(-1) ? { resyncId: op.resyncId } : {}),
-      updatedAt: Date.now(), sessions: page.map(r => r.row),
+      ...base, ...(truncated ? { truncated: true } : {}),
+      ...(batch ? { batch: { id, index, count: pages.length, total: records.length } } : {}),
+      ...(op.resyncId && !incomplete && index === pages.length - 1 ? { resyncId: op.resyncId } : {}),
+      sessions: page.map(r => r.row),
     })) return false;
-    for (const record of page) remember(ctl, record);
+    if (!batch) for (const record of page) remember(ctl, record);
   }
+  // Interrupted uploads have no published rows at the relay.
+  if (batch) for (const record of records) remember(ctl, record);
+  op.partial = incomplete;
   return true;
 }
 
@@ -183,6 +208,7 @@ async function scan(ctl, op, full) {
   const missing = incomplete ? [] : [...ctl.publishedIds].filter(id => !seen.has(id) && !online.has(id));
   if (full) {
     if (!sendFull(ctl, op, updates, incomplete)) return;
+    incomplete ||= op.partial;
     if (!op.resyncId && (!ctl.previewOnDemand || ctl.legacyPreviews)) replay(ctl, updates, op.socket);
   } else {
     for (const record of updates) {
@@ -205,7 +231,7 @@ async function scan(ctl, op, full) {
       if ((!ctl.previewOnDemand || ctl.legacyPreviews) && (!known || Date.now() - last >= ARCHIVE_RESEND_MS)) await sendArchive(ctl, record);
     }
   }
-  if (missing.length && !op.changed.size) sendRemoved(ctl, missing, op);
+  if (!incomplete && missing.length && !op.changed.size) sendRemoved(ctl, missing, op);
   if (incomplete && !ctl.libraryIncomplete) ctl.writeOut("Some session files could not be verified. Keeping earlier entries until a complete scan succeeds.");
   ctl.libraryIncomplete = incomplete;
 }

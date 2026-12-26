@@ -140,6 +140,7 @@ export class Bridge {
 
   exactExpiry: any = null;
 
+  manifestPageBytes?: number;
   manifestFlight: { socket: any; gen: number; promise: Promise<void> } | null = null;
   manifestTimer: any = null;
 

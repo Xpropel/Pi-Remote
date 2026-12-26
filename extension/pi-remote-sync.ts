@@ -112,6 +112,7 @@ const PROTOCOL = {
     "schedule.createKey": "The relay accepts an optional creationKey (1-64 ASCII letters, digits, _ or -) on schedule_create. While the schedule is retained, an identical retry on the same account, device and room returns its current status, even after relay restart or cancellation. Different targets or settings for the same account and key are rejected. The key is persisted with the schedule and omitted from all viewer responses.",
     "room.storage": "Viewers requesting this capability receive writePending:true on room list entries when a transcript append or file sync needs a retry. A writePending entry may also carry writeConflict:true when an active transcript was removed or replaced. Never send a local path as the reason. Successful recovery clears both flags. A room with unreadable history has historyIncomplete:true in the roster and snapshot. Existing transcript files are preserved, new content is kept only in memory, and incremental history requests receive a truncated full view. Existing dropped and fileCapped fields still describe lost records and capacity limits. The optional receiptState is pending while delivery receipts need a write retry and unavailable while stored receipts cannot be verified. It clears after recovery and is independent of transcript storage.",
     "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,creationKey?,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,textPreview,hasText,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed|confirmed_late,createdAt,stateAt,lastFiredAt?,lastError?,deliveryPending?:true,deliveryUnknown?:true}. A failed create or cancel write returns server_error. A failed cancellation pauses dispatch locally while the relay retries persistence. A queued or started prompt may set deliveryPending until injection is confirmed. While armed, no additional copies are dispatched. If a tick was missed while pending, the interval restarts one interval after confirmation or explicit cancellation of the queued run. A retired timer never restarts. Stopping the timer does not withdraw a prompt already in the host queue. A matching remote_message_delivered clears the flag and a matching remote_message_failed marks the entry failed. A prompt still awaiting a receipt after 10 minutes stops the timer and reports deliveryUnknown. A later matching confirmation corrects its count and clears the alert without restarting stopped intervals. A firing interrupted before its outcome is saved is not automatically repeated. Firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / explicit session end or branch reset (a temporary disconnect, idle sweep or relay restart does not end a device-bound schedule) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (API default createdAt+24h. The UI sets an explicit one-time deadline one millisecond past the grace interval. The earlier of the missed window or explicit expiry determines the result after a long outage); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
+    "session.batch": "Local channel. A negotiated manifestBatch policy in auth_result limits the size of each page and a complete scan. An attach window may send a complete scoped library as contiguous session_manifest frames with full:true, truncated:true and batch:{id,index,count,total}. Index is zero-based. Only a verified last part can reconcile missing files under that root. Aborted, invalid, superseded and partial scans never imply deletion. A bridge can send additional upsert-only truncated pages to cover sessions beyond the legacy first 200.",
     "session.pages": "get_sessions accepts limit (1 to 200), and either cursor or ifRevision. session_list includes revision, total, truncated and nextCursor (null at the end). The first page with a matching ifRevision omits sessions and carries unchanged:true. A stale_cursor error requires a clean first page. On rate_limited for a device query the relay may include retryAfterMs, in milliseconds, before a read can be retried. Continuations cover only the authenticated account and device, ordered by decreasing updatedAt then id. Rows may include lastModel and lastThinkingLevel. No change to legacy session_list.",
     "session.resync": "Local channel. On a session index read or write failure, the relay asks the authenticated source to refresh with session_resync{deviceId,resyncId}. The host observes current metadata and echoes the 32 character lowercase hexadecimal resyncId on the final session_manifest page with full:true. Any failed page invalidates that request. Normal truncation and removal rules still apply. The relay coalesces failures and backs off until a matching complete report or disconnection.",
     "session.launch": "On a new directory launch the device may return a temporary launchId with the start result. A matching Pi extension echoes it on its first session registration and reconnects. Online room entries carry this ID in memory only. Match device, directory, launchId and any reported room ID before sending a first message. A start result can also include tmuxSession for the user to inspect a prompt on the host. Validate the name before showing a local attach command. The name alone never confirms readiness.",
@@ -346,6 +347,10 @@ const PROTOCOL = {
   },
   "limits": {
     "sessionPageMax": 200,
+    "manifestPageBytes": 786432,
+    "manifestBatchBytes": 8388608,
+    "manifestBatchRows": 16384,
+    "manifestBatchParts": 128,
     "cidMax": 64,
     "deviceNameMax": 64,
     "projectsMax": 64,
@@ -412,7 +417,7 @@ export const EXT_VERSION = "4.0.0";
 /** Capabilities declared by this extension (keys of protocol/v4.json caps).
  *  dialog.observe: declared only because O1 observation frames (dialog_open/close, ext_status, ext_notify) are live;
  *  dialog.respond: declared only because O2 takeover (beginDialog/noteDialogAnswer) is implemented. */
-export const CLIENT_CAPS = ["err.v4", "msg.cid", "msg.receipts", "session.resync", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
+export const CLIENT_CAPS = ["err.v4", "msg.cid", "msg.receipts", "session.resync", "session.batch", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
 
 /** Failure of a remote command or injection: code comes from PROTOCOL.errors (unknown codes become internal). */
 export class RemoteError extends Error {
@@ -9258,6 +9263,8 @@ export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
 
 // ================ [source: extension/src/bridge-crypto.ts] ================
 export function bridgeApplyRelayCaps(bridge: any, msg: any) {
+  bridge.manifestPageBytes = Number.isSafeInteger(msg.manifestBatch?.pageBytes) && msg.manifestBatch.pageBytes > 0
+    ? msg.manifestBatch.pageBytes : undefined;
   if (!Array.isArray(msg.caps)) {
     bridge.relayCaps = null;
     bridge.relayAuth = null;
@@ -10010,9 +10017,11 @@ export async function bridgeCollectSessions(bridge: any) {
   const lister = bridge.sessionLister || defaultSessionLister;
   const merged = new Map<string, any>();
   let ok = false;
+  let incomplete = false;
   for (const { cwd, dir } of projects) {
     try {
-      const list = (await lister(cwd, dir)) || [];
+      const list = await lister(cwd, dir);
+      if (!Array.isArray(list)) { incomplete = true; continue; }
       ok = true;
       for (const raw of list) {
         if (!raw || raw.deleted) continue;
@@ -10022,11 +10031,13 @@ export async function bridgeCollectSessions(bridge: any) {
         if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
       }
     } catch (e: any) {
+      incomplete = true;
       log("SessionManager.list failed:", cwd, e?.message);
     }
   }
   if (!ok) return null;
-  return [...merged.values()];
+  const rows = [...merged.values()];
+  return incomplete ? Object.assign(rows, { incomplete: true }) : rows;
 }
 
 export function bridgeLiveMessageCount(bridge: any) {
@@ -10231,7 +10242,9 @@ async function publishManifestJob(bridge: any) {
       }
     }
     sessions = sessions.map((s) => bridge.stampSession(s));
+    const pages = bridge.relayCaps?.has("session.batch");
     const frame = buildSessionManifest({
+      maxBatch: pages ? sessions.length : MAX_MANIFEST_BATCH,
       accountId: idn.accountId,
       deviceId: idn.deviceId,
       sessions,
@@ -10240,30 +10253,89 @@ async function publishManifestJob(bridge: any) {
       removed: [...job.removed],
       now: Date.now(),
     });
-    if (job.full && (superseded.size || listed == null)) frame.truncated = true;
+    if (job.full && (superseded.size || listed == null || listed.incomplete)) frame.truncated = true;
     else if (job.full && job.resyncId) frame.resyncId = job.resyncId;
-    rememberManifest(bridge, frame);
-    // Phase 3 (design section 4.1): a session row's firstMessage is a
-    // body slice, so once content encryption is ready it travels as an
-    // ACK-level envelope (firstMessageEnc) and the plaintext preview is
-    // dropped from the frame; the viewer decrypts it for the list.
-    // Without full content readiness the manifest keeps its legacy
-    // shape byte for byte.
-    if (bridge.contentReady()) {
-      const ack = bridge.accountAck();
-      if (ack) {
-        for (const row of frame.sessions) {
-          if (row && typeof row.firstMessage === "string" && row.firstMessage) {
-            row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
-            row.firstMessage = null;
-          }
-        }
+    // Preserve the active row in the bounded local cache even when
+    // an older file is outside the first page of a large project.
+    if (pages && frame.sessions.length > MAX_MANIFEST_BATCH) {
+      const active = frame.sessions.findIndex((row: any) => row.active);
+      if (active >= MAX_MANIFEST_BATCH) {
+        frame.sessions.splice(MAX_MANIFEST_BATCH - 1, 0, ...frame.sessions.splice(active, 1));
       }
     }
-    bridge.send(frame, { essential: true });
+    rememberManifest(bridge, { ...frame, sessions: frame.sessions.slice(0, MAX_MANIFEST_BATCH) });
+    const ack = bridge.contentReady() ? bridge.accountAck() : null;
+    const seal = (row: any) => {
+      if (ack && row && typeof row.firstMessage === "string" && row.firstMessage) {
+        row.firstMessageEnc = encryptAckText(ack, row.firstMessage);
+        row.firstMessage = null;
+      }
+    };
+    if (!pages) {
+      for (const row of frame.sessions) seal(row);
+      bridge.send(frame, { essential: true });
+      return;
+    }
+    await publishManifestPages(bridge, frame, seal, () => {
+      if (!bridge.authed || !bridge.connected || bridge.closing || socket !== bridge.ws || generation !== bridge.gen) return false;
+      const active = bridge.contentReady() ? bridge.accountAck() : null;
+      if (active === ack || (active && ack && active.equals(ack))) return true;
+      // A key may arrive between pages. Start again using the current
+      // content mode instead of transmitting any more old projections.
+      bridge.enqueueManifest({ full: true, resyncId: frame.resyncId });
+      return false;
+    });
   } catch (e: any) {
     log("Session manifest report failed:", e?.message);
   }
+}
+
+// A bridge only observes its own projects. Each extra page is an upsert,
+// never evidence that another project's session disappeared. A repair
+// receipt belongs on the last successfully transmitted page only.
+async function publishManifestPages(bridge: any, frame: any, seal: (row: any) => void, current: () => boolean) {
+  const { sessions, removed, resyncId, ...header } = frame;
+  const maxBytes = Math.min(PROTOCOL.limits.manifestPageBytes, bridge.manifestPageBytes || Infinity);
+  const envelope = Buffer.byteLength(JSON.stringify({ ...header, sessions: [], removed, truncated: true, resyncId }));
+  const limit = maxBytes - envelope;
+  if (limit < 1) { log("Session manifest header exceeds the relay page limit"); return; }
+  let page: any[] = [];
+  let size = 0;
+  let first = true;
+  let partial = false;
+  const send = (last: boolean) => bridge.send({
+    ...header, sessions: page, removed: first ? removed : [],
+    ...(!last || !first || partial ? { truncated: true } : {}),
+    ...(last && !partial && resyncId ? { resyncId } : {}),
+  }, { essential: true });
+
+  for (const row of sessions) {
+    seal(row);
+    const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
+    if (bytes > limit) { partial = true; continue; }
+    if (page.length >= MAX_MANIFEST_BATCH || size + bytes > limit) {
+      if (!send(false)) return;
+      first = false;
+      page = [];
+      size = 0;
+      // Do not block interactive events or queue a whole library on a
+      // slow connection. Stop immediately if authentication changes.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      while (current() && bridge.ws.bufferedAmount > bridge.constructor.SEND_BACKLOG_BYTES) {
+        await new Promise<void>(resolve => setTimeout(resolve, 25));
+      }
+      if (!current()) return;
+    }
+    const pending = bridge.pendingManifest;
+    if (pending?.removed.has(row.id) || pending?.ids.has(row.id)) {
+      partial = true;
+      if (resyncId) { pending.full = true; pending.resyncId ??= resyncId; }
+      continue;
+    }
+    page.push(row);
+    size += bytes;
+  }
+  send(true);
 }
 
 // ================ [source: extension/src/bridge-sync.ts] ================
@@ -16131,6 +16203,7 @@ export class Bridge {
 
   exactExpiry: any = null;
 
+  manifestPageBytes?: number;
   manifestFlight: { socket: any; gen: number; promise: Promise<void> } | null = null;
   manifestTimer: any = null;
 
