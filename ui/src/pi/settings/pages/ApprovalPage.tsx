@@ -200,7 +200,7 @@ export function ApprovalPage() {
       const next = toggledToolSet(enabled, name, !enabled.includes(name))
       setPending({ key: toolsKey, tools: next })
       setSaving(row.id)
-      relay.runCommand("set_active_tools", { tools: next }).then(
+      relay.runCommand("set_active_tools", { tools: next }, roomKey).then(
         (data) => {
           setPending({ key: toolsKey, tools: toolsFromResponse(data, next) })
           setSaving(null)

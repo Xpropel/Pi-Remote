@@ -172,3 +172,25 @@ test("new session recovery is scoped to tab, relay and account, restores text on
   assert.equal(map.size, 0)
   assert.equal(newSessionDraftOf(), "")
 })
+
+test("Ask only never allows a first message before the host has authorized and confirmed the tool set", async () => {
+  const calls = []
+  const initial = {
+    roomId: "new-session", active: () => true, askOnly: true, model: { provider: "fixture", modelId: "one" },
+    run: async command => {
+      calls.push(command)
+      if (command === "set_model") return { model: initial.model }
+      if (command === "set_active_tools") throw Object.assign(new Error("denied"), { code: "admin_required" })
+      throw new Error("unexpected command")
+    },
+  }
+  const submit = async options => {
+    const confirmed = await prepareInitialPrompt(options)
+    if (confirmed) calls.push("prompt")
+  }
+  await assert.rejects(submit(initial), /Admin token required/)
+  await assert.rejects(submit({ ...initial, canSetTools: false }), /Admin token required/)
+  assert.deepEqual(calls, [])
+  await assert.rejects(submit({ ...initial, canSetTools: true }), { code: "admin_required" })
+  assert.deepEqual(calls, ["set_model", "set_active_tools"])
+})

@@ -425,10 +425,10 @@ function ToolsContainer(props: PiContainerProps) {
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const save = () => {
-    if (working) return
+    if (working || relay.adminAccess === "required") return
     setWorking(true)
     setError(null)
-    relay.runCommand("set_active_tools", { tools: selected }).then(
+    relay.runCommand("set_active_tools", { tools: selected }, relay.roomId).then(
       (data) => {
         noteSlashCommandUsed("/tools")
         const tools = toolNamesOf(data)
@@ -454,7 +454,8 @@ function ToolsContainer(props: PiContainerProps) {
       onRetry={blocked ? undefined : () => (active.reload(), all.reload())}
       dirty={!sameToolSet(selected, view.enabled)}
       working={working}
-      error={error}
+      readOnly={relay.adminAccess === "required"}
+      error={relay.adminAccess === "required" ? t("Admin token required") : error}
       onToggle={(name) => setPicked(selected.includes(name) ? selected.filter((n) => n !== name) : [...selected, name])}
       onSave={save}
       onOpenChange={shell.onOpenChange}

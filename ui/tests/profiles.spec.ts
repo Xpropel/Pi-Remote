@@ -285,3 +285,44 @@ for (const phone of [false, true]) {
     }
   })
 }
+
+test("Ask only keeps the initial draft local until an administrator authorizes tools for this tab", async ({ page }) => {
+  const jobs: string[] = []
+  await page.addInitScript(() => localStorage.setItem("pi_remote_pi_settings_v2", JSON.stringify({
+    v: 1, updatedAt: Date.now(), prefs: { newSessionMode: "ask" },
+  })))
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+    const server = client.connectToServer()
+    client.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.type === "harness_start" || frame.args?.cid ||
+          ["harness_start", "set_active_tools", "prompt"].includes(frame.command)) jobs.push(frame.command ?? frame.type)
+      server.send(raw)
+    })
+  })
+  const { close, credential } = await computer(page, false, true)
+  try {
+    await page.getByRole("button", { name: "Return to session" }).click()
+    const create = page.getByRole("button", { name: "New session", exact: true }).first()
+    await create.click()
+    const auth = page.locator("[data-ask-authorization]")
+    await expect(auth).toBeVisible()
+    const draft = page.locator('[data-cw-id="pi-new-input"]:visible').first()
+    await draft.fill("Preserve this first question")
+    await draft.press("Enter")
+    await expect(page.locator('[data-cw-id="pi-new-send-muted"]:visible')).toHaveCount(1)
+    await expect(draft).toHaveValue(/Preserve this first question/)
+    expect(jobs).toEqual([])
+    await auth.getByLabel("Admin token", { exact: true }).fill(credential)
+    await auth.getByRole("button", { name: "Use in this tab" }).click()
+    await expect(page.locator('[data-cw-id="pi-new-send"]:visible')).toHaveCount(1)
+    await expect(draft).toHaveValue(/Preserve this first question/)
+    expect(jobs).toEqual([])
+    await page.reload()
+    await create.click()
+    await expect(auth).toBeVisible()
+    expect(jobs).toEqual([])
+  } finally {
+    await close()
+  }
+})

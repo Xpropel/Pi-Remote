@@ -100,7 +100,7 @@ export function ApprovalPage() {
     const next = selected.includes(name) ? selected.filter((item) => item !== name) : [...selected, name]
     setPicked(next)
     setSaving(true)
-    relay.runCommand("set_active_tools", { tools: next }).then(
+    relay.runCommand("set_active_tools", { tools: next }, relay.roomId).then(
       (data) => {
         setSaving(false)
         const confirmed = (data as { tools?: unknown } | null)?.tools

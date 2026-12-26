@@ -3,6 +3,7 @@ import test from "node:test"
 import { setImmediate as turn } from "node:timers/promises"
 import { CommandChannel, isReadOnlyCommand } from "../ui/src/relay/commands.ts"
 import { DATA_LIMITS, SEALED_ROOM_COMMANDS } from "../ui/src/relay/data/contract.generated.ts"
+import { RelayActions } from "../ui/src/relay/relayActions.ts"
 import { RoomPolicyEditor, policyEdited } from "../ui/src/relay/data/roomPolicy.ts"
 import { isMessage } from "../ui/src/relay/data/roomCommands.ts"
 import { decryptEnvelopeJson, sealCtText } from "../ui/src/relay/contentDecrypt.ts"
@@ -22,7 +23,7 @@ async function harness(t) {
   const attach = (resolve = lookup) => {
     const ws = { readyState: 1, send: raw => sent.push(JSON.parse(raw)) }
     channel.attach(ws, () => link.owner, undefined, undefined, resolve)
-    channel.connected("boot", true)
+    channel.connected("boot", true, undefined, async frame => frame)
   }
   const next = async (index = 0) => {
     const until = performance.now() + 2000
@@ -361,4 +362,73 @@ test("a late policy response cannot cross a viewer grant, room change or disconn
   replacement()
   await editor.save()
   assert.equal(writes, 1)
+})
+
+test("approval signatures cover only the final sealed request, remain outside arguments and cannot be replayed", async t => {
+  const { key, channel, next, sent } = await harness(t)
+  const captured = []
+  const issue = async frame => {
+    captured.push(frame)
+    return { ...frame, adminSig: "test-signature", adminNonce: "nonce-test", adminBy: "viewer", adminTs: Date.now() }
+  }
+  channel.connected("boot", true, undefined, issue)
+  const pending = channel.command(room, "set_approval_policy", {
+    scope: "read-only", allowlist: [marker], expectedRevision: "a".repeat(32),
+  })
+  const request = await next()
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].id, request.id)
+  assert.equal(captured[0].args.enc, 1)
+  assert.equal(captured[0].args.ct, request.args.ct)
+  assert.equal(JSON.stringify(captured).includes(marker), false)
+  assert.equal(request.adminBy, "viewer")
+  assert.equal(Object.keys(request.args).some(key => key.startsWith("admin")), false)
+  assert.deepEqual((await decryptEnvelopeJson(key, request.args.ct)).args.allowlist, [marker])
+  channel.disconnected()
+  await assert.rejects(pending, { code: "result_unknown" })
+  channel.attach({ readyState: 1, send: raw => sent.push(JSON.parse(raw)) })
+  channel.connected("boot", true, undefined, issue)
+  await turn()
+  assert.equal(sent.length, 1)
+})
+
+test("a gate click and a tools write cannot cross an async authorization or a switch to another room", async t => {
+  const channel = new CommandChannel()
+  const actions = new RelayActions()
+  const sent = []
+  const ws = { readyState: 1, send: frame => sent.push(JSON.parse(frame)) }
+  const subject = { ...target, enc: false }
+  let selection = 1
+  const pin = () => {
+    const current = selection
+    return () => current === selection
+  }
+  let sign
+  const issue = frame => new Promise(resolve => {
+    sign = () => resolve({ ...frame, adminToken: "synthetic-permission" })
+  })
+  const change = () => actions.send(ws, channel, {
+    type: "approval_gate_switch", room, enabled: true, tier: "high-risk", ...expectedSession(subject),
+  })
+  channel.attach(ws, () => subject)
+  channel.connected("boot", true, undefined, issue, pin)
+  t.after(() => { actions.reject(new Error("end")); channel.dispose() })
+  for (const start of [change, () => channel.command(room, "set_active_tools", { tools: ["read"] })]) {
+    const denied = start()
+    selection++
+    sign()
+    await assert.rejects(denied, { code: "session_switched" })
+    assert.equal(sent.length, 0)
+  }
+  const accepted = change()
+  sign()
+  await turn()
+  assert.equal(sent.length, 1)
+  const frame = sent[0]
+  assert.ok(frame.id)
+  assert.equal(frame.type, "approval_gate_switch")
+  assert.equal(frame.adminToken, "synthetic-permission")
+  actions.settle(frame.id, { type: "ack", room, id: frame.id, ok: true }, null)
+  assert.equal((await accepted).ok, true)
+  await assert.rejects(channel.raw({ type: "approval_gate_switch", room }), { code: "bad_args" })
 })

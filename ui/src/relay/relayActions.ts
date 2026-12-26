@@ -55,7 +55,7 @@ export class RelayActions {
     return /^action-[0-9]+$/.test(id) && !this.pending.has(id)
   }
 
-  async send<F extends RelayAction>(
+  send<F extends RelayAction>(
     ws: SocketLike | null,
     channel: Pick<CommandChannel, "acceptsFrame" | "authorizeGate">,
     frame: F,
@@ -64,30 +64,32 @@ export class RelayActions {
     if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"))
     if (!ws || ws.readyState !== 1) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
     const id = "action-" + ++this.seq
-    let data: string
     const request = { ...frame, id }
-    const approved = request.type === "approval_gate_switch" ? await channel.authorizeGate(ws, request) : request
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
-    try { data = JSON.stringify(approved) }
-    catch { return Promise.reject(new RelayError("bad_args", t("Request failed"))) }
-    if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
-    const timer = setTimeout(() => {
-      const p = this.pending.get(id)
-      if (p) this.settle(id, null, readOnly(p) ? new RelayError("timeout", COPY.requestTimeout) : invalidReply(p))
-    }, 10_000)
-    const pending: Pending = {
-      type: frame.type,
-      room: "room" in frame ? frame.room : frame.type === "schedule_create" ? frame.roomId : undefined,
-      readers: new RequestReaders(() => {
-        clearTimeout(timer)
-        this.pending.delete(id)
-      }),
+    const send = (approved: unknown): Promise<Reply<F>> => {
+      if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"))
+      let data: string
+      try { data = JSON.stringify(approved) }
+      catch { return Promise.reject(new RelayError("bad_args", t("Request failed"))) }
+      if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
+      const timer = setTimeout(() => {
+        const p = this.pending.get(id)
+        if (p) this.settle(id, null, readOnly(p) ? new RelayError("timeout", COPY.requestTimeout) : invalidReply(p))
+      }, 10_000)
+      const pending: Pending = {
+        type: frame.type,
+        room: "room" in frame ? frame.room : frame.type === "schedule_create" ? frame.roomId : undefined,
+        readers: new RequestReaders(() => {
+          clearTimeout(timer)
+          this.pending.delete(id)
+        }),
+      }
+      this.pending.set(id, pending)
+      const result = pending.readers.join(signal) as Promise<Reply<F>>
+      try { ws.send(data) }
+      catch { this.settle(id, null, new RelayError("offline", t("Send failed"))) }
+      return result
     }
-    this.pending.set(id, pending)
-    const result = pending.readers.join(signal) as Promise<Reply<F>>
-    try { ws.send(data) }
-    catch { this.settle(id, null, new RelayError("offline", t("Send failed"))) }
-    return result
+    return request.type === "approval_gate_switch" ? channel.authorizeGate(ws, request, send) : send(request)
   }
 
   settle(id: string, msg: Record<string, unknown> | null, error: Error | null): void {

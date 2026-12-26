@@ -117,7 +117,9 @@ export class CommandChannel {
 
   /** Assign request IDs and seal content before signing. Switching
    * grants or navigating away while signing invalidates the operation. */
-  private async authorized<T extends Record<string, unknown>>(ws: SocketLike | null, frame: T, current?: () => boolean) {
+  private async authorized<T extends Record<string, unknown>, R>(
+    ws: SocketLike | null, frame: T, current: (() => boolean) | undefined, send: (granted: T) => Promise<R>,
+  ): Promise<R> {
     const authorize = this.authorize
     if (!authorize || !ws || ws !== this.ws || ws.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
     if (current && !current()) throw coded("session_switched", t("Session access changed. Review the list and try again."))
@@ -126,21 +128,23 @@ export class CommandChannel {
       throw coded("offline", t("Connection unavailable"))
     }
     if (current && !current()) throw coded("session_switched", t("Session access changed. Review the list and try again."))
-    return granted
+    return send(granted)
   }
 
-  authorizeGate<T extends Record<string, unknown> & { type: "approval_gate_switch"; room: string; id: string }>(ws: SocketLike, frame: T) {
-    return this.authorized(ws, frame, this.pinRoom?.(frame.room))
+  authorizeGate<T extends Record<string, unknown> & { type: "approval_gate_switch"; room: string; id: string }, R>(
+    ws: SocketLike, frame: T, send: (granted: T) => Promise<R>,
+  ) {
+    return this.authorized(ws, frame, this.pinRoom?.(frame.room), send)
   }
 
-  private async privileged(
+  private privileged(
     id: string, command: string, target: Address, frame: string, lostMessage: string, deadlineAt: number | null,
     current = target.room ? this.pinRoom?.(target.room) : undefined,
   ) {
-    const granted = await this.authorized(this.ws, JSON.parse(frame), current)
     // A management signature authorizes the exact command once. Neither a
     // retry nor an automatic lookup can carry it onto a new connection.
-    return this.start(id, command, target, () => JSON.stringify(granted), false, lostMessage, deadlineAt)
+    return this.authorized(this.ws, JSON.parse(frame), current, granted =>
+      this.start(id, command, target, () => JSON.stringify(granted), false, lostMessage, deadlineAt))
   }
 
   get size(): number {
@@ -199,9 +203,9 @@ export class CommandChannel {
     // Receipt lookups reuse the original ciphertext and binding. No
     // automatic retry can rebuild it against a later room or identity.
     const encode = () => roomFrame(id, room, command, request.args, dedupeKey, target)
-    const reply = await (privileged && this.authorize
+    const reply = await (privileged
       ? this.privileged(id, command, address, encode(), lost, null, current)
-      : this.start(id, command, address, encode, !privileged, lost, null))
+      : this.start(id, command, address, encode, true, lost, null))
     const result = await request.open(reply)
     if (result && request.current()) return result.data
     throw isReadOnlyCommand(command)
@@ -223,11 +227,11 @@ export class CommandChannel {
     }
     const address = { room, deviceId: target?.deviceId, authority: target ?? undefined }
     const frame = () => roomFrame(id, room, command, args, dedupeKey, target)
-    if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
+    if (ADMIN_ONLY_COMMANDS.has(command)) {
       return this.privileged(id, command, address, frame(), lostMessage, null)
     }
     // Preview bindings and decryption keys belong to one authenticated connection.
-    const retry = !ADMIN_ONLY_COMMANDS.has(command) && command !== "get_file" && command !== "get_image"
+    const retry = command !== "get_file" && command !== "get_image"
     return this.start(id, command, address, frame, retry, lostMessage, null)
   }
 
@@ -244,7 +248,7 @@ export class CommandChannel {
     const frame = () => JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id,
       expectedAccessRevision: accessRevision })
     const deadline = Date.now() + Math.max(0, deadlineMs)
-    if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
+    if (ADMIN_ONLY_COMMANDS.has(command)) {
       return this.privileged(id, command, address, frame(), lostMessage, deadline)
     }
     return this.start(id, command, address, frame, false, lostMessage, deadline)
@@ -479,6 +483,8 @@ export class CommandChannel {
       }
       ws.send(frame)
       p.sent = true
+      // Never retain a one-use administrator credential while waiting for its receipt.
+      if (!p.retry) p.frame = ""
     } catch {
       this.fail(p, unsent(t("Send failed")))
       return
