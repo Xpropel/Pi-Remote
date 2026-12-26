@@ -10,6 +10,119 @@
           "const": "query"
         },
         "op": {
+          "const": "controllers.watch"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "ifAccountId": {
+              "$ref": "#/$defs/Identity"
+            }
+          },
+          "required": [
+            "ifAccountId"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "type",
+        "op",
+        "id",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "controllers.watch"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": true
+            },
+            "data": {
+              "$ref": "#/$defs/ControllerWatch"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "controllers.watch"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/QueryError"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "cancel"
+        },
+        "op": {
+          "const": "controllers.watch"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "type",
+        "op",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "query"
+        },
+        "op": {
           "const": "schedules.list"
         },
         "id": {
@@ -3228,6 +3341,46 @@
               "const": "update"
             },
             "op": {
+              "const": "controllers"
+            },
+            "data": {
+              "$ref": "#/$defs/ControllerUpdate"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "update"
+            },
+            "op": {
+              "const": "viewer.endpoints"
+            },
+            "data": {
+              "$ref": "#/$defs/ViewerEndpoints"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "update"
+            },
+            "op": {
               "const": "schedules"
             },
             "data": {
@@ -6025,6 +6178,227 @@
         "at",
         "receiptId",
         "changed"
+      ],
+      "additionalProperties": false
+    },
+    "ControllerId": {
+      "type": "string",
+      "minLength": 17,
+      "maxLength": 17,
+      "pattern": "^ctrl_[0-9a-f]{12}$"
+    },
+    "Controller": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ControllerId"
+        },
+        "category": {
+          "enum": [
+            "web",
+            "phone",
+            "tablet"
+          ]
+        },
+        "appKind": {
+          "enum": [
+            "web",
+            "android_app",
+            "ios_app",
+            "pwa"
+          ]
+        },
+        "platform": {
+          "enum": [
+            "macos",
+            "windows",
+            "linux",
+            "ios",
+            "ipados",
+            "android",
+            "unknown"
+          ]
+        },
+        "browser": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "connectedAt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "appKind",
+        "platform",
+        "browser",
+        "label",
+        "version",
+        "connectedAt"
+      ],
+      "additionalProperties": false
+    },
+    "ControllerAccess": {
+      "type": "object",
+      "properties": {
+        "publicUrl": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "pattern": "^https?:\\/\\/"
+            }
+          ]
+        },
+        "lanUrls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/"
+          },
+          "maxItems": 32
+        },
+        "tailscaleUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^https?:\\/\\/"
+        },
+        "tailscaleUrls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/"
+          },
+          "maxItems": 32
+        },
+        "ipv6Urls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/"
+          },
+          "maxItems": 3
+        },
+        "viewerPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "serverName": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "publicUrl",
+        "lanUrls",
+        "viewerPort",
+        "serverName"
+      ],
+      "additionalProperties": false
+    },
+    "ControllerUpdate": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/Identity"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "controllers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Controller"
+          }
+        },
+        "access": {
+          "$ref": "#/$defs/ControllerAccess"
+        }
+      },
+      "required": [
+        "accountId",
+        "revision",
+        "controllers",
+        "access"
+      ],
+      "additionalProperties": false
+    },
+    "ControllerWatch": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/Identity"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "controllers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Controller"
+          }
+        },
+        "access": {
+          "$ref": "#/$defs/ControllerAccess"
+        },
+        "selfId": {
+          "$ref": "#/$defs/ControllerId"
+        }
+      },
+      "required": [
+        "accountId",
+        "revision",
+        "controllers",
+        "access",
+        "selfId"
+      ],
+      "additionalProperties": false
+    },
+    "ViewerEndpoints": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/Identity"
+        },
+        "relayId": {
+          "$ref": "#/$defs/Token32"
+        },
+        "access": {
+          "$ref": "#/$defs/ControllerAccess"
+        }
+      },
+      "required": [
+        "accountId",
+        "relayId",
+        "access"
       ],
       "additionalProperties": false
     },

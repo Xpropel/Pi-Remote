@@ -58,16 +58,20 @@ class TeamStore extends Projects {
     const forward = after !== undefined;
     // HTTP pages contain complete messages. A tail uses the newest part of
     // (since, +inf), while both navigation directions stay nearest the cursor.
-    const items = [];
-    let bytes = 0, more = false;
-    const order = forward ? "ASC" : "DESC";
-    for (const row of this.db.iterate(`SELECT seq,role,author,body,created,job AS taskId,stop_reason AS stopReason
-      FROM messages WHERE thread=? AND seq>? AND seq<? ORDER BY seq ${order} LIMIT ?`, id, lower, upper, limits.page + 1)) {
-      bytes += Buffer.byteLength(row.body);
-      if (items.length === limits.page || bytes > limits.historyBytes) { more = true; break; }
-      if (row.stopReason == null) delete row.stopReason;
-      items.push(row);
+    // Size at most one page and its lookahead using SQLite metadata.
+    // Do not copy a large body into JS just to discover it cannot fit.
+    const range = ` FROM messages WHERE thread=? AND seq>? AND seq<? ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`;
+    const sizes = this.db.all("SELECT octet_length(body) AS bytes" + range, id, lower, upper, limits.page + 1);
+    let count = 0, remaining = limits.historyBytes;
+    for (const row of sizes) {
+      if (count === limits.page || row.bytes > remaining) break;
+      remaining -= row.bytes;
+      count++;
     }
+    const more = count < sizes.length;
+    const items = count ? this.db.all("SELECT seq,role,author,body,created,job AS taskId,stop_reason AS stopReason" +
+      range, id, lower, upper, count) : [];
+    for (const row of items) if (row.stopReason == null) delete row.stopReason;
     if (!forward) items.reverse();
     const first = items[0], last = items.at(-1);
     const newer = forward ? more : before && last &&
@@ -292,8 +296,10 @@ class TeamStore extends Projects {
 
   reconcile() {
     return this.db.write(() => {
-      // After a relay restart do not repeat requests which could already have run.
-      this.db.run("UPDATE jobs SET state='interrupted',issue='server_restart' WHERE state='running'");
+      // Include the partial index predicate so restarting an idle service
+      // does not scan every completed job. Interrupt only dispatched work.
+      this.db.run(`UPDATE jobs INDEXED BY active_page SET state='interrupted',issue='server_restart'
+        WHERE state IN ('queued','approval','running') AND state='running'`);
       this.db.run("DELETE FROM logins");
       this.expire();
     });

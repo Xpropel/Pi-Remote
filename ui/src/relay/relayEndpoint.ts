@@ -1,3 +1,4 @@
+import type { ViewerEndpoints } from "./data/contract.generated.ts"
 /**
  * Multi-server relay endpoint parser & localStorage profile store.
  *
@@ -432,6 +433,8 @@ export function updateServerProfileCandidates(
   const list = loadSavedServers(storage)
   const target = list.find((s) => s.url === parsedPrimary.wsUrl)
   if (!target) return list
+  const before = target.fallbackUrls
+  const previousId = target.relayId
   if (typeof update.relayId === "string" && /^[a-f0-9]{32}$/.test(update.relayId)) {
     target.relayId = update.relayId
   }
@@ -452,6 +455,8 @@ export function updateServerProfileCandidates(
     target.fallbackUrls = cleaned
     if (cleaned.length === 0) delete target.fallbackUrls
   }
+  if (previousId === target.relayId && before?.length === target.fallbackUrls?.length &&
+      (!before || before.every((value, index) => value === target.fallbackUrls?.[index]))) return list
   if (storage) {
     try {
       storage.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(list))
@@ -600,41 +605,19 @@ export class RelayEndpointRotation {
   }
 }
 
-/** Collect candidate URLs from a controllers access snapshot and persist them under the verified /healthz relayId. */
-export function recordDiscoveredRelayEndpoints(params: {
-  primaryUrl: string
-  access: { lanUrls?: string[]; tailscaleUrl?: string; tailscaleUrls?: string[]; ipv6Urls?: string[]; publicUrl?: string }
-  cachedRelayId: string
-  storage: StorageLike
-  onRelayId: (id: string) => void
-  isActive?: () => boolean
-}): void {
-  const { primaryUrl, access, cachedRelayId, storage, onRelayId } = params
-  if (!primaryUrl || typeof fetch !== "function") return
-  const urls: string[] = [
-    ...(access.lanUrls || []),
+/** The authenticated connection identifies the relay. A fresh empty
+ * advertisement revokes stale alternate addresses. Each alternative still
+ * has to pass its own relay-id check during endpoint selection. */
+export function recordDiscoveredRelayEndpoints(primaryUrl: string, update: ViewerEndpoints, storage: StorageLike) {
+  const { access, relayId } = update
+  const fallbackUrls = [
+    ...access.lanUrls,
     ...(access.tailscaleUrl ? [access.tailscaleUrl] : []),
-    ...(access.tailscaleUrls || []),
-    ...(access.ipv6Urls || []),
+    ...(access.tailscaleUrls ?? []),
+    ...(access.ipv6Urls ?? []),
     ...(access.publicUrl ? [access.publicUrl] : []),
   ]
-  if (!urls.length) return
-  if (cachedRelayId) {
-    updateServerProfileCandidates(primaryUrl, { relayId: cachedRelayId, fallbackUrls: urls }, storage)
-    return
-  }
-  const base = relayHttpBaseFromUrl(primaryUrl)
-  if (!base) return
-  void fetch(`${base}/healthz`, { method: "GET", cache: "no-store" })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d: Record<string, unknown> | null) => {
-      const id = d && typeof d.relayId === "string" && /^[a-f0-9]{32}$/.test(d.relayId) ? d.relayId : ""
-      if (id && params.isActive?.() !== false) {
-        onRelayId(id)
-        updateServerProfileCandidates(primaryUrl, { relayId: id, fallbackUrls: urls }, storage)
-      }
-    })
-    .catch(() => {})
+  updateServerProfileCandidates(primaryUrl, { relayId, fallbackUrls }, storage)
 }
 
 /** Report the full ranked list. The fastest candidate may speak only HTTP. */

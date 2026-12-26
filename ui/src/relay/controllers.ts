@@ -1,29 +1,19 @@
 /**
  * Remote control devices ("Pi Remote": Web / Phone / Tablet / Native App) client helpers
- * & deployment access URL resolution for the v2.2.2 "Devices" page and "Add controller" QR panel.
+ * and deployment address selection for Devices and the Add controller panel.
  *
  * Pure TypeScript (no React runtime dependency) so `node --test` can import directly.
  */
 import { isAndroidNative, isIosNative, isNativeApp, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
+import type { ControllerUpdate } from "./data/contract.generated.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import { t, tpl } from "../i18n/index.ts"
 
-export type RemoteControllerCategory = "web" | "phone" | "tablet"
-export type RemoteControllerAppKind = "web" | "android_app" | "ios_app" | "pwa"
-export type RemoteControllerPlatform = "macos" | "windows" | "linux" | "ios" | "ipados" | "android" | "unknown"
-
-export interface RemoteController {
-  id: string
-  category: RemoteControllerCategory
-  appKind: RemoteControllerAppKind
-  platform: RemoteControllerPlatform
-  browser: string
-  label: string
-  version: string
-  connectedAt: number
-  currentRoomId: string | null
-  self: boolean
-}
+type ControllerRow = ControllerUpdate["controllers"][number]
+export type RemoteControllerCategory = ControllerRow["category"]
+export type RemoteControllerPlatform = ControllerRow["platform"]
+export type RemoteControllerAppKind = ControllerRow["appKind"]
+export type RemoteController = ControllerRow & { self: boolean }
 
 export interface RemoteControllersCounts {
   total: number
@@ -32,19 +22,12 @@ export interface RemoteControllersCounts {
   tablet: number
 }
 
-export interface DeploymentAccessInfo {
-  publicUrl: string
-  lanUrls: string[]
-  tailscaleUrl?: string
-  tailscaleUrls?: string[]
-  ipv6Urls?: string[]
-  viewerPort: number
-  serverName: string
-}
+export type DeploymentAccessInfo = ControllerUpdate["access"]
 
 export interface RemoteControllersState {
-  supported: boolean
   loaded: boolean
+  refreshing: boolean
+  error?: string
   controllers: RemoteController[]
   counts: RemoteControllersCounts
   access: DeploymentAccessInfo
@@ -58,32 +41,11 @@ export const EMPTY_DEPLOYMENT_ACCESS: DeploymentAccessInfo = {
 }
 
 export const EMPTY_CONTROLLERS_STATE: RemoteControllersState = {
-  supported: false,
   loaded: false,
+  refreshing: false,
   controllers: [],
   counts: { total: 0, web: 0, phone: 0, tablet: 0 },
   access: EMPTY_DEPLOYMENT_ACCESS,
-}
-
-const INSTANCE_ID_KEY = "pi_remote_controller_instance_id"
-
-function readOrCreateInstanceId(): string {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return ""
-    const existing = window.localStorage.getItem(INSTANCE_ID_KEY)
-    if (existing && /^[A-Za-z0-9_-]{8,64}$/.test(existing)) return existing
-    const bytes = new Uint8Array(8)
-    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-      crypto.getRandomValues(bytes)
-    } else {
-      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256)
-    }
-    const created = "ci_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
-    window.localStorage.setItem(INSTANCE_ID_KEY, created)
-    return created
-  } catch {
-    return ""
-  }
 }
 
 export interface LocalControllerClientMeta {
@@ -92,7 +54,6 @@ export interface LocalControllerClientMeta {
   platform: RemoteControllerPlatform
   browser: string
   label: string
-  instanceId?: string
 }
 
 /** Detect this browser / phone / tablet / native App's own controller profile for the auth handshake. */
@@ -102,7 +63,6 @@ export function detectLocalControllerMeta(env?: {
   standalone?: boolean
   androidNative?: boolean
   iosNative?: boolean
-  instanceId?: string
 }): LocalControllerClientMeta {
   const ua = env?.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent || "" : "")
   const touchPoints = env?.maxTouchPoints ?? (typeof navigator !== "undefined" ? navigator.maxTouchPoints || 0 : 0)
@@ -175,109 +135,31 @@ export function detectLocalControllerMeta(env?: {
     label = appKind === "pwa" ? `${platName} · PWA` : browser !== "Browser" ? `${platName} · ${browser}` : tpl`${platName} · Web`
   }
 
-  const instanceId = env?.instanceId !== undefined ? env.instanceId : readOrCreateInstanceId()
   return {
     deviceType,
     appKind,
     platform,
     browser,
     label,
-    ...(instanceId ? { instanceId } : null),
   }
 }
 
-function cleanCategory(raw: unknown): RemoteControllerCategory {
-  return raw === "phone" || raw === "tablet" || raw === "web" ? raw : "web"
-}
-
-function cleanAppKind(raw: unknown): RemoteControllerAppKind {
-  return raw === "android_app" || raw === "ios_app" || raw === "pwa" || raw === "web" ? raw : "web"
-}
-
-function cleanPlatform(raw: unknown): RemoteControllerPlatform {
-  return raw === "macos" || raw === "windows" || raw === "linux" || raw === "ios" || raw === "ipados" || raw === "android"
-    ? raw
-    : "unknown"
-}
-
-/** Normalize a relay `controllers_state` or `controllers_update` payload safely. */
-export function normalizeControllersPayload(msg: Record<string, unknown>): RemoteControllersState {
-  const rawList = Array.isArray(msg.controllers) ? msg.controllers : []
+/** Derive counts and the local badge from a validated account snapshot.
+ * A malformed or stale roster must never label a different device as us. */
+export function controllerView(snapshot: ControllerUpdate, selfId: string): RemoteControllersState | null {
+  const counts = { total: snapshot.controllers.length, web: 0, phone: 0, tablet: 0 }
+  const seen = new Set<string>()
   const controllers: RemoteController[] = []
-  const counts: RemoteControllersCounts = { total: 0, web: 0, phone: 0, tablet: 0 }
-  for (const item of rawList) {
-    if (!item || typeof item !== "object") continue
-    const rec = item as Record<string, unknown>
-    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `ctrl_${controllers.length}`
-    const category = cleanCategory(rec.category)
-    const appKind = cleanAppKind(rec.appKind)
-    const platform = cleanPlatform(rec.platform)
-    const browser = typeof rec.browser === "string" ? rec.browser.trim() : ""
-    const rawLabel = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : t("Web Browser")
-    const label = localizeServerMessage(rawLabel)
-    const version = typeof rec.version === "string" ? rec.version.trim() : ""
-    const connectedAt = typeof rec.connectedAt === "number" && Number.isFinite(rec.connectedAt) ? rec.connectedAt : 0
-    const currentRoomId = typeof rec.currentRoomId === "string" && rec.currentRoomId ? rec.currentRoomId : null
-    const self = rec.self === true
-    counts.total += 1
-    counts[category] += 1
-    controllers.push({ id, category, appKind, platform, browser, label, version, connectedAt, currentRoomId, self })
+  for (const row of snapshot.controllers) {
+    if (seen.has(row.id)) return null
+    seen.add(row.id)
+    counts[row.category]++
+    const item = { ...row, label: localizeServerMessage(row.label), self: row.id === selfId }
+    if (item.self) controllers.unshift(item)
+    else controllers.push(item)
   }
-  const rawAccess = msg.access && typeof msg.access === "object" ? (msg.access as Record<string, unknown>) : {}
-  const publicUrl = typeof rawAccess.publicUrl === "string" ? rawAccess.publicUrl.trim() : ""
-  const urlList = (raw: unknown) => Array.isArray(raw)
-    ? raw.filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u.trim())).map((u) => u.trim())
-    : []
-  const lanUrls = urlList(rawAccess.lanUrls)
-  const tailscaleUrl = typeof rawAccess.tailscaleUrl === "string" ? rawAccess.tailscaleUrl.trim() : ""
-  const tailscaleUrls = urlList(rawAccess.tailscaleUrls)
-  const ipv6Urls = urlList(rawAccess.ipv6Urls)
-  const viewerPort = typeof rawAccess.viewerPort === "number" && Number.isFinite(rawAccess.viewerPort) ? rawAccess.viewerPort : 7002
-  const serverName = typeof rawAccess.serverName === "string" ? rawAccess.serverName.trim() : ""
-  return {
-    supported: true,
-    loaded: true,
-    controllers,
-    counts,
-    access: {
-      publicUrl,
-      lanUrls,
-      ...(tailscaleUrl ? { tailscaleUrl } : {}),
-      ...(tailscaleUrls.length ? { tailscaleUrls } : {}),
-      ...(ipv6Urls.length ? { ipv6Urls } : {}),
-      viewerPort,
-      serverName,
-    },
-  }
-}
-
-/** Honest fallback showing at least this client when talking to an older relay (< v2.2.2). */
-export function buildLocalFallbackControllersState(now = Date.now()): RemoteControllersState {
-  const local = detectLocalControllerMeta()
-  const selfItem: RemoteController = {
-    id: local.instanceId || "self",
-    category: local.deviceType,
-    appKind: local.appKind,
-    platform: local.platform,
-    browser: local.browser,
-    label: local.label,
-    version: "",
-    connectedAt: now,
-    currentRoomId: null,
-    self: true,
-  }
-  return {
-    supported: false,
-    loaded: true,
-    controllers: [selfItem],
-    counts: {
-      total: 1,
-      web: local.deviceType === "web" ? 1 : 0,
-      phone: local.deviceType === "phone" ? 1 : 0,
-      tablet: local.deviceType === "tablet" ? 1 : 0,
-    },
-    access: EMPTY_DEPLOYMENT_ACCESS,
-  }
+  if (!seen.has(selfId)) return null
+  return { loaded: true, refreshing: false, controllers, counts, access: snapshot.access }
 }
 
 export function normalizeOriginUrl(raw: string): string {
@@ -391,15 +273,4 @@ export function buildControllerJoinPayload(
     return `pi-remote://connect?${params.toString()}`
   }
   return token ? `${clean}#t=${encodeURIComponent(token)}` : clean
-}
-
-/** Send `controllers_get` over an authenticated viewer WebSocket. */
-export function sendControllersGetFrame(ws: WebSocket | null): boolean {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return false
-  try {
-    ws.send(JSON.stringify({ type: "controllers_get" }))
-    return true
-  } catch {
-    return false
-  }
 }

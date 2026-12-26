@@ -4172,5 +4172,7 @@ export const JA: Record<string, string> = {
   "The original can still run while you edit it.": "編集中でも元のリクエストの実行が始まることがあります。",
   "Select edited text": "編集したテキストを選択",
   "The replacement requires new approval.": "置換後のリクエストには再承認が必要です。",
-  "The replacement will have no scheduled time.": "置換後のリクエストには実行時刻が指定されません。"
+  "The replacement will have no scheduled time.": "置換後のリクエストには実行時刻が指定されません。",
+  "Include viewer token in the app link": "アプリのリンクに閲覧用トークンを含める",
+  "Anyone with this link or QR code can connect as a viewer.": "このリンクまたは QR コードを入手した人は、閲覧者として接続できます。"
 }

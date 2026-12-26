@@ -14,7 +14,7 @@ const RELAY_VERSION = "5.0.0";
  * Note: session.files / fs.browse are declared by attach and merely forwarded by the relay, so they are excluded here
  * (the relay forwards device-side features to viewers via room_list.devices[].features).
  */
-const RELAY_CAPS = ["command.lookup", "crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.pair-status", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v5", "health", "mcp.settings", "msg.receipts", "prefs.confirm", "prefs.sync", "profile.settings", "room.activity", "room.attention", "room.delta", "room.dialogs", "room.inbox", "room.label", "room.schedule", "room.storage", "session.batch", "session.content", "session.changes", "session.cleanup", "session.launch", "session.pages", "session.preview", "session.preview-status", "session.purge", "session.resync", "session.search", "shell.input", "sync.v3", "usage.activity.v1", "usage.cancel", "viewer.controllers", "viewer.live-replay"];
+const RELAY_CAPS = ["command.lookup", "crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.pair-status", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v5", "health", "mcp.settings", "msg.receipts", "prefs.confirm", "prefs.sync", "profile.settings", "room.activity", "room.attention", "room.delta", "room.dialogs", "room.inbox", "room.label", "room.schedule", "room.storage", "session.batch", "session.content", "session.changes", "session.cleanup", "session.launch", "session.pages", "session.preview", "session.preview-status", "session.purge", "session.resync", "session.search", "shell.input", "sync.v3", "usage.activity.v1", "usage.cancel", "viewer.controllers", "viewer.endpoints", "viewer.live-replay"];
 const CODE_RE = /^[a-z][a-z0-9_]*$/;
 
 /** Whether the peer declared this capability during handshake (new frames/fields are sent only to declaring peers) */
@@ -35,9 +35,9 @@ function parseHello(hello) {
   }
   const client = {};
   const rawClient = hello.client && typeof hello.client === "object" ? hello.client : {};
-  for (const field of ["kind", "version", "platform", "deviceType", "appKind", "browser", "label", "instanceId"]) {
+  for (const field of ["kind", "version", "platform", "deviceType", "appKind", "browser", "label"]) {
     if (typeof rawClient[field] === "string" && rawClient[field].trim()) {
-      const limit = field === "instanceId" || field === "label" ? 64 : 32;
+      const limit = field === "label" ? 64 : 32;
       client[field] = rawClient[field].replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, limit);
     }
   }

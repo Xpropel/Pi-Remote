@@ -7,6 +7,7 @@ import { payloadLimitMessage, type CommandChannel, type SocketLike } from "../co
 import { COPY, GET_SESSIONS_TIMEOUT_MS, RelayError } from "../devices.ts"
 import { RequestReaders } from "../requestReaders.ts"
 import { MutationClient, type AuthorizeMutation } from "./mutationClient.ts"
+import { ControllerFeed } from "./controllerFeed.ts"
 import { ComputerUsage } from "./computerUsage.ts"
 import { PreviewStream, type WatchPreview } from "./previewStream.ts"
 import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp } from "./contract.generated.ts"
@@ -59,6 +60,7 @@ function requestKey(op: ReadOp, params: Params<ReadOp>) {
 export class QueryClient {
   readonly usage: ComputerUsage = new ComputerUsage((params, options) => this.query("usage.get", params, options))
   private connection: Connection | null = null
+  readonly controllers = new ControllerFeed()
   private readonly preview = new PreviewStream()
   private readonly writes = new MutationClient()
   readonly mutate = this.writes.mutate
@@ -73,16 +75,18 @@ export class QueryClient {
 
   get size() { return this.jobs.size }
 
-  connect(socket: SocketLike, channel: Connection["channel"], authorize?: AuthorizeMutation, withdraw?: WithdrawHistory) {
+  connect(socket: SocketLike, channel: Connection["channel"], authorize?: AuthorizeMutation, withdraw?: WithdrawHistory, accountId?: string) {
     this.disconnect()
     this.connection = { socket, channel, withdraw }
     this.writes.connect({ socket, channel, authorize, withdraw })
+    if (accountId) this.controllers.connect({ socket, channel, accountId })
   }
 
   disconnect() {
     this.usage.clear()
     this.connection = null
     this.preview.disconnect()
+    this.controllers.disconnect()
     this.writes.disconnect()
     clearTimeout(this.refill)
     this.refill = undefined
@@ -150,7 +154,7 @@ export class QueryClient {
   }
 
   receive(socket: SocketLike, frame: Record<string, unknown>): boolean {
-    if (this.preview.receive(socket, frame) || this.writes.receive(socket, frame)) return true
+    if (this.controllers.receive(socket, frame) || this.preview.receive(socket, frame) || this.writes.receive(socket, frame)) return true
     if (frame.type !== "result") return false
     if (this.connection?.socket !== socket || typeof frame.id !== "string") return true
     const job = this.active.get(frame.id)

@@ -34,15 +34,37 @@ function resume(cursor, sign) {
 }
 
 function excerpt(entry, found) {
-  const { body, ...metadata } = entry;
+  const { body, seq, role, author, created, taskId } = entry;
   const offset = found.index, match = found[0], end = offset + match.length;
   let left = Math.max(0, offset - limits.searchContext);
   let right = Math.min(body.length, end + limits.searchContext);
   if (/[\uDC00-\uDFFF]/.test(body[left])) left++;
   if (/[\uD800-\uDBFF]/.test(body[right - 1])) right--;
   return {
-    ...metadata, offset, units: body.length, match, prefix: body.slice(left, offset), suffix: body.slice(end, right),
+    seq, role, author, created, taskId, offset, units: body.length, match, prefix: body.slice(left, offset), suffix: body.slice(end, right),
   };
+}
+
+// While even the longest legal reply fits, read the text with its size.
+// At the tail of the byte budget, read only metadata until we know the
+// complete body fits. Both passes continue strictly below the last row.
+function* candidates(db, threadId, before) {
+  let remaining = limits.searchBytes, rows = limits.searchRows;
+  for (const inline of [Math.min(limits.searchBytes, limits.responseBytes), 0]) {
+    for (const entry of db.iterate(`SELECT seq,role,author,created,job AS taskId,octet_length(body) AS bytes,
+      CASE WHEN octet_length(body)<=? THEN body END AS body
+      FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`, inline, threadId, before, rows)) {
+      check(entry.bytes > 0 && entry.bytes <= limits.responseBytes, "unavailable", 503);
+      if (entry.bytes > remaining) return;
+      yield entry;
+      before = entry.seq;
+      remaining -= entry.bytes;
+      rows--;
+      if (!rows || !remaining) return;
+      if (remaining < inline) break;
+    }
+    if (remaining >= inline) return;
+  }
 }
 
 function searchMessages(store, actor, threadId, body) {
@@ -58,23 +80,18 @@ function searchMessages(store, actor, threadId, body) {
   const scan = { first: null, last: null, count: 0, bytes: 0 };
   const items = [];
   const deadline = performance.now() + limits.searchMs;
-  // octet_length reads SQLite's recorded byte length without loading the
-  // text. Never copy or test a body until it fits in this page's budget.
-  for (const row of store.db.iterate(
-    "SELECT seq,octet_length(body) AS bytes FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?",
-    threadId, before, limits.searchRows)) {
-    check(row.bytes > 0 && row.bytes <= limits.responseBytes, "unavailable", 503);
-    if (scan.bytes + row.bytes > limits.searchBytes || (scan.count && performance.now() >= deadline)) break;
-    const entry = store.db.one("SELECT seq,role,author,created,job AS taskId,body FROM messages WHERE thread=? AND seq=?",
-      threadId, row.seq);
-    scan.first ??= row.seq;
-    scan.last = row.seq;
+  for (const entry of candidates(store.db, threadId, before)) {
+    if (entry.body === null) {
+      entry.body = store.db.one("SELECT body FROM messages WHERE thread=? AND seq=?", threadId, entry.seq).body;
+    }
+    scan.first ??= entry.seq;
+    scan.last = entry.seq;
     scan.count++;
-    scan.bytes += row.bytes;
+    scan.bytes += entry.bytes;
     const found = pattern.exec(entry.body);
     if (found && !hasTeamCredential(entry.body)) items.push({ ...excerpt(entry, found), newer });
-    newer = row.seq;
-    if (items.length === limits.searchMatches) break;
+    newer = entry.seq;
+    if (items.length === limits.searchMatches || performance.now() >= deadline) break;
   }
   check(!previous || (scan.last && scan.first < before), "conflict", 409);
   const upper = previous?.upper ?? scan.first;

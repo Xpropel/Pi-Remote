@@ -1077,3 +1077,172 @@ test("a sealed inventory reuses only unchanged ciphertext and an account key rot
   assert.ok(frames.slice(1).every(f => f.inventory && f.sessions.every(s => s.firstMessage === null && s.firstMessageEnc?.ct)));
   assert.equal(frames.slice(1).reduce((count, f) => count + f.sessions.length, 0), ids.length);
 });
+
+function raceHint(t, ctl, id, mutate) {
+  const { runScan } = require("../deploy/lib/attach-library.cjs");
+  const read = fs.readSync;
+  const marker = Buffer.from('"id":"' + id + '","cwd"');
+  let reads = 0;
+  t.mock.method(fs, "readSync", (...args) => {
+    const n = read(...args);
+    if (args[1]?.subarray?.(args[2], args[2] + n).includes(marker)) mutate(++reads);
+    return n;
+  });
+  ctl.handleMessage({ type: "session_changed", deviceId: ctl.deviceId, sessionId: id });
+  return runScan(ctl, false, null, null, true);
+}
+
+test("one append during a known-file read retries only that file and never publishes its stale prefix", async t => {
+  const { ctl, save, frames } = fixture(t);
+  const file = save("editing");
+  const other = save("idle");
+  await ctl.publishLibrary();
+  const old = ctl.publishedSessions.get("editing");
+  frames.length = 0;
+  const stat = fs.lstatSync;
+  let unrelated = 0;
+  t.mock.method(fs, "lstatSync", (...args) => {
+    if (args[0] === other) unrelated++;
+    return stat(...args);
+  });
+  appendAnswer(file);
+  await raceHint(t, ctl, "editing", n => { if (n === 1) appendAnswer(file, 2); });
+  assert.equal(ctl.publishedSessions.get("editing"), old);
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.equal(unrelated, 0, "an unrelated file does not need a new stat");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].sessions[0].messageCount, 4);
+  assert.equal(frames[0].sessions[0].sizeBytes, fs.statSync(file).size);
+  assert.notEqual(frames[0].sessions[0].fileRevision, old.row.fileRevision);
+});
+
+test("a second append race returns to discovery and finds newly created siblings", async t => {
+  const { ctl, save, frames } = fixture(t);
+  const file = save("writing");
+  await ctl.publishLibrary();
+  frames.length = 0;
+  appendAnswer(file);
+  await raceHint(t, ctl, "writing", n => {
+    if (n <= 2) appendAnswer(file, n + 1);
+    if (n === 2) save("also-created");
+  });
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.get("writing").row.messageCount, 5);
+  assert.ok(ctl.publishedSessions.has("also-created"));
+  assert.equal(frames.filter(frame => frame.sessions?.some(row => row.id === "writing")).length, 1);
+  assert.ok(frames.every(frame => !frame.removed));
+});
+
+for (const change of ["move", "replacement", "folder setting", "concurrent poll"]) {
+  test("known-file retry rechecks " + change + " before publishing the updated item", async t => {
+    const { ctl, save, frames, folder, cwd } = fixture(t);
+    const file = save("live-write");
+    await ctl.publishLibrary();
+    frames.length = 0;
+    appendAnswer(file);
+    await raceHint(t, ctl, "live-write", n => { if (n === 1) appendAnswer(file, 2); });
+    assert.equal(frames.length, 0);
+    let target = file;
+    if (change === "move") {
+      target = path.join(path.dirname(folder), "--next--", path.basename(file));
+      fs.mkdirSync(path.dirname(target));
+      fs.renameSync(file, target);
+    } else if (change === "replacement") {
+      const replacement = save("live-write", "replaced", path.join(path.dirname(folder), "--staging--"));
+      fs.renameSync(replacement, file);
+    } else if (change === "folder setting") {
+      fs.mkdirSync(path.join(cwd, ".pi"));
+      fs.writeFileSync(path.join(cwd, ".pi", "settings.json"), JSON.stringify({ sessionDir: "chosen" }));
+      target = save("live-write", "relocated", path.join(cwd, "chosen"));
+    } else {
+      save("also-written");
+      await ctl.rescanOnce();
+      assert.ok(ctl.publishedSessions.has("also-written"));
+    }
+    await waitFor(() => settled(ctl));
+    const row = ctl.publishedSessions.get("live-write");
+    assert.equal(row.file, target);
+    assert.equal(row.row.sizeBytes, fs.statSync(target).size);
+    assert.equal(row.row.messageCount, ["move", "concurrent poll"].includes(change) ? 4 : 2);
+    assert.ok(frames.every(frame => !frame.removed));
+    assert.equal(frames.filter(frame => frame.sessions?.some(item => item.id === "live-write")).length, 1);
+  });
+}
+
+test("moving a project session folder can retain the original files and switch back without a false duplicate", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, frames, folder, cwd, save } = fixture(t);
+  const root = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
+  const old = save("kept", "original", root);
+  const chosen = path.join(cwd, "chosen");
+  const current = save("kept", "copy", chosen);
+  appendAnswer(current);
+  const settings = path.join(cwd, ".pi", "settings.json");
+  fs.mkdirSync(path.dirname(settings));
+  const select = on => fs.writeFileSync(settings, JSON.stringify(on ? { sessionDir: "chosen" } : {}));
+  const check = async (file, count) => {
+    for (let i = 0; i < 2; i++) {
+      await ctl.rescanOnce();
+      const row = ctl.publishedSessions.get("kept");
+      assert.equal(row?.file, file);
+      assert.equal(row.row.messageCount, count);
+      assert.equal(ctl.uncertainSessions.has("kept"), false);
+    }
+  };
+  await ctl.publishLibrary();
+  await check(old, 2);
+  select(true);
+  await check(current, 3);
+  await ctl.publishLibrary();
+  assert.equal(ctl.uncertainSessions.has("kept"), false);
+
+  const extra = path.join(chosen, "900_kept.jsonl");
+  fs.copyFileSync(current, extra);
+  await ctl.rescanOnce();
+  assert.ok(ctl.uncertainSessions.has("kept"), "two live candidates in the selected location remain ambiguous");
+  fs.unlinkSync(extra);
+  await check(current, 3);
+
+  const read = fs.readdirSync;
+  let unavailable = true, failed = 0;
+  t.mock.method(fs, "readdirSync", (name, ...args) => {
+    if (unavailable && name === chosen) {
+      failed++;
+      throw Object.assign(new Error("volume unavailable"), { code: "EIO" });
+    }
+    return read(name, ...args);
+  });
+  appendAnswer(current, 2);
+  await ctl.publishLibrary();
+  assert.ok(failed);
+  assert.equal(ctl.libraryIncomplete, true);
+  unavailable = false;
+  await check(current, 4);
+  select(false);
+  await check(old, 2);
+  select(true);
+  await check(current, 4);
+  assert.ok(frames.every(frame => !frame.removed));
+  assert.ok(fs.existsSync(old) && fs.existsSync(current));
+});
+
+test("a known-file retry observes a project removal and a later re-selection of the same folder", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, frames, folder, cwd, save } = fixture(t);
+  const root = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
+  const file = save("resumed", "answer", root);
+  ctl.sessionAccess = "projects";
+  await ctl.publishLibrary();
+  frames.length = 0;
+  appendAnswer(file);
+  await raceHint(t, ctl, "resumed", n => { if (n === 1) appendAnswer(file, 2); });
+  ctl.projects = [];
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.has("resumed"), false);
+  assert.ok(frames.every(frame => !frame.removed && !frame.sessions?.some(item => item.id === "resumed")));
+  assert.ok(fs.existsSync(file));
+  ctl.projects = [cwd];
+  await ctl.rescanOnce();
+  assert.equal(ctl.publishedSessions.get("resumed").row.messageCount, 4);
+});

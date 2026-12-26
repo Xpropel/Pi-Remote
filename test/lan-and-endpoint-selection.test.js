@@ -309,3 +309,30 @@ test("pre-auth network failure rotates the endpoint while login verification and
     assert.equal(routes.next("home"), "remote");
   }
 });
+
+test("an authenticated advertisement replaces old alternate URLs including the last withdrawn address", async t => {
+  const ep = await import("../ui/src/relay/relayEndpoint.ts");
+  const storage = makeMemoryStorage();
+  const primary = "wss://relay.example.invalid/";
+  const relayId = "a".repeat(32);
+  ep.saveServerProfile({ url: primary, name: "Primary", token: "local-credential" }, storage);
+  const writes = t.mock.method(storage, "setItem");
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("a profile update must not trigger a probe"); });
+  const publish = options => ep.recordDiscoveredRelayEndpoints(primary, {
+    relayId, accountId: "admin",
+    access: { publicUrl: "", viewerPort: 7002, serverName: "Primary", lanUrls: [], ...options },
+  }, storage);
+  publish({ publicUrl: "https://temporary.example.invalid/", lanUrls: ["http://192.168.1.10:7002/"] });
+  const current = () => ep.loadSavedServers(storage)[0];
+  assert.equal(current().relayId, relayId);
+  assert.deepEqual(current().fallbackUrls, ["ws://192.168.1.10:7002/", "wss://temporary.example.invalid/"]);
+  publish({ publicUrl: "https://temporary.example.invalid/", lanUrls: ["http://192.168.1.10:7002/"] });
+  assert.equal(writes.mock.callCount(), 1, "unchanged metadata does not rewrite credential storage");
+  publish({ tailscaleUrl: "https://home.example.invalid/" });
+  assert.deepEqual(current().fallbackUrls, ["wss://home.example.invalid/"]);
+  publish({});
+  assert.equal(current().fallbackUrls, undefined);
+  assert.equal(current().token, "local-credential");
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(writes.mock.callCount(), 3);
+});

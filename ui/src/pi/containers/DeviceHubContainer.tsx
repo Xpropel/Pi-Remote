@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from "react"
+import { useRemoteControllers } from "@/relay/useRemoteControllers"
 import { PiPhonePage } from "@/components/pi/shared"
 import { PiDeviceHub } from "@/components/pi/shell"
 import type { PiTheme } from "@/components/pi/shared/viewport"
@@ -26,12 +27,12 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   const host = relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location)
   const serverName = sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname))
 
+  const { state: remoteControllers, refresh: refreshRemoteControllers } = useRemoteControllers(relay)
   const allSessions = relay.sessionDirectory.sessions
   const boot = bootViewOf(bootInputOf(relay, allSessions.length))
 
   useEffect(() => {
     if (!relay.authed) return
-    relay.refreshRemoteControllers?.()
     preloadSettingsPage(variant)
   }, [relay.authed, variant])
 
@@ -118,10 +119,10 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       bootKind={boot.kind}
       pairingSupported={relay.canManageDevices}
       cards={cards}
-      remoteControllers={relay.remoteControllers}
+      remoteControllers={remoteControllers}
       relayUrl={relay.relayUrl}
       viewerToken={relay.authed ? relay.token || "" : ""}
-      onRefreshControllers={() => relay.refreshRemoteControllers?.()}
+      onRefreshControllers={refreshRemoteControllers}
       onNotify={(title) => relay.pushNotice({ level: "info", title })}
       onSelectDevice={selectDevice}
       onPairDevice={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}

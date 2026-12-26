@@ -1,8 +1,8 @@
 /**
  * Tests for v2.2.2 Remote Control Devices ("Pi Remote") & "Add controller device" QR share:
  *   - relay/controllers.js (UA + client meta parsing, snapshot & counts, LAN detection, tunnel discovery, broadcaster)
- *   - relay/server.js + relay/viewer.js + relay/config.js (live WS multi-controller tracking, controllers_get,
- *     controllers_update push on join/disconnect/setPublicUrl, capability gating for legacy viewers, PI_REMOTE_PUBLIC_URL)
+ *   - relay/server.js + relay/viewer.js + relay/config.js (live WS multi-controller tracking, controllers.watch,
+ *     controller updates push on join/disconnect/setPublicUrl, capability gating for legacy viewers, PI_REMOTE_PUBLIC_URL)
  *   - ui/src/lib/qrEncode.ts (UTF-8 QR matrix & black-on-white SVG generation without hex literals)
  *   - ui/src/relay/controllers.ts (local controller classification, access URL priority, join/app/url payload round-trip)
  *   - Desktop & Mobile DevicesPage two-part layout ("My devices + Add device" / "Remote control devices + Add controller device") & v2.2.2 version parity
@@ -21,10 +21,10 @@ import {
 import {
   buildControllerAccessOptions,
   buildControllerJoinPayload,
-  buildLocalFallbackControllersState,
   detectLocalControllerMeta,
-  normalizeControllersPayload,
+  controllerView,
 } from "../ui/src/relay/controllers.ts";
+import { ControllerFeed } from "../ui/src/relay/data/controllerFeed.ts";
 import { parseRelayInput } from "../ui/src/relay/relayEndpoint.ts";
 
 const require = createRequire(import.meta.url);
@@ -182,7 +182,7 @@ test("relay/controllers.js detects LAN URLs excluding 198.18.0.0/15 fake-IP and 
   assert.equal(wrongPort, "");
 });
 
-test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update, gates legacy viewers, and loads PI_REMOTE_PUBLIC_URL", async (t) => {
+test("relay tracks Web/Phone/Tablet controllers live, pushes controller updates, gates legacy viewers, and loads PI_REMOTE_PUBLIC_URL", async (t) => {
   const dir = mkTmp(t);
   const viewerToken = "v222-viewer-token-test-0123456789";
 
@@ -213,7 +213,7 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
 
   const wsUrl = `ws://127.0.0.1:${relay.viewerPort}`;
 
-  // 1. Desktop Web viewer WITH viewer.controllers capability
+  // 1. Desktop Web viewer requesting both independent capabilities
   const wsWeb = await connectWs(wsUrl, {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
   });
@@ -224,7 +224,7 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
       role: "viewer",
       token: viewerToken,
       proto: 5,
-      caps: ["viewer.controllers"],
+      caps: ["viewer.controllers", "viewer.endpoints"],
       client: {
         name: "pi-remote-web",
         version: "2.2.2",
@@ -240,8 +240,12 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
   const authWeb = await wsWeb.nextMessage((m) => m.type === "auth_result");
   assert.equal(authWeb.ok, true);
   assert.equal(authWeb.caps.includes("viewer.controllers"), true);
+  assert.equal(authWeb.caps.includes("viewer.endpoints"), true);
+  assert.equal(authWeb.endpoints.accountId, authWeb.accountId);
+  assert.match(authWeb.endpoints.relayId, /^[0-9a-f]{32}$/);
+  assert.equal(authWeb.endpoints.access.publicUrl, "https://initial-public.example.com/");
 
-  // 2. Legacy viewer WITHOUT viewer.controllers capability (must NOT receive unsolicited controllers_update)
+  // 2. Legacy viewer WITHOUT viewer.controllers capability (must NOT receive unsolicited controller updates)
   const wsLegacy = await connectWs(wsUrl, {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/131.0",
   });
@@ -258,6 +262,7 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
   const authLegacy = await wsLegacy.nextMessage((m) => m.type === "auth_result");
   assert.equal(authLegacy.ok, true);
   assert.equal("controllers" in authLegacy, false);
+  assert.equal("endpoints" in authLegacy, false);
 
   // 3. Phone native iOS App viewer
   const wsPhone = await connectWs(wsUrl, {
@@ -300,16 +305,23 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
   );
   await wsTablet.nextMessage((m) => m.type === "auth_result");
 
-  // Query controllers_get from wsWeb
-  wsWeb.drainMessages();
-  wsWeb.send(JSON.stringify({ type: "controllers_get" }));
-  const stateMsg = await wsWeb.nextMessage((m) => m.type === "controllers_state");
-
-  assert.deepEqual(stateMsg.counts, { total: 4, web: 2, phone: 1, tablet: 1 });
-  assert.equal(stateMsg.controllers.length, 4);
-  assert.equal(stateMsg.controllers[0].self, true);
-  assert.equal(stateMsg.controllers[0].label, "macOS · Chrome");
-  assert.equal(stateMsg.controllers.filter((c) => c.self).length, 1);
+  // Explicitly start observing. Declaring the capability alone sends nothing.
+  const live = message => message.type === "update" && message.op === "controllers";
+  assert.equal(wsWeb.drainMessages().some(live), false);
+  const query = { type: "query", op: "controllers.watch", id: "watch-web", params: { ifAccountId: authWeb.accountId } };
+  wsLegacy.send(JSON.stringify(query));
+  assert.equal((await wsLegacy.nextMessage(m => m.id === query.id)).error.code, "unsupported");
+  wsWeb.send(JSON.stringify({ ...query, params: { ifAccountId: "another" } }));
+  assert.equal((await wsWeb.nextMessage(m => m.id === query.id)).error.code, "session_switched");
+  wsWeb.send(JSON.stringify(query));
+  const initial = await wsWeb.nextMessage(m => m.type === "result" && m.id === query.id);
+  assert.equal(initial.ok, true, initial.error?.code);
+  const stateMsg = initial.data;
+  assert.equal(stateMsg.accountId, authWeb.accountId);
+  assert.deepEqual(stateMsg.controllers.map(row => row.category).sort(), ["phone", "tablet", "web", "web"]);
+  const own = stateMsg.controllers.filter(row => row.id === stateMsg.selfId);
+  assert.equal(own.length, 1);
+  assert.equal(own[0].label, "macOS · Chrome");
   assert.equal(stateMsg.access.publicUrl, "https://initial-public.example.com/");
   assert.equal(stateMsg.access.serverName, "Home-Relay");
   assert.equal(stateMsg.access.viewerPort, relay.viewerPort);
@@ -318,28 +330,40 @@ test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update,
     assert.equal("userAgent" in item, false);
     assert.equal("token" in item, false);
     assert.equal("instanceId" in item, false);
+    assert.equal("currentRoomId" in item, false);
+    assert.equal("self" in item, false);
   }
 
   // Live setPublicUrl pushes updated random domain to subscribed controllers
   wsWeb.drainMessages();
   relay.setPublicUrl("https://random-v222-demo.trycloudflare.com");
-  const tunnelPush = await wsWeb.nextMessage((m) => m.type === "controllers_update");
+  const tunnelPush = (await wsWeb.nextMessage(live)).data;
   assert.equal(tunnelPush.access.publicUrl, "https://random-v222-demo.trycloudflare.com/");
-  assert.equal(tunnelPush.counts.total, 4);
+  assert.equal(tunnelPush.controllers.length, 4);
+  assert.ok(tunnelPush.revision > stateMsg.revision);
+  assert.equal("selfId" in tunnelPush, false);
 
   // Disconnecting phone updates counts in real time
   wsWeb.drainMessages();
   wsPhone.close();
-  const afterClose = await wsWeb.nextMessage(
-    (m) => m.type === "controllers_update" && m.counts && m.counts.total === 3,
-  );
-  assert.deepEqual(afterClose.counts, { total: 3, web: 2, phone: 0, tablet: 1 });
-
-  // Legacy viewer never received any controllers_update
+  const afterClose = (await wsWeb.nextMessage(m => live(m) && m.data.controllers.length === 3)).data;
+  assert.deepEqual(afterClose.controllers.map(row => row.category).sort(), ["tablet", "web", "web"]);
+  assert.ok(afterClose.revision > tunnelPush.revision);
+  wsWeb.send(JSON.stringify({ type: "cancel", op: query.op, id: query.id }));
+  wsWeb.send(JSON.stringify({ type: "ping" }));
+  await wsWeb.nextMessage(m => m.type === "pong");
+  relay.setPublicUrl("https://after-cancel.example.com/");
+  const endpoints = await wsWeb.nextMessage(frame => frame.op === "viewer.endpoints" &&
+    frame.data.access.publicUrl === "https://after-cancel.example.com/");
+  assert.equal(endpoints.data.relayId, authWeb.endpoints.relayId);
+  assert.equal("controllers" in endpoints.data, false);
+  wsWeb.send(JSON.stringify({ type: "ping" }));
+  await wsWeb.nextMessage(m => m.type === "pong");
+  assert.equal(wsWeb.drainMessages().some(live), false);
   wsLegacy.send(JSON.stringify({ type: "ping" }));
   const legacyPong = await wsLegacy.nextMessage((m) => m.type === "pong");
   assert.equal(legacyPong.type, "pong");
-  const leaked = wsLegacy.drainMessages().filter((m) => m.type === "controllers_update");
+  const leaked = wsLegacy.drainMessages().filter(live);
   assert.equal(leaked.length, 0);
 });
 
@@ -467,21 +491,25 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   });
   assert.equal(urlOnly, "https://my-temp.trycloudflare.com/");
 
-  // Payload normalization & legacy fallback
-  const normalized = normalizeControllersPayload({
+  const verified = {
     controllers: [
-      { id: "c1", category: "phone", appKind: "android_app", platform: "android", label: "Android Phone · App", self: true },
-      { id: "c2", category: "web", appKind: "web", platform: "macos", label: "macOS · Chrome", self: false },
+      { id: "ctrl_111111111111", category: "web", appKind: "web", platform: "macos", label: "macOS · Chrome",
+        browser: "Chrome", version: "", connectedAt: 150 },
+      { id: "ctrl_222222222222", category: "phone", appKind: "android_app", platform: "android", label: "Android Phone · App",
+        browser: "Pi-Remote App", version: "", connectedAt: 100 },
     ],
     access: { publicUrl: "https://my-temp.trycloudflare.com/", lanUrls: ["http://192.168.1.50:7002/"], viewerPort: 7002, serverName: "Lab" },
-  });
-  assert.equal(normalized.supported, true);
-  assert.deepEqual(normalized.counts, { total: 2, web: 1, phone: 1, tablet: 0 });
-
-  const fallback = buildLocalFallbackControllersState(1700000000000);
-  assert.equal(fallback.supported, false);
-  assert.equal(fallback.counts.total, 1);
-  assert.equal(fallback.controllers[0].self, true);
+    accountId: "admin", revision: 5,
+  };
+  const own = verified.controllers[1].id;
+  const view = controllerView(verified, own);
+  assert.equal(view.loaded, true);
+  assert.deepEqual(view.counts, { total: 2, web: 1, phone: 1, tablet: 0 });
+  assert.equal(view.controllers[0].id, own);
+  assert.deepEqual(view.controllers.map(row => row.self), [true, false]);
+  assert.equal(controllerView(verified, "ctrl_333333333333"), null);
+  assert.equal(controllerView({ ...verified, controllers: [...verified.controllers, verified.controllers[1]] }, own), null);
+  assert.equal("instanceId" in desktop, false);
 });
 
 test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobile)", () => {
@@ -542,7 +570,9 @@ test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobi
 
   const hubContainer = fs.readFileSync(path.join(REPO, "ui/src/pi/containers/DeviceHubContainer.tsx"), "utf8");
   assert.ok(hubContainer.includes("refreshRemoteControllers"));
-  assert.ok(hubContainer.includes("remoteControllers={relay.remoteControllers}"));
+  assert.ok(hubContainer.includes("useRemoteControllers(relay)"));
+  assert.ok(remoteSection.includes("useRemoteControllers(relay)"));
+  assert.ok(hubContainer.includes("remoteControllers={remoteControllers}"));
 });
 
 test("phone links require an eligible viewer listener even when a different interface is available", () => {
@@ -583,4 +613,130 @@ test("the personal relay rejects unintended host changes and stays local when a 
     assert.equal(health.ok, true);
     assert(!JSON.stringify(health).includes(missing));
   } finally { await relay.close(); }
+});
+
+test("controller subscriptions isolate accounts, share one projection, and read interfaces only when needed", async () => {
+  const wait = () => new Promise(resolve => setImmediate(resolve));
+  let probes = 0;
+  const make = (accountId, label, caps = ["viewer.controllers"]) => ({
+    _room: { id: "private-" + label }, readyState: 1, frames: [],
+    _state: { authed: true, accountId, caps: new Set(caps), controller: controllers.createControllerMeta({ label }, "") },
+    send(text) { this.frames.push(JSON.parse(text)); },
+  });
+  const a = make("one", "desk"), b = make("one", "browser"), c = make("two", "tablet");
+  const fallback = make("one", "laptop", ["viewer.endpoints"]);
+  const rooms = { viewers: new Set([a, b, c, fallback]) };
+  const config = { viewerHost: "0.0.0.0", viewerPort: 7002, publicUrl: "https://local.invalid/" };
+  const context = { relayId: "1".repeat(32) };
+  const directory = new controllers.ControllerDirectory(rooms, config, context, { networkInterfaces: () => { probes++; return {}; } });
+  directory.changed();
+  await wait();
+  assert.equal(probes, 0);
+  assert.throws(() => directory.watch(a, "two"), { code: "session_switched" });
+  assert.throws(() => directory.watch(fallback, "one"), { code: "unsupported" });
+  const first = directory.watch(a, "one");
+  const second = directory.watch(b, "one");
+  const third = directory.watch(c, "two");
+  assert.equal(first.controllers.length, 3);
+  assert.deepEqual(first.controllers, second.controllers);
+  assert.notEqual(first.selfId, second.selfId);
+  assert.deepEqual(third.controllers.map(item => item.label), ["tablet"]);
+  assert.ok(!JSON.stringify([first, second, third]).includes("private-"));
+  assert.equal(probes, 1);
+  await wait();
+  directory.changed("one");
+  directory.changed("one");
+  await wait();
+  assert.equal(a.frames.length, 1);
+  assert.deepEqual(a.frames, b.frames);
+  assert.deepEqual(c.frames, []);
+  assert.deepEqual(fallback.frames, []);
+  assert.equal(probes, 2);
+  directory.unwatch(a);
+  b._state.accountId = "two"; // login replaced while a broadcast is queued
+  directory.changed();
+  await wait();
+  assert.equal(a.frames.length, 1);
+  assert.equal(b.frames.length, 1);
+  assert.equal(c.frames.length, 1);
+  context.publicUrl = "https://second.invalid/";
+  directory.endpointsChanged();
+  await wait();
+  assert.deepEqual(fallback.frames.map(row => row.op), ["viewer.endpoints"]);
+  assert.equal(fallback.frames[0].data.relayId, context.relayId);
+  assert.equal(fallback.frames[0].data.access.publicUrl, context.publicUrl);
+  assert.equal("controllers" in fallback.frames[0].data, false);
+  assert.equal(c.frames.at(-1).data.access.publicUrl, context.publicUrl);
+  assert.equal(c.frames.at(-1).data.controllers.some(row => row.label === "desk"), false);
+});
+
+test("the device list shares one subscription, ignores old updates and clears on logout or timeout", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const feed = new ControllerFeed();
+  const socket = () => ({ readyState: 1, sent: [], send(text) { this.sent.push(JSON.parse(text)); } });
+  const first = socket(), second = socket();
+  const channel = { acceptsFrame: () => true };
+  const link = (target, accountId = "one") => feed.connect({ socket: target, channel, accountId });
+  const row = { id: "ctrl_0123456789ab", category: "web", platform: "macos", appKind: "web", browser: "Chrome",
+    label: "Desktop", version: "", connectedAt: 10 };
+  const snap = { revision: 10, accountId: "one", controllers: [row],
+    access: { publicUrl: "https://one.example/", serverName: "One", lanUrls: [], viewerPort: 7002 } };
+  const respond = (source, request, patch = {}) => feed.receive(source, { type: "result", op: "controllers.watch",
+    id: request.id, ok: true, data: { ...snap, selfId: row.id, ...patch } });
+  link(first);
+  assert.deepEqual(first.sent, []);
+  let renders = 0;
+  const stop = feed.subscribe(() => renders++);
+  const stopOther = feed.subscribe(() => renders++);
+  feed.refresh();
+  assert.equal(first.sent.length, 1);
+  assert.equal(feed.getSnapshot().refreshing, true);
+  const initial = first.sent[0];
+  assert.equal(initial.op, "controllers.watch");
+  assert.deepEqual(initial.params, { ifAccountId: "one" });
+  t.mock.timers.tick(750);
+  assert.equal(feed.getSnapshot().refreshing, true);
+  respond(first, initial);
+  assert.equal(feed.getSnapshot().refreshing, false);
+  assert.equal(feed.getSnapshot().controllers[0].self, true);
+  const live = data => feed.receive(first, { type: "update", op: "controllers", data });
+  live({ ...snap, revision: 12, controllers: [row, { ...row, id: "ctrl_aaaaaaaaaaaa" }] });
+  assert.equal(feed.getSnapshot().counts.total, 2);
+  const count = renders;
+  live({ ...snap, revision: 11 });
+  respond(first, initial);
+  assert.equal(renders, count);
+  assert.equal(feed.getSnapshot().counts.total, 2);
+  stop();
+  assert.equal(first.sent.length, 1);
+  feed.refresh();
+  assert.deepEqual(first.sent[1], { type: "cancel", op: initial.op, id: initial.id });
+  assert.equal(first.sent.length, 3);
+  const refresh = first.sent[2];
+  link(second, "two");
+  assert.equal(first.sent.at(-1).type, "cancel");
+  assert.equal(feed.getSnapshot().access.publicUrl, "");
+  assert.equal(feed.getSnapshot().controllers.length, 0);
+  respond(first, refresh);
+  live({ ...snap, revision: 15 });
+  assert.equal(feed.getSnapshot().refreshing, true);
+  t.mock.timers.tick(10000);
+  assert.equal(feed.getSnapshot().refreshing, false);
+  assert.equal(second.sent.at(-1).type, "cancel");
+  assert.ok(feed.getSnapshot().error);
+  feed.refresh();
+  respond(second, second.sent.at(-1)); // a matching id with another account
+  assert.equal(feed.getSnapshot().controllers.length, 0);
+  assert.equal(feed.getSnapshot().access.publicUrl, "");
+  assert.ok(feed.getSnapshot().error);
+  feed.refresh();
+  respond(second, second.sent.at(-1), { accountId: "two", selfId: "ctrl_111111111111" });
+  assert.equal(feed.getSnapshot().controllers.length, 0);
+  feed.refresh();
+  respond(second, second.sent.at(-1), { accountId: "two", access: { ...snap.access, publicUrl: "" } });
+  assert.equal(feed.getSnapshot().counts.total, 1);
+  stopOther();
+  assert.equal(second.sent.at(-1).type, "cancel");
+  assert.equal(feed.getSnapshot().controllers.length, 0);
+  feed.disconnect();
 });

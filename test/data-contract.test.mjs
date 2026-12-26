@@ -27,7 +27,14 @@ const scheduleScope = { deviceId, accessRevision, ifAccountId: "admin", roomId: 
 const scheduled = { id: "sch_abcdef0123456789", deviceId, accountId: "admin", roomId: row.id,
   state: "armed", createdAt: 500, stateAt: 500, firedCount: 0, expireAt: 100000, segment: "steer",
   kind: "once", at: 1100, nextAt: 1100, textPreview: "Ready", hasText: true }
+const directoryExample = {
+  accountId: "admin", revision: 1, selfId: "ctrl_0123456789ab",
+  controllers: [{ id: "ctrl_0123456789ab", connectedAt: 100, platform: "linux", category: "web", appKind: "web",
+    browser: "Firefox", label: "Linux", version: "" }],
+  access: { publicUrl: "", lanUrls: [], viewerPort: 7002, serverName: "" },
+}
 const roundTrips = [
+  ["controllers.watch", { ifAccountId: "admin" }, directoryExample],
   ["schedules.list", scheduleScope, { deviceId, accountId: "admin", accessRevision, roomId: row.id,
     clearedAt: 0, schedules: [scheduled] }],
   ["schedules.text", { ...scheduleScope, scheduleId: scheduled.id }, { deviceId, roomId: row.id,

@@ -212,6 +212,9 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
         bridge.finishImageAddress(null);
       }
       bridge.flushPending();
+      // Deliver a pending write while this socket still owns the old
+      // room. A registration with no writes can simply be superseded.
+      if (bridge.sessionChange?.leaf) bridge.sessionChanged(true);
       // Pending deliveries belong to the old session; fail them so a longer prefix match in the new session can't falsely confirm them
       if (bridge.roomId) bridge.abandonDeliveries("Target session changed; message was not injected");
       // Remote pending queue does not cross sessions: fail old pending items and start empty
@@ -730,6 +733,11 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   else if (t === "compaction_end") bridge.compacting = false;
   // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
+  if (t === "message_end" && (event.message?.role === "user" || event.message?.role === "assistant")) {
+    bridge.sessionChanged(false, event.message.role);
+  } else if (bridge.sessionChange?.waiting && (t === "context" || t === "turn_start" || t === "turn_end")) {
+    bridge.sessionChanged();
+  }
   trackLiveProgress(bridge, event);
   const delivered = bridge.trackDelivery(event);
   let ev: any;

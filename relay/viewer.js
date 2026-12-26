@@ -33,7 +33,7 @@ const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, se
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
-const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess, createControllersBroadcaster } = require("./controllers");
+const { createControllerMeta, ControllerDirectory } = require("./controllers");
 
 /** O2 dialog answer receipt timeout: bridges normally reply immediately; fail as timeout so viewers do not hang. */
 const DIALOG_ANSWER_RESULT_TIMEOUT_MS = 15000;
@@ -155,6 +155,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     result.cleanupPending = !!rooms.cleanup?.pending.size;
     result.inbox = rooms.inboxSnapshotFor(socket);
     if (config.personalAccess && result.ok && loopbackViewer(socket)) result.localCheck = true;
+    if (hasCap(socket, "viewer.endpoints")) {
+      const endpoints = controllers.endpoints(socket._state.accountId);
+      if (endpoints) result.endpoints = endpoints;
+    }
     rooms.rosters.publish([socket], result);
   }
 
@@ -300,8 +304,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     else lan.start(actualPort, () => onListening?.(actualPort));
   });
 
-  const broadcastControllers = createControllersBroadcaster(rooms, config, relayContext);
-  relayContext.broadcastControllers = broadcastControllers;
+  const controllers = new ControllerDirectory(rooms, config, relayContext);
+  relayContext.broadcastControllers = () => controllers.endpointsChanged();
 
   function sendInitialSnapshot(socket, room, since) {
     const options = { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes };
@@ -945,7 +949,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, viewerAdmin: row.admin === true, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
-            broadcastControllers();
+            controllers.changed(state.accountId);
             log("viewer authenticated (key)", pend.viewerId, helloText(state));
             return;
           }
@@ -980,7 +984,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())) };
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
-            broadcastControllers();
+            controllers.changed(state.accountId);
             log("viewer authenticated (rooms:", rooms.list().length, ")", helloText(state));
           } else {
             // Reject business/malformed frames before auth without side effects.
@@ -995,25 +999,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           case "query":
           case "cancel": {
             queries ??= new ViewerQueries(socket, {
-              rooms, devices, config, index, store, adminProblem, usage: relayContext.usage,
+              rooms, devices, config, index, store, controllers, adminProblem, usage: relayContext.usage,
               host: relayContext.host, operations: relayContext.operations,
             });
             socket._dataQueries = queries;
             queries.handle(frame);
-            break;
-          }
-          case "controllers_get": {
-            // Query online controllers (Web / phone / tablet) and reachable deployment URLs (for QR join).
-            socket._controllersSubscribed = true;
-            const snap = buildControllersSnapshot(rooms.viewers, socket);
-            const access = resolveDeploymentAccess(config, relayContext);
-            send(socket, {
-              type: "controllers_state",
-              ...(typeof frame.id === "string" && frame.id ? { id: frame.id } : null),
-              controllers: snap.controllers,
-              counts: snap.counts,
-              access,
-            }, config);
             break;
           }
           case "subscribe": {
@@ -1913,7 +1903,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         armOrphanCleanup(entry, rooms);
       }
       if (wasViewer || room) rooms.broadcastRoomList();
-      if (wasViewer) broadcastControllers();
+      if (wasViewer) controllers.changed(state?.accountId);
     });
   });
 

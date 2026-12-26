@@ -4172,5 +4172,7 @@ export const KO: Record<string, string> = {
   "The original can still run while you edit it.": "편집하는 동안에도 원래 요청이 실행될 수 있습니다.",
   "Select edited text": "편집한 텍스트 선택",
   "The replacement requires new approval.": "교체한 요청은 다시 승인을 받아야 합니다.",
-  "The replacement will have no scheduled time.": "교체한 요청에는 예약 시간이 지정되지 않습니다."
+  "The replacement will have no scheduled time.": "교체한 요청에는 예약 시간이 지정되지 않습니다.",
+  "Include viewer token in the app link": "앱 링크에 뷰어 토큰 포함",
+  "Anyone with this link or QR code can connect as a viewer.": "이 링크나 QR 코드가 있으면 누구나 뷰어로 연결할 수 있습니다."
 }

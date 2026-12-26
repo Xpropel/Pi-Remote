@@ -211,7 +211,7 @@ On receiving `{type:"resend_snapshot", room}` -> immediately push a fresh `snaps
 | `deploy/start-pi.sh` | Loads `.env` into env vars and runs `exec pi "$@"` (counterpart to `start-pi.cmd`); when `PI_REMOTE_EXIT_FILE` is set, waits for pi in the foreground and writes exit code to disk; supplements `PATH` with `node`, follows symlinks (see §3.4.1) |
 | `deploy/attach.sh` | `exec node attach.cjs "$@"` (counterpart to `attach.cmd`); locates `attach.cjs` even when invoked via symlink; if `node` is missing from `PATH`, tries nvm first, then `/opt/homebrew/bin` and `/usr/local/bin` |
 | `deploy/sync-extension.sh` | Extension sync + MD5 (counterpart to `sync-extension.ps1`); does not overwrite when target is already symlinked to source; leaves no temp file on failure |
-| `deploy/deploy-relay.sh` / `deploy-web.sh` | Cloud deployment (counterpart to `.ps1`; remote scripts executed on the server are identical) |
+| `deploy/deploy-relay.sh` / `deploy-web.sh` | Cloud deployment (the PowerShell and Bash entry points use the same installers) |
 | Optional `.env` additions | `PI_REMOTE_LAUNCHER` (`terminal` / `tmux`), `PI_REMOTE_TERMINAL_APP`, `PI_REMOTE_PI_BIN`, `PI_REMOTE_KEEP_AWAKE` (macOS / Linux, default on), `PI_REMOTE_LAUNCH_WAIT_MS` |
 
 New machine: copy project -> `npm install` -> `node deploy/setup.cjs ws://<relay>:7001` -> click "Add device" in the web UI for a pairing code -> `deploy/attach.sh --pair XXXX-XXXX` (exchanges for this machine's own device ID and token, saved to `.env`) -> `deploy/sync-extension.sh` -> `deploy/attach.sh`. For legacy deployments still using the shared token, replace the pairing step with `deploy/attach.sh --init`.

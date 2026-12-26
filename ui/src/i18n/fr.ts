@@ -4172,5 +4172,7 @@ export const FR: Record<string, string> = {
   "The original can still run while you edit it.": "La demande initiale peut démarrer pendant la modification.",
   "Select edited text": "Sélectionner le texte modifié",
   "The replacement requires new approval.": "La nouvelle demande doit être approuvée à nouveau.",
-  "The replacement will have no scheduled time.": "La nouvelle demande n’aura pas d’heure programmée."
+  "The replacement will have no scheduled time.": "La nouvelle demande n’aura pas d’heure programmée.",
+  "Include viewer token in the app link": "Inclure le jeton d’accès dans le lien de l’application",
+  "Anyone with this link or QR code can connect as a viewer.": "Toute personne disposant de ce lien ou de ce code QR peut se connecter en tant que lecteur."
 }

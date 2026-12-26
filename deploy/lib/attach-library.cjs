@@ -120,6 +120,22 @@ function observedVersion(file) {
   return st ? version(st) : null;
 }
 
+// Changing Pi's sessionDir can leave the old log beside all the other
+// projects in the default tree. A verified copy outside this project's
+// selected directory is not a second candidate for its active session.
+// A missing destination or unknown ownership is never sufficient.
+function formerLocation(ctl, scope, file, header, prior) {
+  if (header?.type !== "session" || !scope.destinations.size ||
+      header.id !== sessionIdFromFileName(file)) return false;
+  const known = prior || ctl.publishedSessions.get(header.id);
+  if (!known || known.id !== header.id) return false;
+  const key = sessionProjectKey(header.cwd, scope.platform);
+  const selected = key && scope.destinations.get(key);
+  return !!selected && (!scope.allowed || scope.allowed.has(key)) &&
+    key === sessionProjectKey(known.row.cwd, scope.platform) &&
+    !samePinnedDir(selected, path.dirname(file), scope.platform);
+}
+
 function unrelated(ctl, op, file, prior, project, refresh) {
   if (refresh) return false;
   // Do not publish unrelated JSONL documents. A previously known
@@ -135,10 +151,12 @@ async function observe(ctl, op, scope, file, refresh) {
   if (!stat) throw new Error("Session file disappeared");
   const currentStamp = version(stat);
   const same = currentStamp === prior?.stamp;
-  op.versions.set(file, same ? prior.stamp : currentStamp);
+  // The exceptional retry for a live hint also needs the original
+  // identity and length. Large directory sweeps retain only stamps.
+  op.versions.set(file, op.hints ? stat : (same ? prior.stamp : currentStamp));
   const owners = scope.flat.size ? scope.flat.get(path.dirname(file)) : undefined;
   const observed = stat.size <= LARGE ? stat : undefined;
-  let project, admit;
+  let project, admit, excluded;
   if (owners !== undefined || scope.allowed || scope.destinations.size) {
     if (same && prior.project && (!scope.allowed || scope.allowed.has(prior.project)) &&
         history.containsSource(scope, file, prior.row.cwd)) project = prior.project;
@@ -147,6 +165,7 @@ async function observe(ctl, op, scope, file, refresh) {
       // other projects before reading any more bytes.
       admit = header => {
         project = history.headerProject(file, scope, header);
+        if (project === null && !refresh) excluded = formerLocation(ctl, scope, file, header, prior);
         return !!project && (!owners || owners.has(project));
       };
     }
@@ -162,7 +181,11 @@ async function observe(ctl, op, scope, file, refresh) {
   } else {
     const index = op.commit ? null : prepareIndex(ctl, prior, op.content.tag, currentStamp);
     const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index, observed, admit);
-    if (!archive) return unrelated(ctl, op, file, prior, project, refresh);
+    if (!archive) {
+      if (!excluded) return unrelated(ctl, op, file, prior, project, refresh);
+      if (currentStamp !== stamp(file)) throw new Error("Session changed while reading");
+      return false;
+    }
     // New records on the cold tree walk are still private until the
     // independent membership check below verifies every path and stamp.
     const defer = !prior && !refresh && op.full && op.coverage !== "listed";
@@ -455,6 +478,26 @@ async function confirmFile(ctl, op, scope) {
   await catalog.upsert(ctl, op, [entry], record => remember(ctl, record));
 }
 
+// A known file may have grown between the first stat and the final
+// identity check. Retry that hint once through the normal queue, which
+// resolves the workspace again. No bytes or offsets from the failed read
+// are reusable. Replacements and repeated races still use discovery.
+function retryAppend(ctl, op, prior) {
+  const before = op.versions.get(prior.file);
+  if (typeof before?.size !== "bigint") return false;
+  let after;
+  try { after = observedFile(prior.file); } catch { return false; }
+  if (!after || after.dev !== before.dev || after.ino !== before.ino ||
+      after.birthtimeNs !== before.birthtimeNs || after.size <= before.size) return false;
+  if (ctl.libraryRequest?.all || ctl.libraryRequest?.hints?.has(prior.id)) return true;
+  if (op.retryHints?.has(prior.id)) return false;
+  changed(ctl, prior.id);
+  const request = ctl.libraryRequest;
+  if (!request) return false;
+  if (!request.all) (request.retryHints ??= new Set()).add(prior.id);
+  return true;
+}
+
 // A Pi event names one room. Known sessions use their previously verified
 // path. This is an upsert-only observation and grants no deletion authority.
 // An unknown, moved or ambiguous file goes through ordinary discovery.
@@ -474,9 +517,8 @@ async function scanHints(ctl, op, scope) {
       if (!seen || seen.file !== prior.file || seen.row.cwd !== prior.row.cwd) schedule(ctl);
       else if (seen !== prior) updates.push(seen);
     } catch {
-      // Pi can still be appending the last entry. Re-read the original
-      // selection through discovery instead of publishing an old prefix.
-      schedule(ctl);
+      if (!catalog.current(ctl, op)) return;
+      if (!retryAppend(ctl, op, prior)) schedule(ctl);
     }
   }
   if (!updates.length || !catalog.current(ctl, op)) return;
@@ -533,7 +575,7 @@ function runScan(ctl, full, resyncId, commit = null, scheduled = false) {
   const next = commit ? null : ctl.libraryRequest;
   if (!commit) ctl.libraryRequest = null;
   const op = ctl.libraryScan = {
-    commit, hints: scheduled && !next?.all ? next?.hints : null,
+    commit, hints: scheduled && !next?.all ? next?.hints : null, retryHints: next?.retryHints,
     socket: ctl.ws, generation: ctl.manifestBatch.generation,
     full: !!(full || next?.full), resyncId: resyncId || next?.resyncId,
     incomplete: false, recheck: false,

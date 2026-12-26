@@ -1,295 +1,75 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<title>pi-remote Deploy Verification</title>
-<style>body{font-family:system-ui;margin:24px;background:#0b0d12;color:#e6e6e6}
-.card{background:#151922;border:1px solid #262c3a;border-radius:12px;padding:16px;margin:12px 0}
-.ok{color:#4ade80}.bad{color:#f87171}.warn{color:#fbbf24}
-code{background:#000;padding:2px 6px;border-radius:4px}
-iframe{width:100%;height:520px;border:1px solid #262c3a;border-radius:12px;background:#fff}
-input{background:#0b0d12;color:#e6e6e6;border:1px solid #262c3a;border-radius:8px;padding:8px}
-button{background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Connection check · Pi Remote</title>
+  <link rel="icon" href="./favicon.svg">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --surface: #fff; --canvas: #f6f7fa; --text: #1d2531; --muted: #566275;
+      --line: #dce1e9; --link: #2059b9; --ok: #067249; --bad: #b3272e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --surface:#1b2028; --canvas:#10141b; --text:#edf0f5; --muted:#acb6c5;
+        --line:#353e4d; --link:#9abdff; --ok:#7bddad; --bad:#ff9d9d;
+      }
+    }
+    * { box-sizing: border-box }
+    body { margin:0; background:var(--canvas); color:var(--text); font: 1rem/1.5 system-ui,sans-serif }
+    main { max-width:40rem; margin:clamp(1rem,7vh,5rem) auto; padding:0 1rem }
+    header, .line, .brand { display:flex; align-items:center; gap:.65rem }
+    header, .line { justify-content:space-between; flex-wrap:wrap }
+    .brand { font-weight:650 }
+    h1 { margin:1.5rem 0 0; line-height:1.2; font-size:clamp(1.75rem,6vw,2.25rem); letter-spacing:-.025em }
+    a, button { cursor:pointer; color:var(--link); text-underline-offset:3px }
+    a { display:inline-flex; align-items:center; min-height:44px }
+    p { margin:.4rem 0; color:var(--muted); overflow-wrap:anywhere }
+    section { margin:1.1rem 0; border:1px solid var(--line); background:var(--surface); border-radius:1rem; padding:.5rem 1.1rem }
+    .line { padding:.75rem 0; line-height:1.4 }
+    .line + .line { border-top:1px solid var(--line) }
+    output { display:inline-flex; align-items:center; gap:.45rem; font-weight:550; color:var(--muted) }
+    output[data-state=ok] { color:var(--ok) }
+    output[data-state=bad] { color:var(--bad) }
+    output[data-state]::before { content:""; width:.55rem; height:.55rem; flex:none; border-radius:50%; background:currentColor }
+    input, button { font:inherit; min-height:44px; border-radius:.6rem; padding:.5rem .8rem; border:1px solid var(--line); background:var(--surface) }
+    input { width:100%; min-width:0; color:var(--text); background:var(--canvas) }
+    button { font-weight:600 }
+    button:disabled { opacity:.65; cursor:default }
+    :focus-visible { outline:3px solid var(--link); outline-offset:2px }
+    #go { background:var(--text); color:var(--surface); border-color:var(--text) }
+    .input { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.65rem; margin:1rem 0 .65rem }
+    #retry { margin:0 0 .75rem }
+    #origin, #note { font-size:.9rem }
+    @media (max-width:28rem) { .input { grid-template-columns:1fr } .line { align-items:start } }
+  </style>
 </head>
 <body>
-<h2 id="heading">pi-remote Deploy Verification</h2>
-<div class="card">
-  <label id="tok-label" for="tok">viewer token (read only from this input; never stored in URL, history, or Referer):</label>
-  <input id="tok" type="password" autocomplete="off" style="width:min(420px,100%);margin-left:8px">
-  <button id="go" type="button" style="margin-left:8px">Run Checks</button>
-  <span id="hint" class="warn" style="margin-left:8px"></span>
-</div>
-<div id="out" class="card">Enter token and click "Run Checks".</div>
-<h3 id="frame-heading">Live Page (same-origin)</h3>
-<iframe id="frame" src=""></iframe>
-<!-- Deployed by deploy-web.ps1 alongside the site; open http://<server>:7002/verify.html.
-     Must be opened from the same origin as the relay (file:// or other origins cannot read relay HTTP statuses without CORS). -->
-<script type="module">
-const I18N = {
-  "zh-CN": {
-    title: "pi-remote 部署验证",
-    tokLabel: "viewer token（只从输入框读，不进地址栏/浏览历史/Referer）：",
-    run: "开始检测",
-    initial: "填 token 后点「开始检测」。",
-    livePage: "实际页面（同源托管）",
-    needToken: "先填 viewer token",
-    crossOrigin: (base) => `本页不是从 relay 同源打开：下面的 HTTP 检测会全部显示 ERR。请打开 ${base}/verify.html`,
-    mainJs: "主 JS",
-    mainCss: "主 CSS",
-    assetMissing: (label) => `index.html 里找不到${label}（构建产物不完整？）`,
-    traversal: (p, st) => `路径穿越 ${p} → ${st}（非 200 即正确）`,
-    viewerAuth: (res) => `viewer 鉴权（token 来自输入框）→ ${res}`,
-    proto: (val) => `relay 协议版本 → ${val}`,
-    protoOk: (boot) => `v5（boot=${boot}）`,
-    protoOld: "旧版（没有 boot 字段，请重新 deploy-relay）",
-    rooms: (total, online) => `房间 ${total} 个，在线 ${online} 个`,
-    badToken: (res) => `错误 token → ${res}（rejected 才正确）`,
-    failSummary: (n) => `${n} 项未通过`,
-    passSummary: "全部通过",
-  },
-  en: {
-    title: "pi-remote Deploy Verification",
-    tokLabel: "viewer token (read only from this input; never stored in URL, history, or Referer):",
-    run: "Run Checks",
-    initial: "Enter token and click \"Run Checks\".",
-    livePage: "Live Page (same-origin)",
-    needToken: "Enter viewer token first",
-    crossOrigin: (base) => `This page is not opened from the relay origin: HTTP checks below will report ERR. Open ${base}/verify.html`,
-    mainJs: "Main JS",
-    mainCss: "Main CSS",
-    assetMissing: (label) => `${label} not found in index.html (incomplete build output?)`,
-    traversal: (p, st) => `Path traversal ${p} → ${st} (non-200 expected)`,
-    viewerAuth: (res) => `viewer auth (token from input) → ${res}`,
-    proto: (val) => `relay protocol version → ${val}`,
-    protoOk: (boot) => `v5 (boot=${boot})`,
-    protoOld: "legacy (missing boot field; re-run deploy-relay)",
-    rooms: (total, online) => `Rooms: ${total}, online: ${online}`,
-    badToken: (res) => `Invalid token → ${res} (rejected expected)`,
-    failSummary: (n) => `${n} check(s) failed`,
-    passSummary: "All checks passed",
-  },
-  ja: {
-    title: "pi-remote デプロイ検証",
-    tokLabel: "viewer token（この入力欄からのみ読み取り、URL・履歴・Referer には含めません）：",
-    run: "検証開始",
-    initial: "token を入力して「検証開始」をクリックしてください。",
-    livePage: "実際のページ（同一オリジン）",
-    needToken: "先に viewer token を入力してください",
-    crossOrigin: (base) => `このページは relay と同一オリジンで開かれていません。下の HTTP チェックは ERR になります。${base}/verify.html を開いてください`,
-    mainJs: "メイン JS",
-    mainCss: "メイン CSS",
-    assetMissing: (label) => `index.html に ${label} が見つかりません（ビルド成果物が不完全ですか？）`,
-    traversal: (p, st) => `パストラバーサル ${p} → ${st}（200 以外が正常）`,
-    viewerAuth: (res) => `viewer 認証（入力欄の token）→ ${res}`,
-    proto: (val) => `relay プロトコルバージョン → ${val}`,
-    protoOk: (boot) => `v5（boot=${boot}）`,
-    protoOld: "旧版（boot フィールドがありません。deploy-relay を再実行してください）",
-    rooms: (total, online) => `ルーム ${total} 件、オンライン ${online} 件`,
-    badToken: (res) => `不正な token → ${res}（rejected が正常）`,
-    failSummary: (n) => `${n} 件失敗`,
-    passSummary: "すべて成功",
-  },
-  ko: {
-    title: "pi-remote 배포 검증",
-    tokLabel: "viewer token (이 입력창에서만 읽으며 URL/기록/Referer에 저장되지 않음):",
-    run: "검사 시작",
-    initial: "token을 입력한 뒤 '검사 시작'을 누르세요.",
-    livePage: "실제 페이지 (동일 출처)",
-    needToken: "먼저 viewer token을 입력하세요",
-    crossOrigin: (base) => `이 페이지가 relay와 같은 출처에서 열리지 않았습니다. 아래 HTTP 검사는 모두 ERR로 표시됩니다. ${base}/verify.html 페이지를 여세요`,
-    mainJs: "메인 JS",
-    mainCss: "메인 CSS",
-    assetMissing: (label) => `index.html에서 ${label}을(를) 찾을 수 없습니다 (빌드 산출물이 불완전한가요?)`,
-    traversal: (p, st) => `경로 탐색 ${p} → ${st} (200이 아니면 정상)`,
-    viewerAuth: (res) => `viewer 인증 (입력창 token) → ${res}`,
-    proto: (val) => `relay 프로토콜 버전 → ${val}`,
-    protoOk: (boot) => `v5 (boot=${boot})`,
-    protoOld: "구버전 (boot 필드 없음, deploy-relay를 다시 실행하세요)",
-    rooms: (total, online) => `룸 ${total}개, 온라인 ${online}개`,
-    badToken: (res) => `잘못된 token → ${res} (rejected이면 정상)`,
-    failSummary: (n) => `${n}개 항목 실패`,
-    passSummary: "모두 통과",
-  },
-  es: {
-    title: "Verificación de despliegue de pi-remote",
-    tokLabel: "viewer token (solo se lee de este campo; no se envía a la URL, historial ni Referer):",
-    run: "Iniciar verificación",
-    initial: "Introduce el token y pulsa \"Iniciar verificación\".",
-    livePage: "Página real (mismo origen)",
-    needToken: "Introduce primero el viewer token",
-    crossOrigin: (base) => `Esta página no se abrió desde el origen del relay: las pruebas HTTP mostrarán ERR. Abre ${base}/verify.html`,
-    mainJs: "JS principal",
-    mainCss: "CSS principal",
-    assetMissing: (label) => `No se encontró ${label} en index.html (¿compilación incompleta?)`,
-    traversal: (p, st) => `Salto de ruta ${p} → ${st} (se espera distinto de 200)`,
-    viewerAuth: (res) => `autenticación viewer (token del campo) → ${res}`,
-    proto: (val) => `versión del protocolo relay → ${val}`,
-    protoOk: (boot) => `v5 (boot=${boot})`,
-    protoOld: "antigua (falta el campo boot; vuelve a ejecutar deploy-relay)",
-    rooms: (total, online) => `Salas: ${total}, en línea: ${online}`,
-    badToken: (res) => `token inválido → ${res} (se espera rejected)`,
-    failSummary: (n) => `${n} comprobación(es) fallida(s)`,
-    passSummary: "Todas las comprobaciones pasaron",
-  },
-  fr: {
-    title: "Vérification de déploiement pi-remote",
-    tokLabel: "viewer token (lu uniquement depuis ce champ ; jamais stocké dans l'URL, l'historique ni Referer) :",
-    run: "Lancer la vérification",
-    initial: "Saisissez le token puis cliquez sur « Lancer la vérification ».",
-    livePage: "Page réelle (même origine)",
-    needToken: "Saisissez d'abord le viewer token",
-    crossOrigin: (base) => `Cette page n'est pas ouverte depuis l'origine du relay : les vérifications HTTP renverront ERR. Ouvrez ${base}/verify.html`,
-    mainJs: "JS principal",
-    mainCss: "CSS principal",
-    assetMissing: (label) => `${label} introuvable dans index.html (build incomplet ?)`,
-    traversal: (p, st) => `Traversée de chemin ${p} → ${st} (différent de 200 attendu)`,
-    viewerAuth: (res) => `authentification viewer (token du champ) → ${res}`,
-    proto: (val) => `version du protocole relay → ${val}`,
-    protoOk: (boot) => `v5 (boot=${boot})`,
-    protoOld: "ancienne (champ boot absent ; relancez deploy-relay)",
-    rooms: (total, online) => `Salons : ${total}, en ligne : ${online}`,
-    badToken: (res) => `token invalide → ${res} (rejected attendu)`,
-    failSummary: (n) => `${n} vérification(s) échouée(s)`,
-    passSummary: "Toutes les vérifications ont réussi",
-  },
-};
-
-function matchLanguageTag(tag) {
-  if (typeof tag !== "string") return null;
-  const primary = tag.trim().toLowerCase().replace(/_/g, "-").split("-")[0];
-  if (primary === "zh") return "zh-CN";
-  if (primary === "ja") return "ja";
-  if (primary === "ko") return "ko";
-  if (primary === "es") return "es";
-  if (primary === "fr") return "fr";
-  if (primary === "en") return "en";
-  return null;
-}
-
-function resolveLang() {
-  try {
-    const env = JSON.parse(localStorage.getItem("pi_remote_pi_settings_v2") || "null");
-    const saved = env?.v === 1 && env.prefs && typeof env.prefs === "object" && !Array.isArray(env.prefs)
-      ? env.prefs.language
-      : null;
-    if (typeof saved === "string" && Object.hasOwn(I18N, saved)) return saved;
-  } catch {}
-  try {
-    const nav = typeof navigator !== "undefined" ? navigator : null;
-    if (nav) {
-      if (Array.isArray(nav.languages)) {
-        for (const entry of nav.languages) {
-          const matched = matchLanguageTag(entry);
-          if (matched) return matched;
-        }
-      }
-      return matchLanguageTag(nav.language) || "en";
-    }
-  } catch {}
-  return "en";
-}
-
-const LANG = resolveLang();
-const T = I18N[LANG] || I18N.en;
-document.documentElement.lang = LANG;
-document.title = T.title;
-document.getElementById("heading").textContent = T.title;
-document.getElementById("tok-label").textContent = T.tokLabel;
-document.getElementById("go").textContent = T.run;
-document.getElementById("out").textContent = T.initial;
-document.getElementById("frame-heading").textContent = T.livePage;
-
-const Q = new URLSearchParams(location.search);
-const BASE = (Q.get("base") || location.origin).replace(/\/$/, "");
-const WS = BASE.replace(/^http/, "ws") + "/";
-document.getElementById("frame").src = BASE + "/";
-
-const lines = [];
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
-const out = document.getElementById("out");
-function add(ok, text) { lines.push(`<div class="${ok?"ok":"bad"}">${ok?"✔":"✘"} ${esc(text)}</div>`); }
-function render() {
-  if (!lines.length) {
-    out.textContent = T.initial;
-    return;
-  }
-  const fails = lines.filter((l) => l.includes('class="bad"')).length;
-  out.innerHTML = lines.join("") + `<div class="${fails?"bad":"ok"}" style="margin-top:10px;font-weight:600">${fails ? T.failSummary(fails) : T.passSummary}</div>`;
-}
-
-if (location.protocol === "file:" || (Q.get("base") && new URL(BASE).origin !== location.origin)) {
-  add(false, T.crossOrigin(BASE));
-}
-
-async function get(url) {
-  try {
-    const r = await fetch(url, { cache: "no-store" });
-    return { status: r.status, text: await r.text() };
-  } catch (e) {
-    return { status: "ERR:" + e.message, text: "" };
-  }
-}
-
-document.getElementById("go").addEventListener("click", async () => {
-  const TOKEN = document.getElementById("tok").value.trim();
-  if (!TOKEN) {
-    document.getElementById("hint").textContent = T.needToken;
-    return;
-  }
-  document.getElementById("hint").textContent = "";
-  lines.length = 0;
-  render();
-
-  const index = await get(BASE + "/");
-  add(index.status === 200, `GET / → ${index.status}`);
-  const js = (index.text.match(/src="(\/assets\/index-[^"]+\.js)"/) || [])[1];
-  const css = (index.text.match(/href="(\/assets\/index-[^"]+\.css)"/) || [])[1];
-  for (const [label, p] of [[T.mainJs, js], [T.mainCss, css]]) {
-    if (!p) { add(false, T.assetMissing(label)); continue; }
-    const r = await get(BASE + p);
-    add(r.status === 200, `GET ${label} ${p} → ${r.status}`);
-  }
-  const ico = await get(BASE + "/favicon.svg");
-  add(ico.status === 200, `GET favicon.svg → ${ico.status}`);
-
-  const travPath = "/assets/..%2f..%2frelay%2fserver.js";
-  const trav = await get(BASE + travPath);
-  add(typeof trav.status === "number" && trav.status !== 200 && !/startRelay/.test(trav.text), T.traversal(travPath, trav.status));
-
-  const auth = await new Promise((res) => {
-    const ws = new WebSocket(WS);
-    const t = setTimeout(() => { try { ws.close(); } catch {} res({ result: "timeout" }); }, 12000);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", proto: 5, token: TOKEN }));
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === "auth_result") { clearTimeout(t); try { ws.close(); } catch {} res({ result: m.ok ? "ok" : (m.error || "rejected"), msg: m }); }
-    };
-    ws.onerror = () => { clearTimeout(t); res({ result: "ws-error" }); };
-  });
-  add(auth.result === "ok", T.viewerAuth(auth.result));
-  if (auth.result === "ok") {
-    const current = auth.msg.proto === 5 && !!auth.msg.boot && !!auth.msg.accountId;
-    add(current, T.proto(current ? T.protoOk(auth.msg.boot) : T.protoOld));
-    const rooms = Array.isArray(auth.msg.rooms) ? auth.msg.rooms : [];
-    add(true, T.rooms(rooms.length, rooms.filter((r) => r.online).length));
-  }
-
-  const authBad = await new Promise((res) => {
-    const ws = new WebSocket(WS);
-    const t = setTimeout(() => { try { ws.close(); } catch {} res("timeout"); }, 12000);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", proto: 5, token: "WRONG" }));
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === "auth_result") { clearTimeout(t); try { ws.close(); } catch {} res(m.ok ? "WRONGLY-ACCEPTED" : "rejected"); }
-    };
-    ws.onerror = () => { clearTimeout(t); res("ws-error"); };
-  });
-  add(authBad === "rejected", T.badToken(authBad));
-
-  render();
-});
-render();
-</script>
+  <main>
+    <header>
+      <span class="brand"><img alt="" src="./favicon.svg" width="28" height="28"> Pi Remote</span>
+      <a id="open" href="./">Open viewer</a>
+    </header>
+    <h1 id="heading">Connection check</h1>
+    <p id="origin"></p>
+    <section aria-labelledby="heading">
+      <div class="line"><span id="service">Relay</span><output id="health" aria-labelledby="service"></output></div>
+      <div class="line"><span id="page">Web files</span><output id="assets" aria-labelledby="page"></output></div>
+      <button type="button" id="retry">Check again</button>
+    </section>
+    <section aria-labelledby="account">
+      <div class="line"><strong id="account">Viewer sign-in</strong><output id="auth" aria-labelledby="account"></output></div>
+      <p id="note">Optional. The token goes only to this relay and is never saved.</p>
+      <form autocomplete="off" class="input">
+        <input id="tok" type="password" required autocomplete="off" aria-describedby="note" aria-label="Viewer token" placeholder="Viewer token">
+        <button type="submit" id="go" disabled>Check sign-in</button>
+      </form>
+    </section>
+    <noscript>Enable JavaScript to run the connection check.</noscript>
+  </main>
+  <script type="module" src="./verify.js"></script>
 </body>
 </html>

@@ -93,16 +93,59 @@ The relay's data lives at `/app/data`. Follow the [backup and recovery instructi
 
 ## 4. Updating an existing installation
 
-Use a trusted SSH alias with the deployment privileges required by the server. The examples use `private-relay`. For web verification, use your private HTTPS URL or open the SSH forward described in Section 1. The example assumes a local forward on port 7002.
+Use a trusted SSH alias with the deployment privileges required by the server. The examples use `private-relay`. Both clients require a trusted host key in `deploy/known_hosts`. Web updates verify the running viewer on the **server’s loopback listener** by default. There is no need to expose port 7002 or open a local SSH forward for that check.
 
 | Component | PowerShell | macOS or Linux |
 | --- | --- | --- |
 | Relay and systemd service | `.\deploy\deploy-relay.ps1 -Server private-relay` | `bash deploy/deploy-relay.sh --server private-relay` |
-| Viewer assets | `.\deploy\deploy-web.ps1 -Server private-relay -ViewerBase http://127.0.0.1:7002` | `bash deploy/deploy-web.sh --server private-relay --viewer-base http://127.0.0.1:7002` |
+| Viewer assets | `.\deploy\deploy-web.ps1 -Server private-relay` | `bash deploy/deploy-web.sh --server private-relay` |
 | Local Pi extension | `.\deploy\sync-extension.ps1` | `bash deploy/sync-extension.sh` |
 | Local device diagnostics | `node deploy\attach.cjs --doctor` | `node deploy/attach.cjs --doctor` |
 
 Check the dependencies and the matching client builds first. The relay scripts use the manifest in `deploy/relay-files.txt` and verify a SHA-256 checksum before installing the staged service and code under a deployment lock. They require an existing working Node.js installation and production dependencies. They do not refresh the maintenance tools, so keep a full matching release available separately.
+
+### Updating and recovering the viewer
+
+Run from the source checkout with the UI dependencies installed (`npm --prefix ui ci`). A local build
+check works without server access.
+
+```sh
+bash deploy/deploy-web.sh --plan
+```
+
+The PowerShell equivalent is `.\deploy\deploy-web.ps1 -Plan`. Both use the same Node.js client.
+The Linux server needs the normal relay runtime, a writable application directory, `flock`, `tar` and
+`sha256sum`. Use the site’s deployment account. The client builds into a private temporary directory,
+checks the packaged files and sends them over one SSH connection. The remote installer verifies both
+uploads and takes the same directory lock as a relay update. Account files, conversations and systemd
+configuration stay untouched.
+
+The default check uses `PI_REMOTE_VIEWER_PORT` from the remote environment or `/etc/pi-remote.env`,
+then `viewerPort` from `relay/config.json`, with 7002 as the default. For a reverse proxy or a server
+that binds only to a specific interface, pass `--viewer-base https://viewer.example` or
+`-ViewerBase https://viewer.example` to verify from the deployment computer. Use a credential-free
+URL without a query string or fragment. Verification checks protocol 5 health and compares the
+actual bytes of the HTML, entry scripts, stylesheets, icon, test page and one lazy chunk with the build.
+A response containing a fallback page or a stale script fails verification.
+
+Open `verify.html` on the deployed viewer to check the relay and static assets from a browser. These
+checks run without credentials. To check a viewer token too, enter it in the optional sign-in field.
+The page sends it only over the current relay’s WebSocket and clears it after submission. Use your
+trusted HTTPS address or a loopback connection. Never put a token in a deployment command or URL.
+
+On success, `web.prev` holds the previous site. Recent hashed assets remain available for seven days
+from their modification time so open tabs can finish loading. A failed check restores the original
+viewer. To undo a completed deployment, use `--rollback` (`-Rollback`). To recover an interrupted
+one without uploading another build, use `--recover` (`-Recover`).
+
+```sh
+bash deploy/deploy-web.sh --server private-relay --recover
+bash deploy/deploy-web.sh --server private-relay --rollback
+```
+
+These are separate operations. Run only the one that matches the state of the deployment.
+A normal update also resolves an unfinished change first. If another operator replaced the directory,
+the recovery check stops and preserves both copies for inspection.
 
 ### 4.1 Linux device kit
 

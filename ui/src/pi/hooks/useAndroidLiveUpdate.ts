@@ -297,13 +297,19 @@ export function useAndroidLiveUpdate(relay: Relay, enabled: boolean, privacy: bo
     relay.roomTurnEnds,
   ])
 
-  return {
+  // Updating a live notification must not invalidate every unrelated
+  // context consumer in a long conversation. Only replace the settings
+  // control when its target or permission actually changes.
+  const issue = useRef(relay.captureTransfer)
+  useLayoutEffect(() => { issue.current = relay.captureTransfer })
+  const authority = relay.viewerGrant
+  return useMemo<LiveDetailControl>(() => ({
     available: !!target,
     enabled: !!allowed,
     change(show) {
       if (!show || !target) return setPermission(null)
-      const current = relay.captureTransfer()
-      if (current()) setPermission({ target, authority: relay.viewerGrant, current })
+      const current = issue.current()
+      if (current()) setPermission({ target, authority, current })
     },
-  }
+  }), [target, authority, allowed])
 }

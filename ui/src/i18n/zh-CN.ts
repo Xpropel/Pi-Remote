@@ -4172,5 +4172,7 @@ export const ZH_CN: Record<string, string> = {
   "The original can still run while you edit it.": "编辑期间，原请求仍可能开始执行。",
   "Select edited text": "选中编辑后的文本",
   "The replacement requires new approval.": "替换后的请求需要重新审批。",
-  "The replacement will have no scheduled time.": "替换后的请求将取消定时。"
+  "The replacement will have no scheduled time.": "替换后的请求将取消定时。",
+  "Include viewer token in the app link": "在应用链接中包含查看令牌",
+  "Anyone with this link or QR code can connect as a viewer.": "任何拿到链接或二维码的人都能以查看者身份连接。"
 }

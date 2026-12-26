@@ -276,6 +276,7 @@
     "test/usage-contract.test.mjs",
     "test/usage-relay.test.mjs",
     "test/viewer-auth.test.js",
+    "test/web-release.test.cjs",
     "test/web-static.test.js"
   ]
 }

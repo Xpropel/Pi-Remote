@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { accessUpdate, adminAccess, authorizeWrites, managementAccess, viewerManagementFrame } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
-import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
+import { viewerEndpoints, isUpdateFrame, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
 import { QueryClient } from "./data/queryClient.ts"
 import { historyRevision, replacedRoomIds, retiredHistory } from "./data/sessionAccess.ts"
@@ -250,7 +250,8 @@ import { useRelayOutbox } from "./useRelayOutbox"
 import { hasQueuedWork } from "./outboxCleanup"
 import { useRelayTerminals } from "./useRelayTerminals"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
-import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
+import { detectLocalControllerMeta } from "./controllers.ts"
+import type { ControllerFeed } from "./data/controllerFeed.ts"
 import { localizeServerMessage } from "../i18n/serverMessages"
 import { parseRelayInput, relayDisplayHostFromUrl, adaptStorage, recordDiscoveredRelayEndpoints, scheduleEndpointProbe, RelayEndpointRotation, type RelayServerProfile } from "./relayEndpoint"
 import { hasTeamCredential, teamCredentialHint } from "./relayEndpoint"
@@ -422,7 +423,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   /** The inbox follows the roster revision, including after reconnect. */
   const [inbox, setInbox] = useState<InboxEntry[]>([])
   const inboxRef = useRef<InboxEntry[]>([])
-  const [remoteControllers, setRemoteControllers] = useState<RemoteControllersState>(EMPTY_CONTROLLERS_STATE)
   /** Local copy of schedules (design D §3): bucketed by room -- room_list entries replace snapshots,
    *  A scoped schedules update replaces the previews for one room. */
   const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>(EMPTY_SCHEDULES)
@@ -587,7 +587,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const endpointProbeRef = useRef(0)
   const endpointRotation = useRef(new RelayEndpointRotation())
   const [transport, setTransport] = useState<{ login: string; url: string } | null>(null)
-  const relayInstanceIdRef = useRef<{ primaryUrl: string; id: string } | null>(null)
   const profileStore = useMemo(() => adaptStorage(safeStore), [])
   const roomsRef = useRef<RoomInfo[]>([])
   const [channel] = useState(() => new CommandChannel())
@@ -1615,6 +1614,11 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       return
     }
     let signedIn = false
+    const rememberAddresses = (update: unknown) => {
+      if (!targetUrl || login !== loginSession.id || !viewerEndpoints.is(update) ||
+          update.accountId !== serverRef.current.accountId) return
+      recordDiscoveredRelayEndpoints(targetUrl, update, profileStore)
+    }
     let authUnavailable = false
     let reportedAck = ""
     let checkingEntry = false
@@ -2400,6 +2404,10 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       if (authUnavailable) return
       if (!signedIn && msg.type !== "auth_result" && msg.type !== "auth_challenge" && msg.type !== "error") return
       if (msg.type === "auth_result" && (signedIn || typeof msg.ok !== "boolean")) return
+      if (signedIn && msg.type === "update" && msg.op === "viewer.endpoints") {
+        if (isUpdateFrame(msg) && msg.op === "viewer.endpoints") rememberAddresses(msg.data)
+        return
+      }
       if (signedIn && msg.type === "update" && msg.op === "viewer.access") {
         const next = accessUpdate(serverRef.current, msg)
         const core = identityCoreRef.current
@@ -2497,6 +2505,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           serverRef.current = info
           setServer(info)
           if (authModeRef.current === "token" || loginSession.verifiedEntry) acceptLogin(targetUrl, connectingToken, info.serverName || undefined)
+          rememberAddresses(msg.endpoints)
           // Viewer identity post-auth (crypto Phase 2, design 3.2/3.5): once
           // per key-authed connection -- learn the account binding when the
           // relay states it, then either report our ACK fingerprint for the
@@ -2550,7 +2559,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
             () => serverRef.current, () => currentConnection() && authedRef.current,
             () => identityCoreRef.current, () => adminTokenRef.current,
           )
-          dataClient.connect(ws, channel, authorize, syncRoster.withdraw)
+          dataClient.connect(ws, channel, authorize, syncRoster.withdraw, info.accountId)
           const owner = profileOwner(relayId, info.accountId, login)
           profiles.connect(owner)
           const currentKey = () => {
@@ -2724,21 +2733,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         return
       }
       if (type === "buffer_replay" || type === "history") return
-      if (type === "controllers_state" || type === "controllers_update") {
-        const normalized = normalizeControllersPayload(msg)
-        setRemoteControllers(normalized)
-        if (safeStore && targetUrl) {
-          recordDiscoveredRelayEndpoints({
-            primaryUrl: targetUrl,
-            access: normalized.access,
-            isActive: () => !stopRef.current && endpointProbeRef.current === attempt && loginSession.id === login,
-            cachedRelayId: relayInstanceIdRef.current?.primaryUrl === targetUrl ? relayInstanceIdRef.current.id : "",
-            storage: profileStore,
-            onRelayId: (id) => { relayInstanceIdRef.current = { primaryUrl: targetUrl, id } },
-          })
-        }
-        return
-      }
       // ack / command_accepted are room-independent and must run **before** room filtering:
       // session may have swapped rooms (roomRef updated while ack still carries old room id).
       if (type === "ack") {
@@ -3075,7 +3069,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       endpointRotation.current.disconnected(activeWsUrl, { signedIn, authUnavailable, verifying: !!check && verifying })
       traffic.reset()
       navSync.disconnect()
-      setRemoteControllers(EMPTY_CONTROLLERS_STATE)
       // Old task list is untrustworthy after disconnect; rebuilt from events after reconnect to avoid stale state.
       setTaskSnapshot(EMPTY_TASK_SNAPSHOT)
       // Dialog waiting is live per-connection state: clear on disconnect, relay replays pending items on reconnect
@@ -3338,7 +3331,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     stopRef.current = true
     ++endpointProbeRef.current
     endpointRotation.current = new RelayEndpointRotation()
-    relayInstanceIdRef.current = null
     setTransport(null)
     resetLoginCrypto()
     rosterRef.current?.dispose()
@@ -3368,7 +3360,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     authedRef.current = false
     setToken("")
     setAuthed(false)
-    setRemoteControllers(EMPTY_CONTROLLERS_STATE)
     setEverConnected(false)
     setAuthError("")
     setStatus(t("Not connected"))
@@ -4929,8 +4920,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       removeSavedServer,
       restoreSavedServer,
       clearCustomServer,
-      remoteControllers: authed ? remoteControllers : EMPTY_CONTROLLERS_STATE,
-      refreshRemoteControllers: () => sendControllersGetFrame(wsRef.current),
+      controllerFeed: dataClient.controllers,
     } as {
       relayUrl?: string
       transportUrl?: string
@@ -4941,8 +4931,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       removeSavedServer?: (idOrUrl: string) => void
       restoreSavedServer?: (profile: RelayServerProfile) => void
       clearCustomServer?: () => void
-      remoteControllers?: RemoteControllersState
-      refreshRemoteControllers?: () => boolean
+      controllerFeed?: ControllerFeed
     }),
     getUsage,
     peekUsage,

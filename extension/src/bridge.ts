@@ -145,7 +145,10 @@ export class Bridge {
 
   exactExpiry: any = null;
 
-  sessionChange: { ws: unknown; sessionId: string; gen: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  sessionChange: {
+    ws: unknown; sessionId: string; gen: number; timer: ReturnType<typeof setTimeout>;
+    due: number; leaf?: { id?: string | null }; waiting?: boolean;
+  } | null = null;
 
   /** Only compare unchanged physical files prefetched during this connection. */
   prefetchedFiles: Map<string, { revision: string; uploadedAt: number }> = new Map();
@@ -625,7 +628,7 @@ export class Bridge {
     updateBridgePidRoom(this);
     this.sessionChanged();
   }
-  sessionChanged(flush = false) { bridgeSessionChanged(this, flush); }
+  sessionChanged(flush = false, write?: "user" | "assistant") { bridgeSessionChanged(this, flush, write); }
   mirror(source?: { branch?: any[]; ids?: string[] }): any[] | null { return bridgeMirror(this, source); }
   requestSync(reason: string, register = false) { return bridgeRequestSync(this, reason, register); }
   scheduleProbe(ms: number) { return bridgeScheduleProbe(this, ms); }

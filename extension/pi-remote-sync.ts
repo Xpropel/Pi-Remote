@@ -132,7 +132,8 @@ const PROTOCOL = {
     "usage.cancel": "The final cancelled usage.get request withdraws the active scan. A cancelled or late response cannot populate the aggregate cache.",
     "usage.activity.v1": "usage.get returns validated aggregate counters and snapshotId. A matching ifSnapshotId permits unchanged:true after checking access. Forced reads return a full report when available. No message bodies, paths, titles, provider keys or prices are allowed.",
     "viewer.live-replay": "After skipped streaming updates, repair the current visible reply without fetching history. In an encrypted room, the relay also requests one bounded preview on an active subscription, including delta subscriptions. The host responds to live_preview_request{room,requestId} with live_preview_result{room,requestId,ok,message?,partial?}. A successful reply contains a sealed pending assistant message at the last published character. Only still-subscribed waiters receive room_event.live_preview{resume:true,message,partial?}. A final event, generation change or disconnect invalidates pending previews. No ciphertext stream is concatenated or persisted.",
-    "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
+    "viewer.endpoints": "Receive endpoints {accountId,relayId,access} during sign-in and a viewer.endpoints update on advertised address changes. Verify the relay identity before using an alternative. No controller directory is included.",
+    "viewer.controllers": "Query controllers.watch with the authenticated account while a device list is visible. Initial data includes the connection's selfId. Subsequent controllers updates replace the list and access origins for this account. Cancel the query on exit. Only transient connection identifiers and display metadata are shared.",
     "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\", viewerId and the current viewerAdmin boolean to auth_result. A saved role change sends an update with op viewer.access only to the active connections of that account and viewer; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; a signed request requires adminBy equal to the authenticated viewer ID, adminTs within five minutes of relay time, and a new adminNonce of 8 to 128 characters. A management request cannot combine a token and a signature; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
     "crypto.content": "All authenticated v5 rosters indicate enc:0|1. A key-authenticated host first reports its account key fingerprint. A room_register without key metadata reserves a writer and returns a room_registered anchor with keyPending:true, msgCount, enc and existing keyInfo{ackFp,rckWrap} when encrypted. No viewer writes or host events are allowed until activation. Confirm exactly the stored key pointer after opening the room key, or declare a fresh pointer on a verified empty room. Existing plaintext history changes only by verified snapshot migration. Echoing an incorrect wrap is refused even with the same account fingerprint. An incomplete history is never a fresh room. Only crypto.content peers may send or receive sealed content. In an encrypted room, message bodies use {enc:1, role, h, ct} with h the HMAC-SHA256 of the canonical message and ct the base64 nonce, AES-256-GCM ciphertext and tag under the room key. Commands listed in sealedRoomCommands use {enc:1,binding,ct,cid?} to protect all arguments and successful results with the room key, including images and queue edits. Request payloads bind type=room.command, command, room, dedupeKey, binding, expected session fields and args. Result payloads bind type=room.result, command, room, binding and data. Only a protocol error code crosses on failure. The relay stores no content keys. A keyed writer migrating an existing plaintext history receives room_registered.migrationSource {rev,seq,count,nonce,hints} or migrationBlocked:true. Both ends independently hash the UTF-8 string pi-remote-migration-source-v1 followed by LF, room, LF, rev, LF, nonce, LF, and then canonical JSON plus LF for each original message in order. The writer supplies the lowercase SHA-256 hex sourceDigest in the migration trailer. A single frame uses {msgCount,lastHash,sourceDigest}. A paged writer sends snapshot.migration {id,baseRev,index,from,total,lastHash,final,sourceDigest} with a fixed key declaration and one nonempty page of sealed messages. Pages start at index and from zero and advance only on migration_progress {room,id,index,landed,lastHash}. No page replaces history until the final migration_result {room,id,ok,msgCount?,lastHash?,reason?}. A cancellation via migration_cancel {room,id}, ownership change, stale source, invalid sequence, idle expiry or storage limit discards uncommitted changes.",
     "crypto.dialog": "Interactive text encryption ((b+); depends on crypto.content): in enc rooms, devices declaring this cap seal dialog_open text fields (title/options/message/placeholder/prefill) into textEnc (RCK envelope {enc:1,ct}) and title separately into titleEnc (ACK envelope {enc:1,ct}), seal ui_prompt_start and ui_prompt_end titles into titleEnc (ACK envelope; both frames carry title symmetrically), and seal ext_notify message into messageEnc (RCK envelope {enc:1,ct}); structural fields (dialogId/kind/startedAt/timeout/minSelect/maxSelect/optionsTotal/answerable) remain plaintext on the frame; relay checks only envelope shape and length (limits dialogTextEncMax/dialogTitleEncMax/extNotifyEncMax), storing/forwarding/replaying verbatim while dropping any co-occurring plaintext text fields on sealed frames (without rejecting the dialog itself); waiting summaries (room_waiting and room_list waiting/waitingPrompt) and inbox ledger entries carry only titleEnc's ct string (limit inboxTitleEncMax) with no plaintext title, and inbox ask subkind entries (entry point ready, no producer yet) reserve titleEnc the same way; answer text self-negotiates with the prompt form: dialog_answer for sealed slots accepts only valueEnc/valuesEnc/noteEnc (ct strings decrypted by the bridge under the room's RCK before normal resolution), while any *Enc field on a plaintext slot or any plaintext value/values/note on a sealed slot returns bad_args without forwarding; dialog_close noteEnc is passed through verbatim from the answer noteEnc with relay checking only shape and length (replacing plaintext sanitization); viewers without this cap receive a degraded read-only card for sealed dialogs (textEnc/titleEnc and answerable stripped, structural fields only), with titleEnc and sealed answerable stripped from waiting summaries and inbox entries; plaintext rooms, legacy devices, and legacy relays behave identically byte-for-byte; ext_status text is outside this cap ((b++) candidate)",
@@ -8266,34 +8267,67 @@ export function bridgeIsRoomEncrypted(bridge: any, roomId: string | null): boole
 }
 
 // ================ [source: extension/src/bridge-manifest.ts] ================
+// Pi calls message_end before its JSONL append. A leaf id is enough to
+// notice another extension holding that hook open. Do not inspect the file
+// or enumerate entries from the terminal.
+function pendingLeaf(bridge: any, room: string) {
+  try {
+    const sm = bridge.ctx?.sessionManager;
+    if (sm?.getSessionId?.() !== room || !sm.getSessionFile?.()) return;
+    const id = sm.getLeafId?.();
+    return { id: id === null || typeof id === "string" ? id : undefined };
+  } catch { /* A switched or reloaded session can retire its context. */ }
+}
+
 // Only the device's attach process observes the whole library. A running
 // extension can invalidate its own room, without sending a path, title,
 // message, deletion, or a partial view of the other workspaces.
-export function bridgeSessionChanged(bridge: any, flush = false) {
+export function bridgeSessionChanged(bridge: any, flush = false, write?: "user" | "assistant") {
   if (!bridge.connected || !bridge.authed || bridge.closing || !bridge.roomId) return;
+  const { ws, roomId: sessionId, gen } = bridge;
+  const leaf = write && pendingLeaf(bridge, sessionId);
+  if (write && !leaf) return;
   const { deviceId } = deviceIdentity();
   if (!deviceId) return;
-  const { ws, roomId: sessionId, gen } = bridge;
-  const send = () => {
-    if (bridge.ws !== ws || !bridge.connected || !bridge.authed || bridge.closing ||
-        bridge.gen !== gen || bridge.roomId !== sessionId) return;
-    bridge.send({ type: "session_changed", deviceId, sessionId }, { essential: true });
-  };
-  const pending = bridge.sessionChange;
-  if (pending) {
-    // One trailing notification for a burst of related Pi hooks.
-    if (!flush && pending.ws === ws && pending.sessionId === sessionId && pending.gen === gen) return;
-    clearTimeout(pending.timer);
+  // Let a quick answer and ordinary tool bursts share the final 40ms
+  // notice. A slow reply still exposes the first question promptly.
+  const delay = write === "user" ? 250 : write === "assistant" ? 4000 : 40;
+  const due = Date.now() + delay;
+  const prior = bridge.sessionChange;
+  const same = prior && prior.ws === ws && prior.sessionId === sessionId && prior.gen === gen;
+  if (prior) {
+    if (!flush && same && !prior.waiting && prior.due <= due) {
+      // Keep the first deadline, but check the most recent write.
+      if (leaf) prior.leaf = leaf;
+      return;
+    }
+    clearTimeout(prior.timer);
     bridge.sessionChange = null;
+    if (flush && !same) return;
   }
+  const send = () => bridge.send({ type: "session_changed", deviceId, sessionId }, { essential: true });
   if (flush) return send();
   const timer = setTimeout(() => {
-    if (bridge.sessionChange?.timer !== timer) return;
+    const pending = bridge.sessionChange;
+    if (pending?.timer !== timer) return;
     bridge.sessionChange = null;
+    if (bridge.ws !== ws || !bridge.connected || !bridge.authed || bridge.closing ||
+        bridge.gen !== gen || bridge.roomId !== sessionId) return;
+    if (pending.leaf && pending.leaf.id !== undefined) {
+      const actual = pendingLeaf(bridge, sessionId);
+      if (!actual) return;
+      if (actual.id === pending.leaf.id) {
+        // Resume once Pi moves on to the next hook. No polling while
+        // another extension is waiting for user interaction.
+        pending.waiting = true;
+        bridge.sessionChange = pending;
+        return;
+      }
+    }
     send();
-  }, 40);
+  }, delay);
   timer.unref?.();
-  bridge.sessionChange = { ws, sessionId, gen, timer };
+  bridge.sessionChange = { ws, sessionId, gen, timer, due, leaf: leaf ?? (same ? prior.leaf : undefined) };
 }
 
 // ================ [source: extension/src/message-preview.ts] ================
@@ -9959,6 +9993,9 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
         bridge.finishImageAddress(null);
       }
       bridge.flushPending();
+      // Deliver a pending write while this socket still owns the old
+      // room. A registration with no writes can simply be superseded.
+      if (bridge.sessionChange?.leaf) bridge.sessionChanged(true);
       // Pending deliveries belong to the old session; fail them so a longer prefix match in the new session can't falsely confirm them
       if (bridge.roomId) bridge.abandonDeliveries("Target session changed; message was not injected");
       // Remote pending queue does not cross sessions: fail old pending items and start empty
@@ -10477,6 +10514,11 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   else if (t === "compaction_end") bridge.compacting = false;
   // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
+  if (t === "message_end" && (event.message?.role === "user" || event.message?.role === "assistant")) {
+    bridge.sessionChanged(false, event.message.role);
+  } else if (bridge.sessionChange?.waiting && (t === "context" || t === "turn_start" || t === "turn_end")) {
+    bridge.sessionChanged();
+  }
   trackLiveProgress(bridge, event);
   const delivered = bridge.trackDelivery(event);
   let ev: any;
@@ -15645,7 +15687,10 @@ export class Bridge {
 
   exactExpiry: any = null;
 
-  sessionChange: { ws: unknown; sessionId: string; gen: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  sessionChange: {
+    ws: unknown; sessionId: string; gen: number; timer: ReturnType<typeof setTimeout>;
+    due: number; leaf?: { id?: string | null }; waiting?: boolean;
+  } | null = null;
 
   /** Only compare unchanged physical files prefetched during this connection. */
   prefetchedFiles: Map<string, { revision: string; uploadedAt: number }> = new Map();
@@ -16125,7 +16170,7 @@ export class Bridge {
     updateBridgePidRoom(this);
     this.sessionChanged();
   }
-  sessionChanged(flush = false) { bridgeSessionChanged(this, flush); }
+  sessionChanged(flush = false, write?: "user" | "assistant") { bridgeSessionChanged(this, flush, write); }
   mirror(source?: { branch?: any[]; ids?: string[] }): any[] | null { return bridgeMirror(this, source); }
   requestSync(reason: string, register = false) { return bridgeRequestSync(this, reason, register); }
   scheduleProbe(ms: number) { return bridgeScheduleProbe(this, ms); }

@@ -1660,8 +1660,7 @@ test("long mobile output follows the tail, preserves a reader's position and kee
   await expect(article.locator(".pi-reply-source").first()).toHaveCount(1)
   const query = "Step 0090"
   expect(await phone.evaluate(q => {
-    const browser = window as Window & { find: (s: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean }
-    if (!browser.find(q, true, false, true)) return false
+    if (!("find" in window) || typeof window.find !== "function" || !window.find(q, true, false, true)) return false
     // The programmatic find API selects a range but does not always scroll
     // nested containers. Bring the hit onscreen as the browser UI would.
     getSelection()?.anchorNode?.parentElement?.scrollIntoView({ block: "center" })
@@ -1680,8 +1679,7 @@ test("long mobile output follows the tail, preserves a reader's position and kee
   const repeat = "Step 0550"
   expect(await transcript.evaluate(async (el, needle) => {
     await new Promise(requestAnimationFrame)
-    const browser = window as Window & { find: (s: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean }
-    if (!browser.find(needle, true, false, true)) return false
+    if (!("find" in window) || typeof window.find !== "function" || !window.find(needle, true, false, true)) return false
     const selection = getSelection()
     if (!selection?.rangeCount) return false
     const range = selection.getRangeAt(0)
@@ -2017,7 +2015,7 @@ test("a phone refreshes the active conversation without reloading its hidden lis
   returning = true
   const write = f.owner.start(p.id, { title: "Just before returning" })
   await changed.promise
-  await button(page, "Back").evaluate(node => node.click())
+  await button(page, "Back").evaluate((node: HTMLButtonElement) => node.click())
   await write
   await expect(button(page, "Just before returning")).toBeVisible()
   await page.evaluate(async () => {
@@ -4730,10 +4728,17 @@ test("pending replacement preserves a repeated-hour instant and makes the review
     await confirm(phone, "Edit request")
     await expect(draft).toHaveValue(original)
     await expect(button(phone, "Replace request")).toBeEnabled()
+    await expect(button(phone, "Cancel editing")).toBeInViewport({ ratio: 1 })
+    await expect(phone.getByText("The original can still run while you edit it.")).toBeInViewport({ ratio: 1 })
     await expect(field(phone, "Send at local time")).toHaveValue("2035-11-04T01:30")
     await expect(field(phone, "UTC offset")).toHaveValue(String(due - 42345))
   }
   await edit()
+  await button(phone, "Schedule message").tap()
+  await expect(phone.getByText("The replacement will have no scheduled time.")).toBeInViewport()
+  await button(phone, "Schedule message").tap()
+  await expect(field(phone, "UTC offset")).toBeInViewport({ ratio: 1 })
+  await expect(field(phone, "UTC offset")).toHaveValue(String(due - 42345))
   await button(phone, "Cancel editing").click()
   await expect(draft).toHaveValue("My unrelated draft")
   expect((await writer.call("tasks/" + old.id)).state).toBe("approval")
@@ -4818,7 +4823,10 @@ test("pending replacement cannot overtake dispatch and keeps both drafts after a
   await message.fill("Private draft")
   await page.getByRole("button", { name: /Tasks 1/ }).click()
   await confirm(page, "Edit request")
+  await page.setViewportSize({ width: 320, height: 480 })
   await message.fill("Edited while waiting")
+  await button(page, "Schedule message").click()
+  await field(page, "Send at local time").fill("2099-02-01T10:30")
   const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
   const target = f.api + "threads/" + th.id + "/tasks"
   await page.route(target, async route => {
@@ -4837,6 +4845,7 @@ test("pending replacement cannot overtake dispatch and keeps both drafts after a
     await expect(button(page, "Replace request")).toBeDisabled()
     await expect(page.locator(".pt-revision")).toContainText("This request changed")
     await expect(message).toHaveValue("Edited while waiting")
+    await expect(button(page, "Select edited text")).toBeInViewport({ ratio: 1 })
     await button(page, "Select edited text").click()
     expect(await message.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe("Edited while waiting")
     await page.getByRole("button", { name: /Tasks 1/ }).click()
@@ -4878,4 +4887,45 @@ test("pending replacement hides a stale review preview until the current page ar
   await expect(dialog(page)).toContainText("Revised proposal")
   await expect(button(page, "Approve")).toBeEnabled()
   await expect(button(page, "Edit request")).toHaveCount(0)
+})
+
+test("an offline reviewer cannot read or act on a superseded request after reconnecting", async ({ page, context }) => {
+  const f = await setup()
+  const p = await f.project("Reconnect", true)
+  const reviewer = await f.member("Reviewer")
+  await f.owner.edit(reviewer.member.id, { [p.id]: 35 })
+  const th = await f.owner.start(p.id, { title: "Planning" })
+  const first = await f.owner.submit(th.id, { message: "First version" })
+  await page.goto(f.base)
+  await login(page, reviewer.key)
+  await page.getByRole("button", { name: /Reconnect/ }).click()
+  await page.getByRole("button", { name: /Tasks 1/ }).click()
+  await expect(dialog(page)).toContainText("First version")
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(dialog(page)).not.toContainText("First version", { timeout: 1200 })
+  await expect(button(page, "Approve")).toBeDisabled()
+  const second = await f.owner.submit(th.id, {
+    message: "Second version ".repeat(100) + "Second ending",
+    replacePending: { taskId: first.id, taskRevision: first.revision },
+  })
+  await context.setOffline(false)
+  await expect(dialog(page)).toContainText("Second version", { timeout: 12000 })
+  await confirm(page, "View full request")
+  await expect(dialog(page)).toContainText("Second ending")
+  await button(page, "Add a reason").click()
+  await field(page, "Rejection reason").fill("Only applies to the second version")
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(dialog(page)).not.toContainText("Second ending", { timeout: 1200 })
+  await expect(button(page, "Reject")).toBeDisabled()
+  await f.owner.submit(th.id, {
+    message: "Third version",
+    replacePending: { taskId: second.id, taskRevision: second.revision },
+  })
+  await context.setOffline(false)
+  await expect(dialog(page)).toContainText("Third version", { timeout: 12000 })
+  await expect(field(page, "Rejection reason")).toHaveCount(0)
+  await expect(button(page, "Approve")).toBeEnabled()
+  await expect(dialog(page)).not.toContainText("Second version")
 })

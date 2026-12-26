@@ -329,6 +329,30 @@ const inboxChange = {
 export function isInboxMutation(op         )                                       {
   return op === "inbox.read" || op === "inbox.dismiss"
 }
+// Controller ids last for one authenticated connection. Only the first
+// result needs a self id. The same update can serve all observers of an
+// account, without revealing which room each connection is viewing.
+const controllerId = named("ControllerId", text(17, 17, /^ctrl_[0-9a-f]{12}$/))
+const controller = named("Controller", object({
+  id: controllerId, category: choices("web", "phone", "tablet"), appKind: choices("web", "android_app", "ios_app", "pwa"),
+  platform: choices("macos", "windows", "linux", "ios", "ipados", "android", "unknown"),
+  browser: text(0, 32), label: text(1, 80), version: text(0, 24), connectedAt: version,
+}))
+const controllerAddress = text(1, 2048, /^https?:\/\//)
+export const controllerAccess = named("ControllerAccess", object({
+  publicUrl: oneOf(literal(""), controllerAddress), lanUrls: list(controllerAddress, 32),
+  tailscaleUrl: optional(controllerAddress), tailscaleUrls: optional(list(controllerAddress, 32)),
+  ipv6Urls: optional(list(controllerAddress, 3)), viewerPort: integer(1, 65535), serverName: text(0, 64),
+}))
+const controllerFields = { accountId: id, revision: version, controllers: list(controller), access: controllerAccess }
+export const controllerUpdate = named("ControllerUpdate", object(controllerFields))
+const controllerWatch = {
+  params: object({ ifAccountId: id }),
+  data: named("ControllerWatch", object({ ...controllerFields, selfId: controllerId })),
+}
+
+export const viewerEndpoints = named("ViewerEndpoints", object({ accountId: id, relayId: token32, access: controllerAccess }))
+
 const rosterFields = {
   rosterRev: version, rooms: list(room), devices: list(device), inbox: list(inboxEntry),
   cleanupPending: bool, transportLimited: optional(bool),
@@ -703,6 +727,7 @@ export function isMcpData(op         , data         )                  {
 }
 
 const operations = {
+  "controllers.watch": controllerWatch,
   ...scheduleQueries,
   "mcp.servers": mcpServers,
   ...modelsQueries,
@@ -743,6 +768,8 @@ function frames(op         ) {
 }
 const envelopes = Object.fromEntries(names.map(op => [op, frames(op)]))
 const update = oneOf(
+  object({ type: literal("update"), op: literal("controllers"), data: controllerUpdate }),
+  object({ type: literal("update"), op: literal("viewer.endpoints"), data: viewerEndpoints }),
   object({ type: literal("update"), op: literal("schedules"), data: scheduleUpdate }),
   object({ type: literal("update"), op: literal("viewer.access"), data: viewerAccess }),
   object({ type: literal("update"), op: literal("mcp"), data: mcpChanged }),

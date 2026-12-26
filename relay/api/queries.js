@@ -136,6 +136,23 @@ class ViewerQueries {
         if (device?.accessFailed || policy.revision !== accessRevision) throw new ReadFailure("access_changed");
       }
       switch (frame.op) {
+        case "controllers.watch": {
+          if (this.directory) this.cancel(this.directory);
+          const watch = this._reader(frame);
+          this.directory = watch;
+          watch.cancel = () => {
+            scope.controllers.unwatch(socket);
+            this.directory = null;
+          };
+          try {
+            const data = scope.controllers.watch(socket, frame.params.ifAccountId);
+            if (!respond(socket, frame, config, data)) this.cancel(watch);
+          } catch (error) {
+            this.cancel(watch);
+            throw error;
+          }
+          return;
+        }
         case "schedules.create":
         case "schedules.cancel":
         case "schedules.list":

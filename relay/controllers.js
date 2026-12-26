@@ -1,26 +1,15 @@
 "use strict";
-/**
- * relay/controllers.js -- Online roster and deployment access origins for remote controllers (Web / Phone / Tablet / native App).
- *
- * Responsibilities (v2.2.2):
- *   1. Normalize each online viewer connection's controller profile from the auth handshake `client`
- *      field and HTTP `User-Agent` (category: web | phone | tablet; appKind: web | android_app | ios_app | pwa;
- *      platform / browser / label), never exposing IP, raw User-Agent, viewerToken, or adminToken.
- *   2. Aggregate the current online controller list and category counts `{ total, web, phone, tablet }`,
- *      marking `self: true/false` per recipient socket.
- *   3. Aggregate reachable deployment origins (`publicUrl`: configured / live Cloudflare ephemeral tunnel /
- *      local active tunnel state file; `lanUrls`: local IPv4 candidates excluding 198.18.0.0/15 proxy TUN
- *      fake IPs and loopback) for the Devices > Remote Controllers > Add Controller QR code.
- *
- * Self-contained under `relay/` with no dependency on `deploy/`, so cloud deployments shipping only
- * `relay/*.js` work out of the box.
- */
+// A controller describes one authenticated viewer connection. Present
+// the display metadata for this account and reachable deployment origins
+// only while a device list is open. Never publish room ids or credentials.
 const fs = require("node:fs");
 const os = require("node:os");
 const { keeperFile, viewerAddress, viewerIpv6Candidates, usesPinnedViewer, lanIpv6Candidates } = require("./access");
 const { isTailscaleIpv4, tailscaleInterfaces } = require("./tailscale");
 const crypto = require("node:crypto");
 const { hasCap, send } = require("./wire");
+const { ReadFailure } = require("./api/replies");
+const { controllerUpdate, controllerAccess, viewerEndpoints } = require("./api/contract.mjs");
 
 const VIRTUAL_IFACE_TOKENS = [
   "utun", "tun", "tap", "wg", "tailscale", "docker", "br-", "veth",
@@ -153,44 +142,21 @@ function createControllerMeta(clientHello, userAgent, options = {}) {
   const declaredLabel = cleanShortText(raw.label, 48);
   const label = declaredLabel || defaultControllerLabel({ category, appKind, platform, browser });
   const version = cleanShortText(raw.version, 24) || "";
-  const instanceId = cleanShortText(raw.instanceId, 64) || "";
   const id = "ctrl_" + crypto.randomBytes(6).toString("hex");
   const connectedAt = Number(options.now) || Date.now();
 
-  return { id, instanceId, category, appKind, platform, browser, label, version, connectedAt };
+  return { id, category, appKind, platform, browser, label, version, connectedAt };
 }
 
-/** Build the current online controllers snapshot and category counts, flagging `self` per recipient socket. */
-function buildControllersSnapshot(viewers, selfSocket) {
+function controllersFor(viewers, accountId) {
   const items = [];
-  const counts = { total: 0, web: 0, phone: 0, tablet: 0 };
-  for (const ws of viewers || []) {
-    if (!ws || ws.readyState !== 1) continue;
-    const st = ws._state;
-    if (!st || !st.authed) continue;
-    const meta = st.controller || createControllerMeta(st.client, ws._userAgent || "", { now: st.connectedAt });
-    if (!st.controller) st.controller = meta;
-    const category = VALID_CATEGORIES.has(meta.category) ? meta.category : "web";
-    counts.total += 1;
-    counts[category] += 1;
-    items.push({
-      id: meta.id,
-      category,
-      appKind: meta.appKind || "web",
-      platform: meta.platform || "unknown",
-      browser: meta.browser || "",
-      label: meta.label || defaultControllerLabel(meta),
-      version: meta.version || "",
-      connectedAt: meta.connectedAt || 0,
-      currentRoomId: ws._room && ws._room.id ? ws._room.id : null,
-      self: ws === selfSocket,
-    });
+  for (const ws of viewers) {
+    const state = ws?._state;
+    if (ws?.readyState !== 1 || !state?.authed || state.accountId !== accountId || !state.controller) continue;
+    const { id, category, appKind, platform, browser, label, version, connectedAt } = state.controller;
+    items.push({ id, category, appKind, platform, browser, label, version, connectedAt });
   }
-  items.sort((a, b) => {
-    if (a.self !== b.self) return a.self ? -1 : 1;
-    return (b.connectedAt || 0) - (a.connectedAt || 0);
-  });
-  return { controllers: items, counts };
+  return items.sort((left, right) => right.connectedAt - left.connectedAt);
 }
 
 function pidAlive(pid) {
@@ -270,6 +236,16 @@ function detectIpv6LanUrls(viewerPort, deps = {}) {
 
 /** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs + Tailscale + opt-in IPv6 LAN) for the Add Controller QR code. */
 function resolveDeploymentAccess(config, relayContext, deps = {}) {
+  // LAN, Tailscale and IPv6 must refer to the same interface snapshot.
+  // Avoid several synchronous OS lookups in a single directory change.
+  const interfaces = deps.networkInterfaces || os.networkInterfaces;
+  let snapshot;
+  deps = { ...deps, networkInterfaces() {
+    if (!snapshot) {
+      try { snapshot = interfaces() || {}; } catch { snapshot = {}; }
+    }
+    return snapshot;
+  } };
   const viewerPort = Number(deps.viewerPort || (relayContext && relayContext.viewerPort) || (config && config.viewerPort)) || 7002;
   const livePublic = normalizeAccessOrigin(relayContext && relayContext.publicUrl);
   const cfgPublic = normalizeAccessOrigin(config && config.publicUrl);
@@ -301,47 +277,131 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const serverName = cleanShortText((config && config.serverName) || "", 64);
   return {
     publicUrl,
-    lanUrls,
+    lanUrls: lanUrls.slice(0, 32),
     viewerPort,
     serverName,
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
-    ...(tailscaleUrls.length ? { tailscaleUrls } : {}),
+    ...(tailscaleUrls.length ? { tailscaleUrls: tailscaleUrls.slice(0, 32) } : {}),
     ...(ipv6Urls.length ? { ipv6Urls } : {}),
   };
 }
 
-/** Coalesce multiple connection changes in the same tick and broadcast the latest roster to controllers declaring `viewer.controllers` or subscribed. */
-function createControllersBroadcaster(rooms, config, relayContext, deps = {}) {
-  let scheduled = false;
-  return function broadcastControllers() {
-    if (scheduled) return;
-    scheduled = true;
+/** One watch per connection. Group by account before taking a snapshot
+ * and serialize once per group. A controller does not have to watch the
+ * directory in order to appear in it. */
+class ControllerDirectory {
+  constructor(rooms, config, context, deps = {}) {
+    this.rooms = rooms;
+    this.config = config;
+    this.context = context;
+    this.deps = deps;
+    this.watchers = new Map();
+    this.revision = 0;
+    this.addressChange = false;
+    this.dirty = new Set();
+    this.scheduled = false;
+  }
+
+  // The locations needed for automatic reconnection are independent of
+  // a directory subscription. Share one observation across a burst of
+  // handshakes, but never keep using it after an address change.
+  access() {
+    if (this.currentAccess) return this.currentAccess;
+    const access = resolveDeploymentAccess(this.config, this.context, this.deps);
+    if (!controllerAccess.is(access)) return null;
+    this.currentAccess = access;
     setImmediate(() => {
-      scheduled = false;
-      const recipients = [];
-      for (const ws of rooms.viewers) {
-        if (!ws || ws.readyState !== 1) continue;
-        if (hasCap(ws, "viewer.controllers") || ws._controllersSubscribed) recipients.push(ws);
+      if (this.currentAccess === access) this.currentAccess = null;
+    });
+    return access;
+  }
+
+  endpoints(accountId) {
+    const data = { accountId, relayId: this.context.relayId, access: this.access() };
+    return viewerEndpoints.is(data) ? data : null;
+  }
+
+  endpointsChanged() {
+    this.currentAccess = null;
+    this.addressChange = true;
+    this.changed();
+  }
+
+  snapshot(accountId, access) {
+    const controllers = controllersFor(this.rooms.viewers, accountId);
+    return { accountId, revision: ++this.revision, controllers, access };
+  }
+
+  watch(socket, accountId) {
+    const state = socket._state;
+    if (!hasCap(socket, "viewer.controllers")) throw new ReadFailure("unsupported");
+    if (!accountId || state?.accountId !== accountId || !state.authed || !state.controller ||
+        socket.readyState !== 1 || !this.rooms.viewers.has(socket)) throw new ReadFailure("session_switched");
+    const data = this.snapshot(accountId, this.access());
+    if (!controllerUpdate.is(data)) throw new ReadFailure("server_error");
+    this.watchers.set(socket, accountId);
+    return { ...data, selfId: state.controller.id };
+  }
+
+  unwatch(socket) {
+    this.watchers.delete(socket);
+  }
+
+  changed(accountId) {
+    if (!this.watchers.size && !this.addressChange) return;
+    if (accountId) this.dirty.add(accountId);
+    else for (const owner of this.watchers.values()) this.dirty.add(owner);
+    if (this.scheduled) return;
+    this.scheduled = true;
+    setImmediate(() => {
+      this.scheduled = false;
+      const dirty = this.dirty;
+      const changed = this.addressChange;
+      this.addressChange = false;
+      this.dirty = new Set();
+      if (this.rooms.disposed || this.rooms.shuttingDown) return;
+      const frames = new Map();
+      let access;
+      if (changed) {
+        for (const socket of this.rooms.viewers) {
+          const owner = socket._state?.accountId;
+          if (!owner || !socket._state.authed || socket.readyState !== 1 || !hasCap(socket, "viewer.endpoints")) continue;
+          if (!frames.has(owner)) {
+            const data = this.endpoints(owner);
+            frames.set(owner, data ? JSON.stringify({ type: "update", op: "viewer.endpoints", data }) : null);
+          }
+          const frame = frames.get(owner);
+          if (frame) send(socket, frame, this.config);
+        }
+        frames.clear();
       }
-      if (!recipients.length) return;
-      const access = resolveDeploymentAccess(config, relayContext, deps);
-      for (const ws of recipients) {
-        const snap = buildControllersSnapshot(rooms.viewers, ws);
-        send(ws, { type: "controllers_update", controllers: snap.controllers, counts: snap.counts, access }, config);
+      for (const [socket, owner] of this.watchers) {
+        const state = socket._state;
+        if (!state?.authed || socket.readyState !== 1 || state.accountId !== owner || !this.rooms.viewers.has(socket)) {
+          this.watchers.delete(socket);
+          continue;
+        }
+        if (!dirty.has(owner)) continue;
+        if (!frames.has(owner)) {
+          access ??= this.access();
+          const data = this.snapshot(owner, access);
+          frames.set(owner, controllerUpdate.is(data) ? JSON.stringify({ type: "update", op: "controllers", data }) : null);
+        }
+        const frame = frames.get(owner);
+        if (frame) send(socket, frame, this.config);
       }
     });
-  };
+  }
 }
 
 module.exports = {
   normalizeAccessOrigin,
   parseControllerFromUa,
   createControllerMeta,
-  buildControllersSnapshot,
   readActiveLocalTunnelUrl,
   detectLanUrls,
   detectTailscaleUrls,
   detectIpv6LanUrls,
   resolveDeploymentAccess,
-  createControllersBroadcaster,
+  ControllerDirectory,
 };

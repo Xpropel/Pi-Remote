@@ -693,3 +693,120 @@ test("model selections, branch changes and renames wake the sole catalog writer"
     assert.ok(!sent.some(f => f.type === "session_manifest"));
   }
 });
+
+function liveCatalog(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+  process.env.PI_REMOTE_DEVICE_ID = "desktop";
+  const bridge = new ext.Bridge(), sent = [];
+  t.after(() => { silence(bridge); delete process.env.PI_REMOTE_DEVICE_ID; });
+  const context = id => {
+    let seq = 0;
+    return {
+      cwd: "/tmp/demo", append() { seq++; },
+      sessionManager: {
+        getSessionId: () => id, getSessionFile: () => "/tmp/demo/" + id + ".jsonl",
+        getLeafId: () => seq ? "m" + seq : null, getBranch: () => [],
+      },
+    };
+  };
+  bridge.ws = fakeWs(sent);
+  bridge.connected = bridge.authed = true;
+  bridge.roomId = "live";
+  bridge.ctx = context(bridge.roomId);
+  const hints = () => sent.filter(frame => frame.type === "session_changed");
+  const end = (role, write = true) => {
+    bridge.forward({ type: "message_end", message: { role, timestamp: Date.now(), content: "local message" } });
+    // Pi 1.10 broadcasts the hook before appending the new entry.
+    if (write) bridge.ctx.append();
+  };
+  return { bridge, sent, hints, end, context, tick: ms => t.mock.timers.tick(ms) };
+}
+
+test("a slow first response makes the persisted question discoverable without waiting for the reply", t => {
+  const { bridge, hints, end, tick } = liveCatalog(t);
+  end("user");
+  tick(249);
+  assert.equal(hints().length, 0);
+  tick(1);
+  assert.deepEqual(hints(), [{ type: "session_changed", deviceId: "desktop", sessionId: "live" }]);
+  end("assistant");
+  bridge.sessionChanged(); // agent_settled
+  tick(40);
+  assert.equal(hints().length, 2);
+  tick(10000);
+  assert.equal(hints().length, 2);
+});
+
+test("a late first append waits for Pi to advance without polling or announcing an empty file", t => {
+  const { bridge, hints, end, tick } = liveCatalog(t);
+  bridge.sessionChanged(); // registration is still pending
+  end("user", false);
+  tick(5000);
+  assert.deepEqual(hints(), []);
+  assert.equal(bridge.sessionChange.waiting, true);
+  bridge.ctx.append();
+  bridge.forward({ type: "context", messages: [] });
+  tick(40);
+  assert.equal(hints().length, 1);
+  assert.equal(bridge.sessionChange, null);
+});
+
+test("quick turns use one hint and a sustained sequence of tool rounds stays bounded", t => {
+  const { bridge, hints, end, tick } = liveCatalog(t);
+  end("user");
+  end("assistant");
+  bridge.sessionChanged();
+  tick(40);
+  assert.equal(hints().length, 1);
+  for (let i = 0; i < 160; i++) {
+    end("assistant");
+    end("toolResult");
+    tick(50);
+  }
+  assert.equal(hints().length, 3, "two intermediate hints cover eight seconds of tool activity");
+  bridge.sessionChanged();
+  tick(40);
+  assert.equal(hints().length, 4);
+  tick(10000);
+  assert.equal(hints().length, 4);
+});
+
+test("switching rooms flushes only the pending write before binding and never reuses a stale callback", t => {
+  const { bridge, sent, hints, context, end, tick } = liveCatalog(t);
+  const prior = bridge.ctx;
+  end("user");
+  const next = context("other");
+  bridge.bindSession(next);
+  const first = sent.findIndex(frame => frame.type === "session_changed" && frame.sessionId === "live");
+  assert.ok(first >= 0 && first < sent.findIndex(frame => frame.type === "room_register" && frame.room.id === "other"));
+  tick(50);
+  assert.deepEqual(hints().map(f => f.sessionId), ["live", "other"]);
+  bridge.ctx = prior;
+  bridge.sessionChanged(false, "assistant");
+  tick(5000);
+  assert.equal(hints().length, 2);
+  bridge.ctx = next;
+  end("user");
+  const again = [];
+  bridge.ws = fakeWs(again);
+  tick(5000);
+  assert.equal(hints().length, 2);
+  assert.deepEqual(again.filter(f => f.type === "session_changed"), []);
+});
+
+test("the most recent append in a burst can finish late and in-memory sessions need no disk hint", t => {
+  const { bridge, hints, end, tick } = liveCatalog(t);
+  end("assistant");
+  tick(50);
+  end("user", false);
+  tick(500);
+  assert.deepEqual(hints(), []);
+  bridge.ctx.append();
+  bridge.forward({ type: "context", messages: [] });
+  tick(40);
+  assert.equal(hints().length, 1);
+  bridge.ctx.sessionManager.getSessionFile = () => undefined;
+  end("user");
+  tick(5000);
+  assert.equal(hints().length, 1);
+});

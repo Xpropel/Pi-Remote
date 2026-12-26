@@ -1418,3 +1418,275 @@ test("current registration status remains readable after server restart but an e
   assert(status.enrollmentVersion > expired.enrollmentVersion);
   assert.equal(status.project.expires, issued.expires);
 });
+
+test("repeated filtered activity reads include new matching rows, page normally and recheck the current administrator", async t => {
+  const f = await service(t);
+  const p = await f.project("Activity");
+  const member = await f.member("Observer");
+  await f.owner.edit(member.member.id, {}, { role: "admin" });
+  const reader = await f.login(member.key);
+  const path = "admin/audit?q=V%C3%A9ra&labels=create_session";
+  const first = await reader.call(path);
+  assert.deepEqual(first.items, []);
+  await f.owner.start(p.id, { title: "First" });
+  const next = await reader.call(path);
+  assert.deepEqual(next.items.map(row => row.action), ["create_session"]);
+  const unrelated = await f.login(f.owner.key);
+  assert.deepEqual(await reader.call(path), next);
+  const newcomer = await f.member("Véra");
+  const added = await reader.call(path);
+  assert(added.items.some(row => row.target === newcomer.member.id && row.targetName === "Véra"));
+  assert.deepEqual(added.items.at(-1), next.items[0]);
+  assert.deepEqual(await unrelated.call(path), added);
+  assert.deepEqual(await reader.call("admin/audit?q=V%C3%A9ra"), {
+    ...added, items: added.items.filter(row => row.action !== "create_session"),
+  });
+  assert.deepEqual(await reader.call(path), added);
+
+  for (let i = 0; i < 42; i++) await f.owner.start(p.id, { title: "New " + i });
+  const latest = await reader.call(path);
+  assert.equal(latest.items.length, 40);
+  assert(latest.page.next);
+  const earlier = await reader.call(path + "&before=" + latest.page.next);
+  assert.deepEqual(earlier.items.slice(2), added.items);
+  assert.deepEqual(await reader.call(path + "&after=" + earlier.page.previous), latest);
+  await f.owner.edit(member.member.id, {}, { role: "member" });
+  await reader.call(path, null, 401);
+  await (await f.login(member.key)).call(path, null, 403);
+});
+
+test("message search reads short rows together and never loads a body beyond the exact UTF-8 page boundary", t => {
+  const { searchMessages } = require("../team/message-search");
+  const { limits } = require("../team/protocol/models.mjs");
+  const { performance } = require("node:perf_hooks");
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    const thread = setup.thread(1);
+    const add = (i, body) => {
+      const key = setup.thread(i + 500);
+      db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+        VALUES(?,?,?,?,1,?,1,?,'',?,'done')`, key, key, key, actor.id, setup.projectId, thread, Date.now());
+      db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'assistant','Pi',?,?)",
+        thread, key, body, Date.now());
+    };
+    db.write(() => {
+      for (let i = 0; i < limits.searchRows; i++) add(i, "计划 " + i);
+    });
+    // Exercise the row and byte boundaries independently of machine speed.
+    t.mock.method(performance, "now", () => 0);
+    const read = t.mock.method(db, "statement");
+    const request = { projectRevision: 1, term: "Boundary" };
+    const scan = cursor => searchMessages(store, actor, thread, { ...request, cursor });
+    const compact = scan();
+    assert.equal(compact.scan.count, limits.searchRows);
+    assert.equal(compact.page.next, null);
+    assert(read.mock.calls.filter(call => call.arguments[0].includes("FROM messages")).length <= 3);
+    const full = Math.floor(limits.searchBytes / limits.responseBytes);
+    const tail = limits.searchBytes % limits.responseBytes;
+    const marker = "边界 Boundary";
+    db.write(() => {
+      add(300, "Boundary outside");
+      add(301, marker + "a".repeat(tail - Buffer.byteLength(marker)));
+      for (let i = 0; i < full; i++) add(302 + i, "b".repeat(limits.responseBytes));
+    });
+    const large = scan();
+    assert.equal(large.scan.bytes, limits.searchBytes);
+    assert.equal(large.scan.count, full + 1);
+    assert.equal(large.items.length, 1);
+    assert.equal(large.items[0].prefix, "边界 ");
+    assert.equal(large.items[0].newer, large.scan.last + 1);
+    assert(large.page.next);
+    const earlier = scan(large.page.next);
+    assert.equal(earlier.scan.first, large.scan.last - 1);
+    assert.equal(earlier.items[0].suffix, " outside");
+    assert.equal(earlier.items[0].newer, large.scan.last);
+  } finally { db.close(); }
+});
+
+test("sparse activity filters belong to a live administrator and the current directory, never the database file", t => {
+  const { cleanupTeam } = require("../team/cleanup");
+  const { readFileSync } = require("node:fs");
+  const { databaseFile } = require("../team/database");
+  const setup = seed(t, 1);
+  const file = databaseFile(setup.dir);
+  const db = openTeam(setup.dir);
+  const query = { q: "Véra" };
+  const cleanup = { labels: ["clear_private_tasks"] };
+  let expected;
+  try {
+    const store = new TeamStore(db);
+    const login = () => store.session(store.login({ key: setup.first.key }).session);
+    const owner = login();
+    const activity = () => store.auditPage(owner, query);
+    const ticket = store.invite(owner, { name: "Author", proof: setup.first.key, operationId: randomUUID() });
+    const member = store.join({ name: ticket.name, code: ticket.code });
+    store.login({ key: member.key });
+    db.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const bytes = readFileSync(file);
+    const changes = () => db.one("SELECT total_changes() AS n").n;
+    const before = changes();
+    assert.deepEqual(activity().items, []);
+    assert.deepEqual(activity().items, []);
+    assert.equal(changes(), before);
+    assert.deepEqual(readFileSync(file), bytes);
+    assert(!JSON.stringify([...store.auditWindows]).includes(query.q));
+
+    // The administration UI has no rename operation. Simulate a directory
+    // update under the same revision guard used by membership and projects.
+    db.write(() => {
+      db.run("UPDATE members SET name=? WHERE id=?", query.q, ticket.id);
+      store.bump();
+    });
+    const named = activity();
+    assert(named.items.some(row => row.target === ticket.id));
+    db.write(() => {
+      db.run("UPDATE members SET name=? WHERE id=?", ticket.name, ticket.id);
+      db.run("UPDATE projects SET name=? WHERE id=?", query.q, setup.projectId);
+      store.bump();
+    });
+    const project = activity();
+    assert(project.items.some(row => row.target === setup.projectId));
+    assert(!project.items.some(row => row.target === ticket.id));
+    assert.throws(() => db.write(() => {
+      db.audit(null, "publish_files", setup.projectId);
+      assert.equal(activity().items.length, project.items.length + 1);
+      throw new Error("rollback");
+    }), /rollback/);
+    assert.deepEqual(activity(), project);
+
+    db.write(() => {
+      for (let i = 0; i < 550; i++) {
+        const id = setup.thread(500 + i);
+        db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+          VALUES(?,?,?,?,1,?,1,?,'Old prompt',?,'failed')`, id, id, id, ticket.id, setup.projectId, setup.thread(1), Date.now());
+        db.audit(null, "failed", id);
+      }
+      db.audit(null, "publish_files", setup.projectId);
+    });
+    expected = activity();
+    assert.equal(expected.items.length, project.items.length + 1);
+    assert.deepEqual(expected, new TeamStore(db).auditPage(owner, query));
+    assert.deepEqual(store.auditPage(owner, cleanup).items, []);
+
+    const setRole = role => {
+      const status = store.memberStatus(owner, ticket.id);
+      store.edit(owner, ticket.id, {
+        proof: setup.first.key, memberRevision: status.member.revision, impact: status.member.impact,
+        account: { active: true, role, version: status.version },
+      });
+    };
+    setRole("admin");
+    const former = store.session(store.login({ key: member.key }).session);
+    assert.deepEqual(store.auditPage(former, query), expected);
+    setRole("member");
+    const ordinary = store.session(store.login({ key: member.key }).session);
+    const reader = login();
+    assert.deepEqual(store.auditPage(reader, query), expected);
+    store.logout(reader);
+    const probes = t.mock.method(store.auditWindows, "get");
+    assert.throws(() => store.auditPage(reader, query), { code: "unauthorized" });
+    assert.throws(() => store.auditPage(former, query), { code: "unauthorized" });
+    assert.throws(() => store.auditPage(ordinary, query), { code: "forbidden" });
+    assert.equal(probes.mock.callCount(), 0);
+  } finally { db.close(); }
+  const preview = cleanupTeam(setup.dir);
+  assert.equal(preview.tasks, 550);
+  cleanupTeam(setup.dir, { confirm: preview.confirmation });
+  const reopened = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(reopened);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    assert.equal(store.auditWindows.size, 0);
+    assert.deepEqual(store.auditPage(owner, query), expected);
+    assert.equal(store.auditPage(owner, cleanup).items.length, 1);
+    assert.equal(store.auditPage(owner, cleanup).items.length, 1);
+  } finally { reopened.close(); }
+});
+
+test("transcript pages materialize only visible messages in either direction, including an exact UTF-8 fit", t => {
+  const setup = seed(t, 2);
+  const { limits } = require("../team/protocol/models.mjs");
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    const thread = setup.thread(1);
+    const full = "界".repeat(limits.responseBytes / 3);
+    const boundary = "📝".repeat((limits.historyBytes - 2 * limits.responseBytes) / 4);
+    const messages = [full, boundary, full, ...Array(40).fill("Short"), full];
+    db.write(() => {
+      for (const [index, body] of messages.entries()) {
+        const id = setup.thread(500 + index);
+        db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+          VALUES(?,?,?,?,1,?,1,?,'',?,'done')`, id, id, id, owner.id, setup.projectId, thread, Date.now());
+        db.run(`INSERT INTO messages(seq,thread,job,role,author,body,created,stop_reason)
+          VALUES(?,?,?,'assistant','Pi',?,?,?)`, 101 + index, thread, id, body, Date.now(), index === 1 ? "length" : null);
+      }
+    });
+    const loaded = [];
+    const record = row => { if (row.body) loaded.push(row.seq); };
+    const iterate = db.iterate.bind(db), all = db.all.bind(db);
+    t.mock.method(db, "iterate", function* (...args) {
+      for (const row of iterate(...args)) { record(row); yield row; }
+    });
+    t.mock.method(db, "all", (...args) => {
+      const rows = all(...args);
+      rows.forEach(record);
+      return rows;
+    });
+    const read = (query, start, end) => {
+      loaded.length = 0;
+      const page = store.history(owner, thread, query);
+      assert.equal(page.items.length, end - start + 1);
+      assert(page.items.every((row, i) => row.body === messages[start - 1 + i]));
+      assert.deepEqual(loaded.sort((a, b) => a - b), page.items.map(row => row.seq));
+      return page;
+    };
+    const front = read({ after: "100" }, 1, 3);
+    assert.deepEqual(front.page, { previous: "103", next: null });
+    assert.equal(front.items[1].stopReason, "length");
+    assert(!("stopReason" in front.items[0]));
+    const middle = read({ after: front.page.previous }, 4, 43);
+    assert.deepEqual(middle.page, { previous: "143", next: "104" });
+    assert.deepEqual(read({ before: "144" }, 4, 43), middle);
+    assert.deepEqual(read({ before: middle.page.next }, 1, 3), front);
+    assert.deepEqual(read({ since: "143" }, 44, 44).page, { previous: null, next: null });
+    assert.deepEqual(read({ since: "144" }, 45, 44).items, []);
+    assert.deepEqual(read({}, 5, 44).page, { previous: null, next: "105" });
+    assert.deepEqual(store.history(owner, setup.thread(2)).items, []);
+  } finally { db.close(); }
+});
+
+test("restart reconciliation scans active work and interrupts only dispatched requests", t => {
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const login = store.login({ key: setup.first.key });
+    const owner = store.session(login.session);
+    const states = ["running", "approval", "queued", "done", "failed", "interrupted", "cancelled"];
+    db.write(() => {
+      for (const [index, state] of states.entries()) {
+        const id = setup.thread(100 + index);
+        db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,dispatched)
+          VALUES(?,?,?,?,1,?,1,?,?,?,?,?)`, id, id, id, owner.id, setup.projectId, setup.thread(1),
+          "Message " + index, Date.now(), state, state === "running" ? Date.now() : null);
+      }
+    });
+    const requests = t.mock.method(db, "run");
+    store.reconcile();
+    assert(!store.session(login.session));
+    const sql = requests.mock.calls.find(call => call.arguments[0].includes("server_restart")).arguments[0];
+    assert(db.all("EXPLAIN QUERY PLAN " + sql).some(row => row.detail.includes("active_page")));
+    const rows = () => db.all("SELECT revision,state,issue FROM jobs ORDER BY seq");
+    const result = rows();
+    assert.deepEqual(result.map(row => row.state), ["interrupted", ...states.slice(1)]);
+    assert.equal(result[0].issue, "server_restart");
+    assert.deepEqual(result.map(row => row.revision), [2, 1, 1, 1, 1, 1, 1]);
+    store.reconcile();
+    assert.deepEqual(rows(), result);
+  } finally { db.close(); }
+});

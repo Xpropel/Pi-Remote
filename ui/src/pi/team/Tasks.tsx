@@ -62,8 +62,8 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
     lastPage.current = pager.position
     if (focus) hide.current?.focus({ preventScroll: true })
   }, [pager.position, focus, status, list])
-  // A replacement can leave the review count unchanged. Remove the
-  // previous text during revalidation, retaining its layout so unrelated
+  // A replacement can leave the review count unchanged. Hide the text
+  // while disconnected or revalidating. Keep its height so unrelated
   // activity does not move a reader through a long request.
   useLayoutEffect(() => {
     if (section !== "reviews" || !list.current || typeof ResizeObserver === "undefined") return
@@ -134,7 +134,7 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
           )}
           {visible.map(item => (
             <TaskCard key={item.id + item.revision} item={item} client={client} project={cardProject}
-              current={!error && generation === channel.tasks} {...actions} />
+              current={channel.connected && !error && generation === channel.tasks} {...actions} />
           ))}
         </>
       )}
@@ -176,7 +176,7 @@ function TaskDetail({ item, client, channel, project, open, close, explain }: Ta
   const current = !error && !!row && row.revision === item.revision && row.state === item.state && !!matches
   return (
     <TaskCard client={client} project={project} open={open} item={item}
-      current={current && status.generation === channel.tasks + attempt}
+      current={channel.connected && current && status.generation === channel.tasks + attempt}
       detail={{ prompt: current ? payload : undefined, explain, error, retry: () => retry(n => n + 1) }}
       refresh={() => channel.changed(project.id, "tasks")} completed={close} />
   )

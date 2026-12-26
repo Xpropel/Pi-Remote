@@ -7,6 +7,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | Goal | Request |
 | --- | --- |
 | Read the current roster, including devices and access revisions | `roster.get` |
+| Observe connected browsers, phones and tablets | `controllers.watch` |
 | Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
 | Read an ordered page or one session | `sessions.list`, `sessions.get` |
 | Search metadata or ask a computer for text matches | `sessions.search`, `sessions.searchContent` |
@@ -89,6 +90,35 @@ A mutation requires a unique `idempotencyKey` of 16–64 ASCII letters, digits, 
 Retry only an unchanged intent with its original key. Reusing the key for a changed edit returns `idempotency_conflict`. The relay reserves the identity before dispatch. It may replay a recent successful result. A retained `already_applied` or `result_unknown` receipt calls for reading the current state before taking another action. After a revision conflict, show the newer state and let the user review the edit. Never silently overwrite another person's changes.
 
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
+
+## Online devices and connection addresses
+
+Advertise `viewer.controllers` and open one live query when the viewer displays the Devices page.
+The initial result identifies the current connection with `selfId`. Mark the matching controller,
+and derive category totals from the rows. The IDs are per connection. A reconnect has a new ID.
+
+```json
+{"type":"query","id":"devices1","op":"controllers.watch","params":{"ifAccountId":"admin"}}
+```
+
+A live `update` with `op:"controllers"` replaces the controller list and access addresses for that account.
+Check the account and increasing revision, and keep the initial `selfId`. The rows carry display
+metadata only. They omit room IDs, IP addresses, credentials and persistent browser identifiers.
+The last component that closes the list releases the watch. A manual refresh starts a new query.
+
+```json
+{"type":"cancel","id":"devices1","op":"controllers.watch"}
+```
+
+A viewer can independently advertise `viewer.endpoints`. Its successful sign-in includes
+`endpoints:{accountId,relayId,access}`. A `viewer.endpoints` update carries the same fields whenever
+the relay changes its advertised addresses, even with the Devices page closed. Replace saved alternatives
+with the latest set, including an empty set. Check each alternate’s `/healthz` relay ID before considering it
+for reconnection. This public ID helps route a connection. Authentication still requires a credential.
+
+The Add controller panel starts with the server URL alone. One-scan join includes the viewer token.
+An app link includes it only if the sender explicitly checks the option for that address. Treat any
+link, QR image or exported PNG containing a token as a credential.
 
 ## Inbox receipts
 

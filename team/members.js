@@ -4,6 +4,8 @@ const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqu
 const { page, search } = require("./pages");
 const { id: resourceId, initialGrants, limits, memberEdit, required, searchKey } = require("./protocol/models.mjs");
 
+const AUDIT_WINDOWS = 8;
+const AUDIT_DELTA = 512;
 const INVITE_LIFETIME = 24 * 60 * 60 * 1000;
 const CLAIM_LIFETIME = 15 * 60 * 1000;
 const requireAdmin = actor => check(actor?.role === "admin", "forbidden", 403);
@@ -33,7 +35,7 @@ const reviewCount = `CASE WHEN ${reviewing} THEN (SELECT count(*) ${pendingRevie
 function auditSearch(query) {
   const key = query.q && searchKey(query.q);
   if (key && resourceId.is(key)) {
-    return { sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] };
+    return { exact: true, sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] };
   }
   const terms = [], args = [];
   let prefix = "";
@@ -78,6 +80,7 @@ const memberEntry = row => ({
 class Membership {
   constructor(db, options = {}) {
     this.db = db;
+    this.auditWindows = new Map();
     this.id = db.team().id;
     this.requireAdminProof = options.requireAdminProof !== false;
   }
@@ -154,11 +157,15 @@ class Membership {
     const row = this.db.one("SELECT key_hash FROM members WHERE id=? AND active=1 AND revision=?", actor.id, actor.revision);
     check(row && matches(secretHash("member", this.id, proof), row.key_hash), "verify_key", 403);
   }
-  authorizeAdmin(actor, proof) {
+  currentAdmin(actor) {
     requireAdmin(actor);
     const current = actor.hash && this.lookup(actor.hash);
     check(current && current.id === actor.id && current.revision === actor.revision, "unauthorized", 401);
     requireAdmin(current);
+    return current;
+  }
+  authorizeAdmin(actor, proof) {
+    const current = this.currentAdmin(actor);
     if (this.requireAdminProof || proof !== undefined) this.verify(current, proof);
   }
   guard(actor, body) {
@@ -314,16 +321,41 @@ class Membership {
   }
 
   auditPage(actor, query = {}) {
-    requireAdmin(actor);
+    this.currentAdmin(actor);
     const filter = auditSearch(query);
-    return page(this.db, actor, query, {
+    // The live activity view refreshes its first page during every burst.
+    // Audit rows only append. For a sparse result, re-read those sequence
+    // numbers and new entries under the same filter and current authority.
+    // The key binds the filter to a login and directory version. Keep no
+    // names, search terms or display rows. Ignore uncommitted snapshots.
+    let key, head, narrow = "";
+    if (!query.before && !query.after && filter.sql && !filter.exact && !this.db.db.isTransaction) {
+      const { version, latest } = this.db.one(
+        "SELECT version,(SELECT coalesce(max(seq),0) FROM audit) AS latest FROM team WHERE singleton=1");
+      head = latest;
+      key = digest(JSON.stringify([actor.id, actor.revision, actor.hash, version, query.q, query.labels]));
+      const prior = this.auditWindows.get(key);
+      if (prior && head >= prior.head && head - prior.head <= AUDIT_DELTA) {
+        narrow = " AND a.seq IN (SELECT value FROM json_each(?) UNION ALL SELECT seq FROM audit WHERE seq>?)";
+        filter.args.push(prior.rows, prior.head);
+      }
+    }
+    const result = page(this.db, actor, query, {
       kind: "audit", target: query.labels, prefix: filter.prefix,
       fields: `a.seq,a.created,a.action,a.target,a.version,m.name AS actor,
         coalesce(person.name,p.name) AS targetName,related.name AS relatedMember,a.request_id AS requestId`,
       source: `FROM audit a LEFT JOIN members m ON a.actor=m.id LEFT JOIN members person ON person.id=a.target
         LEFT JOIN projects p ON p.id=a.target LEFT JOIN members related ON related.id=a.related_member
-        WHERE 1` + filter.sql, args: filter.args,
+        WHERE 1` + filter.sql + narrow, args: filter.args,
     });
+    if (key) {
+      this.auditWindows.delete(key);
+      if (!result.page.next) {
+        if (this.auditWindows.size >= AUDIT_WINDOWS) this.auditWindows.delete(this.auditWindows.keys().next().value);
+        this.auditWindows.set(key, { head, rows: JSON.stringify(result.items.map(row => row.seq)) });
+      }
+    }
+    return result;
   }
 
   bump() { this.db.run("UPDATE team SET version=version+1"); }

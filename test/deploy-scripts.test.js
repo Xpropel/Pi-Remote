@@ -10,12 +10,6 @@ const { spawnSync } = require("node:child_process");
 const DEPLOY = path.join(__dirname, "..", "deploy");
 const read = (name) => fs.readFileSync(path.join(DEPLOY, name), "utf8").replace(/\r\n/g, "\n");
 
-function psBodies(name) {
-  const out = {};
-  for (const m of read(name).matchAll(/\$(\w+)Body = @'\n([\s\S]*?)\n'@/g)) out[m[1].toUpperCase()] = m[2];
-  return out;
-}
-
 function relayBody(name) {
   const text = read("lib/relay-release.sh");
   const start = text.indexOf(name + "() (\n");
@@ -32,31 +26,6 @@ function shBodies(name) {
   return out;
 }
 
-function psFunction(source, name) {
-  const start = source.indexOf(`function ${name}`);
-  assert.ok(start >= 0, `PowerShell function ${name} not found`);
-  return braceBlockFrom(source, start);
-}
-
-function braceBlockFrom(source, start) {
-  const open = source.indexOf("{", start);
-  assert.ok(open >= 0, "opening brace { not found");
-  let depth = 0;
-  for (let i = open; i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}") {
-      depth--;
-      if (depth === 0) return source.slice(open, i + 1);
-    }
-  }
-  assert.fail("PowerShell code block is not closed");
-  return "";
-}
-
-/**
- * Static check for .ps1: BOM, no CR, paired here-strings, and balanced brackets outside strings/comments.
- * Baseline structural check when PowerShell is unavailable; a separate ParseFile test runs when pwsh is present.
- */
 function assertPs1Structure(name) {
   const src = read(name);
   assert.equal(src.includes("\r"), false, name + " must not contain CR");
@@ -153,20 +122,15 @@ test("both deploy entry points use one installer, the same runtime manifest and 
   assert.match(installer, /install_unit "\$candidate\/\.previous-service"/);
 });
 
-test("deploy-web: four remote scripts in .sh and .ps1 are byte-for-byte identical", () => {
-  const ps = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  assert.deepEqual(Object.keys(ps).sort(), ["PERMS", "RESTORE", "SNAPSHOT", "WEB"]);
-  assert.deepEqual(Object.keys(sh).sort(), Object.keys(ps).sort());
-  for (const key of Object.keys(ps)) {
-    assert.equal(sh[key], ps[key], key + " differs between .sh and .ps1");
+test("web deployment uses one shared client and one remote installer on both platforms", () => {
+  for (const file of ["deploy-web.ps1", "deploy-web.sh"]) {
+    assert.match(read(file), /lib\/web-deploy\.cjs/);
+    assert.doesNotMatch(read(file), /pi-web-dist\.tar|web\.next|ssh -G|:7002/);
   }
-  // Regression guard: Windows must also snapshot before deploy, restore on failure, and keep lazy chunks world-readable.
-  assert.match(ps.SNAPSHOT, /cp -a web web\.prev/);
-  assert.match(ps.RESTORE, /mv "\$src" web/);
-  assert.match(ps.PERMS, /chmod -R a\+rX,go-w web/);
-  assert.match(ps.PERMS, /find web -type f -not -perm -004 -print/);
-  assert.match(ps.PERMS, /find web -type d -not -perm -001 -print/);
+  const body = read("lib/web-deploy.cjs");
+  assert.match(body, /StrictHostKeyChecking=yes/);
+  assert.match(body, /UserKnownHostsFile=/);
+  assert.match(body, /web-deploy-host\.cjs/);
 });
 
 test("PowerShell deploy scripts: BOM, here-strings, balanced brackets/quotes (static check without pwsh)", () => {
@@ -183,61 +147,6 @@ test("PowerShell deploy scripts: validate syntax with ParseFile when pwsh is ava
     const r = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" });
     assert.equal(r.status, 0, name + ": " + r.stdout + r.stderr);
   }
-});
-
-test("PowerShell embedded remote scripts: intact here-strings and bash -n passes", { skip: process.platform === "win32" }, () => {
-  const expected = {
-    "deploy-web.ps1": ["PERMS", "RESTORE", "SNAPSHOT", "WEB"],
-  };
-  for (const [name, keys] of Object.entries(expected)) {
-    const bodies = psBodies(name);
-    assert.deepEqual(Object.keys(bodies).sort(), keys);
-    for (const [key, body] of Object.entries(bodies)) {
-      assert.ok(body.length > 0, `${name} ${key} body must not be empty`);
-      const r = spawnSync("/bin/bash", ["-n"], { input: body, encoding: "utf8" });
-      assert.equal(r.status, 0, `${name} ${key}: ${r.stderr}`);
-    }
-  }
-});
-
-test("deploy-web.ps1: snapshot/restore/perms match .sh; extract/perms/verify failures auto-restore", () => {
-  const src = read("deploy-web.ps1");
-  const ps = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) {
-    assert.equal(ps[key], sh[key], key + " must match .sh");
-  }
-  const restore = psFunction(src, "Restore-Web");
-  assert.match(restore, /Invoke-WebRemote \$restoreBody/, "restore must execute RESTORE body");
-  assert.match(restore, /Invoke-WebRemote \$permsBody/, "restore must re-apply readable permissions");
-  assert.match(restore, /web\.prev/, "message must mention web.prev rollback path");
-
-  const snapshotAt = src.indexOf("$snapshotResult = Invoke-WebRemote $snapshotBody");
-  const webAt = src.indexOf("$webResult = Invoke-WebRemote $webBody");
-  const permsAt = src.indexOf("$permsResult = Invoke-WebRemote $permsBody", webAt);
-  assert.ok(snapshotAt > 0, "must snapshot before deploy");
-  assert.ok(webAt > snapshotAt, "extract/swap only after snapshot succeeds");
-  assert.ok(permsAt > webAt, "normalize permissions after swap");
-
-  const webIf = src.indexOf("if ($webResult.Exit -ne 0)", webAt);
-  const webBlock = braceBlockFrom(src, webIf);
-  assert.match(webBlock, /Restore-Web \| Out-Null/, "extract/swap failure must restore");
-  assert.match(webBlock, /throw "Deploy failed: attempted to restore previous version/);
-
-  const permsIf = src.indexOf("if ($permsResult.Exit -ne 0)", permsAt);
-  const permsBlock = braceBlockFrom(src, permsIf);
-  assert.match(permsBlock, /Restore-Web \| Out-Null/, "permission failure must restore");
-  assert.match(permsBlock, /throw "Deploy failed: attempted to restore previous version/);
-
-  // Lazy chunk: pick a non index-* chunk from build output and include it in remote HTTP verification
-  assert.match(src, /Where-Object \{ \$_.Name -like "\*\.js" -and \$_.Name -notlike "index-\*" \}/);
-  assert.match(src, /\$paths \+= "\/assets\/\$lazy"/, "lazy chunk must be included in verification URLs");
-
-  const failedAt = src.indexOf("if ($failed -ne 0)");
-  const failedBlock = braceBlockFrom(src, failedAt);
-  assert.match(failedBlock, /Restore-Web \| Out-Null/, "verification failure must restore");
-  assert.match(failedBlock, /throw "\$failed URL\(s\) failed verification; attempted to restore previous version/);
-  assert.ok(src.indexOf('Write-Host "DONE. Open') > failedAt, "DONE may only print after verification passes");
 });
 
 test("deployment requires a healthy JSON response matching the exact protocol", { skip: process.platform === "win32" }, t => {
@@ -297,7 +206,7 @@ function sandbox(unitText) {
   fs.writeFileSync(path.join(root, "deploy", "pi-remote.service"), unitText ?? read("pi-remote.service"), "utf8");
   fs.writeFileSync(path.join(root, "deploy", "known_hosts"), "", "utf8");
   fs.mkdirSync(path.join(root, "deploy/lib"));
-  for (const name of ["lib/relay-release.sh", "relay-files.txt"]) {
+  for (const name of ["lib/relay-release.sh", "lib/web-deploy.cjs", "lib/web-deploy-host.cjs", "relay-files.txt"]) {
     fs.copyFileSync(path.join(DEPLOY, name), path.join(root, "deploy", name));
   }
   for (const f of read("relay-files.txt").trim().split("\n")) {
@@ -438,56 +347,6 @@ test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission
   assert.match(r.stdout, /^FAIL perms_app_owner /m, "must keep diagnostic output");
   assert.doesNotMatch(r.stdout, /OK code_owned_by_root/, "must not print false OK on failure");
   assert.doesNotMatch(r.stdout, /OK service_user/);
-});
-
-test("deploy-web (same body in .sh and .ps1): snapshot/restore and lazy chunk permissions", { skip: process.platform === "win32" }, (t) => {
-  const bodies = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) {
-    assert.equal(bodies[key], sh[key], key + " must match .sh");
-  }
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) assert.ok(bodies[key], key);
-  const src = read("deploy-web.sh");
-  const failAt = src.indexOf('if [ "$failed" -ne 0 ]');
-  assert.ok(failAt > 0, "verification failure branch must exist");
-  assert.ok(src.indexOf("restore_web || true", failAt) > failAt, "verification failure must restore previous version");
-  assert.match(bodies.SNAPSHOT, /cp -a web web\.prev/, "must keep full previous site before deploy");
-  assert.match(bodies.PERMS, /chmod -R a\+rX,go-w web/, "web/ must apply chmod recursively");
-  assert.match(bodies.PERMS, /assets/, "permission check must cover lazy chunks");
-  assert.doesNotMatch(bodies.PERMS, /chmod[^\n]*\|\| true/);
-
-  const dir = makeTemp(t, "pi-web-bodies-");
-  const app = path.join(dir, "app");
-  fs.mkdirSync(path.join(app, "web", "assets"), { recursive: true });
-  fs.writeFileSync(path.join(app, "web", "index.html"), "old-index\n");
-  fs.writeFileSync(path.join(app, "web", "assets", "lazy-old.js"), "old-chunk\n");
-  fs.chmodSync(path.join(app, "web", "assets", "lazy-old.js"), 0o600);
-  const env = { ...process.env, PI_REMOTE_APP_DIR: app };
-  let r = runBody(bodies.SNAPSHOT, env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_prev_kept/);
-  assert.equal(fs.readFileSync(path.join(app, "web.prev", "index.html"), "utf8"), "old-index\n");
-
-  // Simulate new version swapped in: restore must bring back full previous site
-  fs.rmSync(path.join(app, "web"), { recursive: true, force: true });
-  fs.mkdirSync(path.join(app, "web", "assets"), { recursive: true });
-  fs.writeFileSync(path.join(app, "web", "index.html"), "new-index\n");
-  fs.writeFileSync(path.join(app, "web", "assets", "lazy-new.js"), "new-chunk\n");
-  r = runBody(bodies.RESTORE, env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_restored/);
-  assert.equal(fs.readFileSync(path.join(app, "web", "index.html"), "utf8"), "old-index\n");
-  assert.equal(fs.existsSync(path.join(app, "web.prev")), false);
-  assert.equal(fs.readFileSync(path.join(app, "web.failed", "index.html"), "utf8"), "new-index\n");
-
-  // Permissions: lazy chunks must be readable by group/others and dir traversable
-  const bin = makeBin(dir, { chown: "#!/bin/sh\nexit 0\n" });
-  r = runBody(bodies.PERMS, { ...env, PATH: bin + path.delimiter + process.env.PATH });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_perms/);
-  const lazyMode = fs.statSync(path.join(app, "web", "assets", "lazy-old.js")).mode & 0o777;
-  assert.equal(lazyMode & 0o044, 0o044, "lazy chunk must be group/other readable");
-  assert.equal(fs.statSync(path.join(app, "web")).mode & 0o111, 0o111, "web directory must be traversable");
 });
 
 test("linux/push.sh: stages build then swaps atomically; keeps old version on failure", { skip: process.platform === "win32" }, (t) => {

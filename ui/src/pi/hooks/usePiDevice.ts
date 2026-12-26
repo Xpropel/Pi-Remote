@@ -1,3 +1,4 @@
+import { useMemo } from "react"
 import type { PiDeviceFrame } from "@/components/pi/shared/frame"
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { useMobileViewport } from "@/mobile/useMobileViewport"
@@ -21,14 +22,14 @@ export function usePiDevice(): PiDevice {
   const desktop = useDesktop()
   const vp = useMobileViewport()
   const keyboard = !desktop && vp.keyboard
-  return {
+  const height = vp.height
+  const offsetTop = keyboard ? vp.offsetTop : 0
+  const layoutHeight = typeof window === "undefined" ? height : Math.round(window.innerHeight)
+  // Stream and composer updates share this root. Keep the frame stable
+  // unless the keyboard, breakpoint or actual viewport geometry changes.
+  return useMemo<PiDevice>(() => ({
     desktop,
     viewport: desktop ? "desktop" : "phone",
-    frame: {
-      keyboard,
-      height: vp.height,
-      offsetTop: keyboard ? vp.offsetTop : 0,
-      layoutHeight: typeof window === "undefined" ? vp.height : Math.round(window.innerHeight),
-    },
-  }
+    frame: { keyboard, height, offsetTop, layoutHeight },
+  }), [desktop, keyboard, height, offsetTop, layoutHeight])
 }

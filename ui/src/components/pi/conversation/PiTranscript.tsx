@@ -694,6 +694,13 @@ function cutBlockOf(item: PiAssistantItem): number {
   return -1
 }
 
+/** A file link belongs to a specific text block, independent of the
+ * number of tokens that have arrived since the link was displayed. */
+function ReplyOrigin({ itemKey, blockIndex, children }: { itemKey: string; blockIndex: number; children: ReactNode }) {
+  const value = useMemo(() => ({ itemKey, blockIndex }), [itemKey, blockIndex])
+  return <FileRefOriginContext.Provider value={value}>{children}</FileRefOriginContext.Provider>
+}
+
 function AssistantView({
   item,
   variant,
@@ -768,7 +775,7 @@ function AssistantView({
       placeSub()
       const maxHeight = phone ? 220 : 180
       out.push(
-        <FileRefOriginContext.Provider key={key} value={{ itemKey: item.key, blockIndex: i }}>
+        <ReplyOrigin key={key} itemKey={item.key} blockIndex={i}>
           {b.prose ? (
             <PiProse nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
           ) : i !== cutAt && !fold.has(key) && !foldLong && b.text.length > REPLY_SECTION_THRESHOLD ? (
@@ -781,7 +788,7 @@ function AssistantView({
               fold={fold.has(key) ? { maxHeight } : foldLong ? { maxHeight, auto: true } : undefined}
             />
           )}
-        </FileRefOriginContext.Provider>,
+        </ReplyOrigin>,
       )
       i++
       continue

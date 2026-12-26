@@ -904,3 +904,48 @@ test("returning to the tail retires a page that is still loading", async ({ page
   await expect(load).toBeAttached()
   expect(history.calls).toHaveLength(1)
 })
+
+test("keyboard geometry follows visual viewport changes while a reply arrives and the user types", async ({ page }) => {
+  const host = await openConversation(page, "light", true)
+  const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible').first()
+  const root = page.locator('[data-pi-root][data-pi-mode="product"]').first()
+  const resize = (height: number, offsetTop: number) => page.evaluate(({ height, offsetTop }) => {
+    const view = window.visualViewport!
+    Object.defineProperties(view, {
+      height: { configurable: true, value: height },
+      offsetTop: { configurable: true, value: offsetTop },
+    })
+    view.dispatchEvent(new Event("resize"))
+    view.dispatchEvent(new Event("scroll"))
+  }, { height, offsetTop })
+  const frame = () => root.evaluate(el => ({
+    top: el.getBoundingClientRect().top, active: el.hasAttribute("data-pi-keyboard"),
+    keyboard: getComputedStyle(el).getPropertyValue("--cw-pi-keyboard-h").trim(),
+  }))
+  await editor.fill("Keep this text")
+  await editor.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(5, 9))
+  await resize(508, 30)
+  await expect.poll(frame).toEqual({ top: 30, active: true, keyboard: "306px" })
+
+  const timestamp = Date.now()
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { role: "assistant", timestamp, content: [], model: "local" } })
+  host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "text_start" } })
+  const text = "An update from another device."
+  for (const delta of ["An update ", "from another ", "device."]) {
+    host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "text_delta", delta } })
+  }
+  await expect(page.getByText(text, { exact: true })).toBeVisible()
+  await resize(460, 42)
+  await expect.poll(frame).toEqual({ top: 42, active: true, keyboard: "342px" })
+  await expect(editor).toBeFocused()
+  await page.keyboard.insertText("my")
+  await expect(editor).toHaveValue("Keep my text")
+  await resize(844, 0)
+  await expect.poll(frame).toEqual({ top: 0, active: false, keyboard: "0px" })
+  await expect(editor).toHaveValue("Keep my text")
+  host.event({ type: "message_end", message: { role: "assistant", timestamp, content: text, stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  await expect(page.locator(scroller + ' [data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "bottom")
+  await expect.poll(() => page.locator(scroller).evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
+})

@@ -182,9 +182,9 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
     [{ languages: ['de-DE'], language: 'ja-JP' }, 'ja'],
   ]
 
-  const verifyHtml = fs.readFileSync(path.join(root, '../deploy/verify.html'), 'utf8')
-  const verifyMatch = verifyHtml.match(/(function matchLanguageTag[\s\S]*?function resolveLang[\s\S]*?\n\})/)
-  assert.ok(verifyMatch, 'missing deploy/verify.html language resolver')
+  const verifyPage = fs.readFileSync(path.join(root, '../deploy/verify.js'), 'utf8')
+  const verifyMatch = verifyPage.match(/(function matchLanguageTag[\s\S]*?function resolveLang[\s\S]*?\n\})/)
+  assert.ok(verifyMatch, 'missing deploy/verify.js language resolver')
   const verifyI18n = Object.fromEntries(SUPPORTED_LANGUAGES.map((lang) => [lang, {}]))
 
   const originalWindow = globalThis.window

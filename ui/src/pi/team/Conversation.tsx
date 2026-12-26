@@ -585,10 +585,20 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const blocked = local?.limit || error?.privateText
   const canSend = !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
   const info = useRef<HTMLDivElement>(null)
+  const previousEdit = useRef<string | undefined>(undefined)
+  const pendingEdit = retry?.replacePending ? retry.taskId : undefined
+  const changed = !!pendingEdit && (!!status.error || (!!row && !matched))
   useLayoutEffect(() => {
     const el = info.current
     if (!el) return
-    if (!scheduled && !error && !review && !uncertain) { el.scrollTop = 0; return }
+    // An inherited schedule is not a request to edit the date. Start at
+    // the warning and cancellation control, including after a conflict.
+    const opening = !!pendingEdit && pendingEdit !== previousEdit.current
+    previousEdit.current = pendingEdit
+    if (changed || ((!scheduled || opening) && !error && !review && !uncertain)) {
+      el.scrollTop = 0
+      return
+    }
     // Editing can shrink the visible viewport separately from the page.
     // Bring the active date or validation message back above the editor.
     const reveal = () => { el.scrollTop = el.scrollHeight }
@@ -597,7 +607,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
     const observer = new ResizeObserver(reveal)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [scheduled, error, retry?.taskId, review, uncertain])
+  }, [scheduled, error, retry?.taskId, review, uncertain, pendingEdit, changed])
   useLayoutEffect(() => {
     const el = input.current
     if (!el) return
