@@ -60,12 +60,21 @@ class TeamLive {
           const frame = JSON.parse(raw.toString());
           if (!peer) {
             check(!this.limiter.blocked("ws", addr));
-            exact(frame, ["type", "token"]);
+            exact(frame, worker ? ["type", "token", "instance"] : ["type", "token"]);
             check(frame.type === "auth");
             if (worker) {
               const host = this.store.host(frame.token);
-              if (this.hosts.has(host.id)) return ws.close(4009);
-              peer = { socket: ws, host, offer: null, job: null };
+              const instance = frame.instance;
+              check(instance === undefined || (typeof instance === "string" && /^[a-f0-9]{32}$/.test(instance)));
+              const old = this.hosts.get(host.id);
+              if (old) {
+                if (!instance || old.instance !== instance || old.host.revision !== host.revision) return ws.close(4009);
+                // The worker waits for its previous turn to stop before redialing.
+                // Retire the half-open peer before giving its replacement work.
+                this.detach(old);
+                old.socket.terminate();
+              }
+              peer = { socket: ws, host, instance, offer: null, job: null };
               this.hosts.set(host.id, peer);
               send(ws, { type: "ready", project: host.id, revision: host.revision });
               this.policy();
@@ -104,7 +113,7 @@ class TeamLive {
           ws.close(peer ? 4002 : 4001);
         }
       });
-      send(ws, { type: "hello", mode: "team", id: this.store.id });
+      send(ws, { type: "hello", mode: "team", id: this.store.id, ...(worker ? { hostResume: true } : {}) });
     });
   }
 
@@ -116,7 +125,7 @@ class TeamLive {
 
   // Authorities can change while a phone is connected. Recompute before
   // delivery, including when the most recent change removed the last grant.
-  policy() {
+  policy(affected = []) {
     for (const peer of this.viewers) {
       const actor = this.actor(peer);
       if (!actor) continue;
@@ -124,6 +133,7 @@ class TeamLive {
       const changed = projects.size !== peer.projects.size || [...projects].some(id => !peer.projects.has(id));
       peer.projects = projects;
       if (changed || actor.role === "admin") send(peer.socket, { type: "policy" });
+      else if (affected.some(id => projects.has(id))) send(peer.socket, { type: "refresh" });
     }
     this.pump();
   }
@@ -150,6 +160,7 @@ class TeamLive {
 
   receive(peer, frame) {
     const { host, socket } = peer;
+    if (this.hosts.get(host.id) !== peer) return;
     check(this.store.validHost(host));
     if (frame.type === "claim") {
       exact(frame, ["type","id"]);

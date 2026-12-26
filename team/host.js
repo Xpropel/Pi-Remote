@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { WebSocket } = require("ws");
-const { check, TeamError, secretHash } = require("./access");
+const { check, TeamError, secretHash, opaqueId } = require("./access");
 const { privateDir } = require("./database");
 const { sharedFiles, FILE_LIMIT } = require("./projects");
 const { serverOrigin } = require("./server");
@@ -96,6 +96,9 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
   check(/^[a-f0-9]{32}$/.test(config.team) && /^[a-f0-9]{32}$/.test(config.project) &&
     secretHash("host", config.team, config.key), "invalid_host");
   const run = execute || preparePi(folder, model);
+  // Never persist this ID. A second process using the same host.json must
+  // not be able to displace this one merely by starting up.
+  const instance = opaqueId();
   let closed = false, timer, connection, turn, backoff = 500;
   function connect() {
     const socket = connection = new WebSocket(base.replace(/^http/, "ws") + "/team/v1/host", {
@@ -118,7 +121,7 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
         if (phase === "hello") {
           if (frame.type !== "hello" || frame.mode !== "team" || frame.id !== config.team) return socket.close(4001);
           phase = "auth";
-          return send({ type: "auth", token: config.key });
+          return send({ type: "auth", token: config.key, ...(frame.hostResume === true ? { instance } : {}) });
         }
         if (phase === "auth") {
           check(frame.type === "ready" && frame.project === config.project && Number.isSafeInteger(frame.revision));

@@ -329,3 +329,62 @@ test("startHost keeps running when a turn exceeds 192 KiB or returns invalid out
   assert(logs.some(line => line.includes("turn_failed: response_too_large")));
   assert(logs.some(line => line.includes("turn_failed: bad_message")));
 });
+
+test("one-sided TCP loss lets the same process resume but never admits a second worker", async t => {
+  const { once } = require("node:events");
+  const net = require("node:net");
+  const f = await service(t);
+  const project = await f.project("Desk");
+  const thread = await f.owner.call("projects/" + project.id + "/sessions", { title: "Recovery" });
+  const pairs = [];
+  const proxy = net.createServer(client => {
+    const upstream = net.connect(f.app.port, "127.0.0.1");
+    pairs.push({ client, upstream });
+    for (const s of [client, upstream]) s.on("error", () => s.destroy());
+    client.pipe(upstream, { end: false });
+    upstream.pipe(client, { end: false });
+    upstream.on("close", () => client.destroy());
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  cleanup(t, () => {
+    for (const pair of pairs) { pair.upstream.destroy(); pair.client.destroy(); }
+    return new Promise(resolve => proxy.close(resolve));
+  });
+  const dir = path.join(f.root, "agent");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "host.json"), JSON.stringify({
+    server: "http://127.0.0.1:" + proxy.address().port, team: f.first.id, project: project.id, key: project.key,
+  }), { mode: 0o600 });
+  const turns = [];
+  const events = [];
+  const host = startHost({
+    dir, log: e => events.push(e),
+    execute: (job, _, signal) => {
+      turns.push(job.id);
+      if (turns.length === 1) return new Promise(resolve =>
+        signal.addEventListener("abort", () => resolve({state:"interrupted"}), { once:true }));
+      return { state:"done", text:"recovered" };
+    },
+  });
+  cleanup(t, () => host.close());
+  await until(() => events.includes("online"));
+  const duplicate = Promise.withResolvers();
+  const second = startHost({ dir, onStop: duplicate.resolve, execute: async () => ({ state:"failed" }) });
+  cleanup(t, () => second.close());
+  await until(() => pairs.length === 2);
+  assert.equal(await duplicate.promise, "host_in_use");
+  const send = message => f.owner.call("sessions/" + thread.id + "/messages", {message, request:randomUUID()});
+  const first = await send("in flight");
+  await until(() => turns.length === 1);
+  const {client,upstream} = pairs[0];
+  client.unpipe(upstream);
+  upstream.unpipe(client);
+  client.destroy();
+  const next = await send("after split");
+  await until(() => events.filter(e => e === "online").length === 2);
+  await until(async () => (await f.owner.call("sessions/" + thread.id)).messages.length === 3);
+  assert.deepEqual(turns, [first.id,next.id]);
+  const pending = (await f.owner.call("projects/" + project.id)).pending;
+  assert.equal(pending.find(job => job.id === first.id).state, "interrupted");
+});

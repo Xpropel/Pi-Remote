@@ -145,6 +145,12 @@ class Membership {
     });
   }
 
+  affectedProjects(actor, member) {
+    requireAdmin(actor);
+    return this.db.all(`SELECT DISTINCT project FROM jobs
+      WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, member, member).map(row => row.project);
+  }
+
   checkImpact(id, expected) {
     if (expected === undefined) return;
     exact(expected, ["queued", "running"]);

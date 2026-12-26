@@ -316,8 +316,16 @@ function route(store, live, limiter, req, url, body, context) {
     return result;
   };
   if (resource === "members" && child === undefined) {
-    if (method === "PATCH" && operation === undefined) return policy(store.edit(actor, target, body));
-    if (method === "POST" && operation === "reset") return policy(store.reset(actor, target, body));
+    // An approval invalidated by this change also affects other members
+    // whose grants did not change. Capture before invalidate(), notify after commit.
+    const change = apply => {
+      const affected = store.affectedProjects(actor, target);
+      const result = apply();
+      live.policy(affected);
+      return result;
+    };
+    if (method === "PATCH" && operation === undefined) return change(() => store.edit(actor, target, body));
+    if (method === "POST" && operation === "reset") return change(() => store.reset(actor, target, body));
   }
   if (resource === "projects") {
     if (operation === undefined) {
