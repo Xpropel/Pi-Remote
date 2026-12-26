@@ -200,7 +200,19 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   invite: (data, c) => credential(data.code, credentialKinds.invite, c.team) &&
     data.grantCount === Object.keys(c.body?.initialGrants ?? {}).length &&
     typeof c.body?.name === "string" && data.name === c.body.name.trim().normalize("NFC"),
-  editMember: ({ invitation }, c) => !invitation || (invitation.id === c.params.memberId && credential(invitation.code, credentialKinds.invite, c.team)),
+  editMember: ({ id, memberRevision, changed, version, invitation }, c) => {
+    const observed = c.body?.memberRevision
+    const account = c.body?.account
+    const grants = c.body?.grants
+    if (id !== c.params.memberId || typeof observed !== "number" || memberRevision !== observed + Number(changed)) return false
+    if (objectValue(account) && (typeof account.version !== "number" || version !== account.version + Number(changed))) return false
+    if (objectValue(grants)) {
+      const edited = Object.values(grants).some(item => objectValue(item) && item.before !== item.bits)
+      if (edited !== changed && (edited || !account)) return false
+    }
+    return !invitation || (changed && objectValue(account) && account.active === true && invitation.id === id &&
+      credential(invitation.code, credentialKinds.invite, c.team))
+  },
   resetMember: (data, c) => data.id === c.params.memberId && credential(data.code, credentialKinds.invite, c.team),
   registerProject: (data, c) => credential(data.code, credentialKinds.enrollment, c.team),
   renewProject: (data, c) => data.id === c.params.projectId && credential(data.code, credentialKinds.enrollment, c.team),

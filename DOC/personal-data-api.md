@@ -50,6 +50,14 @@ Use a fresh ID of 1–64 ASCII letters, digits, underscores or hyphens. Match **
 
 Cancellation releases that reader. Other readers may still own a shared preview or usage scan. A cancel frame never reverses a mutation.
 
+## Viewer permissions
+
+A successful key login supplies `viewerId` and a boolean `viewerAdmin` for that identity in `auth_result`. A token login supplies neither. Treat absent or unverified role data as read-only for viewer management. A separate explicit administrator credential can authorize an individual management operation.
+
+Send exactly one form of administrator proof when required. Token authorization uses `adminToken`. A signed request uses `adminSig`, `adminBy`, `adminTs` in milliseconds and a fresh `adminNonce` of 8 to 128 characters. Use the signed-in viewer ID for `adminBy`. It may differ from the target of a revocation. A relay accepts timestamps within five minutes of its clock and remembers accepted nonces in memory while they are valid. Keep the operation's idempotency key across a safe retry and generate a fresh signature.
+
+When another administrator changes a registered viewer's role, only its authenticated connections receive an `update` with `op:"viewer.access"` and `data:{accountId,viewerId,viewerAdmin}`. Apply it only for the current endpoint, account and viewer ID. Invalidate admin-only views on demotion. The relay checks each operation against the current registration even when the page has not yet processed this update.
+
 ## Paging, search and live changes
 
 - A list page can contain up to 200 rows. Use the returned `nextCursor` exactly. The server may lower the page size to fit its response budget. Observe `nextReadAfterMs` when supplied.
@@ -85,12 +93,24 @@ Only the registered attach process publishes that computer's catalog. One transa
 
 A complete observation of at least 256 records may revalidate a previously committed digest with `session_catalog_check`. `session_catalog_patch` can replace at most 64 existing observations against one exact base. Additions, removals or an unknown baseline require an ordinary upload. The local Pi extension can signal `session_changed`. It does not replace the catalog writer.
 
+### Catalogs larger than one transaction
+
+A single transaction still has a maximum of 16,384 rows, 8 MiB and 128 parts. When a complete observation exceeds that budget the sender can split the sorted rows into an inventory. The relay can certify 256 to 262,144 rows across 2 to 16,384 pages. A clipped, partial or unverifiable scan can publish individually confirmed observations without asking for a digest.
+
+1. Sort session IDs in ascending ASCII order. Keep the same authenticated computer, account, access revision, platform, project list, root, coverage, generation and observation time throughout the inventory.
+2. Submit each page as its own `session_manifest` with `full:true` and `truncated:true`. Each batch has its own ID, `index:0`, `count:1` and the number of rows on that page. Include `inventory:{id,index,count,total}` with a shared 32-character lowercase hexadecimal ID, zero-based page index, number of pages and total row count. Use `resyncId` only on the last page.
+3. Wait for the batch receipt before advancing the sequence. Each accepted page is durable independently. Neither a partial inventory nor its completed proof authorizes implicit deletion. The computer must independently verify removals.
+4. Only the last successful receipt can return a `catalogDigest`, and only if the relay verifies consecutive pages, strictly increasing IDs, unchanged scope and database revisions, and the exact total of visible rows. A missing digest means a complete baseline has not been established.
+5. Send `presence:true` on subsequent `session_catalog_check` and `session_catalog_patch` requests for this inventory. For a patch, use the last confirmed digest as `baseDigest` and replace the baseline only with the value in the new receipt. A different check mode cannot reuse the proof. On `upload_required` re-observe and submit the pages with fresh batch IDs, starting at the unconsumed sequence.
+
+The initial digest is SHA-256 over the UTF-8 bytes of `pi-remote-catalog-presence-v1` followed by LF, then `JSON.stringify([root, coverage, total, count])` and each `JSON.stringify(page.sessions)` in order without separators. Use the original wire representation of each array. The digest is returned as lowercase hexadecimal. Its only purpose is to recognize an unchanged observation.
+
 ## Verification
 
 Run `npm run check:protocol` after generating changes with `npm run sync:protocol`. The following checks use isolated fixtures.
 
 ```bash
-node --test test/data-contract.test.mjs test/data-api.test.mjs test/catalog-database.test.mjs test/content-search.test.mjs
+node --test test/data-contract.test.mjs test/data-api.test.mjs test/catalog-database.test.mjs test/catalog-import.test.mjs test/content-search.test.mjs
 node test/labs/relay-interface.mjs
 ```
 

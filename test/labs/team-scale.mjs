@@ -54,9 +54,10 @@ function seed(profile) {
       const invite = store.invite(owner, { ...guard(), name })
       const { key } = store.join({ name, code: invite.code })
       store.login({ key })
+      const { member } = store.grant(owner, invite.id, shared.projectId)
       store.edit(owner, invite.id, {
-        ...guard(), role: "member", active: true, impact: store.grants(owner, invite.id).member.impact,
-        grantChanges: { [shared.projectId]: 1 },
+        proof: profile.first.key, memberRevision: member.revision, impact: member.impact,
+        grants: { [shared.projectId]: { projectRevision: 1, ownerId: owner.id, before: 0, bits: 1 } },
       })
       readers.push(key)
     }

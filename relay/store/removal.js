@@ -70,7 +70,6 @@ function release(store, id, deviceId) {
   store._dropPrewarmed(id);
   store._cancelIndexJob(id);
   store._roomDirs.delete(id);
-  store._capProbeCache.delete(id);
   store._encProbeCache.delete(id);
 }
 

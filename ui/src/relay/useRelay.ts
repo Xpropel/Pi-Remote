@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { adminAccess, authorizeWrites } from "./adminAccess.ts"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { accessUpdate, adminAccess, authorizeWrites, managementAccess, viewerManagementFrame } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
 import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
@@ -121,7 +121,7 @@ import {
 import { prepareInitialPrompt, expectedChoice, type SendContext, type PromptSelection } from "./initialPrompt"
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
-import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, viewerHandshake, viewerAuthFrame, type ServerInfo } from "./protocol"
+import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, viewerHandshake, viewerLoginFailure, viewerAuthFrame, type ServerInfo } from "./protocol"
 import type { PairLookupInfo } from "./pairLink"
 import { setViewerIdentityTransport, viewerIdentity as viewerIdentityFacade } from "./viewerIdentity"
 import { useViewerIdentityBinding } from "./useViewerIdentityBinding"
@@ -632,35 +632,53 @@ export function useRelay(landing?: RelayLanding) {
 
   const resolveShellKey = useCallback((id: string) => awaitRoomKey(id, false), [awaitRoomKey])
   const { encryptShellInput, decryptShellText } = useRelayShellCrypto(resolveShellKey)
-  // Identity transport: the settings facade (relay/viewerIdentity.ts) reaches
-  // the relay through these closures. Management frames that carry no
-  // adminSig get the current adminToken attached here; the token field is
-  // excluded from the adminSig canonical form, so attaching it after signing
-  // cannot invalidate a signature.
-  useEffect(() => {
+  // This object is a render boundary for sensitive viewer rows. Its
+  // identity changes with the grant, without exposing a credential as a key.
+  const { registered, viewerId, accountId: viewerAccount, admin: viewerAdmin } = viewerIdentity
+  const viewerGrant = useMemo(() => ({
+    mode: authed ? managementAccess(server, { registered, viewerId, accountId: viewerAccount, admin: viewerAdmin }, adminToken)
+      : "offline" as const,
+    owner: JSON.stringify([loginId, server.accountId, server.viewerId, server.viewerAdmin, server.boot]),
+  }), [authed, registered, viewerId, viewerAccount, viewerAdmin, server, adminToken, loginId])
+
+  useLayoutEffect(() => {
+    const pending = viewerListWaitersRef.current
+    let active = true
+    const current = () => active && loginId === loginSession.id && loginSession.admin === adminToken &&
+      serverRef.current === server && authedRef.current && viewerGrant.mode !== "offline"
+    const authorize = (frame: Record<string, unknown>) => {
+      if (!current()) throw new RelayError("closed", t("Connection closed"))
+      return viewerManagementFrame(server, identityCoreRef.current?.snapshot(), adminToken, frame)
+    }
     setViewerIdentityTransport({
-      sendAdminCommand: (frame, registrationToken) => {
-        if (registrationToken && hasTeamCredential(registrationToken)) return Promise.reject(new RelayError("admin_required", teamCredentialHint()))
-        if (loginId !== loginSession.id || !authedRef.current) return Promise.reject(new RelayError("offline", t("Connection closed")))
-        const signed = frameWithAdminToken(frame, registrationToken || adminTokenRef.current)
+      sendAdminCommand: async (frame, registrationToken) => {
+        if (!current()) throw new RelayError("offline", t("Connection closed"))
+        if (registrationToken && hasTeamCredential(registrationToken)) throw new RelayError("admin_required", teamCredentialHint())
+        const signed = frame.type === "viewer_register"
+          ? frameWithAdminToken(frame, registrationToken || adminToken)
+          : authorize(frame)
         return channel.raw(signed, t("No response received; result unknown. Please check again later"))
       },
       requestViewerList: (frame) => {
-        const id = `vl_${newCid()}`
-        return requestViewerRoster(viewerListWaitersRef.current, id, () => {
-          if (loginId !== loginSession.id) throw new RelayError("closed", t("Connection closed"))
+        const id = 'vl_' + newCid()
+        return requestViewerRoster(pending, id, () => {
           if (keyAuthBlockedFpRef.current) throw new RelayError("auth_failed", t("Key login was rejected by the relay service. Unable to read the viewer roster"))
+          const granted = authorize(frame)
           const ws = wsRef.current
-          if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current) return false
-          const data = JSON.stringify({ ...frameWithAdminToken(frame, adminTokenRef.current), id })
+          if (!ws || ws.readyState !== WebSocket.OPEN) throw new RelayError("offline", t("Connection closed"))
+          const data = JSON.stringify({ ...granted, id })
           if (!channel.acceptsFrame(data)) throw new RelayError("payload_too_large", payloadLimitMessage())
           ws.send(data)
           return true
         })
       },
     })
-    return () => setViewerIdentityTransport(null)
-  }, [channel, loginId, loginSession, keyAuthBlockedFpRef])
+    return () => {
+      active = false
+      closeViewerRequests(pending)
+      setViewerIdentityTransport(null)
+    }
+  }, [adminToken, channel, identityCoreRef, loginId, loginSession, keyAuthBlockedFpRef, server, viewerGrant])
   /** Sync cursor for active room mirror: drives incremental reconnect, duplicate drop, and gap backfill */
   const syncRef = useRef<SyncState>(emptySync())
   const snapshotOwner = useRef("")
@@ -1591,6 +1609,7 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     let signedIn = false
+    let authUnavailable = false
     let reportedAck = ""
     let checkingEntry = false
     const connectingToken = tokenRef.current
@@ -2367,26 +2386,54 @@ export function useRelay(landing?: RelayLanding) {
         })
         return
       }
+      if (authUnavailable) return
       if (!signedIn && msg.type !== "auth_result" && msg.type !== "auth_challenge" && msg.type !== "error") return
       if (msg.type === "auth_result" && (signedIn || typeof msg.ok !== "boolean")) return
+      if (signedIn && msg.type === "update" && msg.op === "viewer.access") {
+        const next = accessUpdate(serverRef.current, msg)
+        const core = identityCoreRef.current
+        if (!next?.viewerId || !core || core.accountId() !== next.accountId ||
+            !core.noteViewerAccess(next.viewerId, next.viewerAdmin === true)) return
+        // Invalidate work prepared under the old grant, including signatures
+        // still being produced, without replacing the chat connection.
+        serverRef.current = next
+        adminTokenRef.current = ""
+        setAdminToken("")
+        closeViewerRequests(viewerListWaitersRef.current)
+        setServer(next)
+        syncIdentityState()
+        return
+      }
       if (signedIn && (dataClient.receive(ws, msg) || profiles.receive(msg) || models.receive(msg) || mcp.receive(msg) || syncRoster.receive(msg) ||
           checks.receive(msg, deviceId => devicesRef.current.some(item => item.id === deviceId && !item.roomOnly &&
             item.accountId === serverRef.current.accountId)))) return
       const type = msg.type
-      if (type === "auth_result" && !msg.ok && msg.code === "payload_too_large") {
-        return rejectViewerToken(rosterLimitText(), true)
+      if (type === "auth_result" && msg.ok === false) {
+        const failure = viewerLoginFailure(authModeRef.current, msg)
+        if (failure === "retry") {
+          // A failed registry read does not resolve an earlier revocation.
+          // Keep that browser in local recovery until a new verified login.
+          authUnavailable = true
+          identityCoreRef.current?.clearKeyAuthAttempt()
+          setNotice({ text: t("The relay couldn’t check sign-in details. Retrying automatically."), tone: "warn", codes: ["connectivity"] })
+          ws.close()
+          return
+        }
+        if (failure === "reject_key") return rejectViewerKey(msg.code, msg.error)
+        if (failure === "reject_token") return rejectViewerToken(typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Incorrect token"))
+        if (msg.code === "payload_too_large") return rejectViewerToken(rosterLimitText(), true)
+        return rejectViewerToken(msg.code === "protocol_mismatch"
+          ? t("Update the app and relay to the same version, then reconnect.")
+          : t("Incomplete server response. Please try again."), true)
       }
       if (type === "auth_result" && msg.transportLimited === true) {
         setNotice({ text: t("Some session previews were left out to fit the connection."), tone: "warn" })
       }
       if (type === "auth_result") {
-        if (!msg.ok && msg.code === "protocol_mismatch") {
-          return rejectViewerToken(t("Update the app and relay to the same version, then reconnect."), true)
-        }
         if (msg.ok) {
           const handshake = viewerHandshake(msg, authModeRef.current)
-          if (!handshake || (handshake.server.auth === "key" &&
-              (!msg.viewerId || msg.viewerId !== identityCoreRef.current?.snapshot().viewerId))) {
+          if (!handshake || (handshake.server.auth === "key" && (!handshake.server.viewerId ||
+              !identityCoreRef.current?.noteViewerAccess(handshake.server.viewerId, handshake.server.viewerAdmin === true)))) {
             return rejectViewerToken(msg.proto === 5
               ? t("Incomplete server response. Please try again.")
               : t("Update the app and relay to the same version, then reconnect."), true)
@@ -2422,6 +2469,7 @@ export function useRelay(landing?: RelayLanding) {
           }
           const ownerChanged = serverRef.current.accountId !== info.accountId
           if (serverRef.current.accountId && (ownerChanged || info.auth !== serverRef.current.auth ||
+              info.viewerId !== serverRef.current.viewerId || info.viewerAdmin !== serverRef.current.viewerAdmin ||
               info.requireAdminForCommands !== serverRef.current.requireAdminForCommands)) {
             adminTokenRef.current = ""
             setAdminToken("")
@@ -2488,7 +2536,7 @@ export function useRelay(landing?: RelayLanding) {
           // Commands suspended while disconnected: resend with dedupeKey if relay process stayed up to retrieve result
           channel.attach(ws, commandTarget, id => historyRevision(devicesRef.current.find(device => device.id === id)), syncRoster.withdraw, roomCommandKey)
           const authorize = authorizeWrites(
-            info, () => currentConnection() && serverRef.current === info && authedRef.current,
+            () => serverRef.current, () => currentConnection() && authedRef.current,
             () => identityCoreRef.current, () => adminTokenRef.current,
           )
           dataClient.connect(ws, channel, authorize, syncRoster.withdraw)
@@ -2600,33 +2648,6 @@ export function useRelay(landing?: RelayLanding) {
           }
           // Skip extra backfill if resubscribed above with `since`; otherwise backfill only if a gap was recorded offline
           if (pendingResync && !resubscribed && roomRef.current && !waitingForRoom) sendResync(pendingResync.since, pendingResync.room)
-        } else {
-          // Key-auth rejection (crypto Phase 2): the identity is revoked,
-          // mismatched, or the signature failed. Never fall back to token
-          // auth for this identity and never wipe the stored viewer token --
-          // surface the failure and block automatic retries with this key.
-          if (authModeRef.current === "key") {
-            authedRef.current = false
-            setAuthed(false)
-            const core = identityCoreRef.current
-            if (core) {
-              core.noteAuthFailure(typeof msg.code === "string" ? msg.code : "auth_failed")
-              core.clearKeyAuthAttempt()
-              keyAuthBlockedFpRef.current = core.snapshot().keyFp
-              syncIdentityState()
-            }
-            setAuthError(typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Viewer key login rejected"))
-            setStatus(t("Not connected"))
-            setRetryCount(0)
-            setTrying(false)
-            setUiPrompt(null)
-            setDialogs([])
-            setExtStatus(null)
-            setTurnEnd(null)
-            ws.close()
-            return
-          }
-          rejectViewerToken(typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Incorrect token"))
         }
         return
       }
@@ -2714,6 +2735,9 @@ export function useRelay(landing?: RelayLanding) {
         const code = typeof msg.code === "string" ? msg.code : ""
         const message = localizeServerMessage(String(msg.message || msg.code || t("Something went wrong")))
         const qid = typeof msg.id === "string" ? msg.id : typeof msg.requestId === "string" ? msg.requestId : ""
+        if (!qid && !msg.room && code === "device_revoked" && authModeRef.current === "key") {
+          return rejectViewerKey(code, msg.message)
+        }
         // The relay queues a missing key until an authenticated holder
         // returns. This response refers to the key holder, not our socket.
         if (qid === "content-key" && code === "offline") return
@@ -2953,6 +2977,30 @@ export function useRelay(landing?: RelayLanding) {
         return
       }
     }
+    function rejectViewerKey(code: unknown, error: unknown) {
+      // Identity rejection is terminal for this connection. Retain the
+      // signed-in profile, content keys and drafts for explicit recovery.
+      authedRef.current = false
+      setAuthed(false)
+      const core = identityCoreRef.current
+      if (core) {
+        core.noteAuthFailure(typeof code === "string" ? code : "auth_failed")
+        core.clearKeyAuthAttempt()
+        keyAuthBlockedFpRef.current = core.snapshot().keyFp
+        syncIdentityState()
+      }
+      adminTokenRef.current = ""
+      setAdminToken("")
+      setAuthError(typeof error === "string" && error ? localizeServerMessage(error) : t("Viewer key login rejected"))
+      setStatus(t("Not connected"))
+      setRetryCount(0)
+      setTrying(false)
+      setUiPrompt(null)
+      setDialogs([])
+      setExtStatus(null)
+      setTurnEnd(null)
+      ws.close()
+    }
     function rejectViewerToken(message: string, keepSaved = false) {
       // A failed automatic reconnect can return to the login screen
       // without passing through the explicit sign-out path.
@@ -2998,7 +3046,7 @@ export function useRelay(landing?: RelayLanding) {
       mcp.disconnect()
       checks.disconnect()
       library.disconnect()
-      if (!signedIn && (!check || !verifying)) endpointRotation.current.failedBeforeAuth(activeWsUrl)
+      endpointRotation.current.disconnected(activeWsUrl, { signedIn, authUnavailable, verifying: !!check && verifying })
       traffic.reset()
       navSync.disconnect()
       setRemoteControllers(EMPTY_CONTROLLERS_STATE)
@@ -4681,7 +4729,8 @@ export function useRelay(landing?: RelayLanding) {
     /** Relay declared device.token: roster includes auth/paired, supports pair/revoke */
     canManageDevices: hasCap(server, "device.token"),
     requireAdminForCommands: authed && server.requireAdminForCommands,
-    adminAccess: adminAccess(server, viewerIdentity, adminToken),
+    adminAccess: authed ? adminAccess(server, viewerIdentity, adminToken) : "required" as const,
+    viewerGrant,
     // Include synthetic unloaded room so headers/empty states across all three skins find it by roomId;
     // internal subscriptions still read roomsRef (real relay rooms only), so this never triggers loading.
     rooms: shownRooms,
@@ -4912,11 +4961,26 @@ export function useRelay(landing?: RelayLanding) {
     /** Clear a key-auth rejection and retry key auth. */
     retryViewerIdentityAuth,
     /** Raw ACK bytes for the passphrase-backup flow only (viewerIdentity.ts owns the rules). */
-    exportViewerAck: () => viewerIdentityFacade.exportAck(),
+    exportViewerAck: async () => {
+      const core = identityCoreRef.current
+      if (!core || loginSession.id !== loginId || !viewerIdentity.registered ||
+          core.snapshot().viewerId !== viewerIdentity.viewerId || core.accountId() !== viewerIdentity.accountId) return null
+      return core.exportAckForBackup(core.accountId())
+    },
+    markViewerBackup: async (at: number, fp: string) => {
+      const core = identityCoreRef.current
+      if (!core || loginSession.id !== loginId || core.snapshot().viewerId !== viewerIdentity.viewerId ||
+          core.accountId() !== viewerIdentity.accountId) return
+      await core.markBackedUp(core.accountId(), at, fp)
+      if (identityCoreRef.current === core && loginSession.id === loginId) syncIdentityState()
+    },
     /** Store an ACK recovered from a passphrase backup. */
     importViewerAck: async (ack: Uint8Array, expected?: string | null) => {
       const core = identityCoreRef.current
-      if (!core || loginSession.id !== loginId || !core.snapshot().registered) throw new RelayError("closed", t("Connection closed"))
+      if (!core || loginSession.id !== loginId || !core.snapshot().registered ||
+          core.snapshot().viewerId !== viewerIdentity.viewerId || core.accountId() !== viewerIdentity.accountId) {
+        throw new RelayError("closed", t("Connection closed"))
+      }
       const previous = core.ackFpFor(core.accountId())
       const next = await core.importAck(core.accountId(), ack, expected)
       if (core !== identityCoreRef.current || loginSession.id !== loginId) return
@@ -4926,9 +4990,9 @@ export function useRelay(landing?: RelayLanding) {
       if (next !== previous) retryViewerIdentityAuth()
     },
     /** Authorized-viewer roster via the identity admin channel. */
-    listViewers: () => viewerIdentityFacade.listViewers(),
+    listViewers: viewerIdentityFacade.listViewers,
     /** Revoke one viewer via the identity admin channel. */
-    revokeViewer: (targetViewerId: string) => viewerIdentityFacade.revokeViewer(targetViewerId),
+    revokeViewer: viewerIdentityFacade.revokeViewer,
   }
 }
 

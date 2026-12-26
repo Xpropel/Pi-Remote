@@ -189,8 +189,8 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   const { conn: va } = await viewerKeyAuth(relay, "viewer-admin", adminKeys);
   t.after(() => va.close());
 
-  // pair_create with adminSig instead of adminToken.
-  const frame = { type: "pair_create", id: "pc-sig-1", name: "via sig" };
+  const proof = (adminBy = "viewer-admin") => ({ adminBy, adminTs: Date.now(), adminNonce: crypto.randomUUID() });
+  const frame = { type: "pair_create", id: "pc-sig-1", name: "via sig", ...proof() };
   va.send({ ...frame, adminSig: adminSign(frame, adminKeys) });
   const ack = await va.type("ack", (f) => f.id === "pc-sig-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
@@ -200,7 +200,7 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   // any id exists; the transports (channel.raw / requestViewerList) stamp the
   // request id on afterwards. The relay must still verify the signature --
   // the id is a transport correlation handle, not signed intent.
-  const preId = { type: "pair_create", name: "signed before transport id" };
+  const preId = { type: "pair_create", name: "signed before transport id", ...proof() };
   va.send({ ...preId, id: "pc-sig-1b", adminSig: adminSign(preId, adminKeys) });
   const ackT = await va.type("ack", (f) => f.id === "pc-sig-1b");
   assert.equal(ackT.ok, true, JSON.stringify(ackT));
@@ -208,15 +208,15 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
 
   // The exact flow that broke live: list_viewers signed without an id, the
   // transport-stamped id echoed back on the viewer_list reply.
-  const lvShape = { type: "list_viewers", adminBy: "viewer-admin" };
+  const lvShape = { type: "list_viewers", ...proof() };
   va.send({ ...lvShape, id: "lv-sig-1", adminSig: adminSign(lvShape, adminKeys) });
   const lv = await va.type("viewer_list", (f) => f.id === "lv-sig-1");
   assert.ok(lv.viewers.some((v) => v.viewerId === "viewer-admin"));
 
   // Only the id sits outside the signature: a signature made over different
   // signed content (another name) is still rejected.
-  const tampered = { type: "pair_create", id: "pc-sig-2", name: "real" };
-  const sigForOther = adminSign({ type: "pair_create", id: "pc-sig-2", name: "other" }, adminKeys);
+  const tampered = { type: "pair_create", id: "pc-sig-2", name: "real", ...proof() };
+  const sigForOther = adminSign({ ...tampered, name: "other" }, adminKeys);
   va.send({ ...tampered, adminSig: sigForOther });
   const bad = await va.type("ack", (f) => f.id === "pc-sig-2");
   assert.equal(bad.ok, false);
@@ -225,7 +225,7 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   // A non-admin viewer's perfectly valid signature is still not an admin proof.
   const { conn: vp } = await viewerKeyAuth(relay, "viewer-plain", plainKeys);
   t.after(() => vp.close());
-  const frame2 = { type: "pair_create", id: "pc-sig-3" };
+  const frame2 = { type: "pair_create", id: "pc-sig-3", ...proof("viewer-plain") };
   vp.send({ ...frame2, adminSig: adminSign(frame2, plainKeys) });
   const denied = await vp.type("ack", (f) => f.id === "pc-sig-3");
   assert.equal(denied.ok, false);
@@ -233,7 +233,7 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
 
   // viewer_revoke via adminSig also works (revoking the plain viewer). The signer is
   // named by adminBy: on this frame viewerId is the revocation target, not the signer.
-  const rev = { type: "viewer_revoke", id: "rev-sig-1", viewerId: "viewer-plain", adminBy: "viewer-admin" };
+  const rev = { type: "viewer_revoke", id: "rev-sig-1", viewerId: "viewer-plain", ...proof() };
   va.send({ ...rev, adminSig: adminSign(rev, adminKeys) });
   const revAck = await va.type("ack", (f) => f.id === "rev-sig-1");
   assert.equal(revAck.ok, true, JSON.stringify(revAck));
@@ -1052,4 +1052,108 @@ test("one answer per identity when Pi and attach share a key, with immediate fai
   pi.close();
   await keyBarrier(late);
   assert.equal(count(late), 0);
+});
+
+test("viewer login and live permissions follow the saved role on every connection of that identity", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const { conn: admin, authResult } = await authedViewer(relay);
+  t.after(() => admin.close());
+  assert.ok(!Object.hasOwn(authResult, "viewerAdmin"));
+  assert.ok(!Object.hasOwn(authResult, "viewerId"));
+  const viewerId = "same-viewer";
+  const keys = genViewerKeys();
+  const setRole = (value, id) => registerViewer(admin, { viewerId, keys, admin: value, id });
+  assert.ok((await setRole(false, "register")).ok);
+  const other = await enrollReader(t, relay, admin, "bystander");
+  const owned = [];
+  for (let i = 0; i < 2; i++) {
+    const { conn, result } = await viewerKeyAuth(relay, viewerId, keys);
+    t.after(() => conn.close());
+    assert.equal(result.viewerId, viewerId);
+    assert.equal(result.viewerAdmin, false);
+    owned.push(conn);
+  }
+  const role = frame => frame.op === "viewer.access";
+  async function expectRole(value) {
+    for (const connection of owned) {
+      const frame = await connection.type("update", role);
+      assert.deepEqual(frame.data, { viewerId, accountId: authResult.accountId, viewerAdmin: value });
+      assert.ok(require("../relay/api/contract.mjs").isUpdateFrame(frame));
+    }
+    await Promise.all([keyBarrier(other), keyBarrier(admin)]);
+    for (const connection of [other, admin]) assert.ok(!connection.frames.some(role));
+  }
+  assert.equal((await setRole("true", "invalid")).code, "bad_args");
+  assert.ok((await setRole(true, "promote")).ok);
+  await expectRole(true);
+  const promoted = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => promoted.conn.close());
+  assert.equal(promoted.result.viewerAdmin, true);
+  owned.push(promoted.conn);
+  assert.ok((await setRole(true, "unchanged")).ok);
+  const list = (conn, id) => {
+    const data = { type: "list_viewers", id, adminBy: viewerId, adminTs: Date.now(), adminNonce: crypto.randomUUID() };
+    conn.send({ ...data, adminSig: adminSign(data, keys) });
+  };
+  list(owned[0], "before-change");
+  await owned[0].type("viewer_list", frame => frame.id === "before-change");
+  assert.ok((await setRole(false, "demote")).ok);
+  list(owned[0], "after-change");
+  const denied = await owned[0].type("ack", f => f.id === "after-change");
+  assert.equal(denied.code, "admin_required");
+  await expectRole(false);
+  for (const conn of owned) assert.equal(conn.frames.filter(role).length, conn === promoted.conn ? 1 : 2);
+});
+
+test("re-registration following revocation starts without the prior admin role or label", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const admin = await control(t, relay);
+  const viewerId = "replaceable";
+  assert.ok((await registerViewer(admin, { viewerId, keys: genViewerKeys(), admin: true, id: "first" })).ok);
+  admin.send({ type: "viewer_revoke", id: "revoke", viewerId, adminToken: ADMIN_TOKEN });
+  assert.ok((await admin.type("ack", f => f.id === "revoke")).ok);
+  const keys = genViewerKeys();
+  admin.send({ type: "viewer_register", id: "fresh", viewerId, adminToken: ADMIN_TOKEN,
+    signPub: keys.signPub, boxPub: keys.boxPub });
+  const saved = await admin.type("ack", f => f.id === "fresh");
+  assert.ok(saved.ok);
+  assert.equal(saved.data.admin, false);
+  const auth = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => auth.conn.close());
+  assert.equal(auth.result.viewerAdmin, false);
+  assert.equal(relay.index.getViewerRow(auth.result.accountId, viewerId).name, undefined);
+});
+
+test("a temporarily unreadable viewer roster requests retry, preserves identity and never announces an empty roster", async t => {
+  const relay = await boot({ viewerAuthFailMax: 1 });
+  t.after(() => relay.close());
+  const admin = await control(t, relay);
+  const viewerId = "existing";
+  const keys = genViewerKeys();
+  assert.ok((await registerViewer(admin, { viewerId, keys, id: "initial" })).ok);
+  const file = relay.index._viewersFile("admin");
+  const valid = fs.readFileSync(file);
+  fs.appendFileSync(file, '{"kind":"viewer","id":"incomplete"}\n');
+  const damaged = fs.readFileSync(file);
+  for (const type of ["list_viewers", "viewer_revoke"]) {
+    admin.send({ type, viewerId, id: type, adminToken: ADMIN_TOKEN });
+    const ack = await admin.type("ack", f => f.id === type);
+    assert.equal(ack.code, "server_error");
+    assert.ok(!admin.frames.some(f => f.type === "viewer_list"));
+  }
+  assert.equal((await registerViewer(admin, { viewerId: "other", keys: genViewerKeys(), id: "blocked" })).code, "server_error");
+  for (let i = 0; i < 2; i++) {
+    const { conn, result } = await viewerKeyAuth(relay, viewerId, keys);
+    t.after(() => conn.close());
+    assert.equal(result.code, "server_error");
+    assert.equal(result.retryable, true);
+    assert.ok(!Object.hasOwn(result, "viewerId"));
+  }
+  assert.deepEqual(fs.readFileSync(file), damaged);
+  fs.writeFileSync(file, valid);
+  const resumed = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => resumed.conn.close());
+  assert.equal(resumed.result.ok, true, "storage faults cannot lock out the correct viewer");
 });

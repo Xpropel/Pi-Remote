@@ -1,6 +1,9 @@
 import { t } from "@/i18n/index"
 import { has, rights, type Entry, type Member, type Pending, type Right } from "./api"
 
+export const draftLimitMessage = () =>
+  t("Draft limit reached. Your last change was not saved. Shorten the message or clear another draft.")
+
 export function roleLabel(role: Member["role"]) {
   return role === "admin" ? t("Administrator") : t("Member")
 }

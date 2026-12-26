@@ -648,13 +648,23 @@ export class ViewerIdentityCore {
     }
     if (this.identity) {
       this.identity.registered = true
-      if (data && typeof data.admin === "boolean") this.identity.admin = data.admin
-      else this.identity.admin = true
+      this.identity.admin = data?.admin === true
       if (data && typeof data.accountId === "string" && data.accountId) this.identity.accountId = data.accountId
       await this.platform.store.put(IDENTITY_RECORD_KEY, this.identity)
     }
     this.lastError = null
     return this.snapshot()
+  }
+
+  /** The authenticated server, never a stored registration, determines
+   * signing permission for this connection. Do not write on each push. */
+  noteViewerAccess(viewerId: string, admin: boolean): boolean {
+    if (!this.identity?.registered || this.identity.viewerId !== viewerId) return false
+    this.identity.admin = admin
+    if (this.lastError === "device_revoked" || this.lastError === "auth_failed" || this.lastError === "device_mismatch") {
+      this.lastError = null
+    }
+    return true
   }
 
   /** Learn the account binding (from a register ack or auth_result). */
@@ -1198,13 +1208,15 @@ export const viewerIdentity = {
   },
   /** Authorized-viewer roster (raw reply rows) via the admin channel. */
   async listViewers(): Promise<unknown> {
+    const transport = requireTransport()
     const core = await requireCore()
-    return core.listViewers(requireTransport())
+    return core.listViewers(transport)
   },
   /** Revoke one viewer by id via the admin channel; resolves with ack data. */
   async revokeViewer(viewerId: string): Promise<unknown> {
+    const transport = requireTransport()
     const core = await requireCore()
-    return core.revokeViewer(requireTransport(), viewerId)
+    return core.revokeViewer(transport, viewerId)
   },
 }
 

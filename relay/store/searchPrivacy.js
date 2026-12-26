@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { setImmediate: yieldTurn } = require("node:timers/promises");
+const { forArchive, selected, sameDirectory } = require("./roomDirectory");
 const { stamp, sameVersion } = require("./pressure");
 const { encMetaOf, safeRoomId, ROOM_FILE_MAX_BYTES } = require("./codec");
 const { limits } = require("../protocol.json");
@@ -15,9 +15,6 @@ const { projectKey } = require("../sessionAccess");
 const chunkSize = 128 * 1024;
 const maxEntries = 512;
 const cache = new WeakMap();
-const listingBudget = 4 * 1024 * 1024;
-const directoryLimit = 128;
-const statOptions = { bigint: true };
 const syncOptions = { bigint: true, throwIfNoEntry: false };
 const marker = Buffer.from('"enc"');
 const overlap = marker.length + 64;
@@ -52,11 +49,6 @@ function currentFile(file) {
   try { return stamp(fs.lstatSync(file, { throwIfNoEntry: false })); } catch { return null; }
 }
 
-function sameDirectory(a, b) {
-  return a && b && a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino &&
-    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-}
-
 function stable(proof, checked) {
   for (const [directory, before] of proof.directories) {
     if (!checked.has(directory)) {
@@ -74,12 +66,16 @@ function stable(proof, checked) {
 
 async function bounded(items, signal, run) {
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(items.length, 4) }, async () => {
+  // Do not release a concurrency slot while sibling reads or handles
+  // are still unwinding a cancelled batch.
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(items.length, 4) }, async () => {
     while (next < items.length) {
       signal.throwIfAborted();
       await run(items[next++]);
     }
   }));
+  const error = workers.find(result => result.status === "rejected");
+  if (error) throw error.reason;
 }
 
 // No body is parsed, copied to strings or stored in the probe cache.
@@ -121,108 +117,27 @@ function locate(groups, dir, id, proof) {
   rows.set(id, proof);
 }
 
-function filenameId(name) {
-  if (name.endsWith(".jsonl")) return name.slice(0, -6).replace(/\.\d{4}$/, "");
-  if (name.endsWith(".index.json")) return name.slice(0, -11);
-  if (name.endsWith(".ckpt.json")) return name.slice(0, -10);
-  return null;
-}
-
-// Repeated single-file previews used to enumerate all siblings three
-// times per read. Only retain names, never authority or message bytes.
-// Each hit requires the same directory identity and nanosecond stamps.
-// Every selected file is still checked separately, including on cache hits.
-function forgetListing(index, dir) {
-  const entry = index.dirs.get(dir);
-  if (!entry) return;
-  index.dirs.delete(dir);
-  index.weight -= entry.weight;
-}
-
-function rememberListing(index, dir, entry) {
-  forgetListing(index, dir);
-  index.dirs.set(dir, entry);
-  index.weight += entry.weight;
-  while (index.dirs.size > directoryLimit || index.weight > listingBudget) {
-    forgetListing(index, index.dirs.keys().next().value);
-  }
-}
-
-function offer(dir, proof, name, files) {
-  if (!name) proof.protected = true;
-  else files.push({ file: path.join(dir, name), proof });
-}
-
-async function listDirectory(dir, rows, files, index, signal) {
-  let before, names;
-  try {
-    before = await fs.promises.lstat(dir, statOptions);
-    if (!before.isDirectory()) throw new Error("Not a transcript directory");
-    const saved = index.dirs.get(dir);
-    if (saved && sameDirectory(saved.before, before)) {
-      rememberListing(index, dir, saved);
-      for (const [id, proof] of rows) {
-        proof.directories.push([dir, before]);
-        const matches = saved.names.get(id);
-        if (Array.isArray(matches)) for (const name of matches) offer(dir, proof, name, files);
-        else if (matches !== undefined) offer(dir, proof, matches, files);
-      }
-      return;
-    }
-    forgetListing(index, dir);
-    names = await fs.promises.readdir(dir);
-    if (!sameDirectory(before, await fs.promises.lstat(dir, statOptions))) throw new Error("Changing transcript directory");
-  } catch (error) {
-    forgetListing(index, dir);
-    if (!before && error.code === "ENOENT") names = [];
-    else {
-      for (const proof of rows.values()) proof.protected = true;
-      return;
-    }
+async function listDirectory(store, dir, rows, files, signal) {
+  let listing;
+  try { listing = await forArchive(store, dir, signal); }
+  catch {
+    for (const proof of rows.values()) proof.protected = true;
+    return;
   }
   signal.throwIfAborted();
-  for (const proof of rows.values()) proof.directories.push([dir, before]);
-  if (!before) return;
-  let entry = { before, names: new Map(), weight: 256 + 2 * dir.length };
-  function add(id, name) {
-    const proof = rows.get(id);
-    if (proof) offer(dir, proof, name, files);
-    if (!entry) return;
-    entry.weight += 128 + 2 * (id.length + name.length);
-    if (entry.weight > listingBudget) { entry = null; return; }
-    const prior = entry.names.get(id);
-    if (prior === undefined) entry.names.set(id, name);
-    else if (Array.isArray(prior)) prior.push(name);
-    else entry.names.set(id, [prior, name]);
+  for (const [id, proof] of rows) {
+    proof.directories.push([dir, listing.version]);
+    const names = selected(listing.names, id);
+    if (!names) proof.protected = true;
+    else for (const name of names) files.push({ file: path.join(dir, name), proof });
   }
-  for (let i = 0; i < names.length; i++) {
-    if (i && !(i % 2048)) {
-      await yieldTurn();
-      signal.throwIfAborted();
-    }
-    const name = names[i];
-    const id = filenameId(name);
-    if (!id) {
-      if (name.startsWith(".migrate!")) add(name.split("!")[1], "");
-      continue;
-    }
-    add(id, name);
-    // An ID ending in ".0001" can be both a segment of the shorter ID
-    // and the exact file of the longer one.
-    if (name.endsWith(".jsonl")) {
-      const literal = name.slice(0, -6);
-      if (literal !== id) add(literal, name);
-    }
-  }
-  if (entry) rememberListing(index, dir, entry);
 }
 
 async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
   const checks = new Map();
   if (!store.persist || !rows.length) return checks;
-  let index = cache.get(store);
-  if (!index) cache.set(store, index = { dirs: new Map(), weight: 0, versions: new Map() });
-  const { versions } = index;
+  let versions = cache.get(store);
+  if (!versions) cache.set(store, versions = new Map());
   const groups = new Map();
   const { id: deviceId, platform } = device;
   for (const row of rows) {
@@ -243,7 +158,7 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
     }
   }
   const files = [];
-  await bounded([...groups], signal, ([dir, group]) => listDirectory(dir, group, files, index, signal));
+  await bounded([...groups], signal, ([dir, group]) => listDirectory(store, dir, group, files, signal));
   function observe({ file, proof }, version) {
     if (!version) { proof.protected = true; return; }
     const cached = versions.get(file);

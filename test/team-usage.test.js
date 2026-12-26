@@ -152,7 +152,7 @@ test("project usage requires both project visibility and administrator status wh
   await f.owner.edit(author.member.id, { [p.id]: 7 });
   assert.equal(count(await report(await f.login(employee.key), p)), 0);
   assert.equal(count(await projectReport(permitted, p)), 2);
-  await f.owner.edit(admin.member.id, { [p.id]: 1 });
+  await f.owner.edit(admin.member.id, { [p.id]: 1 }, { role: "member" });
   await projectReport(permitted, p, 401);
   await projectReport(await f.login(ops.key), p, 403);
   const ticket = await f.owner.call("admin/projects/" + p.id + "/replacements", {

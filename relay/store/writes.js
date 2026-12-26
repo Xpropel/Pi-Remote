@@ -1080,7 +1080,6 @@ const writeMethods = {
     this._clearRetry(room);
     this.rooms.set(roomId, next);
     this._encProbeCache.delete(roomId);
-    this._capProbeCache.delete(roomId);
     this._noteCapWarn(next);
     return { ok: true, msgCount: next.msgCount, lastHash: next.lastMsgHash };
   },
@@ -1300,7 +1299,6 @@ const writeMethods = {
     next._isolated = !saved;
     this.rooms.set(room.id, next);
     this._encProbeCache.delete(room.id);
-    this._capProbeCache.delete(room.id);
     if (tooLarge) this._markFileCapped(next);
     else if (!saved) {
       next._pendingPublish = true;
@@ -1477,7 +1475,6 @@ const writeMethods = {
       if (room.timer) { clearTimeout(room.timer); room.timer = null; }
       this.rooms.delete(roomId);
       this._roomDirs.delete(roomId);
-      this._capProbeCache.delete(roomId);
       this._encProbeCache.delete(roomId);
       evicted++;
     }

@@ -64,13 +64,14 @@ export function array<T>(entry: Schema<T>, maxItems: number, minItems = 0) {
   return rule<T[]>({ type: "array", items: entry.json, minItems, maxItems }, value =>
     Array.isArray(value) && value.length >= minItems && value.length <= maxItems && value.every(entry.is))
 }
-export function dictionary<T>(key: Schema<string>, entry: Schema<T>, maxProperties: number) {
+export function dictionary<T>(key: Schema<string>, entry: Schema<T>, maxProperties: number, minProperties = 0) {
   return rule<Record<string, T>>({
-    type: "object", propertyNames: key.json, additionalProperties: entry.json, maxProperties,
+    type: "object", propertyNames: key.json, additionalProperties: entry.json, maxProperties, minProperties,
   }, value => {
     if (!objectValue(value)) return false
     const names = Object.keys(value)
-    return names.length <= maxProperties && names.every(name => key.is(name) && entry.is(value[name]))
+    return names.length >= minProperties && names.length <= maxProperties &&
+      names.every(name => key.is(name) && entry.is(value[name]))
   })
 }
 

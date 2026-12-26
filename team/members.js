@@ -2,7 +2,7 @@
 const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches } = require("./access");
 
 const { page, search } = require("./pages");
-const { id: resourceId, initialGrants, limits, required, searchKey } = require("./protocol/models.mjs");
+const { id: resourceId, initialGrants, limits, memberEdit, required, searchKey } = require("./protocol/models.mjs");
 
 const INVITE_LIFETIME = 24 * 60 * 60 * 1000;
 const CLAIM_LIFETIME = 15 * 60 * 1000;
@@ -147,11 +147,15 @@ class Membership {
     const row = this.db.one("SELECT key_hash FROM members WHERE id=? AND active=1 AND revision=?", actor.id, actor.revision);
     check(row && matches(secretHash("member", this.id, proof), row.key_hash), "verify_key", 403);
   }
-  guard(actor, body) {
+  authorizeAdmin(actor, proof) {
     requireAdmin(actor);
-    if (this.requireAdminProof || body.proof !== undefined) {
-      this.verify(actor, body.proof);
-    }
+    const current = actor.hash && this.lookup(actor.hash);
+    check(current && current.id === actor.id && current.revision === actor.revision, "unauthorized", 401);
+    requireAdmin(current);
+    if (this.requireAdminProof || proof !== undefined) this.verify(current, proof);
+  }
+  guard(actor, body) {
+    this.authorizeAdmin(actor, body.proof);
     check(this.db.team().version === body.version, "conflict", 409);
   }
 
@@ -398,43 +402,60 @@ class Membership {
   protectAdmins() {
     check(this.db.one("SELECT 1 FROM members WHERE active=1 AND role='admin' AND key_hash IS NOT NULL"), "last_admin", 409);
   }
+  // The administration UI may have read several separate grant pages.
+  // Compare every selected row in this transaction before changing any
+  // mask. A host replacement, reassigned contact or changed grant must
+  // still conflict even if the member or number of jobs looks unchanged.
+  updateGrants(id, edits) {
+    const keys = Object.keys(edits);
+    const rows = this.db.all(`SELECT p.id,p.revision,p.owner,coalesce(g.bits,0) AS bits
+      FROM json_each(?) ids JOIN projects p ON p.id=ids.value
+      LEFT JOIN grants g ON g.project=p.id AND g.member=?
+      WHERE p.active=1 AND p.host_hash IS NOT NULL`, JSON.stringify(keys), id);
+    check(rows.length === keys.length, "conflict", 409);
+    const remove = [], set = {};
+    for (const row of rows) {
+      const change = edits[row.id];
+      check(row.revision === change.projectRevision && row.owner === change.ownerId &&
+        row.bits === change.before, "conflict", 409);
+      if (row.bits === change.bits) continue;
+      if (checkedMask(change.bits)) set[row.id] = change.bits;
+      else remove.push(row.id);
+    }
+    if (remove.length) this.db.run("DELETE FROM grants WHERE member=? AND project IN (SELECT value FROM json_each(?))",
+      id, JSON.stringify(remove));
+    const added = Object.keys(set).length;
+    if (added) this.db.run(`INSERT INTO grants(member,project,bits) SELECT ?,key,value FROM json_each(?) WHERE 1
+      ON CONFLICT(member,project) DO UPDATE SET bits=excluded.bits`, id, JSON.stringify(set));
+    return added + remove.length;
+  }
   edit(actor, id, body, outcome = {}) {
-    exact(body, ["version","proof","role","active","grantChanges","impact"]);
+    check(memberEdit.is(body));
     return this.db.write(() => {
-      this.guard(actor, body);
+      // Account changes affect the whole directory, including the last
+      // administrator. Grant-only writes target one observed membership.
+      if (body.account) this.guard(actor, { version: body.account.version, proof: body.proof });
+      else this.authorizeAdmin(actor, body.proof);
       const old = this.db.one("SELECT * FROM members WHERE id=?", id);
       check(old, "missing", 404);
+      check(old.revision === body.memberRevision && (old.active || body.account), "conflict", 409);
+      check(actor.id !== id || !body.grants, "self_grant", 403);
       this.checkImpact(id, body.impact, outcome);
-      check(typeof body.active === "boolean" && ["admin","member"].includes(body.role));
+      const enabled = body.account ? Number(body.account.active) : old.active;
+      const role = enabled ? body.account?.role ?? old.role : "member";
       const previous = this.reviewerProjects(id);
       let grantUpdates = 0;
-      if (!body.active || !old.active) {
+      if (!enabled || !old.active) {
         // Suspension retires access. Re-enrolling an old, disabled profile
         // must never revive a grant left over from an earlier installation.
         grantUpdates += this.db.run("DELETE FROM grants WHERE member=?", id).changes;
       }
-      const self = actor.id === id;
-      if (self) {
-        check(body.grantChanges === undefined && !(body.role === "admin" && old.role !== "admin"), "self_grant", 403);
-      } else if (body.grantChanges !== undefined) {
-        check(body.grantChanges && Object.getPrototypeOf(body.grantChanges) === Object.prototype);
-        const entries = Object.entries(body.grantChanges);
-        check(body.active || !entries.length);
-        // Only explicitly changed projects are included. Unseen pages are preserved.
-        for (const [project, bits] of entries) {
-          check(this.db.one("SELECT 1 FROM projects WHERE id=? AND active=1 AND host_hash IS NOT NULL", project), "missing", 404);
-          if (checkedMask(bits)) grantUpdates += this.db.run(`INSERT INTO grants VALUES(?,?,?)
-            ON CONFLICT(member,project) DO UPDATE SET bits=excluded.bits WHERE grants.bits!=excluded.bits`, id, project, bits).changes;
-          else grantUpdates += this.db.run("DELETE FROM grants WHERE member=? AND project=?", id, project).changes;
-        }
-      }
-      const enabled = Number(body.active);
-      const role = enabled ? body.role : "member";
+      if (body.grants) grantUpdates += this.updateGrants(id, body.grants);
       // A form or an API client may submit the current grants unchanged.
       // Do not interrupt an in-flight model turn or end logins in that case.
       if (!grantUpdates && enabled === old.active && role === old.role) {
         outcome.unchanged = true;
-        return { invitation: null };
+        return { id, memberRevision: old.revision, changed: false, version: this.db.team().version, invitation: null };
       }
       this.db.run(`UPDATE members SET role=?,active=?,key_hash=CASE WHEN ? THEN key_hash ELSE NULL END WHERE id=?`,
         role, enabled, enabled, id);
@@ -446,7 +467,8 @@ class Membership {
       this.bump();
       this.db.audit(actor.id, enabled ? "permissions" : "disable", id);
       // Re-enabling is a new enrollment. Never make an old credential valid again.
-      return { invitation: enabled && !old.active ? { id, name: old.name, ...this.issueCode(actor.id, id, "invite") } : null };
+      const invitation = enabled && !old.active ? { id, name: old.name, ...this.issueCode(actor.id, id, "invite") } : null;
+      return { id, memberRevision: old.revision + 1, changed: true, version: this.db.team().version, invitation };
     });
   }
   reset(actor, id, body, outcome = {}) {

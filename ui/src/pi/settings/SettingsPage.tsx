@@ -15,6 +15,7 @@ import { ArrowUpCircle, RotateCw, Search, X } from "lucide-react"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useNow } from "@/pi/hooks/useNow"
 import { ProfileAccess } from "./ProfileAccess.tsx"
+import { IdentitySection } from "./pages/IdentitySection"
 import { useSettingsDialogFocus } from "./dialogFocus"
 import { SettingsProvider, useSettings, useSettingsLocalState } from "./SettingsContext"
 import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
@@ -78,6 +79,7 @@ function themeFromDocument(): SettingsTheme {
 }
 
 export interface SettingsPageProps {
+  identityOnly?: boolean
   p: PiContainerProps
   /** Resolved theme; falls back to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
@@ -110,7 +112,7 @@ export function rememberSettingsPage(page: SettingsPageId): void {
   setRememberedSettingsPage(lastSettingsPage)
 }
 
-export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack }: SettingsPageProps) {
+export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack, identityOnly }: SettingsPageProps) {
   const [innerPage, setInnerPage] = useState<SettingsPageId>(() =>
     settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? lastSettingsPage ?? "general"),
   )
@@ -213,7 +215,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
         aria-label={t("Settings")}
         tabIndex={-1}
       >
-        <aside className="settings-rail" aria-label={t("Settings navigation")}>
+        {!identityOnly && <aside className="settings-rail" aria-label={t("Settings navigation")}>
           <div className="settings-rail-title">{t("Settings")}</div>
           <div className="settings-rail-top">
             <SettingsBackButton onClick={act.back} />
@@ -287,11 +289,16 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
             )}
           </nav>
           <SettingsRailRestart />
-        </aside>
+        </aside>}
         <main className="settings-main">
           <div className={wide ? "settings-column settings-column--wide" : "settings-column"}>
-            <ProfileAccess page={activePage} />
-            <ActivePage />
+            {identityOnly ? <>
+              <SettingsBackButton label={t("Back")} onClick={act.back} />
+              <IdentitySection />
+            </> : <>
+              <ProfileAccess page={activePage} />
+              <ActivePage />
+            </>}
           </div>
         </main>
         <SettingsToast toast={toast} prefix="settings-toast" />

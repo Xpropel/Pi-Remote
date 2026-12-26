@@ -4,6 +4,7 @@ const { DEFAULT_CONFIG, positiveInt } = require("./config");
 const { adminPayload, verifyP256 } = require("./pairing");
 const { log, safeEqual } = require("./util");
 const { ackFrame, send } = require("./wire");
+const { signedAdmin } = require("./api/contract.mjs");
 
 // Cap on tracked auth-failure sources (in memory only); evicts least recently active when full.
 const AUTH_FAIL_SOURCES_MAX = 1000;
@@ -27,69 +28,52 @@ function createAdminGate(config, viewerRowSafe) {
   const ADMIN_REPLAY_MAX = 2000;
   const adminSigReplay = new Map(); // `${signerId}\0${nonce}` -> expiresAt
 
-  /**
-   * adminSig track (design §7): instead of the adminToken, a registered, admin-flagged,
-   * non-revoked viewer signs the management frame with its VIK. The signed payload is
-   * pinned in pairing.adminPayload and documented in protocol/v5.json (crypto.auth).
-   * H-6: adminSig is ONLY accepted on a key-authenticated connection bound to the
-   * signer's viewerId (never on viewerToken-only sockets), and supports optional
-   * adminTs / adminNonce freshness & replay protection when present.
-   */
-  const adminSigAuthorized = (socket, frame) => {
-    if (typeof frame.adminSig !== "string" || !frame.adminSig) return false;
-    // The signer is named by the dedicated adminBy field, falling back to the
-    // connection's bound viewerId. frame.viewerId is never the signer: on
-    // viewer_revoke it names the revocation target instead.
-    const st = socket._state;
-    const bound = st && st.auth === "key" && st.viewerId ? st.viewerId : "";
-    const claimed = typeof frame.adminBy === "string" ? frame.adminBy.trim() : "";
-    const signerId = claimed || bound;
-    if (!bound || signerId !== bound) return false;
-    const hasReplayFields = frame.adminTs !== undefined || frame.adminNonce !== undefined;
-    let replayKey = null;
+  let nextExpiry = Infinity;
+  // A management request has one proof. A key proof is bound to the
+  // active identity, its current saved role, and one fresh request.
+  // A viewerId on the operation itself is the target, not the signer.
+  const adminProblem = (socket, frame) => {
+    const { adminSig, adminBy, adminTs, adminNonce } = frame;
+    if (frame.adminToken !== undefined) {
+      return adminSig === undefined && adminBy === undefined && adminTs === undefined && adminNonce === undefined &&
+        adminAuthorized(config, frame) ? null : ADMIN_REQUIRED;
+    }
+    const state = socket._state;
+    if (state?.auth !== "key" || state.viewerId !== adminBy ||
+        !signedAdmin.is({ adminSig, adminBy, adminTs, adminNonce })) return ADMIN_REQUIRED;
     const now = Date.now();
-    if (hasReplayFields) {
-      if (typeof frame.adminTs !== "number" || !Number.isFinite(frame.adminTs) || Math.abs(now - frame.adminTs) > ADMIN_REPLAY_WINDOW_MS) {
-        return false;
-      }
-      if (typeof frame.adminNonce !== "string" || frame.adminNonce.length < 8 || frame.adminNonce.length > 128) {
-        return false;
-      }
-      for (const [k, exp] of adminSigReplay) {
-        if (exp <= now) adminSigReplay.delete(k);
-        else break;
-      }
-      replayKey = `${signerId}\0${frame.adminNonce}`;
-      const existingExp = adminSigReplay.get(replayKey);
-      if (existingExp && existingExp > now) return false;
-    }
-    const row = viewerRowSafe(signerId);
-    if (!row || row.admin !== true || row.revokedAt || !row.signPub) return false;
-    if (!verifyP256(row.signPub, adminPayload(frame), frame.adminSig)) return false;
-    if (replayKey) {
-      adminSigReplay.set(replayKey, now + ADMIN_REPLAY_WINDOW_MS);
-      while (adminSigReplay.size > ADMIN_REPLAY_MAX) {
-        const oldest = adminSigReplay.keys().next().value;
-        if (oldest === undefined) break;
-        adminSigReplay.delete(oldest);
+    if (Math.abs(now - adminTs) > ADMIN_REPLAY_WINDOW_MS) return ADMIN_REQUIRED;
+    if (now >= nextExpiry) {
+      nextExpiry = Infinity;
+      for (const [key, expires] of adminSigReplay) {
+        if (expires <= now) adminSigReplay.delete(key);
+        else nextExpiry = Math.min(nextExpiry, expires);
       }
     }
-    return true;
+    const key = `${adminBy}\0${adminNonce}`;
+    if (adminSigReplay.has(key)) return ADMIN_REQUIRED;
+    if (adminSigReplay.size >= ADMIN_REPLAY_MAX) return "busy";
+    const row = viewerRowSafe(adminBy);
+    if (row === undefined) return "server_error";
+    if (!row || row.admin !== true || row.revokedAt || !row.signPub) return ADMIN_REQUIRED;
+    if (!verifyP256(row.signPub, adminPayload(frame), adminSig)) return ADMIN_REQUIRED;
+    // The peer clock can be ahead. Remember the proof for its entire
+    // acceptance window. Never evict an unexpired proof to make space.
+    const expires = Math.max(adminTs, now) + ADMIN_REPLAY_WINDOW_MS + 1;
+    adminSigReplay.set(key, expires);
+    nextExpiry = Math.min(nextExpiry, expires);
+    return null;
   };
-
-  /** Dual-track admin gate for management frames: adminToken OR adminSig. On failure
-   *  the ack shape and code are exactly the token track's (admin_required). */
-  const authorizeAdmin = (socket, frame) => adminAuthorized(config, frame) || adminSigAuthorized(socket, frame);
   const rejectAdminAny = (socket, frame) => {
-    if (authorizeAdmin(socket, frame)) return false;
+    const code = adminProblem(socket, frame);
+    if (!code) return false;
     const origId = frame.id ? String(frame.id) : null;
-    const label = frame.command ? `${frame.type} (${frame.command})` : frame.type;
-    log("admin command rejected (neither adminToken nor adminSig passed):", label);
-    send(socket, ackFrame(origId, false, { error: ADMIN_REQUIRED_TEXT, code: ADMIN_REQUIRED }), config);
+    log("management request rejected:", frame.type, code);
+    send(socket, ackFrame(origId, false, { code, ...(code === ADMIN_REQUIRED && { error: ADMIN_REQUIRED_TEXT }) }), config);
     return true;
   };
 
-  return { rejectAdminAny, authorizeAdmin };
+  return { rejectAdminAny, adminProblem };
 }
 
 function createAuthThrottle(config) {

@@ -3,7 +3,7 @@
 // 2. PiSidebarData contract shape (device / workspace / session / status / summary / time / identity);
 // 3. Pure reducers: pin / archive / group / device / width / collapse / search;
 // 4. Production isolation: product code does not import dev fixtures, P11_DEV_ markers, or dev data in Settings;
-// 5. package.json registers this test + gallery e2e harness exists.
+// 5. the npm test manifest includes this file + gallery e2e harness exists.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -181,7 +181,7 @@ test("production isolation: product code does not import dev fixtures or markers
   assert.deepEqual(offenders, [])
 })
 
-test("package.json registers this test", () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
-  assert.ok(pkg.scripts.test.includes("test/pi-p11-mock.test.mjs"))
+test("the npm test manifest includes this file", () => {
+  const suite = JSON.parse(fs.readFileSync(path.join(ROOT, "test/suite.json"), "utf8"))
+  assert.ok(suite.parallel.includes("test/pi-p11-mock.test.mjs"))
 })

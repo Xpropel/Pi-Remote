@@ -159,7 +159,7 @@ test("low-risk 4a: startup removes checkpoint temp orphans older than 1h; keeps 
   fs.utimesSync(unrelated, old, old);
 
   const s = new RoomStore(dir, { persist: true, prewarm: false });
-  await tick(); // constructor schedules cleanup via setImmediate
+  await s.prewarmReady();
   assert.equal(fs.existsSync(orphan), false, "checkpoint temp file from a previous crash should be deleted");
   assert.equal(fs.existsSync(fresh), true, "temp files younger than 1h may be written by another process and must be kept");
   assert.equal(fs.existsSync(unrelated), true, "non-checkpoint temp files are not owned by store");
@@ -387,7 +387,8 @@ test("low-risk 17: token append+fsync remains synchronous while full compaction 
   const now = Date.now();
   idx.issueDeviceToken("admin", "d1", "h1", now);
   const file = path.join(dir, safeKey("admin"), "device-tokens.jsonl");
-  fs.appendFileSync(file, ("x".repeat(1024) + "\n").repeat(300), "utf8");
+  const duplicate = fs.readFileSync(file, "utf8");
+  fs.appendFileSync(file, duplicate.repeat(Math.ceil(300 * 1024 / duplicate.length)), "utf8");
   const before = fs.statSync(file).size;
   assert.ok(before > 256 * 1024);
 

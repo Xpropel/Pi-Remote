@@ -2,7 +2,7 @@
 
 > Scope: cloud server infrastructure and operations (Node runtime, systemd, data directories, deployment, backups, security).
 > Boundary with application logic: see `DOC/10-relay-backend.md` for `relay/*.js` internals; this document covers only how to run it reliably, long-term, and with clean rollbacks.
-> Shared conventions for frames and commands are in `DOC/50-protocol-delta.md`. Topology: relay and web share port 7002.
+> Use [personal protocol 5](../protocol/relay-sync.md) for current frames and commands and [the operations guide](../deploy/README.md) for installation and recovery. The relay and web interface share port 7002.
 
 ## 1. Target Topology
 
@@ -99,7 +99,7 @@ PI_REMOTE_VIEWER_TOKEN=<real viewerToken>
 
 | Directory | Contents | Policy |
 |---|---|---|
-| `data/accounts/` | Index (account / device / session manifest); `<account>/device-tokens.jsonl` stores device token SHA-256 hashes (mode `600`, no plaintext tokens) | **Never expires** (KB-scale); preserved across deploys and restarts. Deleting the token file forces all devices to re-pair |
+| `data/accounts/` | Account and device registries, permissions, delivery receipts and per-computer SQLite session catalogs | Keep this directory private and back it up as a unit. Its size depends on the library. |
 | `data/rooms/` | Legacy transcript jsonl | Writes stopped by default (`PI_REMOTE_PERSIST_TRANSCRIPTS` unset); `retentionDays=30` expires them naturally; legacy room IDs stay subscribable meanwhile (read-only until expired) |
 | `logs/` | App logs | logrotate (10MB x 5) |
 
@@ -112,7 +112,7 @@ PI_REMOTE_VIEWER_TOKEN=<real viewerToken>
 3. Viewer: all logged-in browsers must **re-enter the token** (stale `localStorage` value fails auth and clears automatically).
 4. Order is always **server first, local second**; reverse for rollback.
 
-Device tokens (protocol v4 `device.token`) do not follow the rotation flow above: click "Add device" in the web UI to generate a one-time pairing code, then run `attach --pair` locally to exchange it for a token; if a device is lost or a token leaks, revoke it in the web UI (`device_revoke`) or re-pair it (old tokens are revoked automatically). Either action immediately disconnects the device's window and extension connections using the old token.
+Device tokens (`device.token`) do not follow the rotation flow above: click "Add device" in the web UI to generate a one-time pairing code, then run `attach --pair` locally to exchange it for a token; if a device is lost or a token leaks, revoke it in the web UI (`device_revoke`) or re-pair it (old tokens are revoked automatically). Either action immediately disconnects the device's window and extension connections using the old token.
 
 ## 7. Backup and Restore
 
@@ -132,13 +132,13 @@ systemctl status pi-remote.service        # Status
 systemctl restart pi-remote.service       # Restart
 journalctl -u pi-remote.service -f        # Live logs
 ss -ltnp | grep 700                       # Listening ports
-du -sh /opt/pi-remote/app/data/*          # Disk usage (accounts should be KB-scale)
-ls /opt/pi-remote/app/data/accounts/admin/devices.jsonl   # Roster existence
+du -sh /opt/pi-remote/app/data/*          # Current disk usage
+ls /opt/pi-remote/app/data/accounts/admin-*/devices.jsonl   # Roster existence
 ```
 
-Health check: `curl -s http://127.0.0.1:7002/healthz` -> `{"ok":true,"proto":4,"version":…,"uptimeSec":…,"rooms":{"online":…,"total":…},"devices":{"online":…,"total":…},"viewers":…}`. No token needed; returns only counts and version (`RELAY_VERSION` in `relay/wire.js`) with no room names, paths, or device names. The deploy script's loopback check inspects the body: during deploy, `proto` must match the uploaded protocol version (older relays return the 200 homepage for every path, so status code alone cannot distinguish old from new); only when rolling back to an older version without `/healthz` does it fall back to checking `GET /` for 200.
+Check `curl -s http://127.0.0.1:7002/healthz` for `ok:true` and `proto:5`. The response includes the relay version and connection counts. It does not establish that each account file is readable.
 
-Files under `data/accounts/` are cached in full in memory by the relay (write-through): editing or replacing them at runtime has no effect until restart.
+Stop the relay before restoring any account files. A changed or damaged credential file can pause access. See [registration recovery](../deploy/README.md#registration-recovery).
 
 Troubleshooting matrix:
 
@@ -160,7 +160,7 @@ Troubleshooting matrix:
 
 ## 10. Security Boundaries (Server Side)
 
-- Port 7001 accepts only `role=local` + device token (or shared `localToken` during migration), plus unauthenticated one-shot `pair` frames, and **listens on loopback by default**; port 7002 accepts only `role=viewer` + `viewerToken`.
+- The computer listener on port 7001 accepts paired keys, device tokens, explicitly enabled shared local access and one-time pairing. Port 7002 serves the browser and accepts viewer keys or viewer tokens. Restrict both endpoints to trusted networks.
 - Connections authenticated with a device token can register windows, rooms, and manifests only for their bound device. During migration, the shared `localToken` can register only devices that have **never been paired**: once `pairedAt` is recorded in the roster (even after token revocation), legacy `device_register` / `room_register` / `session_manifest` always return `device_mismatch`. To end the migration window completely, set `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`.
 - Re-pairing an existing device requires presenting the old device token alongside the code (`attach --pair` automatically includes the old token from `.env`); a pairing code alone cannot take over a known `deviceId`.
 - Pairing codes exist only in relay memory, expire in 10 minutes, and are single-use; 10 failed pairing attempts from the same source within 1 minute block that source for 1 minute while other sources continue unaffected. The source is the peer IP (IPv6 grouped by `/64`); behind a local reverse proxy (Caddy) in front of 7001, it uses the last hop of `X-Forwarded-For` — if the proxy is not local, every device appears as the proxy's single source. `"Pairing failed"` log lines include the source so you can block IPs at the security group.

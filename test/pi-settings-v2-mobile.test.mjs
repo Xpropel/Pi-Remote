@@ -384,11 +384,11 @@ test("mobile devices page mounts viewer identity (C-D2), sharing bridge / state 
     "identity section mounts after device list",
   )
 
-  assert.match(section, /loadIdentityBridge/)
+  assert.match(section, /identityActions\(p\.relay\)/)
   assert.match(section, /from "\.\.\/\.\.\/pages\/identityApi\.ts"/)
   assert.doesNotMatch(section, /@\/relay\/viewerIdentity|createViewerIdentityCore|indexedDB|generateKeyPair/)
 
-  assert.match(section, /identityStateViewOf\(await active\.getState\(\)\)/)
+  assert.match(section, /identityStateViewOf\(\{ \.\.\.identitySignal/)
   for (const phase of ["none", "not-registered", "waiting-ack", "ready"]) {
     assert.ok(section.includes(`"${phase}"`), `identity section missing phase ${phase}`)
   }
@@ -419,7 +419,8 @@ test("mobile identity section: passphrase backup export/import and viewer roster
   assert.match(section, /await bridge\.importAck\(opened\.ack, view\?\.ackFp \?\? null\)/)
   assert.match(section, /downloadTextFile/)
   assert.match(section, /type="file"/)
-  assert.match(section, /authorizedViewerRowsOf/)
+  assert.match(section, /useViewerRegistry\(p\.relay\)/)
+  assert.match(read("ui/src/pi/settings/pages/useViewerRegistry.ts"), /authorizedViewerRowsOf\(raw\)/)
   assert.match(section, /isSelfViewerRow/)
   assert.match(section, /Current browser/)
   assert.match(section, /data-sm-viewer=\{row\.viewerId\}/)

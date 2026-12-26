@@ -61,6 +61,7 @@ test("v5 schema, relay and browser validators are generated from the checked API
     for (const [key, limit] of Object.entries({
       roomCommandBytes: "roomCommandBytes", roomCommandCtMax: "roomCommandCtMax", livePreviewCtMax: "livePreviewCtMax",
       messageDeliveryCtMax: "messageDeliveryCtMax", messageDeliveryBytes: "messageDeliveryBytes",
+      inventoryRows: "inventoryRows", inventoryParts: "inventoryParts",
       shellInputChars: "shellInputChars", shellPacketCtMax: "shellPacketCtMax",
       page: "sessionPageMax", changes: "sessionChangesMax", search: "sessionMatchesMax",
       searchChars: "sessionSearchChars", usageDays: "usageDaysMax", models: "usageModelsMax",

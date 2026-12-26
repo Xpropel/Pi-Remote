@@ -124,6 +124,7 @@ export function useTeamChannel(
   const flush = useCallback(() => {
     window.clearTimeout(batch.current)
     batch.current = undefined
+    if (!dirty.current.size) return
     if (dirty.current.has("messages")) {
       window.clearTimeout(transcript.current)
       transcript.current = undefined
@@ -268,10 +269,14 @@ export function useTeamChannel(
               revoke(frame.projectId)
             }
             changed("", "projects")
+            if (frame.revoked && frame.projectId === active.project) flush()
           } else if (frame.type === "change") {
-            if (frame.resource === "removed") removed(frame.threadId)
             changed("projectId" in frame ? frame.projectId : "", frame.resource,
               "threadId" in frame ? frame.threadId : undefined, "tasks" in frame ? frame.tasks : true)
+            if (frame.resource === "removed") {
+              if (frame.threadId === active.thread) flush()
+              removed(frame.threadId)
+            }
           }
         } catch { socket.close(4002) }
       }
@@ -324,12 +329,12 @@ export function useTeamChannel(
       window.removeEventListener("offline", offline)
       document.removeEventListener("visibilitychange", wake)
     }
-  }, [client, changed, refresh, preview])
+  }, [client, changed, refresh, preview, flush])
   const projectReady = confirmed?.project === project && confirmed.admin === admin
   return {
     connected, connection, disconnected, projectReady, threadReady: projectReady && confirmed.thread === thread,
     devicesReady: connected && !!confirmed?.devices,
-    retry: () => tryAgain.current(), ...revisions, refresh, changed,
+    retry: () => tryAgain.current(), ...revisions, refresh, changed, flushChanges: flush,
     preview, observeMessages,
   }
 }

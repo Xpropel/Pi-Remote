@@ -1,10 +1,10 @@
 // This is the only HTTP route table. It drives validation and documentation
 // as well as the request and result types consumed by the web application.
-import { array, bool, choice, dictionary, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
+import { array, bool, choice, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
 import {
-  BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
+  BASE, VERSION, auditEntry, auditLabels, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
-  listedProject, receipt, rejectionReason, revision, role, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
+  listedProject, memberEdit, receipt, rejectionReason, revision, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
   hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
   snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mts"
@@ -126,9 +126,9 @@ export const operations = {
   invite: action("POST", "admin/invitations", "admin", object({
     ...guard, name, initialGrants: optional(initialGrants),
   }), invitation),
-  editMember: action("PATCH", "admin/members/{memberId}", "admin", object({
-    ...guard, role, active: bool, impact, grantChanges: optional(dictionary(id, bits, limits.grantChanges)),
-  }), object({ invitation: nullable(invitation) })),
+  editMember: action("PATCH", "admin/members/{memberId}", "admin", memberEdit, object({
+    id, memberRevision: revision, version: revision, changed: bool, invitation: nullable(invitation),
+  })),
   resetMember: action("POST", "admin/members/{memberId}/invitations", "admin", object({ ...guard, impact }), invitation),
   registerProject: action("POST", "admin/projects", "admin", object({ ...guard, name, device: name }), enrollment),
   renewProject: action("POST", "admin/projects/{projectId}/enrollments", "admin", object(projectGuard), enrollment),

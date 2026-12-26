@@ -18,6 +18,7 @@ canonicalJson.js
 catalog.js
 catalogDatabase.js
 catalogImports.js
+catalogInventory.js
 catalogRows.js
 catalogStore.js
 catalogWorker.js
@@ -27,6 +28,7 @@ config.js
 conn.js
 contentKeys.js
 controllers.js
+credentialFiles.js
 devicePaths.js
 devices.js
 dirLock.js
@@ -80,9 +82,11 @@ store/pressure.js
 store/recovery.js
 store/removal.js
 store/reverse.js
+store/roomDirectory.js
 store/searchPrivacy.js
 store/sourceChecks.js
 store/sourceProof.js
+store/startup.js
 store/tail.js
 store/writes.js
 stt.js

@@ -1,6 +1,6 @@
 // Per-file reads in one large private archive. All data and credentials
 // are temporary. Run with Node 22.19+ from the project root.
-// node test/labs/relay-archive.mjs [siblings] [selections] [KiB] [other checkout]
+// node test/labs/relay-archive.mjs [siblings] [selections] [KiB] [other checkout] [idLength]
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import { once } from "node:events"
@@ -14,6 +14,8 @@ const [siblings, count, kb] = [5000, 32, 32].map((fallback, i) => {
   assert.ok(Number.isSafeInteger(n) && n >= [0, 1, 0][i] && n <= [50000, 64, 1024][i])
   return n
 })
+const idLength = Number(process.argv[6] ?? 0)
+assert.ok(idLength === 0 || (Number.isSafeInteger(idLength) && idLength >= 16 && idLength <= 128))
 const other = process.argv[5] ? resolve(process.argv[5], "relay/server.js") : undefined
 const app = await openDataRelay({ persistTranscripts: true,
   rateBurst: 2000, ratePerSec: 2000 }, other)
@@ -27,7 +29,10 @@ function seed() {
   const header = JSON.stringify({ k: "meta", rev: "version", seq: 0 }) + "\n"
   const text = JSON.stringify({ k: "msg", seq: 1, m: { role: "user", content: "A".repeat(kb * 1024) } }) + "\n"
   for (const row of rows) fs.writeFileSync(join(root, row.id + ".jsonl"), header + text)
-  for (let i = 0; i < siblings; i++) fs.closeSync(fs.openSync(join(root, "unrelated-" + i + ".jsonl"), "wx"))
+  for (let i = 0; i < siblings; i++) {
+    const id = idLength ? ("unrelated-" + i).padEnd(idLength, "a") : "unrelated-" + i
+    fs.closeSync(fs.openSync(join(root, id + ".jsonl"), "wx"))
+  }
 }
 
 function countIO() {
@@ -116,7 +121,7 @@ try {
     turns.push({ mode, total, heapKiB, cpuMs: (cpu.user + cpu.system) / 1000, readP95: p95(delays),
       observerP95: p95(competing), maxBlock: loop.max / 1e6, ...io.stats })
   }
-  console.log(JSON.stringify({ siblings, count, kb, turns },
+  console.log(JSON.stringify({ siblings, count, kb, idLength, turns },
     (_, value) => typeof value === "number" ? Math.round(value * 100) / 100 : value))
 } finally {
   await app.close()

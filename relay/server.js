@@ -134,6 +134,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     const rooms = new Rooms(config);
     const devices = new Map();
     index = new AccountIndex(config.accountsDir);
+    index.checkCredentials(normalizeAccount(config.accountId));
     const localSharing = localPolicy(index, config);
     rooms.sharedTarget = entry => sharedTarget(index, rooms, entry);
     rooms.sessionPolicy = (accountId, deviceId) => index.sessionPolicy(accountId, deviceId);
@@ -274,12 +275,18 @@ function startRelay(overrides = {}, onFatalChannel) {
         inbox: inboxStore,
         preferences: viewer?.prefsStore,
         receipts: rooms.receipts,
+        credentials: index.credentials,
         schedules: scheduleStore,
         cleanup: { writePending: rooms.cleanup.dirty, readPending: rooms.cleanup.unavailable },
       });
       const unsaved = () => Object.entries(metadata()).filter(([, table]) => table?.writePending).map(([name]) => name);
       relayContext.metadataPending = () => Object.values(metadata()).some(table => table?.readPending || table?.writePending);
+      relayContext.credentialsPending = () => index.credentials.readPending;
       const retryMetadata = () => {
+        if (index.credentials.retry() && !rooms.shuttingDown) {
+          relayContext.contentKeys.resume(normalizeAccount(config.accountId));
+          rooms.broadcastRoomList();
+        }
         if (inboxStore.retryWrites()) {
           for (const room of rooms.map.values()) {
             if (room.online && inboxStore.restoredWaitingKeys(room.accountId, room.id).size) rooms.syncInboxDialogs(room);

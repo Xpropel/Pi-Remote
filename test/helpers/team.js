@@ -71,9 +71,31 @@ async function service(t, setup = fixture(t), options = {}) {
       const page = await call("admin/members/" + memberId + "/grants");
       return { version: page.version, impact: page.member.impact, proof: key };
     };
-    const edit = async (id, grantChanges, more = {}, status) => call("admin/members/" + id, {
-      ...await guard(id), grantChanges, role: "member", active: true, ...more,
-    }, status, "PATCH");
+    const planEdit = async (id, choices, account = {}) => {
+      const selected = new Set(Object.keys(choices || {}));
+      const path = "admin/members/" + id + "/grants";
+      const first = await call(path);
+      const plan = { memberRevision: first.member.revision, impact: first.member.impact, proof: key };
+      if (!selected.size || account.active !== undefined || account.role !== undefined) {
+        plan.account = { version: first.version, active: true, role: "member", ...account };
+      }
+      if (selected.size) {
+        plan.grants = {};
+        let page = first;
+        for (;;) {
+          assert.equal(page.member.revision, plan.memberRevision);
+          for (const p of page.items) if (selected.delete(p.id)) {
+            plan.grants[p.id] = { projectRevision: p.revision, ownerId: p.owner?.id ?? null, before: p.bits, bits: choices[p.id] };
+          }
+          if (!selected.size || !page.page.next) break;
+          page = await call(path + "?before=" + encodeURIComponent(page.page.next));
+        }
+        assert.equal(selected.size, 0, "a grant was not visible in the enrolled projects");
+      }
+      return plan;
+    };
+    const edit = async (id, choices, account, status) =>
+      call("admin/members/" + id, await planEdit(id, choices, account), status, "PATCH");
     // Fixtures create first-revision projects. Tests that replace a host
     // pass its new revision explicitly, including for negative tests.
     const mutation = data => ({ operationId: opaqueId(), projectRevision: 1, ...data });
@@ -83,7 +105,7 @@ async function service(t, setup = fixture(t), options = {}) {
     const decide = (taskId, data, status) => call("tasks/" + taskId + "/decisions", mutation({ taskRevision: 1, ...data }), status);
     const history = (threadId, status) => call("threads/" + threadId + "/messages", undefined, status);
     const summary = projectId => call("projects/" + projectId + "/tasks/summary");
-    return { call, exchange, guard, edit, start, submit, remove, decide, history, summary, key, member, session };
+    return { call, exchange, guard, planEdit, edit, start, submit, remove, decide, history, summary, key, member, session };
   };
   const owner = await login(setup.first.key);
   const member = async (name, admin = owner) => {

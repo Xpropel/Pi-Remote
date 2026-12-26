@@ -37,6 +37,9 @@ for (const [operationId, route] of Object.entries(operations)) {
       },
     },
     "x-replayable": route.durable,
+    ...(operationId === "editMember" ? {
+      description: "Submit the observed memberRevision and impact. Each grant binds the projectRevision, ownerId and prior mask (before) to the desired mask (bits). Account changes also require the directory version. Any stale input rejects the whole edit. Read again before retrying.",
+    } : {}),
     ...(route.readOnly ? {
       "x-read-only": true,
       description: "Search committed messages in one authorized thread. Submit text in the body. Continue with the same term and project revision, even when a page contains no matches. The cursor binds the original upper sequence and last scanned row.",

@@ -7,6 +7,7 @@ import { purgeSignalDecision } from "./purgeSignal"
 import { DesktopApp } from "./DesktopApp"
 import { DeviceHubContainer } from "./DeviceHubContainer"
 import { LoginContainer } from "./LoginContainer"
+import { ViewerRecovery } from "./ViewerRecovery"
 import { PhoneApp } from "./PhoneApp"
 import type { PiAppProps, PiVariant } from "./types"
 
@@ -71,6 +72,7 @@ export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTh
     }
   }, [relay.token, frame.mode, isStatic, variant, act])
   if (!app.relay.token) return <LoginContainer {...props} />
+  if (!relay.authed && relay.authError && relay.viewerIdentity.registered) return <ViewerRecovery {...props} />
   if (ui.deviceHub && !isStatic) return <DeviceHubContainer {...app} variant={variant} theme={theme} />
   return variant === "desktop" ? <DesktopApp {...app} theme={theme} /> : <PhoneApp {...app} theme={theme} />
 }

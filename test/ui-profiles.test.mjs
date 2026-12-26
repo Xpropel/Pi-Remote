@@ -298,17 +298,17 @@ test("old admin fields are retired without promoting stale credentials or rewrit
 
 test("a management request uses its one selected authority without upgrading public reads or downgrading a signer", async () => {
   const { adminAccess, authorizeWrites } = await import("../ui/src/relay/adminAccess.ts")
-  const server = { auth: "key", requireAdminForCommands: true, accountId: "admin" }
+  const server = { auth: "key", viewerId: "key-owner", viewerAdmin: true, requireAdminForCommands: true, accountId: "admin" }
   const identity = { registered: true, admin: true, viewerId: "key-owner", accountId: server.accountId }
   const frame = { type: "mutation", op: "profile.update", id: "example" }
-  const signer = { snapshot: () => identity, signAdminFrame: async f => ({ ...f, adminBy: identity.viewerId, adminSig: "example" }) }
+  const signer = { snapshot: () => identity, signAdminFrame: async f => ({ ...f, adminBy: identity.viewerId, adminSig: "example", adminTs: 12345, adminNonce: "synthetic" }) }
   let current = true
   const issue = (policy = server) => authorizeWrites(policy, () => current, () => signer, () => "temporary")
   assert.equal(adminAccess(server, identity, ""), "signature")
   assert.equal(adminAccess(server, { ...identity, accountId: "other" }, ""), "required")
   assert.deepEqual(await issue({ ...server, requireAdminForCommands: false })(frame), frame)
   assert.deepEqual(await issue({ ...server, auth: "token" })(frame), { ...frame, adminToken: "temporary" })
-  assert.deepEqual(await issue()(frame), { ...frame, adminBy: identity.viewerId, adminSig: "example" })
+  assert.deepEqual(await issue()(frame), { ...frame, adminBy: identity.viewerId, adminSig: "example", adminTs: 12345, adminNonce: "synthetic" })
   signer.signAdminFrame = async f => f
   await assert.rejects(issue()(frame), { code: "admin_required" })
   signer.signAdminFrame = async f => { current = false; return { ...f, adminSig: "stale", adminBy: "key-owner" } }

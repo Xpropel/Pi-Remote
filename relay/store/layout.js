@@ -8,6 +8,8 @@
 const { replacementTarget, verifyTarget } = require("./active-file");
 const { stamp, sameVersion, fileStamp } = require("./pressure");
 const { reserved } = require("./migration");
+const { forRoom } = require("./roomDirectory");
+const { prewarmCandidates } = require("./startup");
 const { boundManifest, MAX_MANIFEST_READ } = require("./recovery");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,8 +21,6 @@ const {
   MIGRATION_PAGE_FILE,
   MIGRATION_ARTIFACT,
   MANIFEST_VERSION,
-  CKPT_TMP_RE,
-  CKPT_TMP_MAX_AGE_MS,
   ROOM_FILE_WARN_RATIO,
   safeRoomId,
   encodeCwdSegment,
@@ -102,6 +102,30 @@ function checkSegments(names, sidecar, target, retired = false) {
     if (!expected.delete(name)) changed();
   }
   if (expected.size) changed();
+}
+
+// An in-place edit or restored backup can retain both length and mtime.
+// Bind cold encryption decisions to every segment and both sidecars.
+// Discard unusually large proofs instead of retaining their paths and
+// stamps for every cold room in the roster.
+function keyProbe(store, id, layout) {
+  if (layout.sealed.length > 64 || (layout.active.exists && !layout.active.stamp) ||
+      layout.sealed.some(part => !part.stamp)) return null;
+  const sidecars = [];
+  try {
+    for (const file of [store._manifestFile(id, layout.dir), store._ckptFile(id, layout.dir)]) {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      const version = stamp(stat);
+      if (stat && !version) return null;
+      sidecars.push(version);
+    }
+  } catch { return null; }
+  return { layout, sidecars };
+}
+
+function matchesKeyProbe(store, probe, saved) {
+  return probe && saved && store._sameTranscript(probe.layout, saved.layout) &&
+    probe.sidecars.every((version, i) => version ? sameVersion(version, saved.sidecars[i]) : !saved.sidecars[i]);
 }
 
 const layoutMethods = {
@@ -190,7 +214,6 @@ const layoutMethods = {
     if (this._prewarmed.get(roomId)?.room.dir !== dir) this._dropPrewarmed(roomId);
     if (this._indexJobs.get(roomId)?.layout.dir !== dir) this._cancelIndexJob(roomId);
     this._encProbeCache.delete(roomId);
-    this._capProbeCache.delete(roomId);
     this._roomDirs.set(roomId, dir);
     return true;
   },
@@ -207,7 +230,7 @@ const layoutMethods = {
       exists: false,     // has an active segment or at least one sealed segment
       hasMeta: false,    // has checkpoint pointer or manifest (still locates the room if data files were removed)
     };
-    const names = roomFiles(dir, { roomId });
+    const names = forRoom(this, dir, roomId) ?? roomFiles(dir, { roomId });
     const segmentNameRe = new RegExp(`^${escapeRegExp(roomId)}\\.(\\d{4})\\.jsonl$`);
     const found = [];
     for (const name of names) {
@@ -416,47 +439,7 @@ const layoutMethods = {
     }
   },
 
-  /** Cheap candidate discovery. Looking up every individual room through
-   * _roomDir would repeatedly enumerate all project directories, and
-   * would pin paths for small sessions that are never actually opened. */
-  async _prewarmCandidates() {
-    const dirs = [{ dir: this.dir, level: 0 }];
-    const rows = new Map();
-    let work = 0;
-    for (const { dir, level } of dirs) {
-      if (this._closing) return [];
-      let entries;
-      try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
-      catch { continue; }
-      for (const entry of entries) {
-        if (++work >= 128) {
-          work = 0;
-          await new Promise(resolve => setImmediate(resolve));
-          if (this._closing) return [];
-        }
-        if (level < 2 && entry.isDirectory()) {
-          dirs.push({ dir: path.join(dir, entry.name), level: level + 1 });
-          continue;
-        }
-        if (level === 1 || !entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-        const id = entry.name.slice(0, -6).replace(/\.\d{4}$/, "");
-        if (!safeRoomId(id)) continue;
-        let stat;
-        try { stat = fs.statSync(path.join(dir, entry.name)); } catch { continue; }
-        let row = rows.get(id);
-        if (!row) {
-          row = { id, dir, size: 0, mtimeMs: 0 };
-          rows.set(id, row);
-        }
-        // Preserve the regular locator's precedence for ambiguous layouts.
-        if (row.dir !== dir) row.dir = null;
-        row.size += stat.size;
-        row.mtimeMs = Math.max(row.mtimeMs, stat.mtimeMs);
-      }
-    }
-    return [...rows.values()].filter(row => row.size >= this.prewarmMinBytes)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
-  },
+  _prewarmCandidates: prewarmCandidates,
 
   /** A prewarmed or in-flight scan belongs to one version of every segment.
    * Replacing a sealed file need not change the overall size or the active file. */
@@ -610,51 +593,6 @@ const layoutMethods = {
     return { kind: "none", end: 0, checkpoint: null, entries: manifest.entries, encMeta: manifest.encMeta || null };
   },
 
-  /** Clean up orphaned checkpoint/manifest temp files at startup (left behind by killed writers or power loss).
-   *  Deletes only files older than 1 hour so active writes from another process are untouched.
-   *  Scans flat root plus both grouped directory levels. */
-  _cleanupOrphanTemps() {
-    const dirs = [this.dir];
-    try {
-      for (const deviceSegmentEntry of fs.readdirSync(this.dir, { withFileTypes: true })) {
-        if (!deviceSegmentEntry.isDirectory()) continue;
-        const deviceSegmentDir = path.join(this.dir, deviceSegmentEntry.name);
-        dirs.push(deviceSegmentDir);
-        try {
-          for (const workspaceEntry of fs.readdirSync(deviceSegmentDir, { withFileTypes: true })) {
-            if (workspaceEntry.isDirectory()) dirs.push(path.join(deviceSegmentDir, workspaceEntry.name));
-          }
-        } catch {}
-      }
-    } catch {}
-    const cutoff = Date.now() - CKPT_TMP_MAX_AGE_MS;
-    let removed = 0;
-    for (const dir of dirs) {
-      let names;
-      try {
-        names = fs.readdirSync(dir);
-      } catch {
-        continue;
-      }
-      for (const name of names) {
-        const page = MIGRATION_PAGE_FILE.test(name);
-        if (!page && !CKPT_TMP_RE.test(name)) continue;
-        const file = path.join(dir, name);
-        if (page && reserved(file)) continue;
-        try {
-          const st = fs.statSync(file);
-          if (!st.isFile() || st.mtimeMs > cutoff) continue;
-          fs.unlinkSync(file);
-          removed++;
-        } catch {}
-      }
-    }
-    if (removed) {
-      console.warn(`[store] removed ${removed} orphaned checkpoint temp file(s) from an abnormal exit`);
-    }
-    return removed;
-  },
-
   /** Whether a room actually exists (in memory or on disk) -- used to verify viewer subscriptions and avoid ghost rooms. */
   exists(roomId) {
     if (!safeRoomId(roomId)) return false;
@@ -748,20 +686,10 @@ const layoutMethods = {
     if (!layout.exists) return null;
     const first = layout.sealed.length ? layout.sealed[0] : null;
     const firstFile = first ? first.file : layout.active.file;
-    const statSig = (file) => {
-      try {
-        const st = fs.statSync(file);
-        return `${st.mtimeMs}:${st.size}`;
-      } catch {
-        return "";
-      }
-    };
-    const firstSig = statSig(firstFile);
-    if (!firstSig) return null;
-    const activeSig = layout.active.exists ? `${layout.active.mtimeMs}:${layout.active.size}` : "";
-    const sig = `${firstSig}|${activeSig}|${layout.total}|${statSig(this._manifestFile(roomId, layout.dir))}|${statSig(this._ckptFile(roomId, layout.dir))}`;
+    const probe = keyProbe(this, roomId, layout);
     const hit = this._encProbeCache.get(roomId);
-    if (hit && hit.sig === sig) return hit.meta;
+    if (matchesKeyProbe(this, probe, hit?.probe)) return hit.meta;
+    this._encProbeCache.delete(roomId);
     let meta = null;
     try {
       const fd = fs.openSync(firstFile, "r");
@@ -799,7 +727,7 @@ const layoutMethods = {
         if (segEnc) { meta = segEnc; break; }
       }
     }
-    this._rememberProbe(this._encProbeCache, roomId, { sig, meta });
+    if (probe) this._rememberProbe(this._encProbeCache, roomId, { probe, meta });
     return meta;
   },
 
@@ -827,21 +755,12 @@ const layoutMethods = {
     if (!safeRoomId(roomId)) return null;
     const layout = this._layoutIn(roomId, this._roomDir(roomId));
     if (!layout.exists) return null;
-    const activeFile = layout.active ? layout.active.file : null;
-    if (!activeFile) return null;
-    let sig = null;
-    try {
-      const st = fs.statSync(activeFile);
-      sig = `${st.mtimeMs}:${st.size}:${layout.total}`;
-    } catch { return null; }
-    const hit = this._capProbeCache.get(roomId);
-    if (hit && hit.sig === sig) return hit.cap;
+    // The byte total is already fresh. A second stat and a cache
+    // lookup cost more than computing these two comparisons directly.
     const total = layout.total || 0;
     const capped = total >= this.maxRoomFileBytes;
     const warned = total >= Math.floor(this.maxRoomFileBytes * ROOM_FILE_WARN_RATIO);
-    const cap = capped || warned ? { capped, warned, dropped: 0 } : null;
-    this._rememberProbe(this._capProbeCache, roomId, { sig, cap });
-    return cap;
+    return capped || warned ? { capped, warned, dropped: 0 } : null;
   },
 
   /** The store's own last-activity record for a room, without materializing or

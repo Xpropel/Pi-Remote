@@ -35,6 +35,7 @@
 .pt-app .pt-modal h2 { font-size: 19px; }
 .pt-app h3 { font-weight: 580; color: var(--pt-muted); margin: 0 0 6px; font-size: 13px; }
 .pt-app strong { font-weight: 570; }
+.pt-app .pt-modal p.pt-proposed { color: var(--pt-brand); font-weight: 550; }
 .pt-app .pt-error, .pt-app .pt-link.danger { color: var(--cw-pi-error) !important; }
 .pt-app .pi-mode-picker { background: color-mix(in srgb, var(--pt-brand) 6%, var(--cw-surface)); }
 .pt-app .pi-mode-picker button[aria-pressed="true"] { color: var(--pt-brand); }
@@ -239,6 +240,30 @@
   font-size: 15px;
 }
 .pt-item > span:not(.pt-symbol) { min-width: 0; flex: 1; }
+.pt-item[data-list-row] > .pt-project-status {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  max-width: 42%;
+  align-items: flex-end;
+}
+.pt-project-status > small { max-width: 100%; }
+.pt-app .pt-draft-state {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: 7px;
+  background: var(--pt-tint);
+  color: var(--pt-brand);
+  font-weight: 550;
+}
+.pt-nav .pt-draft-state { margin-inline-start: auto; max-width: 48%; overflow-wrap: anywhere; }
+.pt-app .pt-draft-state:is([data-phase="unconfirmed"],[data-phase="failed"]) {
+  background: color-mix(in srgb, #ef9e25 20%, transparent);
+  color: var(--cw-text);
+}
+.pt-exit .pt-count { flex-shrink: 0; }
+.pt-exit .pt-row { flex-wrap: wrap; }
 .pt-card:not(.pt-empty) > * + * { border-top: 1px solid var(--pt-border); border-top-left-radius: 0; border-top-right-radius: 0; }
 .pt-app button.pt-item:hover, .pt-nav:hover { background: var(--cw-row-hover); }
 .pt-empty {

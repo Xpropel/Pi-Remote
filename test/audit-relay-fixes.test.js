@@ -412,7 +412,7 @@ test("H-2: async index job restart on file rotation/truncation uses relayout wit
  * H-3: Hex regexes reject non-hex characters [g-sF] and clean real hex .tmp
  * ========================================================================= */
 
-test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; _cleanupOrphanTemps matches hex .tmp only", () => {
+test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; startup matches hex .tmp only", async () => {
   const dir = tmpDir("pi-audit-h3-");
   const s = new RoomStore(dir, { persist: true, prewarm: false });
 
@@ -435,8 +435,9 @@ test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; _cleanupOrphanTemps m
   fs.writeFileSync(bogusTmp, "{}");
   fs.utimesSync(validTmp, oldTime, oldTime);
   fs.utimesSync(bogusTmp, oldTime, oldTime);
-  const removed = s._cleanupOrphanTemps();
-  assert.equal(removed, 1);
+  const count = fs.readdirSync(dir).length;
+  await s.prewarmReady();
+  assert.equal(fs.readdirSync(dir).length, count - 1);
   assert.equal(fs.existsSync(validTmp), false);
   assert.equal(fs.existsSync(bogusTmp), true);
 });
@@ -521,7 +522,8 @@ test("H-6: adminSig rejected on viewerToken-only socket; adminTs/adminNonce repl
   assert.equal((await tokV.type("ack", (f) => f.id === "reg-h6")).ok, true);
 
   // Token-only viewer trying to replay a valid adminSig with adminBy -> MUST fail!
-  const replayOnToken = { type: "pair_create", name: "stolen", adminBy: "v-admin-h6" };
+  const replayOnToken = { type: "pair_create", name: "wrong connection", adminBy: "v-admin-h6",
+    adminTs: Date.now(), adminNonce: "request-on-wrong-connection" };
   tokV.send({ ...replayOnToken, id: "tok-sig-1", adminSig: adminSign(replayOnToken, adminKeys) });
   const tokAck = await tokV.type("ack", (f) => f.id === "tok-sig-1");
   assert.equal(tokAck.ok, false);
@@ -531,10 +533,12 @@ test("H-6: adminSig rejected on viewerToken-only socket; adminTs/adminNonce repl
   const { v: keyV } = await keyAuthViewer(relay, "v-admin-h6", adminKeys);
   t.after(() => keyV.close());
 
-  // 1) Legacy signed frame without adminTs/adminNonce still works
-  const legacy = { type: "pair_create", name: "legacy-ok", adminBy: "v-admin-h6" };
+  // A signature without freshness fields and a mixed proof are both invalid.
+  const legacy = { type: "pair_create", name: "unversioned", adminBy: "v-admin-h6" };
   keyV.send({ ...legacy, id: "leg-1", adminSig: adminSign(legacy, adminKeys) });
-  assert.equal((await keyV.type("ack", (f) => f.id === "leg-1")).ok, true);
+  assert.equal((await keyV.type("ack", (f) => f.id === "leg-1")).code, "admin_required");
+  keyV.send({ ...replayOnToken, id: "mixed", adminSig: adminSign(replayOnToken, adminKeys), adminToken: ADMIN_TOKEN });
+  assert.equal((await keyV.type("ack", f => f.id === "mixed")).code, "admin_required");
 
   // 2) Signed frame with fresh adminTs + adminNonce succeeds once, replay rejected
   const fresh = { type: "pair_create", name: "fresh-ok", adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "nonce-12345678" };
@@ -1132,7 +1136,7 @@ test("M-8: encrypted user message with echoH supersedes pending encrypted remote
  * L-2, L-3, L-4: store.drop cache cleanup, index rewrite mode 0600, routeDeviceCommand account isolation
  * ========================================================================= */
 
-test("L-2: store.drop clears _roomDirs, _encProbeCache, and _capProbeCache", () => {
+test("L-2: store.drop clears cold directory, key and cap state", () => {
   const dir = tmpDir("pi-audit-l2-");
   const s = new RoomStore(dir, { persist: true, prewarm: false, maxRoomFileBytes: 1000 });
   s.setEncMeta("r-l2", ENC_META);
@@ -1148,7 +1152,7 @@ test("L-2: store.drop clears _roomDirs, _encProbeCache, and _capProbeCache", () 
   s2.drop("r-l2");
   assert.equal(s2._roomDirs.has("r-l2"), false);
   assert.equal(s2._encProbeCache.has("r-l2"), false);
-  assert.equal(s2._capProbeCache.has("r-l2"), false);
+  assert.equal(s2.capInfo("r-l2"), null);
 });
 
 test("L-3: AccountIndex rewriteFromMap writes mode 0600 and fsyncs tmp before rename", () => {

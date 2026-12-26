@@ -19,7 +19,7 @@ import {
   memoryIdentityStore,
   viewerIdentity,
 } from "../ui/src/relay/viewerIdentity.ts"
-import { authFrame, contentKeyGrantFrame, pairApproveFrame, viewerAuthFrame } from "../ui/src/relay/protocol.ts"
+import { authFrame, contentKeyGrantFrame, pairApproveFrame, viewerAuthFrame, viewerLoginFailure } from "../ui/src/relay/protocol.ts"
 import { parsePairLookup } from "../ui/src/relay/pairLink.ts"
 
 const subtle = globalThis.crypto.subtle
@@ -502,14 +502,22 @@ test("revokeViewer: a non-admin identity sends the frame unsigned (adminToken tr
   assert.equal(sent.adminBy, undefined)
 })
 
-test("identityApi loads the real viewerIdentity module (literal import, no shim)", () => {
-  // Node cannot resolve the "@" alias, so this pins the source contract;
-  // the vite production build is the live proof that the literal import
-  // resolves and bundles the real core.
-  const apiSource = readFileSync(new URL("../ui/src/pi/settings/pages/identityApi.ts", import.meta.url), "utf8")
-  assert.ok(apiSource.includes('import("@/relay/viewerIdentity")'), "identityApi must use the literal dynamic import")
-  assert.ok(!apiSource.includes("@vite-ignore"), "the @vite-ignore variable-specifier workaround must be gone")
-  assert.ok(!apiSource.includes("IDENTITY_MODULE_SPECIFIER"), "the variable specifier must be gone")
+test("identity settings use one typed relay owner for every registration, backup and revocation", async () => {
+  const { identityActions } = await import("../ui/src/pi/settings/pages/identityApi.ts")
+  const calls = []
+  const relay = {}
+  const operations = {
+    enable: "enableViewerIdentity", forget: "disableViewerIdentity", exportAck: "exportViewerAck",
+    importAck: "importViewerAck", markBackedUp: "markViewerBackup", revokeViewer: "revokeViewer",
+  }
+  for (const method of Object.values(operations)) relay[method] = async (...args) => calls.push([method, ...args])
+  const actions = identityActions(relay)
+  for (const [name, method] of Object.entries(operations)) {
+    assert.equal(actions[name], relay[method])
+    await actions[name]("test", null)
+    assert.deepEqual(calls.at(-1), [method, "test", null])
+  }
+  assert.equal(calls.length, Object.keys(operations).length)
   assert.equal(existsSync(new URL("../ui/src/relay/viewerIdentity.ts", import.meta.url)), true, "the real module must exist")
   assert.equal(existsSync(new URL("../ui/src/relay/viewerIdentity.d.ts", import.meta.url)), false, "no .d.ts shim may shadow the real module")
 })
@@ -636,6 +644,19 @@ test("parsePairLookup: keyed pairing fields surface only when present", () => {
   assert.equal(keyed.boxPub, "cHVi")
 })
 
+test("a registry outage or a key rejection cannot discard the stored viewer token", () => {
+  for (const mode of ["token", "key"]) {
+    assert.equal(viewerLoginFailure(mode, { code: "server_error", retryable: true }), "retry")
+    for (const code of ["server_error", "protocol_mismatch", "payload_too_large", "unknown", undefined]) {
+      assert.equal(viewerLoginFailure(mode, { code }), "keep_profile")
+    }
+  }
+  for (const code of ["auth_failed", "device_mismatch", "device_revoked"]) {
+    assert.equal(viewerLoginFailure("key", { code }), "reject_key")
+    assert.equal(viewerLoginFailure("token", { code }), code === "auth_failed" ? "reject_token" : "keep_profile")
+  }
+})
+
 test("useRelay wiring: key auth is chosen in onopen and its failure never reaches the token wipe", () => {
   const source = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   assert.ok(source.includes("viewerAuthFrame(attempt)"), "onopen must send the key auth frame for a registered identity")
@@ -644,9 +665,8 @@ test("useRelay wiring: key auth is chosen in onopen and its failure never reache
   assert.ok(source.includes('type === "content_key_request"'), "content_key_request handler missing")
   assert.ok(source.includes('code === "key_mismatch"'), "key_mismatch interception missing")
   assert.ok(source.includes("ackReportFrame(mine)"), "post-auth ack_report missing")
-  const keyBranchStart = source.indexOf("Key-auth rejection (crypto Phase 2)")
-  assert.ok(keyBranchStart > 0)
-  const keyBranch = source.slice(keyBranchStart, source.indexOf('tokenRef.current = ""', keyBranchStart))
+  const keyBranch = source.match(/function rejectViewerKey\([\s\S]*?\n    \}/)?.[0]
+  assert.ok(keyBranch, "the rejected key must be handled separately from the stored token")
   assert.ok(keyBranch.includes("keyAuthBlockedFpRef"), "key failure must block retries with the rejected key")
   assert.ok(!keyBranch.includes("safeStore.remove"), "key failure must not wipe the stored viewer token")
   // One centralized, endpoint-scoped wipe on token-auth failure and logout.

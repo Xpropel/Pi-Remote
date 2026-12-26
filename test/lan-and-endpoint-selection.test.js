@@ -289,7 +289,23 @@ test("PR #6 follow-up optimizations: tailscale+private-subnet warning, local ver
 
   const useRelaySrc = fs.readFileSync(path.join(__dirname, "..", "ui", "src", "relay", "useRelay.ts"), "utf8");
   assert.match(useRelaySrc, /currentSocket\.readyState === WebSocket\.CONNECTING/);
-  assert.match(useRelaySrc, /if \(!signedIn && \(!check \|\| !verifying\)\) endpointRotation\.current\.failedBeforeAuth\(activeWsUrl\)/);
+
   assert.match(useRelaySrc, /endpointRotation\.current\.authenticated\(activeWsUrl\)/);
   assert.ok(useRelaySrc.split(/\r?\n/).length <= 5100, "useRelay.ts stays within modularization line guard");
+});
+
+test("pre-auth network failure rotates the endpoint while login verification and registry outages retain it", async () => {
+  const { RelayEndpointRotation } = await import("../ui/src/relay/relayEndpoint.ts");
+  const idle = { signedIn: false, authUnavailable: false, verifying: false };
+  for (const pending of [{ verifying: true }, { authUnavailable: true }, { signedIn: true }]) {
+    const routes = new RelayEndpointRotation();
+    routes.next("home");
+    routes.probed(["home", "lan", "remote"]);
+    routes.disconnected("home", idle);
+    assert.equal(routes.next("home"), "lan");
+    routes.disconnected("lan", { ...idle, ...pending });
+    assert.equal(routes.next("home"), "lan");
+    routes.disconnected("lan", idle);
+    assert.equal(routes.next("home"), "remote");
+  }
 });

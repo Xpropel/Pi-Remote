@@ -81,14 +81,15 @@ test("role changes retain the member key and apply atomically with last-admin an
   const member = await f.member("Editor");
   await owner.edit(owner.member.id, undefined, { role: "member" }, 409);
   await owner.edit(owner.member.id, undefined, { active: false, role: "admin" }, 409);
-  await owner.edit(owner.member.id, {}, { role: "admin" }, 403);
+  const project = await f.project("Private");
+  await owner.edit(owner.member.id, { [project.id]: 1 }, { role: "admin" }, 403);
   await owner.edit(member.member.id, {}, { role: "admin" });
   await member.call("me", null, 401);
   const admin = await f.login(member.key);
   assert.equal(admin.member.role, "admin");
-  const stale = await admin.guard(admin.member.id);
+  const stale = await admin.planEdit(admin.member.id, undefined, { active: false, role: "admin" });
   await owner.edit(owner.member.id, undefined);
-  await admin.call("admin/members/" + admin.member.id, { ...stale, active: false, role: "admin" }, 409, "PATCH");
+  await admin.call("admin/members/" + admin.member.id, stale, 409, "PATCH");
   await admin.edit(admin.member.id, undefined, { active: false, role: "admin" }, 409);
   assert.equal((await f.login(owner.key)).member.role, "member");
   assert.equal((await admin.call("admin/members")).items.filter(m => m.role === "admin").length, 1);

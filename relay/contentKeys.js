@@ -140,7 +140,9 @@ class ContentKeys {
   // code. An operator can still approve a new identity without a grant.
   pairing(ws, accountId, recipient, raw) {
     if (raw == null) return {};
-    const source = this.current(ws);
+    let source;
+    try { source = this.current(ws); }
+    catch { return { code: "server_error" }; }
     if (source?.kind !== "viewer" || source.accountId !== accountId || !ws._state.ackFp) {
       return { code: "crypto_required" };
     }
@@ -195,13 +197,19 @@ class ContentKeys {
   }
 
   handle(ws, frame) {
-    const source = this.current(ws);
     let code;
-    if (!source) code = "device_mismatch";
-    else if (frame.type === "ack_report") code = this.report(source, frame.ackFp);
-    else if (frame.type === "content_key_request") code = this.request(source);
-    else if (frame.type === "content_key_grant") code = this.grant(source, frame);
-    else code = "bad_args";
+    try {
+      const source = this.current(ws);
+      if (!source) code = "device_mismatch";
+      else if (frame.type === "ack_report") code = this.report(source, frame.ackFp);
+      else if (frame.type === "content_key_request") code = this.request(source);
+      else if (frame.type === "content_key_grant") code = this.grant(source, frame);
+      else code = "bad_args";
+    } catch {
+      // Never substitute a cached or missing identity when its backing
+      // roster cannot be verified.
+      code = "server_error";
+    }
     const id = typeof frame.id === "string" && frame.id.length <= 128 ? frame.id : undefined;
     if (code) send(ws, errorFrame(code, undefined, { id }), this.config);
   }

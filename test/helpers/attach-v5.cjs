@@ -34,7 +34,7 @@ function connectCatalog(ctl, frames, policy = {}) {
   Object.assign(auth.manifestBatch, policy);
   if (!library.authenticate(ctl, auth)) throw new Error("Invalid test policy");
   ctl.authed = true;
-  let hash;
+  let hash, inventory;
   const socket = ctl.ws = {
     readyState: 1, bufferedAmount: 0, acknowledge: true,
     send(raw) {
@@ -43,18 +43,37 @@ function connectCatalog(ctl, frames, policy = {}) {
       if (!socket.acknowledge) return;
       if (frame.type === "session_catalog_check" || frame.type === "session_catalog_patch") {
         const prior = frame.baseDigest || frame.digest;
-        const match = prior === committedChecks.get(ctl);
+        const proof = committedChecks.get(ctl);
+        const match = prior === proof?.digest && !!frame.presence === proof.presence &&
+          frame.total === proof.total && frame.root === proof.root && frame.coverage === proof.coverage;
         const catalogDigest = frame.replacements ?
           createHash("sha256").update(JSON.stringify([prior, frame.replacements])).digest("hex") : prior;
-        if (match) committedChecks.set(ctl, catalogDigest);
+        if (match) proof.digest = catalogDigest;
         queueMicrotask(() => ctl.handleMessage(receipt(frame, match ? { catalogDigest } : { ok: false, code: "upload_required" })));
       } else if (frame.type === "session_manifest") {
-        if (!frame.batch.index) hash = createHash("sha256").update(JSON.stringify([frame.root, frame.coverage]));
+        const part = frame.inventory;
+        if (part) {
+          if (!part.index) {
+            inventory = { id: part.id, count: part.count, index: 0, total: part.total, rows: 0 };
+            hash = createHash("sha256").update("pi-remote-catalog-presence-v1\n")
+              .update(JSON.stringify([frame.root, frame.coverage, part.total, part.count]));
+          }
+          if (!inventory || inventory.id !== part.id || inventory.count !== part.count ||
+              inventory.total !== part.total || inventory.index++ !== part.index) throw new Error("Out-of-order inventory");
+          inventory.rows += frame.sessions.length;
+        } else if (!frame.batch.index) {
+          inventory = null;
+          hash = createHash("sha256").update(JSON.stringify([frame.root, frame.coverage]));
+        }
         hash.update(JSON.stringify(frame.sessions));
         if (frame.batch.index + 1 === frame.batch.count) {
-          if (frame.full && !frame.truncated) committedChecks.set(ctl, hash.digest("hex"));
+          const complete = part ? inventory.index === part.count && inventory.rows === part.total : frame.full && !frame.truncated;
+          if (complete) committedChecks.set(ctl, {
+            digest: hash.digest("hex"), presence: !!part, total: part?.total ?? frame.batch.total,
+            root: frame.root, coverage: frame.coverage,
+          });
           else committedChecks.delete(ctl);
-          const catalogDigest = committedChecks.get(ctl);
+          const catalogDigest = committedChecks.get(ctl)?.digest;
           queueMicrotask(() => ctl.handleMessage(receipt(frame, catalogDigest ? { catalogDigest } : {})));
         }
       }

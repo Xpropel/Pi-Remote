@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type MouseEvent } from "react"
 import { ChartColumn, Clock3, MessageSquare, Plus } from "lucide-react"
 import { t } from "@/i18n/index"
 import { FileTypeIcon } from "@/components/kit/diff/FileTypeIcon"
@@ -11,6 +11,7 @@ import { sharedInput } from "./sharedInput"
 import { Tasks } from "./Tasks"
 import { Usage } from "./Usage"
 import { Conversation } from "./Conversation"
+import { DraftTag } from "./DraftStatus"
 import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
@@ -52,12 +53,29 @@ type Props = {
 
 const noFiles: FileItem[] = []
 
+function SessionRow({ client, project, item, current, open }: {
+  client: TeamClient; project: CurrentProject; item: SessionRef; current: boolean
+  open: (event: MouseEvent<HTMLButtonElement>) => void
+}) {
+  const phase = useSyncExternalStore(client.drafts.subscribeStatus, () =>
+    has(project.bits, "prompt") ? client.drafts.status(project.id, project.revision, item.id) : undefined)
+  const hint = phase ? "pt-draft-" + item.id : undefined
+  return (
+    <button type="button" className="pt-nav" data-list-row={item.id} aria-current={current}
+      aria-label={item.title} aria-describedby={hint} onClick={open}>
+      <MessageSquare size={15} /><span>{item.title}</span>
+      {phase && <DraftTag id={hint} phase={phase} />}
+    </button>
+  )
+}
+
 export function ProjectView({ client, project, channel, phone, thread, select, files: manifest, filesError, inbox, clearInbox }: Props) {
   const projectId = project.id
   const submit = useViewAction(client)
   const pager = usePager()
   const showSidebar = !phone || !thread
-  const { data, error } = useTeamData(client, client.resource("threads", { projectId }, pager.query),
+  const sessions = client.drafts.directory(client.resource("threads", { projectId }, pager.query), !pager.position && !pager.filter)
+  const { data, error } = useTeamData(client, sessions,
     channel.threads, { onData: pager.received, paused: !showSidebar || (phone && inbox) })
   const { frame: sidebarRef, remember: rememberSession } = useListReturn(JSON.stringify(pager.query), showSidebar && !!data)
   const summary = useTeamData(client, client.resource("summary", { projectId }), channel.tasks)
@@ -174,13 +192,11 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
               {!data && !error && <p>{t("Loading…")}</p>}
               {data && !data.items.length && !pager.position && <p>{pager.filter ? t("No matching results") : t("No sessions yet")}</p>}
               {data?.items.map(item => (
-                <button className="pt-nav" key={item.id} data-list-row={item.id} aria-current={item.id === thread?.id}
-                  onClick={event => {
+                <SessionRow key={item.id} client={client} project={project} item={item} current={item.id === thread?.id}
+                  open={event => {
                     if (phone) rememberSession(event.currentTarget, event.detail === 0)
                     select(item)
-                  }}>
-                  <MessageSquare size={15} /><span>{item.title}</span>
-                </button>
+                  }} />
               ))}
             </div>
             {!!files.length && (

@@ -9,15 +9,40 @@ import { openDataRelay } from "../../test/helpers/data-relay.mjs"
 export async function register(page: Page, relay: Awaited<ReturnType<typeof openDataRelay>>["relay"], admin: string) {
   const requests: string[] = []
   const received: string[] = []
+  // Observe protocol decisions only. Never collect credentials, public-key
+  // frames, transport signatures or application content in the trace.
+  const attempts: string[] = []
+  const authority: string[] = []
+  const access: boolean[] = []
+  const failures: string[] = []
+  let viewerId = ""
+  let holdList = false
+  let resume: (() => void) | undefined
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
     const server = client.connectToServer()
     client.onMessage(raw => {
-      const { type } = JSON.parse(String(raw))
+      const frame = JSON.parse(String(raw))
+      const { type } = frame
+      if (type === "auth") attempts.push(frame.keyFp ? "key" : "token")
+      if (type === "viewer_register") viewerId = frame.viewerId
+      if (type === "list_viewers" || type === "viewer_revoke") {
+        const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId && Number.isSafeInteger(frame.adminTs)
+        authority.push(type + ":" + (signed && !("adminToken" in frame) ? "signature" :
+          !("adminSig" in frame) && !!frame.adminToken ? "token" : "invalid"))
+      }
       if (["ack_report", "content_key_request", "content_key_grant", "viewer_register"].includes(type)) requests.push(type)
       server.send(raw)
     })
     server.onMessage(raw => {
-      const { type } = JSON.parse(String(raw))
+      const frame = JSON.parse(String(raw))
+      const { type } = frame
+      if (type === "update" && frame.op === "viewer.access") access.push(frame.data.viewerAdmin)
+      if (type === "auth_result" && !frame.ok) failures.push(frame.code)
+      if (type === "viewer_list" && holdList) {
+        holdList = false
+        resume = () => client.send(raw)
+        return
+      }
       if (["content_key_request", "content_key_grant"].includes(type)) received.push(type)
       client.send(raw)
     })
@@ -37,7 +62,12 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
   await page.getByRole("button", { name: "Confirm enable", exact: true }).click()
   await expect.poll(() => requests.filter(t => t === "content_key_request").length).toBe(1)
   await expect(page.getByText(/waiting for the account content key/).first()).toBeVisible()
-  return { requests, received, open }
+  return {
+    requests, received, open, attempts, authority, access, failures, viewerId,
+    holdNextList: () => { holdList = true },
+    held: () => !!resume,
+    release: () => { resume?.(); resume = undefined },
+  }
 }
 
 export async function restoreBackup(page: Page, ack = randomBytes(32)) {

@@ -118,7 +118,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tmux
 
       - name: Run full test suite
-        run: npm test
+        run: npm test -- --built-web
 
       - name: Package device & relay archives
         run: |

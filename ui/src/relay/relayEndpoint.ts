@@ -584,6 +584,12 @@ export class RelayEndpointRotation {
     return primary
   }
 
+  disconnected(url: string, state: { signedIn: boolean; authUnavailable: boolean; verifying: boolean }) {
+    // Only a failed connection warrants trying the next address. A registry
+    // outage or a local proof in progress is not evidence of a bad route.
+    if (!state.signedIn && !state.authUnavailable && !state.verifying) this.failedBeforeAuth(url)
+  }
+
   failedBeforeAuth(url: string) {
     this.failed.add(url)
   }

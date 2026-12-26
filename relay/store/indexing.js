@@ -68,7 +68,7 @@ function fullScan(layout) {
 }
 
 const indexingMethods = {
-  /** Wait until constructor-triggered async prewarming completes (for tests/ops; read APIs remain synchronous). */
+  /** Wait until startup cleanup and optional prewarming complete (for tests/ops; read APIs remain synchronous). */
   prewarmReady() {
     if (!this._prewarmScheduled && this._prewarmPending === 0) return Promise.resolve();
     return new Promise((resolve) => this._prewarmWaiters.push(resolve));
@@ -215,6 +215,7 @@ const indexingMethods = {
     room._hashTail = [];
     room.lastMsgHash = null;
     room.ckpt = null;
+    room._sawCheckpoint = false;
     room._indexFailed = false;
     room._observed = null;
     room._foreignTail = false;
@@ -343,8 +344,11 @@ const indexingMethods = {
     room._fileStamp = fileStamp(room.file);
     // Index matches disk verbatim after open: capture state so future sealing skips rescanning.
     this._captureDiskState(room);
-    // Write an initial checkpoint right after a full scan (any size) so next restart only scans the tail.
-    this._maybeCheckpoint(room, restored ? undefined : { minBytes: 0 });
+    // A tiny synchronous read should leave the user's original file
+    // and activity time alone. Repair existing checkpoints regardless
+    // of size. Larger scans still seed a pointer for the next restart.
+    const minimumBytes = room._sawCheckpoint || layout.hasMeta ? 0 : Math.min(this.ckptMinBytes, 64 * 1024);
+    this._maybeCheckpoint(room, restored ? undefined : { minBytes: minimumBytes });
     return room;
   },
 
@@ -373,7 +377,10 @@ const indexingMethods = {
     if (record.seq > 0 && !indexContext.firstSeq) indexContext.firstSeq = record.seq;
     try {
       // Ignored just like older readers (numeric seq, unknown k)
-      if (record.k === "ckpt") return;
+      if (record.k === "ckpt") {
+        room._sawCheckpoint = true;
+        return;
+      }
       if (record.k === "toolmeta") {
         const toolMetadata = cleanToolMeta(record);
         if (toolMetadata) this._applyToolMeta(room, toolMetadata);
@@ -493,6 +500,7 @@ const indexingMethods = {
           const prefix = buf.subarray(start, start + CHECKPOINT_PREFIX.length);
           const head = size ? Buffer.concat([...parts, prefix], CHECKPOINT_PREFIX.length) : prefix;
           if (head.equals(CHECKPOINT_PREFIX)) {
+            room._sawCheckpoint = true;
             skip = true;
             parts.length = 0;
             size = 0;

@@ -24,6 +24,10 @@ function validPage(frame, policy, deferRows) {
   const { batch, sessions, full, truncated, removed, resyncId } = frame;
   if (batch.index >= batch.count || batch.count > policy.maxParts || batch.total > policy.maxRows) return false;
   if (resyncId && (!full || batch.index + 1 !== batch.count)) return false;
+  if (frame.inventory) {
+    const { index, count, total } = frame.inventory;
+    if (index >= count || count > total || total > policy.maxRows * count || (resyncId && index + 1 !== count)) return false;
+  }
   if (truncated && !full) return false;
   if (removed && (full || batch.count !== 1 || sessions.length || new Set(removed).size !== removed.length)) return false;
   if (!full && !removed && !sessions.length) return false;
@@ -63,7 +67,7 @@ function digest(frame) {
 // One publisher, one transaction in flight, one receipt retained. Neither
 // the device wall clock nor a restored file's mtime determines write order.
 // The success receipt always follows a durable commit, on either path.
-function manifestBatch(budget, policy, reply) {
+function manifestBatch(budget, policy, reply, interrupt = () => {}) {
   let pending;
   let inFlight;
   let last;
@@ -74,6 +78,7 @@ function manifestBatch(budget, policy, reply) {
     pending = null;
   }
   function reject(ref, code, retryAfterMs = 1000) {
+    if (!inFlight) interrupt();
     discard();
     return nack(ref, code, retryAfterMs);
   }
@@ -117,10 +122,11 @@ function manifestBatch(budget, policy, reply) {
       return true;
     }
     if (frame.sequence !== (last?.receipt.sequence || 0) + 1) return reject(ref, "out_of_order");
+    if (!frame.inventory) interrupt();
     if (checking) {
       if (patch && bytes > DATA_LIMITS.patchBytes) return reject(ref, "payload_too_large");
       if (!(patch ? catalogPatch : catalogCheck).is(frame) || !frame.root.trim() || frame.root.includes("\0") ||
-          frame.total > policy.maxRows || (patch && !frame.replacements.every(validObservation))) {
+          (!frame.presence && frame.total > policy.maxRows) || (patch && !frame.replacements.every(validObservation))) {
         return reject(ref, "bad_args");
       }
       let result;
@@ -129,9 +135,9 @@ function manifestBatch(budget, policy, reply) {
       return confirm(ref, digest(frame), result);
     }
     const large = !!bulk && (frame.batch?.index ? pending?.large :
-      (frame.batch?.total >= DATA_LIMITS.minCatalogCheck || bytes >= 192 * 1024 ||
+      (frame.inventory !== undefined || frame.batch?.total >= DATA_LIMITS.minCatalogCheck || bytes >= 192 * 1024 ||
         (frame.full === true && frame.truncated === false && totalRows?.() >= DATA_LIMITS.minCatalogCheck)));
-    if (!validPage(frame, policy, large)) return reject(ref, "bad_args");
+    if ((frame.inventory && !large) || !validPage(frame, policy, large)) return reject(ref, "bad_args");
 
     const { batch, deviceId, sessions, updatedAt, root, coverage } = frame;
     const { id, index, count, total } = batch;
@@ -203,6 +209,7 @@ function manifestBatch(budget, policy, reply) {
   // It must not look like a lost page or advance the publisher sequence.
   function refuse(frame, code) {
     const ref = reference(frame);
+    interrupt();
     discard();
     if (!catalogReceipt.is({ ...ref, ok: false, code })) return false;
     nack(ref, code, 1000);

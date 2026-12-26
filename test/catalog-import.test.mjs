@@ -256,3 +256,135 @@ test("a competing deletion or local storage error blocks a whole patch including
   assert.equal(store.read(rows[1].id).deleted, true)
   assert.equal(store.proof, null)
 })
+
+function inventory(app, rows = records(), count = 3) {
+  const scanId = id()
+  const updatedAt = Date.now()
+  const batches = Array.from({ length: count }, (_, index) =>
+    rows.slice(Math.floor(index * rows.length / count), Math.floor((index + 1) * rows.length / count)))
+  function page(index, edits = {}) {
+    return app.write.make(batches[index], {
+      full: true, truncated: true, updatedAt,
+      inventory: { id: scanId, index, count, total: rows.length }, ...edits,
+    })
+  }
+  const hash = createHash("sha256").update("pi-remote-catalog-presence-v1\n")
+    .update(JSON.stringify(["/sessions", "flat", rows.length, count]))
+  for (const batch of batches) hash.update(JSON.stringify(batch))
+  const digest = hash.digest("hex")
+  function probe(override = {}) {
+    return { ...app.probe([page(0)]), presence: true, digest, total: rows.length, ...override }
+  }
+  function patch(replacements, override = {}) {
+    const { digest, ...target } = probe()
+    return { ...target, type: "session_catalog_patch", baseDigest: digest, replacements, ...override }
+  }
+  async function submit() {
+    let receipt
+    for (let i = 0; i < count; i++) {
+      const frame = page(i, i + 1 === count ? { resyncId: id() } : {})
+      receipt = await app.write.submit(frame)
+      assert.ok(receipt.ok, "page " + i + " " + receipt.code)
+      if (i < count - 1) assert.equal(receipt.catalogDigest, undefined)
+    }
+    return receipt
+  }
+  return { page, probe, patch, batches, digest, submit }
+}
+
+test("a large inventory commits independent pages and reuses only a complete verified observation after restart", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-large-inventory-"))
+  const opts = { dataDir: join(dir, "rooms"), accountsDir: join(dir, "accounts"), rateBurst: 256 }
+  try {
+    const rows = records(16_385)
+    const first = await host(t, opts)
+    const a = inventory(first, rows, 32)
+    const accepted = await a.submit()
+    assert.equal(accepted.catalogDigest, a.digest)
+    assert.equal(first.index.sessionCatalog("admin", "pc").total, rows.length)
+    const revision = first.index.sessionRevision("admin", "pc")
+    assert.ok((await first.write.submit(a.probe())).ok)
+    await first.close()
+
+    const second = await host(t, opts)
+    const b = inventory(second, rows, 32)
+    for (const [patch, error] of [
+      [{ presence: undefined }, "bad_args"], [{ presence: false }, "bad_args"],
+      [{ total: 262145 }, "bad_args"], [{ coverage: "listed" }, "upload_required"],
+      [{ root: "/other" }, "upload_required"], [{ total: 16400 }, "upload_required"],
+    ]) assert.equal((await second.write.submit(b.probe(patch))).code, error)
+    const match = await second.write.submit(b.probe({ resyncId: id() }))
+    assert.equal(match.catalogDigest, a.digest)
+    assert.equal(second.index.sessionRevision("admin", "pc"), revision)
+    assert.equal(second.relay.rooms.catalogImports.sequence, 0)
+    const changed = { ...rows.at(-1), fileRevision: "new", name: "Updated last", updatedAt: Date.now() }
+    assert.equal((await second.write.submit(b.patch([observation("new-id")]))).code, "upload_required")
+    const saved = await second.write.submit(b.patch([changed]))
+    const expected = createHash("sha256").update(JSON.stringify([a.digest, [changed]])).digest("hex")
+    assert.equal(saved.catalogDigest, expected)
+    assert.equal(second.index.getSession("admin", "pc", changed.id).name, changed.name)
+    assert.equal((await second.write.submit(b.probe())).code, "upload_required")
+    assert.ok((await second.write.submit(b.probe({ digest: expected }))).ok)
+    assert.equal(second.relay.rooms.catalogImports.sequence, 0)
+    const replaced = await second.register({ platform: "win32" })
+    assert.equal((await replaced.write.submit(inventory(replaced, rows, 32).probe({ digest: expected }))).code, "upload_required")
+    await second.close()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test("presence pages and atomic observations cannot use each other's proof or imply deletion", async t => {
+  const app = await host(t)
+  const rows = records()
+  const a = inventory(app, rows)
+  assert.equal((await a.submit()).catalogDigest, a.digest)
+  const wrongMode = a.probe({ presence: undefined })
+  assert.equal((await app.write.submit(wrongMode)).code, "upload_required")
+  const whole = await app.send(app.upload(rows))
+  assert.ok(whole.catalogDigest)
+  assert.equal((await app.write.submit(a.probe({ digest: whole.catalogDigest }))).code, "upload_required")
+  await app.write.publish([observation("untouched")])
+  const unproven = inventory(app, rows)
+  assert.equal((await unproven.submit()).catalogDigest, undefined)
+  assert.equal(app.index.sessionCatalog("admin", "pc").total, rows.length + 1)
+  assert.equal(app.index.getSession("admin", "pc", "untouched").deleted, false)
+  assert.equal((await app.write.submit(unproven.probe())).code, "upload_required")
+})
+
+test("a competing revision, malformed continuation or cross-page duplicate leaves earlier pages intact", async t => {
+  const app = await host(t, { rateBurst: 256 })
+  const rows = records()
+  for (const fault of ["duplicate", "reverse", "skip", "root", "count", "stale", "early-resync", "mixed", "missing-row"]) {
+    const scan = inventory(app, rows)
+    const first = scan.page(0)
+    const accepted = await app.write.submit(first)
+    assert.ok(accepted.ok)
+    assert.deepEqual(await app.write.submit(first), accepted)
+    const next = scan.page(1)
+    if (fault === "duplicate") next.sessions[0] = first.sessions.at(-1)
+    if (fault === "reverse") next.sessions.reverse()
+    if (fault === "skip") next.inventory.index = 2
+    if (fault === "root") next.root = "/other"
+    if (fault === "count") next.inventory.count = 4
+    if (fault === "stale") {
+      assert.ok(app.index.applyManifest("admin", "pc", {
+        full: false, sessions: [observation({ ...rows[3], name: "Independent edit" })],
+      }).ok)
+    }
+    if (fault === "early-resync") next.resyncId = id()
+    if (fault === "mixed") next.truncated = false
+    if (fault === "missing-row") { next.sessions.pop(); next.batch.total-- }
+    const answer = await app.write.submit(next)
+    if (fault === "missing-row") {
+      assert.equal(answer.ok, true)
+      assert.equal((await app.write.submit(scan.page(2))).code, "batch_mismatch")
+    } else {
+      assert.equal(answer.code, fault === "stale" ? "stale_revision" :
+        ["mixed", "early-resync"].includes(fault) ? "bad_args" : "batch_mismatch", fault)
+    }
+    assert.equal(app.index.getSession("admin", "pc", rows[0].id).name, rows[0].name)
+    assert.equal(app.index.getSession("admin", "pc", rows.at(-1).id), null)
+    assert.equal((await app.write.submit(scan.probe())).code, "upload_required")
+  }
+  const fresh = inventory(app, rows)
+  assert.equal((await fresh.submit()).catalogDigest, fresh.digest)
+})

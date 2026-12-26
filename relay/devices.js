@@ -123,13 +123,12 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
     if (!Number.isFinite(ms) || ms < 0) return null;
     return Math.round(ms);
   };
-  const pairedOf = (deviceId) => {
-    try {
-      return index.hasDeviceToken(accountId, deviceId);
-    } catch {
-      return false;
-    }
-  };
+  // Take one consistent view for the whole roster. One metadata read
+  // and one set lookup per device also bound the cost of an unavailable file.
+  let paired;
+  try { paired = index.pairedDevices?.(accountId); }
+  catch { paired = new Set(); }
+  const pairedOf = deviceId => paired ? paired.has(deviceId) : index.hasDeviceToken(accountId, deviceId);
   // Bridge (extension) presence, per device: a room counts only while its
   // local end is a live, post-auth bridge socket (room.local is set solely by
   // the room_register handler after auth, and cleared on close). "online"

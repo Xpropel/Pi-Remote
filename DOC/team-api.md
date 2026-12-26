@@ -227,6 +227,12 @@ If delivery of the receipt is uncertain, repeat **all** inputs unchanged, includ
 
 In a client that restores an earlier draft, protect it from a second tap or keystroke intended for the previous submission. Require a deliberate edit or resume action before sending that draft. Discarding a local draft does not cancel any request accepted by the server.
 
+Associate delivery state with the thread, project revision and operation ID. A response can arrive while the author is reading another conversation. Keep the error and request ID with the original draft. Distinguish unsent text, an in-flight request and an uncertain receipt. A voluntary sign-out can warn about these separately. Access revocation and forced logout must clear affected local state without waiting for confirmation.
+
+The supplied browser retains local text for up to 256 conversations per sign-in, at most 65,536 UTF-16 units per editor and 4,194,304 units overall including temporarily held drafts. These are editing limits. Sending still requires a valid 32 KiB prompt. An edit beyond the local budget is rejected without evicting another draft or changing a pending operation. No draft text or status is sent for the list badges.
+
+If a deletion event was missed, the browser can reconcile local counts when the member next opens a complete, unfiltered directory. Filtered results and partial pages never establish absence. A delayed response cannot clear drafts created after its request started. A project badge can retain a stale count until the corresponding session list refreshes.
+
 ## Completed reply usage
 
 `GET projects/{projectId}/usage?scope=mine&days=7` returns a report for one project revision. The defaults are `mine` and `7`. Use `days=30` for the longer window. The only scopes are
@@ -248,7 +254,7 @@ Show both coverage counts alongside totals. The worker supplies these estimates.
 
 ## Administrative workflows
 
-All `admin/` operations require a current administrator login. Send the directory `version` from a current read with each change. Send `proof` containing the acting member’s own key when `policy.requireAdminProof` is true, the default. This policy also covers shared session deletion. Worker replacement and remote sign-out always require proof. A supplied key is always checked.
+All `admin/` operations require a current administrator login. Directory writes use the directory `version` from a current read. A member PATCH that changes only project permissions instead checks the member, affected work and selected grants. Send `proof` containing the acting member’s own key when `policy.requireAdminProof` is true, the default. This policy also covers shared session deletion. Worker replacement and remote sign-out always require proof. A supplied key is always checked.
 
 | Operation | Workflow |
 | --- | --- |
@@ -256,7 +262,7 @@ All `admin/` operations require a current administrator login. Send the director
 | `POST admin/invitations` | Add `name` and optional `initialGrants`. Verify the returned `grantCount` and privately deliver the single-use code. |
 | `GET admin/members/{memberId}/grants` | Fetch member details and one page of enrolled projects, including zero masks. Use `?access=granted` to list only current grants. Restart pagination when toggling this filter. |
 | `GET admin/members/{memberId}/grants/{projectId}` | Read one enrolled project with its current mask, including zero, the member's impact and the directory version. Use the ordinary member PATCH with one changed project. |
-| `PATCH admin/members/{memberId}` | Send `active`, `role`, the member’s exact `impact` and optional `grantChanges` keyed by project ID. Submit up to 512 explicit changes. Unseen grants remain intact on active accounts. |
+| `PATCH admin/members/{memberId}` | Send the observed `memberRevision` and exact `impact`. Include `grants`, `account`, or both. Submit up to 512 explicit project changes. Unseen grants remain intact on active accounts. |
 | `POST admin/members/{memberId}/invitations` | Send `impact` to replace a pending invitation or reset an activated member’s key. The account retains its role and grants. |
 | `GET admin/projects` | View enrollment, expiry, revision, contact and presence. Use `?enrolled=true` to select eligible workspaces. On enrolled approval projects, `reviewers` counts activated members with approval rights. Otherwise it is null. |
 | `GET admin/projects/{projectId}/members` | List activated grant holders and the assigned owner. |
@@ -268,6 +274,29 @@ All `admin/` operations require a current administrator login. Send the director
 | `GET admin/audit` | Inspect ordered activity with actor, action, target, related member, directory version and request ID where available. |
 
 The `impact` object includes `queued`, `running` and a work `revision`. Compare all three. A replaced task can leave both counts unchanged. On a conflict, reload before confirming again. Keep at least one active administrator with an activated key. An administrator cannot self-grant or reset their own key here. Disable an account to withdraw its invitation and clear its grants, administrator role, key and logins. Re-enabling issues a new invitation. Role and grant edits end all of that member’s logins. These changes apply to tasks authored or approved by the affected member.
+
+### Edit one member
+
+Read the target’s grants and preserve the original masks. Each selected project must supply the observed project revision, contact ID or null, previous mask and desired mask. The following grant-only PATCH changes a reader to a contributor. Replace the proof placeholder with the acting administrator’s own key.
+
+```json
+{
+  "proof": "<member key>",
+  "memberRevision": 3,
+  "impact": { "queued": 1, "running": 0, "revision": 2 },
+  "grants": {
+    "00112233445566778899aabbccddeeff": {
+      "projectRevision": 1, "ownerId": null, "before": 1, "bits": 7
+    }
+  }
+}
+```
+
+Omit `account` to keep the role and enabled state. A different member's enrollment or unrelated administrative edit cannot invalidate that grant-only change. The service checks the login again inside the transaction. A changed recipient, workload, selected mask, device revision or contact rejects the entire write with HTTP 409. Refetch the affected resources and review the new state. Never substitute a newer version into an old confirmation.
+
+To change the role or enable an account, include `"account": { "version": 18, "active": true, "role": "member" }` with the current directory version. To disable it, set `active` to false and omit `grants`. Account changes also check the entire directory version, including the set of active administrators.
+
+Success returns `data.id`, the resulting `memberRevision`, directory `version`, `changed` and `invitation`. Only reactivation returns a new invitation. Identical settings return `changed=false` without revoking sessions or stopping tasks. If the response was lost, read the directory before taking further action.
 
 ### Invite with access
 

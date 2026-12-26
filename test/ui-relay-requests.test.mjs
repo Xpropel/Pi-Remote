@@ -80,7 +80,16 @@ test("authentication requires v5 and a complete single-account roster before the
   assert.deepEqual(viewerHandshake(auth).roster, roster(1))
   assert.equal(viewerHandshake(auth, "key"), null)
   assert.equal(viewerHandshake({ ...auth, auth: "key" }, "token"), null)
-  assert.equal(viewerHandshake({ ...auth, auth: "key", requireAdminForCommands: true }, "key").server.requireAdminForCommands, true)
+  const key = { ...auth, auth: "key", viewerId: "viewer-key", viewerAdmin: true, requireAdminForCommands: true }
+  assert.equal(viewerHandshake(key, "key").server.requireAdminForCommands, true)
+  assert.equal(viewerHandshake(key, "key").server.viewerAdmin, true)
+  assert.equal(viewerHandshake({ ...key, viewerAdmin: false }, "key").server.viewerAdmin, false)
+  for (const patch of [{ viewerId: "" }, { viewerId: "a b" }, { viewerAdmin: "true" }, { viewerAdmin: undefined }]) {
+    assert.equal(viewerHandshake({ ...key, ...patch }, "key"), null)
+  }
+  for (const patch of [{ viewerId: "viewer-key" }, { viewerAdmin: true }, { viewerAdmin: false }]) {
+    assert.equal(viewerHandshake({ ...auth, ...patch }, "token"), null)
+  }
   const viewer = authFrame("synthetic")
   assert.equal(viewer.proto, 5)
   assert.ok(!viewer.caps.some(cap => cap.startsWith("session.") || cap === "usage.cancel" || cap === "room.delta"))

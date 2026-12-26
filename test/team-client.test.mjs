@@ -13,6 +13,7 @@ import { plainParagraph, replySections } from "../ui/src/components/pi/conversat
 import { addEarlierPage, fillInterval, holdPage, readingLimit, visibleRows } from "../ui/src/pi/team/reading.ts"
 import { limits } from "../ui/src/pi/team/generated/models.ts"
 import { findMessages, searchBudget, sourceWindow } from "../ui/src/pi/team/messageSearch.ts"
+import { draftLimits, TeamDrafts } from "../ui/src/pi/team/drafts.ts"
 
 test("the private team address uses HTTPS except for explicit local HTTP, and accepts the team landing link", () => {
   for (const [input, expected] of [
@@ -859,4 +860,167 @@ test("source context preserves exact UTF-16 offsets and complete expansion even 
     const full = sourceWindow(body, start, end, true)
     assert.equal(body.slice(full.left, full.right), body)
   }
+})
+
+test("local draft status distinguishes pending receipts, failures and held revisions without notifying every row while typing", () => {
+  const drafts = new TeamDrafts()
+  const project = thread.projectId, path = thread.id
+  const phase = () => drafts.status(project, 1, path)
+  const put = patch => drafts.put(project, 1, path, { ...drafts.get(path), ...patch })
+  const counts = (draft, sending, unconfirmed) => ({ draft, sending, unconfirmed })
+  let changes = 0
+  const skip = drafts.subscribeStatus(() => changes++)
+  assert.deepEqual(drafts.counts(), counts(0, 0, 0))
+  assert(put({ message: "First" }))
+  assert.equal(phase(), "draft")
+  const before = drafts.project(project, 1)
+  for (let i = 0; i < 1000; i++) assert(put({ message: "Unsent " + i }))
+  assert.equal(drafts.project(project, 1), before)
+  assert.equal(changes, 1)
+  assert.deepEqual(drafts.project(project, 2), counts(0, 0, 0))
+  assert.equal(drafts.status(project, 2, path), undefined)
+  assert.equal(drafts.status("another", 1, path), undefined)
+  assert(put({ operationId: "first", busy: true }))
+  assert.equal(phase(), "sending")
+  assert.deepEqual(drafts.project(project, 1), counts(0, 1, 0))
+  const issue = { message: "Cannot confirm delivery" }
+  drafts.settle(path, "first", false, false, issue)
+  assert.equal(phase(), "unconfirmed")
+  assert.equal(drafts.get(path).problem, issue)
+  const item = { id: "earlier", threadId: path, own: true, state: "rejected", due: null, revision: 2 }
+  assert.equal(drafts.revise(project, 1, item, "Another attempt"), "ready")
+  assert(drafts.heldReceipt(path))
+  assert.equal(phase(), "unconfirmed")
+  assert.deepEqual(drafts.counts(), counts(1, 0, 1))
+  assert(put({ operationId: "second", busy: true }))
+  assert.deepEqual(drafts.counts(), counts(0, 1, 1))
+  drafts.settle(path, "second", true)
+  assert.equal(drafts.get(path).operationId, "first")
+  assert.equal(drafts.get(path).problem, issue)
+  assert.equal(drafts.get(path).review, true)
+  assert.equal(drafts.heldReceipt(path), false)
+  assert.deepEqual(drafts.counts(), counts(0, 0, 1))
+  const denied = { message: "Queue full", requestId: access.opaqueId() }
+  drafts.settle(path, "first", false, true, denied)
+  assert.equal(phase(), "failed")
+  assert.deepEqual(drafts.counts(), counts(1, 0, 0))
+  assert.equal(drafts.get(path).problem, denied)
+  assert.equal(drafts.get(path).operationId, undefined)
+  assert(put({ message: "Edited", problem: undefined }))
+  assert.equal(phase(), "draft")
+  drafts.prune(() => false)
+  drafts.settle(path, "first", false, false, issue)
+  assert.deepEqual(drafts.counts(), counts(0, 0, 0))
+  assert.equal(drafts.get(path).problem, undefined)
+  skip()
+})
+
+test("a full local draft store rejects only the new edit and still accepts receipts, shrinkage and pruning", () => {
+  const drafts = new TeamDrafts()
+  const put = (path, message, patch = {}) => drafts.put("local", 1, path, { scheduled: false, due: "", message, ...patch })
+  const full = "a".repeat(draftLimits.messageUnits)
+  const n = draftLimits.totalUnits / full.length
+  for (let i = 0; i < n; i++) assert(put(String(i), full))
+  const original = drafts.get("0")
+  assert(!drafts.fits("0", full.length + 1))
+  assert(!put("0", full + "x"))
+  assert(!drafts.fits("another", 1))
+  assert(!put("another", "x"))
+  const item = { threadId: "0", own: true, id: "job", due: null, state: "failed", revision: 3 }
+  assert.equal(drafts.revise("local", 1, item, "x"), "limit")
+  assert.equal(drafts.get("0"), original)
+  assert(put("0", full.slice(0, -1)))
+  assert.equal(drafts.revise("local", 1, item, "x"), "ready")
+  assert(!drafts.fits("0", 2))
+  assert(!put("0", "xx", { retry: drafts.get("0").retry }))
+  assert.equal(drafts.get("0").message, "x")
+  drafts.cancelRevision("0", item.id)
+  assert.equal(drafts.get("0").message, full.slice(0, -1))
+  assert(put("another", "x", { busy: true, operationId: "queued" }))
+  drafts.settle("another", "queued", true)
+  assert.equal(drafts.get("another").message, "")
+  drafts.prune(() => false)
+  for (let i = 0; i < draftLimits.sessions; i++) assert(put(String(i), "draft"))
+  assert(!put("overflow", "more"))
+  assert(put("1", ""))
+  assert(put("overflow", "more"))
+  drafts.prune(() => false)
+  assert.deepEqual(drafts.counts(), { draft: 0, sending: 0, unconfirmed: 0 })
+})
+
+test("draft cleanup uses only complete, current, unfiltered directories and never follows a late read into a new draft", async () => {
+  const drafts = new TeamDrafts()
+  const put = (project, path, revision = 1) =>
+    drafts.put(project, revision, path, { scheduled: false, due: "", message: "Text for " + path })
+  put("A", "before")
+  put("B", "other")
+  const page = { previous: null, next: null }
+  const empty = { projectId: "A", items: [], page }
+  function read(value, { unfiltered = true, signal = new AbortController().signal } = {}) {
+    return drafts.directory({ key: "directory", read: () => value }, unfiltered).read(signal)
+  }
+  for (const cursor of ["next", "previous"]) {
+    await read({ ...empty, items: [{ id: "separate" }], page: { ...page, [cursor]: "another page" } })
+  }
+  await read(empty, { unfiltered: false })
+  await read({ page, items: [] }, { unfiltered: false })
+  assert.equal(drafts.counts().draft, 2)
+  const stop = new AbortController()
+  const aborted = read(empty, { signal: stop.signal })
+  stop.abort()
+  await aborted
+  assert.equal(drafts.counts().draft, 2)
+  const pending = Promise.withResolvers()
+  const inFlight = read(pending.promise)
+  put("A", "later")
+  pending.resolve(empty)
+  await inFlight
+  assert.equal(drafts.get("before").message, "")
+  assert.equal(drafts.get("later").message, "Text for later")
+  assert.equal(drafts.get("other").message, "Text for other")
+  const stale = read({ page, items: [{ id: "A", bits: 3, revision: 1 }] })
+  put("B", "other", 2)
+  await stale
+  assert.equal(drafts.counts().draft, 2)
+  await read({ page, items: [{ id: "A", bits: 1, revision: 1 }, { id: "B", bits: 3, revision: 2 }] })
+  assert.equal(drafts.get("later").message, "")
+  assert.equal(drafts.get("other").message, "Text for other")
+  await read({ page, items: [{ id: "B", bits: 3, revision: 3 }] })
+  assert.equal(drafts.counts().draft, 0)
+})
+
+test("a member edit confirms the exact target and outcome, and a grant alone never returns a new invitation", async t => {
+  let count = 0, payload
+  const origin = await endpoint(t, (_req, send) => { count++; send(200, payload) })
+  const client = clientAt(t, origin)
+  const id = access.opaqueId()
+  const edit = body => client.write("editMember", { memberId: id }, body)
+  const observed = { proof: key, memberRevision: 5, impact: { revision: 8, queued: 0, running: 0 } }
+  const change = { projectRevision: 1, ownerId: member.id, before: 0, bits: 7 }
+  const grants = { [thread.projectId]: change }
+  const grant = { ...observed, grants }
+  const account = { ...observed, account: { version: 11, active: true, role: "member" } }
+  const released = { id, memberRevision: 6, version: 12, changed: true, invitation: null }
+  const invitation = { id, name: "Member", code: access.issue("invite", team.id), expires: Date.now() + 30000, grantCount: 0 }
+  const invalid = err => err instanceof TeamError && err.message === "invalid_response"
+  const unchanged = { ...released, memberRevision: 5, changed: false }
+  for (const body of [observed, { ...observed, grants: {} }, { ...grant, version: 11 }]) {
+    await assert.rejects(edit(body), { message: "invalid" })
+  }
+  assert.equal(count, 0)
+  for (const bad of [{ ...released, id: member.id }, { ...released, memberRevision: 5 }, unchanged, { ...released, invitation }]) {
+    payload = bad
+    await assert.rejects(edit(grant), invalid)
+  }
+  payload = { ...released, version: 15 }
+  assert.equal((await edit(grant)).version, 15)
+  await assert.rejects(edit(account), invalid)
+  payload = { ...released, invitation }
+  assert.equal((await edit(account)).invitation.id, id)
+  await assert.rejects(edit({ ...observed, account: { ...account.account, active: false } }), invalid)
+  payload = unchanged
+  const same = { ...observed, grants: { [thread.projectId]: { ...change, bits: 0 } } }
+  assert.equal((await edit(same)).changed, false)
+  payload = released
+  await assert.rejects(edit(same), invalid)
 })

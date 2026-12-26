@@ -572,3 +572,508 @@ test("an encrypted-only preview never reads the file with an unsealed host and r
   assert.equal(frames[2].type, "session_archive");
   assert.equal(frames[2].session.messages.at(-1).text, "local content");
 });
+
+function beforeCatalogCheck(t, folder, mutate) {
+  const read = fs.readdirSync;
+  let visits = 0;
+  t.mock.method(fs, "readdirSync", (...args) => {
+    if (args[0] === path.dirname(folder) && ++visits === 2) mutate();
+    return read(...args);
+  });
+}
+
+function appendAnswer(file, n = 1) {
+  const entry = { type: "message", id: "next" + n, parentId: n === 1 ? "a" : "next" + (n - 1),
+    message: { role: "assistant", content: "Additional answer " + n } };
+  fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+}
+
+function settled(ctl) {
+  return !ctl.libraryTimer && !ctl.libraryRequest && !ctl.libraryScan;
+}
+
+test("a live Pi write during initial verification does not restart all reads or publish a stale revision", async t => {
+  const { ctl, frames, save, socket, folder } = fixture(t);
+  const target = save("typing");
+  for (let i = 0; i < 24; i++) save("other-" + i);
+  const open = fs.openSync;
+  let opened = 0;
+  t.mock.method(fs, "openSync", (...args) => {
+    if (String(args[0]).endsWith(".jsonl") && args[0] !== target) opened++;
+    return open(...args);
+  });
+  beforeCatalogCheck(t, folder, () => {
+    appendAnswer(target);
+    ctl.handleMessage({ type: "session_changed", deviceId: ctl.deviceId, sessionId: "typing" });
+  });
+  socket.acknowledge = false;
+  const publishing = ctl.publishLibrary();
+  await waitFor(() => frames.length);
+  assert.equal(ctl.publishedSessions.size, 0);
+  assert.equal(frames[0].coverage, "tree");
+  const row = frames[0].sessions.find(item => item.id === "typing");
+  assert.equal(row.messageCount, 3);
+  assert.equal(row.sizeBytes, fs.statSync(target).size);
+  assert.equal(frames[0].sessions.length, 25);
+  assert.equal(opened, 24, "unchanged siblings must only be opened once");
+  socket.acknowledge = true;
+  ctl.handleMessage(receipt(frames[0]));
+  await publishing;
+  assert.equal(ctl.publishedSessions.size, 25);
+  const issued = ctl.publishedSessions.get("typing");
+  assert.equal(issued.row.fileRevision, row.fileRevision);
+  await waitFor(() => settled(ctl));
+  assert.equal(opened, 24);
+  assert.ok(frames.every(frame => !frame.removed));
+});
+
+test("a still-growing file does not starve stable siblings or authorize implicit removal, and gets a complete retry", async t => {
+  const { ctl, frames, save, folder } = fixture(t);
+  const file = save("streaming");
+  save("stable");
+  let changing = false;
+  const read = fs.readSync;
+  t.mock.method(fs, "readSync", (...args) => {
+    const n = read(...args);
+    if (changing) {
+      changing = false;
+      appendAnswer(file, 2);
+    }
+    return n;
+  });
+  beforeCatalogCheck(t, folder, () => { appendAnswer(file); changing = true; });
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, 1);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].truncated, true);
+  assert.equal(frames[0].coverage, "listed");
+  assert.deepEqual(frames[0].sessions.map(x => x.id), ["stable"]);
+  assert.ok(ctl.uncertainSessions.has("streaming"));
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.size, 2);
+  assert.ok(!ctl.uncertainSessions.has("streaming"));
+  assert.equal(ctl.publishedSessions.get("streaming").row.messageCount, 4);
+  assert.equal(ctl.publishedSessions.get("streaming").row.sizeBytes, fs.statSync(file).size);
+  assert.ok(!frames.some(frame => frame.removed));
+});
+
+test("a duplicate in another directory discovered during verification cannot replace the original file", async t => {
+  const { ctl, frames, save, folder } = fixture(t);
+  const source = save("repeated", "original");
+  await ctl.publishLibrary();
+  const prior = ctl.publishedSessions.get("repeated");
+  frames.length = 0;
+  let copy;
+  beforeCatalogCheck(t, folder, () => {
+    copy = save("repeated", "second", path.join(path.dirname(folder), "--other--"));
+  });
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0, "membership changed before publication");
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.get("repeated"), prior);
+  assert.ok(ctl.uncertainSessions.has("repeated"));
+  assert.ok(!frames.some(f => f.removed || f.sessions?.some(e => e.id === "repeated")));
+  assert.ok(frames.every(f => !f.full || f.truncated || f.coverage === "listed"));
+  await preview(ctl, "repeated", "blocked-copy");
+  assert.equal(frames.at(-1)?.ok, false);
+  fs.unlinkSync(copy);
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.get("repeated").file, source);
+  assert.equal(ctl.uncertainSessions.size, 0);
+  await preview(ctl, "repeated", "unique-again");
+  assert.equal(frames.at(-1)?.session?.messages.at(-1)?.text, "original");
+});
+
+test("a project permission change during verification cancels the whole outgoing observation", async t => {
+  const { ctl, frames, save, folder } = fixture(t);
+  const original = save("private");
+  beforeCatalogCheck(t, folder, () => { ctl.sessionAccess = "projects"; ctl.projects = []; });
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.size, 0);
+  assert.ok(frames.every(f => !f.removed && f.coverage === "listed" && !f.sessions.length));
+  assert.ok(fs.existsSync(original));
+  ctl.sessionAccess = "all";
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.get("private").file, original);
+});
+
+test("a directory removed during inspection is not proof that its previously committed session disappeared", async t => {
+  const { ctl, frames, folder, save } = fixture(t);
+  save("survivor");
+  await ctl.publishLibrary();
+  const moved = path.join(path.dirname(path.dirname(folder)), "temporarily-offline");
+  frames.length = 0;
+  beforeCatalogCheck(t, folder, () => fs.renameSync(path.dirname(folder), moved));
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.ok(frames.every(f => !f.removed && (!f.full || f.truncated || f.coverage === "listed")));
+  fs.renameSync(moved, path.dirname(folder));
+  await ctl.publishLibrary();
+  assert.ok(ctl.publishedSessions.has("survivor"));
+  assert.ok(!frames.some(f => f.removed));
+});
+
+test("linked copies do not disclose an unapproved first excerpt through the catalog", async t => {
+  const { ctl, frames, root, save } = fixture(t);
+  const original = save("one-file");
+  const external = path.join(root, "other-document");
+  try { fs.linkSync(original, external); }
+  catch (error) {
+    if (["ENOTSUP", "EPERM", "EXDEV"].includes(error.code)) return t.skip("hard links unavailable");
+    throw error;
+  }
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, 0);
+  assert.ok(!JSON.stringify(frames).includes("Question"));
+  fs.unlinkSync(external);
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, 1);
+});
+
+test("an edit that races the first body read is retried even without an extension notification", async t => {
+  const { ctl, frames, save } = fixture(t);
+  const active = save("a");
+  save("b");
+  const original = fs.readSync;
+  let edited = false;
+  t.mock.method(fs, "readSync", (...args) => {
+    const n = original(...args);
+    if (!edited && args[1].toString("utf8", args[2], args[2] + n).includes('"id":"a","cwd"')) {
+      edited = true;
+      appendAnswer(active);
+    }
+    return n;
+  });
+  await ctl.publishLibrary();
+  assert.ok(edited);
+  assert.ok(frames.every(frame => !frame.removed && frame.truncated));
+  assert.equal(ctl.publishedSessions.size, 1);
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.get("a")?.row.messageCount, 3);
+  assert.equal(ctl.publishedSessions.get("b")?.row.messageCount, 2);
+});
+
+test("a different header id during verification causes discovery, never an in-place patch of the old row", async t => {
+  const { ctl, frames, folder, save } = fixture(t);
+  const first = save("first");
+  const second = save("second");
+  await ctl.publishLibrary();
+  const prior = ctl.publishedSessions.get("first");
+  frames.length = 0;
+  beforeCatalogCheck(t, folder, () => fs.copyFileSync(first, second));
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.ok(frames.every(frame => !frame.removed && !frame.sessions?.some(row => row.id === "first")));
+  assert.equal(ctl.publishedSessions.get("first"), prior);
+  assert.ok(ctl.uncertainSessions.has("first"));
+  save("second");
+  await ctl.publishLibrary();
+  assert.equal(ctl.uncertainSessions.size, 0);
+  assert.equal(ctl.publishedSessions.size, 2);
+});
+
+test("a key acquired during verification requires a fresh sealed observation", async t => {
+  const { ctl, frames, folder, save } = fixture(t);
+  save("rotating");
+  let key = null;
+  ctl.archiveAckKey = () => key;
+  beforeCatalogCheck(t, folder, () => { key = require("node:crypto").randomBytes(32); });
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.ok(!JSON.stringify(frames).includes("Question"));
+  assert.equal(ctl.publishedSessions.get("rotating").row.firstMessageEnc.enc, 1);
+});
+
+test("project settings that move session storage invalidate the in-progress inventory", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, frames, folder, cwd, save } = fixture(t);
+  const old = save("prior", "before", path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform)));
+  const selected = path.join(cwd, "selected");
+  save("new", "after", selected);
+  beforeCatalogCheck(t, folder, () => {
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".pi", "settings.json"), JSON.stringify({ sessionDir: "selected" }));
+  });
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 0);
+  await waitFor(() => settled(ctl));
+  assert.deepEqual([...ctl.publishedSessions.keys()], ["new"]);
+  assert.ok(frames.every(frame => !frame.removed && !frame.sessions?.some(row => row.id === "prior")));
+  assert.ok(fs.existsSync(old));
+});
+
+function largeFixture(t, options = {}) {
+  const f = fixture(t, { maxRows: 64, ...options });
+  const ids = Array.from({ length: 260 }, (_, n) => ["Z", "z", "-", "9", "a", "A", "_", ".x"][n % 8] + n);
+  const names = [f.folder, path.join(path.dirname(f.folder), "--second--")];
+  const files = ids.map((id, i) => f.save(id, "example 目录", names[i % 2]));
+  const hint = i => f.ctl.handleMessage({ type: "session_changed", deviceId: f.ctl.deviceId, sessionId: ids[i] });
+  return { ...f, ids, files, hint };
+}
+
+test("an oversized observation certifies ordered presence with one independent receipt per page", async t => {
+  const { createHash } = require("node:crypto");
+  const { catalogPage, catalogCheck } = require("../deploy/lib/contract.generated.mjs");
+  const { ctl, frames, ids, files } = largeFixture(t, { maxParts: 1, pageBytes: 8192, maxBytes: 6137 });
+  fs.writeFileSync(files[0], fs.readFileSync(files[0], "utf8").replace("Question", "问题 🌐 目录"));
+  const resyncId = "7".repeat(32);
+  ctl.handleMessage({ type: "session_resync", deviceId: ctl.deviceId, resyncId });
+  await waitFor(() => settled(ctl));
+  const [first] = frames;
+  assert.ok(frames.length > 2);
+  const digest = createHash("sha256").update("pi-remote-catalog-presence-v1\n")
+    .update(JSON.stringify([first.root, first.coverage, ids.length, frames.length]));
+  const transactions = new Set();
+  for (const [index, frame] of frames.entries()) {
+    assert.ok(catalogPage.is(frame));
+    assert.equal(Object.keys(frame).at(-1), "sessions");
+    assert.deepEqual(frame.inventory, { id: first.inventory.id, count: frames.length, index, total: ids.length });
+    assert.equal(frame.generation, first.generation);
+    assert.equal(frame.sequence, index + 1);
+    assert.equal(frame.updatedAt, first.updatedAt);
+    assert.equal(frame.resyncId, index === frames.length - 1 ? resyncId : undefined);
+    assert.ok(frame.full && frame.truncated && frame.sessions.length > 0 && !frame.removed);
+    assert.ok(!transactions.has(frame.batch.id));
+    transactions.add(frame.batch.id);
+    assert.equal(frame.batch.index, 0);
+    assert.equal(frame.batch.count, 1);
+    assert.equal(frame.batch.total, frame.sessions.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= 6137);
+    digest.update(JSON.stringify(frame.sessions));
+  }
+  assert.deepEqual(frames.flatMap(f => f.sessions.map(s => s.id)), ids.slice().sort());
+  const expected = digest.digest("hex");
+  assert.equal(ctl.catalogBaseline.digest, expected);
+  assert.equal(ctl.catalogBaseline.presence, true);
+  // Recover without the in-process digest. Both peers must independently
+  // bind every original JSON page boundary to the same domain.
+  ctl.catalogBaseline = null;
+  frames.length = 0;
+  ctl.handleMessage({ type: "session_resync", deviceId: ctl.deviceId, resyncId });
+  await waitFor(() => settled(ctl));
+  assert.equal(frames.length, 1);
+  assert.ok(catalogCheck.is(frames[0]));
+  assert.equal(frames[0].presence, true);
+  assert.equal(frames[0].total, ids.length);
+  assert.equal(frames[0].resyncId, resyncId);
+  assert.equal(frames[0].digest, expected);
+});
+
+test("a lost final receipt can recover the exact inventory without accepting its old generation", async t => {
+  const { ctl, frames, ids } = largeFixture(t);
+  const handle = ctl.handleMessage.bind(ctl);
+  let lost;
+  t.mock.method(ctl, "handleMessage", frame => {
+    if (frame.type === "session_manifest_applied" && frame.catalogDigest && !lost) { lost = frame; return; }
+    return handle(frame);
+  });
+  const upload = ctl.publishLibrary();
+  await waitFor(() => lost);
+  assert.equal(ctl.publishedSessions.size, 256);
+  assert.equal(ctl.catalogBaseline, null);
+  connectCatalog(ctl, frames, { maxRows: 64 });
+  await upload;
+  frames.length = 0;
+  ctl.handleMessage(lost);
+  assert.equal(ctl.librarySequence, 1);
+  assert.equal(ctl.publishedSessions.size, 256);
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].presence, true);
+  assert.equal(frames[0].sequence, 1);
+  assert.notEqual(frames[0].generation, lost.generation);
+  assert.equal(frames[0].digest, lost.catalogDigest);
+  assert.equal(ctl.publishedSessions.size, ids.length);
+  for (const item of ctl.publishedSessions.values()) assert.equal(item.generation, frames[0].generation);
+});
+
+test("edits while an inventory waits for receipts are committed only after the final page", async t => {
+  const { ctl, socket, frames, files, ids, hint } = largeFixture(t);
+  socket.acknowledge = false;
+  const upload = ctl.publishLibrary();
+  await waitFor(() => frames.length);
+  const count = frames[0].inventory.count;
+  const digest = "1".repeat(64);
+  for (let i = 0; i < count; i++) {
+    await waitFor(() => frames.length === i + 1);
+    const current = frames[i];
+    assert.ok(!ctl.catalogBaseline);
+    assert.equal(current.inventory.index, i);
+    appendAnswer(files[1], i + 1);
+    hint(1);
+    hint(1);
+    ctl.handleMessage(receipt(current, { catalogDigest: i + 1 === count ? digest : "2".repeat(64) }));
+  }
+  await upload;
+  await waitFor(() => frames.length > count);
+  const patch = frames[count];
+  assert.equal(patch.type, "session_catalog_patch");
+  assert.equal(patch.presence, true);
+  assert.equal(patch.total, ids.length);
+  assert.equal(patch.coverage, frames[0].coverage);
+  assert.equal(patch.baseDigest, digest);
+  assert.deepEqual(patch.replacements.map(row => row.id), [ids[1]]);
+  assert.equal(patch.replacements[0].sizeBytes, fs.statSync(files[1]).size);
+  assert.notEqual(ctl.publishedSessions.get(ids[1]).row.fileRevision, patch.replacements[0].fileRevision);
+  appendAnswer(files[1], count + 1);
+  hint(1);
+  ctl.handleMessage(receipt(patch, { catalogDigest: "3".repeat(64) }));
+  await waitFor(() => frames.length > count + 1);
+  const latest = frames.at(-1);
+  assert.equal(latest.baseDigest, "3".repeat(64));
+  assert.equal(latest.sequence, patch.sequence + 1);
+  assert.equal(latest.replacements[0].sizeBytes, fs.statSync(files[1]).size);
+  ctl.handleMessage(receipt(latest, { catalogDigest: "4".repeat(64) }));
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.publishedSessions.get(ids[1]).row.fileRevision, latest.replacements[0].fileRevision);
+  assert.equal(ctl.catalogBaseline.digest, "4".repeat(64));
+});
+
+test("a stale proof during a live edit falls back to that listed item only, with a fresh transaction", async t => {
+  const { ctl, socket, frames, files, ids, hint } = largeFixture(t);
+  await ctl.publishLibrary();
+  const original = ctl.publishedSessions.get(ids[0]);
+  frames.length = 0;
+  socket.acknowledge = false;
+  appendAnswer(files[0]);
+  hint(0);
+  await waitFor(() => frames.length);
+  const [patch] = frames;
+  assert.equal(patch.type, "session_catalog_patch");
+  assert.ok(patch.presence);
+  ctl.handleMessage(receipt(patch, { ok: false, code: "upload_required" }));
+  await waitFor(() => frames.length > 1);
+  const next = frames[1];
+  assert.equal(next.type, "session_manifest");
+  assert.equal(next.sequence, patch.sequence);
+  assert.notEqual(next.batch.id, patch.batchId);
+  assert.ok(!next.full && !next.truncated && !next.inventory && !next.removed);
+  assert.equal(next.coverage, "listed");
+  assert.deepEqual(next.sessions, patch.replacements);
+  ctl.handleMessage(receipt(patch, { catalogDigest: "9".repeat(64) }));
+  assert.equal(ctl.publishedSessions.get(ids[0]), original);
+  ctl.handleMessage(receipt(next));
+  await waitFor(() => settled(ctl));
+  assert.equal(ctl.catalogBaseline, null);
+  assert.equal(frames.length, 2);
+  assert.equal(ctl.publishedSessions.get(ids[0]).row.fileRevision, next.sessions[0].fileRevision);
+});
+
+test("a failed full presence check starts one new inventory at the expected sequence", async t => {
+  const { ctl, socket, frames, ids } = largeFixture(t, { maxRows: 300, maxBytes: 18000 });
+  await ctl.publishLibrary();
+  const initialId = frames[0].inventory.id;
+  frames.length = 0;
+  socket.acknowledge = false;
+  const upload = ctl.publishLibrary();
+  await waitFor(() => frames.length);
+  const check = frames.shift();
+  assert.equal(check.type, "session_catalog_check");
+  assert.ok(check.presence);
+  socket.acknowledge = true;
+  ctl.handleMessage(receipt(check, { ok: false, code: "upload_required" }));
+  await upload;
+  assert.notEqual(frames[0].inventory.id, initialId);
+  assert.notEqual(frames[0].batch.id, check.batchId);
+  assert.equal(frames[0].sequence, check.sequence);
+  assert.ok(frames.every(frame => frame.inventory?.id === frames[0].inventory.id && frame.truncated && !frame.removed));
+  assert.equal(frames.reduce((sum, f) => sum + f.sessions.length, 0), ids.length);
+  assert.equal(ctl.catalogBaseline.digest, check.digest);
+});
+
+test("revocation during commit stops the next inventory page and cannot authorize an old row", async t => {
+  const { ctl, socket, frames } = largeFixture(t);
+  socket.acknowledge = false;
+  const drop = t.mock.method(ctl, "dropConnection", () => {
+    ctl.authed = false;
+    require("../deploy/lib/attach-library.cjs").cancelLibrary(ctl);
+  });
+  const upload = ctl.publishLibrary();
+  await waitFor(() => frames.length);
+  ctl.handleMessage(receipt(frames[0]));
+  await waitFor(() => frames.length === 2);
+  ctl.sessionAccess = "projects";
+  ctl.projects = [];
+  ctl.handleMessage(receipt(frames[1]));
+  await upload;
+  assert.equal(drop.mock.callCount(), 1);
+  assert.equal(frames.length, 2);
+  assert.equal(ctl.catalogBaseline, null);
+  assert.equal(ctl.publishedSessions.size, frames[0].sessions.length);
+  connectCatalog(ctl, frames, { maxRows: 64 });
+  ctl.handleMessage(receipt(frames[1]));
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, 0);
+  assert.ok(frames.slice(2).every(f => f.coverage === "listed" && !f.sessions.length && !f.removed));
+});
+
+test("a duplicate in a different folder invalidates a confirmed inventory until uniqueness is proved again", async t => {
+  const { ctl, frames, ids, save, folder } = largeFixture(t);
+  await ctl.publishLibrary();
+  const old = ctl.publishedSessions.get(ids[0]);
+  frames.length = 0;
+  const duplicate = save(ids[0], "copy", path.join(path.dirname(folder), "--other--"));
+  await ctl.publishLibrary();
+  assert.equal(ctl.catalogBaseline, null);
+  assert.ok(ctl.uncertainSessions.has(ids[0]));
+  assert.equal(ctl.publishedSessions.get(ids[0]), old);
+  assert.ok(frames.every(f => !f.inventory && f.truncated && !f.removed && !f.sessions.some(s => s.id === ids[0])));
+  fs.unlinkSync(duplicate);
+  frames.length = 0;
+  await ctl.publishLibrary();
+  assert.ok(!ctl.uncertainSessions.size);
+  assert.equal(frames[0].type, "session_catalog_check");
+  assert.equal(frames[0].presence, true);
+  assert.ok(frames.slice(1).every(f => f.inventory && f.truncated));
+  assert.ok(ctl.catalogBaseline?.presence);
+});
+
+test("a title clipped for a small connection cannot establish a reusable inventory", async t => {
+  const { ctl, frames, ids } = largeFixture(t, { pageBytes: 2550 });
+  const wire = ctl.manifestWire.bind(ctl);
+  t.mock.method(ctl, "manifestWire", (record, key) => {
+    const item = wire(record, key);
+    if (item.id === ids[0]) item.name = "Σ".repeat(3200);
+    return item;
+  });
+  await ctl.publishLibrary();
+  assert.equal(ctl.catalogBaseline, null);
+  assert.ok(frames.length > 1);
+  assert.ok(frames.every(frame => frame.truncated && !frame.inventory && !frame.removed));
+  const clipped = frames.flatMap(frame => frame.sessions).find(s => s.id === ids[0]);
+  assert.ok(clipped.name.endsWith("…"));
+  assert.equal(ctl.publishedSessions.get(ids[0]).row.name, "Σ".repeat(3200));
+});
+
+test("a sealed inventory reuses only unchanged ciphertext and an account key rotation rebuilds every row", async t => {
+  const { ctl, frames, ids } = largeFixture(t);
+  let active = Buffer.alloc(32, 1);
+  ctl.archiveAckKey = () => active;
+  await ctl.publishLibrary();
+  const old = ctl.publishedSessions.get(ids[3]).row;
+  assert.equal(old.firstMessage, null);
+  assert.ok(old.firstMessageEnc?.ct);
+  const baseline = ctl.catalogBaseline.digest;
+  frames.length = 0;
+  connectCatalog(ctl, frames, { maxRows: 64 });
+  await ctl.publishLibrary();
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].digest, baseline);
+  assert.equal(ctl.publishedSessions.get(ids[3]).row.firstMessageEnc.ct, old.firstMessageEnc.ct);
+  frames.length = 0;
+  active = Buffer.alloc(32, 2);
+  await ctl.publishLibrary();
+  const current = ctl.publishedSessions.get(ids[3]).row;
+  assert.notEqual(current.firstMessageEnc.ct, old.firstMessageEnc.ct);
+  assert.notEqual(current.fileRevision, old.fileRevision);
+  assert.notEqual(ctl.catalogBaseline.digest, baseline);
+  assert.equal(frames[0].type, "session_catalog_check");
+  assert.notEqual(frames[0].digest, baseline);
+  assert.ok(frames.slice(1).every(f => f.inventory && f.sessions.every(s => s.firstMessage === null && s.firstMessageEnc?.ct)));
+  assert.equal(frames.slice(1).reduce((count, f) => count + f.sessions.length, 0), ids.length);
+});

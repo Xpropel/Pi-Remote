@@ -19,6 +19,7 @@ import { SignedInDevices } from "./SignedInDevices"
 import { TeamLogin } from "./TeamLogin"
 import { useTeamChannel, useTeamData } from "./useTeam"
 import { Administration } from "./Administration"
+import { ProjectDrafts, SignOutWarning } from "./DraftStatus"
 import "./team.css"
 
 function themePreference() {
@@ -71,6 +72,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const [thread, setThread] = useState<SessionRef>()
   const [admin, manage] = useState(false)
   const [devices, showDevices] = useState(false)
+  const [confirmLeave, warn] = useState(false)
   const [lastSelf, setLastSelf] = useState<Self>()
   const pager = usePager()
   const projectId = selected?.id ?? ""
@@ -90,7 +92,8 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const managing = data?.member.role === "admin" && admin
   const projectQuery = { ...pager.query, ...(reviewsOnly ? { reviews: "pending" as const } : {}) }
   const home = useTeamData(client, channel.projectReady && !managing && !selected ?
-    client.resource("projects", {}, projectQuery) : undefined, channel.home, { onData: pager.received })
+    client.drafts.directory(client.resource("projects", {}, projectQuery), !pager.position && !pager.filter && !reviewsOnly)
+    : undefined, channel.home, { onData: pager.received })
   const { frame: homeRef, remember: rememberProject } = useListReturn(JSON.stringify(projectQuery), !selected && !!home.data)
   const details = useTeamData(client, channel.projectReady && projectId ?
     client.resource("project", { projectId }) : undefined, channel.project, {
@@ -119,9 +122,22 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const files = channel.connected && !details.error && (details.generation ?? -1) >= channel.files ? details.data?.files : undefined
   const error = selfState.error || details.error || home.error
   const backRef = useRef<() => boolean>(() => false)
+  const selectThread = (item?: SessionRef) => {
+    // A phone resumes its hidden list on Back. Apply notifications that
+    // already arrived in the same render as navigation, not one timer later.
+    if (!item) channel.flushChanges()
+    setThread(item)
+  }
   const back = () => {
-    if (phone && thread) setThread(undefined)
-    else { manage(false); setProject(undefined); setThread(undefined) }
+    selectThread()
+    if (!phone || !thread) { manage(false); setProject(undefined) }
+  }
+  // Only the explicit Sign out button prompts. Expiry, revocation and
+  // page exit always clear the login immediately.
+  const requestExit = () => {
+    const { draft, sending, unconfirmed } = client.drafts.counts()
+    if (draft || sending || unconfirmed) warn(true)
+    else signOut()
   }
   useEffect(() => {
     backRef.current = () => {
@@ -147,8 +163,9 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
         </div>
         {data && <button type="button" className="pt-icon" aria-label={t("Signed-in devices")}
           title={t("Signed-in devices")} onClick={() => showDevices(true)}><MonitorSmartphone size={18} /></button>}
-        <button className="pt-link" onClick={signOut}><LogOut size={16} />{t("Sign out")}</button>
+        <button className="pt-link" onClick={requestExit}><LogOut size={16} />{t("Sign out")}</button>
       </header>
+      {confirmLeave && <SignOutWarning drafts={client.drafts} leave={signOut} close={() => warn(false)} />}
       {devices && <SignedInDevices client={client} channel={channel} close={() => showDevices(false)} />}
       {data && (channel.disconnected || error) && (
         <div className="pt-banner" role="alert">
@@ -168,7 +185,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
       ) : managing ? <Administration client={client} self={data} channel={channel} />
         : project && ProjectView ? <ProjectView key={project.id + project.revision} client={client} project={project} files={files} filesError={details.error}
             inbox={!!selected?.inbox} clearInbox={() => setProject(item => item && { ...item, inbox: false })}
-            channel={channel} thread={thread} select={setThread} phone={phone} />
+            channel={channel} thread={thread} select={selectThread} phone={phone} />
           : selected ? <div className="pt-empty">{error ? null : failed ? <LoadFailure /> : t("Loading…")}</div> : (
             <main className="pt-scroll" ref={homeRef}>
               <div className="pt-body pt-home">
@@ -200,8 +217,11 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                       }}>
                         <span className="pt-symbol"><Folder size={20} /></span>
                         <span><strong><bdi>{p.name}</bdi></strong><small><bdi>{p.device}</bdi> · {p.online ? t("Online") : t("Offline")}</small></span>
-                        {p.reviews ? <small className="pt-awaiting">{t("Reviews")} · {p.reviews}</small>
-                          : <small>{has(p.bits, "prompt") ? t("Can send") : t("Read only")}</small>}
+                        <span className="pt-project-status">
+                          {p.reviews ? <small className="pt-awaiting">{t("Reviews")} · {p.reviews}</small>
+                            : <small>{has(p.bits, "prompt") ? t("Can send") : t("Read only")}</small>}
+                          {has(p.bits, "prompt") && <ProjectDrafts drafts={client.drafts} project={p.id} revision={p.revision} />}
+                        </span>
                         <ChevronRight size={16} aria-hidden />
                       </button>
                     ))}

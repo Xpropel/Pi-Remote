@@ -14,15 +14,15 @@ const PROFILE_PAGES = new Set(["general", "model", "approval", "privacy", "exten
  * follow a settings form to another computer or sign-in. */
 export function ProfileAccess({ page, phone = false }: { page: string; phone?: boolean }) {
   const { p: { relay } } = useSettings()
-  const read = PROFILE_PAGES.has(page)
-  if ((!read && page !== "devices") || !relay.authed || !relay.selectedDeviceId) return null
+  // Device administration has its own always-privileged viewer controls.
+  if (!PROFILE_PAGES.has(page) || !relay.authed || !relay.selectedDeviceId) return null
   const key = JSON.stringify([settingsSessionKey(relay), relay.selectedDeviceId, relay.requireAdminForCommands])
-  return <AccessForm key={key} phone={phone} read={read} />
+  return <AccessForm key={key} phone={phone} />
 }
 
-function AccessForm({ phone, read }: { phone: boolean; read: boolean }) {
+function AccessForm({ phone }: { phone: boolean }) {
   const { p: { relay } } = useSettings()
-  const document = useSettingsDocument(relay, { deviceId: read ? relay.selectedDeviceId : null })
+  const document = useSettingsDocument(relay, { deviceId: relay.selectedDeviceId })
   const required = relay.requireAdminForCommands && relay.adminAccess === "required"
   const granted = relay.adminAccess === "token"
   const failed = document.phase === "error"

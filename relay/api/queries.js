@@ -102,8 +102,9 @@ class ViewerQueries {
       return;
     }
     try {
-      if (write && config.requireAdminForCommands && !scope.authorizeAdmin(socket, frame)) {
-        return refuse(socket, frame, config, "admin_required");
+      if (write && config.requireAdminForCommands) {
+        const code = scope.adminProblem(socket, frame);
+        if (code) return refuse(socket, frame, config, code);
       }
       if (needsGrant(frame.op)) {
         const { deviceId, accessRevision } = frame.params;

@@ -58,15 +58,41 @@ test("admin dual channel: attaches adminToken to unsigned frame, leaves signed f
   assert.equal(emptySig.adminToken, "tok-1", "empty signature treated as unsigned")
 })
 
-test("identity transport wiring: requestViewerList attaches token via frameWithAdminToken", () => {
-  const relay = relaySource()
-  const transportAt = relay.indexOf("setViewerIdentityTransport({")
-  assert.ok(transportAt > 0, "identity transport must exist")
-  const transport = relay.slice(transportAt, relay.indexOf("return () => setViewerIdentityTransport(null)", transportAt))
-  assert.match(transport, /sendAdminCommand:[\s\S]*?frameWithAdminToken/, "sendAdminCommand uses dual-channel helper")
-  const listAt = transport.indexOf("requestViewerList:")
-  assert.ok(listAt > 0, "requestViewerList must exist")
-  assert.match(transport.slice(listAt), /frameWithAdminToken\(frame, adminTokenRef\.current\)/, "roster read attaches adminToken to unsigned frame")
+test("viewer roster requires a current signed authority or one explicitly supplied credential", async () => {
+  const { accessUpdate, managementAccess, viewerManagementFrame, authorizeWrites } = await import("../ui/src/relay/adminAccess.ts")
+  const active = { auth: "key", viewerId: "mine", accountId: "A", viewerAdmin: true, requireAdminForCommands: false }
+  const identity = { registered: true, viewerId: "mine", accountId: "A", admin: true }
+  const bound = { type: "list_viewers", adminBy: "mine", adminSig: "test", adminTs: 12345, adminNonce: "generated" }
+  const direct = { type: "list_viewers" }
+  assert.equal(managementAccess(active, identity, ""), "signature")
+  assert.equal(viewerManagementFrame(active, identity, "temporary", bound), bound)
+  for (const frame of [direct, { ...bound, adminToken: "unused" }, { ...bound, adminBy: "other" },
+    { ...bound, adminNonce: undefined }, { ...bound, adminTs: undefined }, { ...bound, adminSig: "" }]) {
+    assert.throws(() => viewerManagementFrame(active, identity, "temporary", frame), { code: "admin_required" })
+  }
+  const token = { auth: "token", accountId: "A", requireAdminForCommands: false }
+  assert.equal(managementAccess(token, undefined, ""), "required")
+  assert.throws(() => viewerManagementFrame(token, undefined, "", direct), { code: "admin_required" })
+  assert.throws(() => viewerManagementFrame(token, identity, "temporary", bound), { code: "admin_required" })
+  assert.deepEqual(viewerManagementFrame(token, undefined, "temporary", direct), { ...direct, adminToken: "temporary" })
+
+  const change = patch => ({ type: "update", op: "viewer.access", data: { viewerId: "mine", accountId: "A", viewerAdmin: false, ...patch } })
+  for (const patch of [{ accountId: "B" }, { viewerId: "other" }, { viewerAdmin: null }, { extra: true }]) {
+    assert.equal(accessUpdate(active, change(patch)), null)
+  }
+  assert.equal(accessUpdate(token, change()), null)
+  const demoted = accessUpdate(active, change())
+  assert.equal(demoted.viewerAdmin, false)
+  assert.equal(managementAccess(demoted, identity, "temporary"), "required", "a stale signer cannot fall through to a token")
+  assert.equal(managementAccess(demoted, { ...identity, admin: false }, "temporary"), "token")
+
+  let context = { ...active, requireAdminForCommands: true }
+  const signer = { snapshot: () => identity, signAdminFrame: async frame => {
+    context = { ...context, viewerAdmin: false }
+    return { ...frame, ...bound }
+  } }
+  const submit = authorizeWrites(() => context, () => true, () => signer, () => "temporary")
+  await assert.rejects(submit({ type: "mutation" }), { code: "closed" })
 })
 
 test("rejected roster read fails immediately: ack/error dispatch calls failViewerListWaiter", () => {

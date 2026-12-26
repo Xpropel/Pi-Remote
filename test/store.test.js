@@ -599,21 +599,42 @@ function seedCheckpointRoom(dir, { count = 400 } = {}) {
   return { s, ptr };
 }
 
-test("checkpoint: old file writes a backfill checkpoint after first full scan (small live rooms skip to avoid write amplification)", () => {
+test("checkpoint: reading a small conversation preserves its file, age and directory", () => {
   const dir = tmpDir();
   const a = openStore(dir);
   a.record("r1", end(user("old", 1)));
   a.flushAll();
   assert.equal(fs.existsSync(path.join(dir, "r1.ckpt.json")), false, "small live files should not checkpoint every 200ms");
 
-  // Reopen = first full scan of old file: backfill a checkpoint even when small so next restart reads only tail
+  // An optional restart index could otherwise be larger than this
+  // entire conversation and make every read look like new activity.
+  const file = path.join(dir, "r1.jsonl");
+  const before = fs.readFileSync(file);
+  const when = new Date(1750000000000);
+  fs.utimesSync(file, when, when);
   const b = openStore(dir);
   assert.equal(b.info("r1").msgCount, 1);
-  assert.ok(readPointer(dir).off > 0, "must backfill checkpoint after full scan");
+  assert.equal(fs.statSync(file).mtimeMs, +when);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.deepEqual(fs.readdirSync(dir), ["r1.jsonl"]);
 
   const c = openStore(dir);
   assert.deepEqual(texts(c.snapshot("r1", LIMITS)), ["user:old"]);
   assert.deepEqual(c.info("r1"), b.info("r1"));
+});
+
+test("checkpoint: a full synchronous scan still backfills a substantial transcript or an explicit low threshold", () => {
+  for (const [bytes, options] of [[128 * 1024, {}], [16, { ckptMinBytes: 1 }]]) {
+    const dir = tmpDir();
+    const a = openStore(dir);
+    const input = user("x".repeat(bytes));
+    a.record("r1", end(input));
+    a.flushAll();
+    const b = new RoomStore(dir, { persist: true, prewarm: false, ...options });
+    assert.equal(b.info("r1").msgCount, 1);
+    assert.ok(readPointer(dir).off > 0);
+    assert.deepEqual(openStore(dir).recent("r1").messages, [input]);
+  }
 });
 
 test("checkpoint: restart reads only tail; info/snapshot/tailHashes/pendingRemotes match full scan", () => {

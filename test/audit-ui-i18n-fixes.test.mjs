@@ -458,7 +458,7 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     assert.match(mainSrc, /await loadCatalog\(\)/)
     assert.ok(mainSrc.indexOf("await loadCatalog()") < mainSrc.indexOf('import("./PiApp")'))
 
-    const assetsDir = path.join(ROOT, "web/assets")
+    const assetsDir = path.join(process.env.PI_REMOTE_TEST_WEB || path.join(ROOT, "web"), "assets")
     const piAppFile = fs.readdirSync(assetsDir).find((f) => /^PiApp-.*\.js$/.test(f))
     const indexFile = fs.readdirSync(assetsDir).find((f) => /^index-.*\.js$/.test(f))
     assert.ok(piAppFile && indexFile, "built index and PiApp chunks must exist")

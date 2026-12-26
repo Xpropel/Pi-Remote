@@ -14,6 +14,8 @@ import { ArrowLeft, Search, X } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { ProfileAccess } from "../ProfileAccess.tsx"
+import { MobilePageBody } from "./atoms.tsx"
+import { MobileIdentitySection } from "./pages/IdentitySection.tsx"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
 import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
 import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
@@ -95,6 +97,7 @@ function useResolvedTheme(): SettingsTheme {
 }
 
 export interface MobileSettingsPageProps {
+  identityOnly?: boolean
   p: PiContainerProps
   /** Explicit light/dark; defaults to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
@@ -122,7 +125,7 @@ export function rememberMobileSettingsPage(page: MobileSettingsPageId): void {
   setRememberedMobileSettingsPage(lastMobileSettingsPage)
 }
 
-export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit }: MobileSettingsPageProps) {
+export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit, identityOnly }: MobileSettingsPageProps) {
   const [innerPage, setInnerPage] = useState<MobileSettingsPageId>(() =>
     mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? lastMobileSettingsPage ?? "index"),
   )
@@ -173,12 +176,12 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   }, [onExit, p.act])
 
   const back = useCallback(() => {
-    if (activePage === "index") {
+    if (identityOnly || activePage === "index") {
       exit()
       return
     }
     navigate("index")
-  }, [activePage, exit, navigate])
+  }, [activePage, exit, navigate, identityOnly])
 
   const act = useMemo<SettingsActions>(
     () => ({
@@ -246,8 +249,12 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
           <h1 className="sm-topbar-title">{MOBILE_SETTINGS_PAGE_LABELS[activePage]}</h1>
         </header>
         <main ref={mainRef} className="sm-main" data-sm-scroll="">
-          <ProfileAccess page={activePage} phone />
-          {renderPage()}
+          {identityOnly ? (
+            <MobilePageBody page="devices"><MobileIdentitySection /></MobilePageBody>
+          ) : <>
+            <ProfileAccess page={activePage} phone />
+            {renderPage()}
+          </>}
         </main>
         {activePage === "index" ? (
           <div className="sm-index-search-wrap" role="search">

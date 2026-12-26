@@ -27,12 +27,17 @@ function prepare(message) {
   const { id, file, version, accountId, header, scope, projects, protectedIds, parts, stamp } = message;
   const job = current = { id, transaction: false };
   const sessions = [];
+  let lastId = message.inventoryAfter;
   const workspaces = new Map();
   for (const chunk of parts) {
     const rows = JSON.parse(Buffer.from(chunk).toString("utf8"));
     if (!catalogPage.is({ ...header, sessions: rows })) return finish(false, "bad_args");
     for (const row of rows) {
       if (!validObservation(row)) return finish(false, "bad_args");
+      if (header.inventory) {
+        if (typeof lastId !== "string" || row.id <= lastId) return finish(false, "batch_mismatch");
+        lastId = row.id;
+      }
       let cwd = workspaces.get(row.cwd);
       if (cwd === undefined) workspaces.set(row.cwd, cwd = canonicalCwd(row.cwd, scope.platform));
       row.cwd = cwd;
@@ -61,7 +66,8 @@ function prepare(message) {
   const token = rows.length ? revision() : version;
   // Bind the proof to the same commit as the observed rows. Files left
   // behind by partial coverage or a live room disqualify this snapshot.
-  const proof = stamp && store.total + delta === sessions.length ? stamp : null;
+  if (header.inventory) summary.lastId = lastId;
+  const proof = stamp && store.total + delta === (header.inventory?.total ?? sessions.length) ? stamp : null;
   if (rows.length) store.stage(rows, delta, now, token, proof);
   else if (proof && proof !== store.proof) {
     const saved = store.sql("UPDATE catalog SET proof=? WHERE revision=?").run(proof, version);

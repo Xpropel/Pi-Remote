@@ -23,6 +23,8 @@ export type ServerInfo = {
   proto: 0 | typeof PROTO
   auth: "token" | "key" | null
   requireAdminForCommands: boolean
+  viewerId?: string
+  viewerAdmin?: boolean
   accountId: string
   boot: string
   caps: string[]
@@ -150,6 +152,15 @@ export function ackReportFrame(ackFp: string) {
   return { type: "ack_report", ackFp }
 }
 
+/** Only an explicit rejection of the credential we sent can invalidate
+ * it. Configuration or registry failures must leave the profile intact. */
+export function viewerLoginFailure(mode: "key" | "token", frame: Record<string, unknown>) {
+  if (frame.code === "server_error" && frame.retryable === true) return "retry"
+  if (frame.code === "auth_failed") return mode === "key" ? "reject_key" : "reject_token"
+  if (mode === "key" && (frame.code === "device_revoked" || frame.code === "device_mismatch")) return "reject_key"
+  return "keep_profile"
+}
+
 /** Validate the complete roster before activating a login, replaying
  * queued work or changing local ownership. */
 export function viewerHandshake(msg: Record<string, unknown>, expected?: "token" | "key"): { server: ServerInfo; roster: RosterData } | null {
@@ -160,10 +171,19 @@ export function viewerHandshake(msg: Record<string, unknown>, expected?: "token"
       typeof accountId !== "string" || !accountId.trim() || accountId !== accountId.trim() ||
       typeof boot !== "string" || !boot.trim() || !Array.isArray(caps) ||
       !caps.every(cap => typeof cap === "string" && !!cap)) return null
+  const { viewerId, viewerAdmin } = msg
+  if (auth === "key") {
+    if (typeof viewerAdmin !== "boolean" || typeof viewerId !== "string" ||
+        !/^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,128}$/.test(viewerId)) return null
+  } else if (viewerId !== undefined || viewerAdmin !== undefined) return null
   const roster = { rosterRev, rooms, devices, inbox, cleanupPending,
     ...(msg.transportLimited !== undefined && { transportLimited: msg.transportLimited }) }
   if (!validRoster(roster, accountId)) return null
   const server: ServerInfo = { proto, auth, requireAdminForCommands, accountId, boot, caps: [...new Set(caps)] }
+  if (typeof viewerId === "string" && typeof viewerAdmin === "boolean") {
+    server.viewerId = viewerId
+    server.viewerAdmin = viewerAdmin
+  }
   if (typeof serverName === "string" && serverName.trim()) {
     server.serverName = serverName.replace(/[^\x20-\x7e\u0080-\uffff]/g, "").trim().slice(0, 64)
   }

@@ -7,6 +7,7 @@ const { sessionContentTag, sessionFileRevision } = require("./read-file.cjs");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { readLibraryMetadata, readLibraryPreview, sessionIdFromFileName } = require("../session-library.cjs");
 const history = require("./session-folders.cjs");
+const { readSessionHeader } = require("./attach-launch.cjs");
 const { previewRead, previewCancel } = require("./contract.generated.mjs");
 const { SessionIndexes, LARGE } = require("./session-stream.cjs");
 const catalog = require("./attach-catalog.cjs");
@@ -109,9 +110,15 @@ function prepareIndex(ctl, record, tag, version) {
   return ctl.libraryIndexes.begin(record.file, record.stamp, version);
 }
 
-async function observe(ctl, op, scope, file) {
+function observedVersion(file) {
+  const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st || st.nlink !== 1n) return null;
+  return version(st);
+}
+
+async function observe(ctl, op, scope, file, refresh) {
   const prior = ctl.publishedFiles.get(file);
-  const version = stamp(file);
+  const version = observedVersion(file);
   if (!version) throw new Error("Session file disappeared");
   const same = version === prior?.stamp;
   op.versions.set(file, same ? prior.stamp : version);
@@ -121,6 +128,7 @@ async function observe(ctl, op, scope, file) {
     project = same && prior.project && (!scope.allowed || scope.allowed.has(prior.project))
       ? prior.project : history.projectOf(file, scope);
     if (!project || (owners && !owners.has(project))) {
+      if (refresh) return false;
       // Do not publish unrelated JSONL documents. A previously known
       // file with an unverified header does not prove a removal.
       const id = sessionIdFromFileName(file);
@@ -157,19 +165,54 @@ async function observe(ctl, op, scope, file) {
   const { id } = record;
   const active = op.online.has(id);
   if (record.row.active !== active) record = { ...record, row: { ...record.row, active } };
-  if (op.seen.has(id)) {
+  if (refresh) {
+    if (refresh.id !== id || refresh.row.cwd !== record.row.cwd || refresh.project !== project ||
+        op.seen.get(id) !== refresh) return false;
+    op.seen.set(id, record);
+  } else if (op.seen.has(id)) {
     // Two files claiming the same Pi identity cannot authorize a choice
     // of preview or a destructive operation on either path.
     op.incomplete = true;
     op.seen.set(id, null);
   } else op.seen.set(id, record);
+  // The pending identity is for verification only. The receipt remains
+  // the sole point at which a row can authorize an operation.
+  op.versions.set(file, record);
+  return true;
+}
+
+// Compare effective directories, including project ownership. Re-reading
+// just the old list of filenames misses a settings or permission change.
+function sameScope(a, b) {
+  const sameSet = (x, y) => x === y || (x && y && x.size === y.size && [...x].every(k => y.has(k)));
+  if (a.root !== b.root || a.tree !== b.tree || a.platform !== b.platform || a.incomplete !== b.incomplete ||
+      a.allowed?.size !== b.allowed?.size || a.flat.size !== b.flat.size ||
+      !sameSet(a.excluded, b.excluded) || !sameSet(a.directories, b.directories)) return false;
+  if (a.allowed) for (const [key, dir] of a.allowed) if (b.allowed.get(key) !== dir) return false;
+  for (const [dir, owners] of a.flat) if (!b.flat.has(dir) || !sameSet(owners, b.flat.get(dir))) return false;
+  return true;
+}
+
+// A continuously growing file may never stay unchanged long enough
+// for a full read. Its small, stable header can still prove which id to
+// exclude. Never publish a row, an excerpt or a removal from this proof.
+function deferMoving(op, file, prior) {
+  const before = observedVersion(file);
+  const header = before && readSessionHeader(file);
+  if (header?.type !== "session" || !validId(header.id) || typeof header.cwd !== "string" ||
+      (prior && (header.id !== prior.id || header.cwd !== prior.row.cwd)) ||
+      observedVersion(file) !== before) return false;
+  op.versions.set(file, { id: header.id, row: { cwd: header.cwd }, stamp: before, moving: true });
+  op.seen.set(header.id, null);
+  op.incomplete = op.moving = op.recheck = true;
+  return true;
 }
 
 // A file can be restored under a different name while an earlier page
 // waits for confirmation. Comparing only the old path would delete it.
 // Recheck the observed set, including the identities of in-place edits,
 // before treating a multipart observation as evidence of absence.
-async function unchanged(ctl, op, scope) {
+async function unchanged(ctl, op, scope, refresh = false) {
   try {
     let partial = false;
     const files = history.files(scope, () => { partial = true; });
@@ -181,10 +224,37 @@ async function unchanged(ctl, op, scope) {
         if (!catalog.current(ctl, op)) return false;
         slice = performance.now();
       }
-      if (!op.versions.has(file) || stamp(file) !== op.versions.get(file)) return false;
+      const record = op.versions.get(file);
+      if (!record) return false;
+      const actual = stamp(file);
+      if (actual !== (typeof record === "string" ? record : record.stamp)) {
+        // Only the pre-publication pass can refresh a record. Deletion
+        // checks require the exact versions that were committed.
+        if (!refresh || !actual || typeof record === "string") return false;
+        if (record.moving) {
+          if (!deferMoving(op, file, record)) return false;
+        } else {
+          if (op.seen.get(record.id) !== record) return false;
+          try {
+            if (!await observe(ctl, op, scope, file, record)) return false;
+          } catch {
+            if (!deferMoving(op, file, record)) return false;
+          }
+        }
+        if (!catalog.current(ctl, op)) return false;
+      }
       count++;
     }
-    return !partial && count === op.versions.size && !ctl.libraryRequest?.all;
+    if (partial || count !== op.versions.size) return false;
+    const pending = ctl.libraryRequest;
+    if (pending?.all || (pending?.hints && [...pending.hints].some(id => !op.seen.get(id)))) {
+      if (!refresh) return false;
+      // An unknown room might still be creating its file. The scheduled
+      // discovery must confirm membership before inferring absence.
+      op.listed = true;
+      schedule(ctl);
+    }
+    return true;
   } catch { return false; }
 }
 
@@ -208,6 +278,10 @@ async function scan(ctl, op) {
   op.root = scope.root;
   op.coverage = history.coverage(scope);
   op.content = contentMode(ctl);
+  const policy = () => JSON.stringify([ctl.accountId, ctl.deviceId, ctl.platform, ctl.sessionAccess,
+    ctl.projects, history.environment(ctl)]);
+  op.policy = policy();
+  op.authorized = () => op.policy === policy() && contentMode(ctl).tag === op.content.tag;
   op.online = new Set(ctl.onlineRooms.map(room => String(room.id)));
   op.seen = new Map();
   op.versions = new Map();
@@ -225,18 +299,31 @@ async function scan(ctl, op) {
     try { await observe(ctl, op, scope, file); }
     catch {
       op.incomplete = true;
-      const id = ctl.publishedFiles.get(file)?.id;
+      const prior = ctl.publishedFiles.get(file);
+      const id = prior?.id || sessionIdFromFileName(file);
       if (id) op.seen.set(id, null);
+      // A write can race the very first parse, before there is a known
+      // room or even a change hint. Arrange one coalesced retry.
+      const started = op.versions.get(file);
+      if (typeof started === "string") {
+        try {
+          if (stamp(file) !== started && !deferMoving(op, file, prior)) { op.recheck = true; return; }
+        } catch { op.recheck = true; return; }
+      }
     }
   }
   if (!catalog.current(ctl, op)) return;
   if (contentMode(ctl).tag !== op.content.tag) { op.recheck = true; return; }
 
   ctl.libraryDirs = dirs.next;
-  ctl.uncertainSessions = new Set();
   if (!op.incomplete && ctl.reconcileAfterPartial) op.full = true;
   const missing = [];
   for (const [id, prior] of ctl.publishedSessions) {
+    if (performance.now() - slice >= 4) {
+      await yieldTurn();
+      if (!catalog.current(ctl, op)) return;
+      slice = performance.now();
+    }
     if (!history.covers(scope, prior)) {
       // Do not serve a path that left the configured scope. Changing the
       // selected folder does not authorize deletion of a relay record.
@@ -245,21 +332,37 @@ async function scan(ctl, op) {
   }
   // Keep a known missing file out of implicit reconciliation. It can
   // return before the commit succeeds. Verify absence again afterwards.
-  if (missing.length) op.coverage = "listed";
-  const records = [];
-  for (const [id, record] of op.seen) {
-    if (!record) ctl.uncertainSessions.add(id);
-    else if (op.full || ctl.publishedSessions.get(id) !== record) records.push(record);
-  }
-  if (op.full && !op.incomplete && op.coverage !== "listed" &&
-      !await unchanged(ctl, op, history.folders(ctl))) {
+  op.hasMissing = !!missing.length;
+  if (op.hasMissing) op.coverage = "listed";
+  if (op.full && (!op.incomplete || op.moving) && op.coverage !== "listed" && !await unchanged(ctl, op, scope, true)) {
     op.recheck = true;
     return;
   }
-  op.updatedAt = Date.now();
-  if ((op.full || records.length) && !await catalog.upsert(ctl, op, records, record => remember(ctl, record))) return;
+  const records = [];
+  const uncertain = new Set();
+  for (const [id, record] of op.seen) {
+    if (performance.now() - slice >= 4) {
+      await yieldTurn();
+      if (!catalog.current(ctl, op)) return;
+      slice = performance.now();
+    }
+    if (!record) uncertain.add(id);
+    else if ((op.full && !op.moving) || ctl.publishedSessions.get(id) !== record) records.push(record);
+  }
   if (!catalog.current(ctl, op)) return;
-  if (op.full) ctl.reconcileAfterPartial = op.incomplete;
+  if ((op.full || records.length || missing.length) &&
+      (!op.authorized() || !sameScope(scope, history.folders(ctl)))) {
+    op.recheck = true;
+    return;
+  }
+  ctl.uncertainSessions = uncertain;
+  if (op.incomplete || op.hasMissing || op.listed || uncertain.size) ctl.catalogBaseline = null;
+  if (op.moving || op.listed) op.coverage = "listed";
+  op.updatedAt = Date.now();
+  if (((op.full && !op.moving) || records.length) &&
+      !await catalog.upsert(ctl, op, records, record => remember(ctl, record))) return;
+  if (!catalog.current(ctl, op)) return;
+  if (op.full) ctl.reconcileAfterPartial = !!(op.incomplete || op.listed);
   if (!op.incomplete && missing.length) {
     let latest;
     await catalog.remove(ctl, op, missing, async () => {
@@ -268,6 +371,10 @@ async function scan(ctl, op) {
     }, id => verifiedMissing(ctl, latest, id), id => removed(ctl, id));
   }
   if (!catalog.current(ctl, op)) return;
+  if (op.moving) {
+    ctl.libraryRetryDelay = Math.min(1500, Math.max(100, ctl.libraryRetryDelay * 2));
+    return;
+  }
   if (op.incomplete && !ctl.libraryIncomplete) {
     ctl.writeOut("Some session files could not be verified. Keeping earlier entries until a complete scan succeeds.");
   }
@@ -346,7 +453,12 @@ function changed(ctl, id) {
   const next = ctl.libraryRequest ??= {};
   if (!next.all) {
     next.hints ??= new Set();
-    if (!ctl.publishedSessions.has(id) || next.hints.size >= 64) return schedule(ctl, false, 50);
+    // A first discovery can already be verifying this id even though
+    // there is no receipt yet. Keep its hint in the *next* observation:
+    // an append after verification must survive the in-flight commit.
+    const scanning = ctl.libraryScan && !ctl.libraryScan.hints && !ctl.libraryScan.commit;
+    if ((!scanning && !ctl.publishedSessions.has(id)) ||
+        (next.hints.size >= 64 && !next.hints.has(id))) return schedule(ctl, false, 50);
     next.hints.add(id);
   }
   arm(ctl, 40);

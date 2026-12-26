@@ -1,6 +1,7 @@
 "use strict";
 const { createHash } = require("node:crypto");
 const { manifestBatch, batchPolicy } = require("./manifestBatch");
+const { CatalogInventory } = require("./catalogInventory");
 const { withinScope } = require("./catalogRows");
 const { send, errorFrame } = require("./wire");
 const { announce } = require("./api/lifecycle");
@@ -31,16 +32,23 @@ function notifyRestore(rooms, accountId, deviceId, ids, config, index) {
 // the actual scope, platform and project roots known by the relay. Each
 // account/device pair has its own database and independent write history.
 function proofFor(device, frame, digest) {
-  const total = frame.total ?? frame.batch.total;
+  const total = frame.inventory?.total ?? frame.total ?? frame.batch.total;
   return createHash("sha256").update(JSON.stringify([
-    device.platform, device.projects, frame.root, frame.coverage, total, digest,
+    frame.inventory || frame.presence ? "presence" : "atomic",
+    device.accountId, device.id, device.sessionPolicy?.revision, device.platform,
+    device.projects, frame.root, frame.coverage, total, digest,
   ])).digest("hex");
 }
 
 function openCatalog(socket, budget, context) {
   const { rooms, devices, config, index } = context;
   const policy = batchPolicy(config);
-  const batch = manifestBatch(budget, policy, receipt => send(socket, receipt, config));
+  const inventory = new CatalogInventory();
+  const batch = manifestBatch(budget, policy, receipt => send(socket, receipt, config), () => inventory.clear());
+  function discard() {
+    batch.discard();
+    inventory.clear();
+  }
 
   function commit(device, frame) {
     const { accountId, id: deviceId, platform } = device;
@@ -108,16 +116,23 @@ function openCatalog(socket, budget, context) {
   }
 
   async function bulk(device, header, parts, base) {
-    const { accountId, id: deviceId, platform, projects } = device;
+    const { accountId, id: deviceId, platform, projects, sessionPolicy } = device;
+    let group;
     const current = () => device.conn === socket && socket.readyState === 1 &&
-      devices.get(deviceId) === device && device.projects === projects &&
+      devices.get(deviceId) === device && device.projects === projects && device.sessionPolicy === sessionPolicy &&
+      !device.accessFailed && (!group || group.current()) &&
       device.platform === platform && device.accountId === accountId && !rooms.shuttingDown;
     if (!current()) return { ok: false, reason: "device_mismatch" };
     if (base && base !== index.sessionRevision(accountId, deviceId)) return { ok: false, reason: "stale_revision" };
     const store = index.sessionCatalog(accountId, deviceId, true);
     const version = store.revision;
     let stamp = null, catalogDigest;
-    if (header.full && !header.truncated && !header.removed) {
+    if (header.inventory) {
+      group = inventory.prepare(header, proofFor(device, header, ""), version, parts[0]);
+      if (group.reason) return { ok: false, reason: group.reason };
+      catalogDigest = group.digest;
+      if (catalogDigest) stamp = proofFor(device, header, catalogDigest);
+    } else if (header.full && !header.truncated && !header.removed) {
       const hash = createHash("sha256").update(JSON.stringify([header.root, header.coverage]));
       for (const part of parts) hash.update(new Uint8Array(part));
       catalogDigest = hash.digest("hex");
@@ -131,7 +146,7 @@ function openCatalog(socket, budget, context) {
     let confirmed;
     const outcome = await rooms.catalogImports.submit({
       file: store.file, version, accountId, projects, policy: store.policy, header, parts, stamp, protectedIds: live,
-      scope: { platform, root: header.root, coverage: header.coverage },
+      scope: { platform, root: header.root, coverage: header.coverage }, inventoryAfter: group?.after,
     }, summary => {
       if (!current()) return "device_mismatch";
       if (version !== index.sessionRevision(accountId, deviceId)) return "stale_revision";
@@ -149,7 +164,10 @@ function openCatalog(socket, budget, context) {
     const latest = index.sessionCatalog(accountId, deviceId);
     latest.reload();
     if (outcome.ok && latest.revision !== outcome.revision) return { ok: false, reason: "stale_revision" };
-    if (outcome.ok && stamp && matches(device, header.batch.total, stamp)) outcome.catalogDigest = catalogDigest;
+    if (group && outcome.ok) group.commit(latest.revision, outcome.lastId);
+    if (outcome.ok && stamp && matches(device, header.inventory?.total ?? header.batch.total, stamp)) {
+      outcome.catalogDigest = catalogDigest;
+    }
     if (outcome.ok && outcome.written) rooms.archiveCache.drop(device);
     outcome.changed = [];
     return publish(device, outcome, confirmed);
@@ -160,7 +178,7 @@ function openCatalog(socket, budget, context) {
     const device = devices.get(deviceId);
     if (socket._deviceId !== deviceId || device?.conn !== socket || !device.accountId ||
         (socket._state.accountId && device.accountId !== socket._state.accountId)) {
-      batch.discard();
+      discard();
       send(socket, errorFrame("device_mismatch", "Only the registered computer can publish its session list"), config);
       return;
     }
@@ -189,7 +207,7 @@ function openCatalog(socket, budget, context) {
     hint(devices.get(frame.deviceId), room.accountId, room.id, config);
   }
 
-  return { receive, changed, policy, discard: batch.discard };
+  return { receive, changed, policy, discard };
 }
 
 module.exports = { openCatalog };

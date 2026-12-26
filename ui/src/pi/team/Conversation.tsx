@@ -8,7 +8,7 @@ import { localScheduleTimes, utcOffset } from "@/relay/schedule"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
-import { taskNames } from "./labels"
+import { draftLimitMessage, taskNames } from "./labels"
 import { MessageSearchDialog } from "./MessageSearchDialog"
 import { sourceWindow } from "./messageSearch"
 import { addEarlierPage, fillInterval, holdPage, visibleRows, type ReadingWindow } from "./reading"
@@ -517,12 +517,15 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.tasks)))
   const times = scheduled && due ? localScheduleTimes(due) : []
   const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
-  const [issue, report] = useState<{ source?: string; problem: TeamProblem }>()
-  const error = issue?.source === retry?.taskId ? issue?.problem : undefined
+  const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()
+  const local = issue?.source === retry?.taskId ? issue : undefined
+  const error = local?.problem ?? draft.problem
   const setError = (problem?: TeamProblem) => report(problem && { source: retry?.taskId, problem })
+  const limit = () => report({ source: retry?.taskId, problem: { message: draftLimitMessage() }, limit: true })
   const input = useRef<HTMLTextAreaElement>(null)
   const sensitive = !!retry && hasTeamCredential(message)
-  const canSend = !busy && !review && !!message.trim() && authorized && !sensitive && !error?.privateText
+  const blocked = local?.limit || error?.privateText
+  const canSend = !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
   const info = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const el = info.current
@@ -548,8 +551,10 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   }, [path, retry?.taskId])
   const change = (patch: Partial<typeof draft>) => {
     if (busy || uncertain || drafts.get(path) !== draft) return
+    if (!drafts.put(project.id, project.revision, path, {
+      ...draft, ...patch, problem: undefined, review: undefined, operationId: undefined, submittedDue: undefined,
+    })) return limit()
     setError(undefined)
-    drafts.put(project.id, project.revision, path, { ...draft, ...patch, review: undefined, operationId: undefined, submittedDue: undefined })
   }
   const messageInput = sharedInput(value => change({ message: value }), setError)
   const submit = async (event: FormEvent) => {
@@ -566,7 +571,9 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       if (problem) { setError({ message: problem }); return }
     }
     const operationId = draft.operationId || crypto.randomUUID()
-    drafts.put(project.id, project.revision, path, { ...draft, busy: true, operationId, submittedDue: date })
+    if (!drafts.put(project.id, project.revision, path, {
+      ...draft, problem: undefined, busy: true, operationId, submittedDue: date,
+    })) return limit()
     setError(undefined)
     try {
       await client.write("submitTask", { threadId: path }, {
@@ -577,8 +584,9 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       channel.changed(project.id, "tasks")
       if (input.current && !drafts.get(path).message) input.current.style.height = ""
     } catch (err) {
-      drafts.settle(path, operationId, false, rejectedWrite(err))
-      setError(problemOf(err))
+      // The member may already be typing in another session. Keep this
+      // outcome attached to its original request, including after returning.
+      drafts.settle(path, operationId, false, rejectedWrite(err), problemOf(err))
     }
   }
   return (
@@ -598,7 +606,9 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
                 : !busy && !authorized && <small>{t("Loading…")}</small>}
             {retry.mayHaveRun && <small>{t("The worker may already have received this message. Check the conversation before sending again.")}</small>}
             {retry.wasScheduled && !scheduled && <small>{t("The old schedule was cleared. Choose a new time or send now.")}</small>}
-            {retry.held && <small>{t("Your earlier draft will return after you send or cancel.")}</small>}
+            {retry.held && <small>{drafts.heldReceipt(path)
+              ? t("Your earlier request is still unconfirmed. You can review it after sending or cancelling these edits.")
+              : t("Your earlier draft will return after you send or cancel.")}</small>}
           </div>
         )}
         <div className="pt-compose-hints">
@@ -634,18 +644,22 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
         {sensitive && !error?.privateText && (
           <small className="pt-error" role="alert">{t("Remove team keys and codes before sharing this text.")}</small>
         )}
-        {error?.privateText && (
-          <button type="button" className="pt-link" onClick={() => setError(undefined)}>{t("Dismiss")}</button>
+        {blocked && (
+          <button type="button" className="pt-link" onClick={() => {
+            if (drafts.get(path) !== draft) return
+            setError(undefined)
+            if (draft.problem?.privateText) drafts.put(project.id, project.revision, path, { ...draft, problem: undefined })
+          }}>{t("Dismiss")}</button>
         )}
         {review ? (
           <div className="pt-revision">
             <div className="pt-row">
-              <strong role="status">{t("Previous draft restored")}</strong>
+              <strong role="status">{uncertain ? t("Unconfirmed") : t("Previous draft restored")}</strong>
               <button type="button" className="pt-link" onClick={() => {
                 if (drafts.get(path) !== draft) return
                 drafts.put(project.id, project.revision, path, { ...draft, review: undefined })
                 input.current?.focus()
-              }}>{t("Resume draft")}</button>
+              }}>{uncertain ? t("Review unconfirmed request") : t("Resume draft")}</button>
             </div>
           </div>
         ) : uncertain && (
@@ -667,8 +681,18 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
               onClick={() => change({ scheduled: !scheduled })} disabled={busy || uncertain}><Clock3 size={18} /></button>
           )}
           <textarea rows={1} ref={input} aria-label={t("Message")} placeholder={t("Message Pi")} readOnly={busy || uncertain} value={message}
-            onPaste={messageInput.onPaste}
+            onPaste={event => {
+              messageInput.onPaste(event)
+              const el = event.currentTarget
+              if (event.defaultPrevented || el.readOnly) return
+              const length = message.length - (el.selectionEnd - el.selectionStart) + event.clipboardData.getData("text/plain").length
+              if (!drafts.fits(path, length)) {
+                event.preventDefault()
+                limit()
+              }
+            }}
             onChange={event => {
+              if (!drafts.fits(path, event.currentTarget.value.length)) return limit()
               if (messageInput.onChange(event)) fitInput(event.currentTarget)
             }}
             onKeyDown={e => {

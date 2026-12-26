@@ -134,7 +134,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       const record = prefsStore.get(accountId);
       if (record !== undefined) result.prefs = record ? prefsSnapshot(socket, record) : null;
     }
-    if (rooms.cleanup?.unavailable || (hasCap(socket, "prefs.sync") && result.prefs === undefined) ||
+    if (index.credentials.readPending || rooms.cleanup?.unavailable || (hasCap(socket, "prefs.sync") && result.prefs === undefined) ||
         (hasCap(socket, "room.inbox") && rooms.inbox?.unavailable(accountId)) ||
         (hasCap(socket, "room.schedule") && rooms.schedule?.store.unavailable(accountId))) {
       result.metadataReadPending = true;
@@ -150,12 +150,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
 
   /* ---------------- Viewer identity keys (crypto Phase 2, design §3.2–§3.5 / §7) ---------------- */
 
-  /** Roster read that never throws: a broken roster reads as "no such viewer". */
+  // null means no registration. undefined means that the current
+  // registration cannot be verified and no decision should be inferred.
   const viewerRowSafe = (viewerId) => {
     try {
       return index.getViewerRow(viewerAccount(), viewerId);
     } catch {
-      return null;
+      return undefined;
     }
   };
 
@@ -168,7 +169,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
   };
 
-  const { rejectAdminAny, authorizeAdmin } = createAdminGate(config, viewerRowSafe);
+  const { rejectAdminAny, adminProblem } = createAdminGate(config, viewerRowSafe);
   /** Server-side remote execution policy gate (frontends cannot override). */
   const SHELL_GATED_COMMANDS = new Set(["shell_open", "shell_input", "shell_resize"]);
   const rejectPolicyBlockedCommand = (socket, frame, cmdName, extra = {}) => {
@@ -889,6 +890,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           // on first use whatever the outcome, and the shared 10s unauthenticated
           // deadline (attachCommon's authTimer) is never extended by the challenge.
           const failKeyAuth = (code, error) => {
+            if (code === "server_error") {
+              send(socket, { type: "auth_result", ok: false, code, retryable: true, error: PROTOCOL.errors[code].message }, config);
+              try { socket.close(1013, "viewer registration unavailable"); } catch {}
+              return;
+            }
             noteAuthFailure(source);
             send(socket, { type: "auth_result", ok: false, error: error || PROTOCOL.errors[code].message, code }, config);
             try { socket.close(4003, "unauthorized"); } catch {}
@@ -903,6 +909,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (!pend) { failKeyAuth("auth_failed", "No pending challenge to verify. Please restart auth."); return; }
             if (Date.now() > pend.expiresAt) { failKeyAuth("auth_failed", "Authentication challenge expired. Please reconnect and try again."); return; }
             const row = viewerRowSafe(pend.viewerId);
+            if (row === undefined) return failKeyAuth("server_error");
             if (row && row.revokedAt) { failKeyAuth("device_revoked"); return; }
             if (!row || row.signPub !== pend.signPub || row.boxPub !== pend.boxPub) { failKeyAuth("device_mismatch"); return; }
             // The VIK is P-256: WebCrypto signatures are ECDSA/SHA-256 in IEEE P1363
@@ -925,7 +932,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             relayContext.contentKeys.register(socket, "viewer", pend.viewerId, row);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, viewerAdmin: row.admin === true, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
             broadcastControllers();
@@ -936,6 +943,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
             if (!viewerId || !safeId(viewerId)) { failKeyAuth("device_mismatch", "Key authentication requires a valid viewerId"); return; }
             const row = viewerRowSafe(viewerId);
+            if (row === undefined) return failKeyAuth("server_error");
             if (row && row.revokedAt) { failKeyAuth("device_revoked"); return; }
             if (!row || !row.signPub) { failKeyAuth("device_mismatch", "This viewer has no registered public key and cannot sign in with a key (register the viewer first)"); return; }
             if (!p256PubKey(row.signPub)) { failKeyAuth("device_mismatch", "Invalid viewer signing public key in roster"); return; }
@@ -982,7 +990,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           case "query":
           case "cancel": {
             queries ??= new ViewerQueries(socket, {
-              rooms, devices, config, index, store, authorizeAdmin, usage: relayContext.usage,
+              rooms, devices, config, index, store, adminProblem, usage: relayContext.usage,
               host: relayContext.host, operations: relayContext.operations,
             });
             socket._dataQueries = queries;
@@ -1798,12 +1806,17 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Invalid viewerId", code: "bad_args" }), config);
               return;
             }
+            if (frame.admin !== undefined && typeof frame.admin !== "boolean") {
+              send(socket, ackFrame(origId, false, { error: "Expected a boolean admin flag", code: "bad_args" }), config);
+              return;
+            }
             const pubs = cleanViewerPubKeys(frame.keys && typeof frame.keys === "object" ? frame.keys : frame);
             if (!pubs) {
               send(socket, ackFrame(origId, false, { error: "Invalid public key: both signPub and boxPub must be P-256 spki public keys (base64)", code: "bad_args" }), config);
               return;
             }
             const existingViewer = viewerRowSafe(viewerId);
+            if (existingViewer === undefined) return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
             if (existingViewer && !existingViewer.revokedAt && (existingViewer.signPub !== pubs.signPub || existingViewer.boxPub !== pubs.boxPub)) {
               // Re-keying an active viewerId in place would silently swap identities;
               // the only path is revoke-then-register with fresh keys.
@@ -1819,20 +1832,35 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const name = typeof frame.name === "string" ? frame.name.trim().slice(0, MAX_DEVICE_NAME) : "";
             if (name) row.name = name;
             if (typeof frame.admin === "boolean") row.admin = frame.admin;
-            else if (!existingViewer) row.admin = false;
+            else if (!existingViewer || existingViewer.revokedAt) row.admin = false;
             // Re-registration after a revoke (necessarily with new keys, per the check
             // above) clears the revocation.
             if (existingViewer && existingViewer.revokedAt) row.revokedAt = null;
+            let saved;
             try {
-              index.upsertViewer(viewerAccount(), row);
+              const result = index.upsertViewer(viewerAccount(), row);
+              if (!result?.ok || result.stale || !result.row) throw new Error("Viewer change was not saved");
+              saved = result.row;
             } catch (registerError) {
               log("viewer registration failed:", viewerId, registerError.message);
               send(socket, ackFrame(origId, false, { error: "Registration failed: unable to write roster file", code: "server_error" }), config);
               return;
             }
-            const saved = viewerRowSafe(viewerId);
-            log("registered viewer identity key:", viewerId, "keyFp", keyFingerprint(pubs.signPub), saved && saved.admin ? "(admin)" : "");
-            send(socket, ackFrame(origId, true, { data: { viewerId, keyFp: keyFingerprint(pubs.signPub), admin: !!(saved && saved.admin) } }), config);
+            const viewerAdmin = saved.admin === true;
+            log("registered viewer identity key:", viewerId, "keyFp", keyFingerprint(pubs.signPub), viewerAdmin ? "(admin)" : "");
+            send(socket, ackFrame(origId, true, { data: { viewerId, keyFp: keyFingerprint(pubs.signPub), admin: viewerAdmin } }), config);
+            // Reflect only the changed identity's own role after a durable
+            // save. Each privileged operation still checks the live roster.
+            if (existingViewer && !existingViewer.revokedAt && (existingViewer.admin === true) !== viewerAdmin) {
+              const accountId = viewerAccount();
+              const change = { type: "update", op: "viewer.access", data: { accountId, viewerId, viewerAdmin } };
+              for (const peer of rooms.viewers) {
+                const identity = peer._state;
+                if (identity?.auth === "key" && identity.viewerId === viewerId && identity.accountId === accountId) {
+                  send(peer, change, config);
+                }
+              }
+            }
             break;
           }
           case "list_viewers": {
@@ -1841,14 +1869,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (rejectAdminAny(socket, frame)) break;
             const origId = frame.id ? String(frame.id) : null;
             const online = new Set();
-            for (const endpoint of relayContext.contentKeys.online(viewerAccount())) {
-              if (endpoint.kind === "viewer") online.add(endpoint.id);
-            }
-            let rows = [];
+            let rows;
             try {
               rows = index.listViewers(viewerAccount());
+              for (const endpoint of relayContext.contentKeys.online(viewerAccount())) {
+                if (endpoint.kind === "viewer") online.add(endpoint.id);
+              }
             } catch {
-              rows = [];
+              return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
             }
             const viewerListFrame = {
               type: "viewer_list",
@@ -1879,7 +1907,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Missing viewerId", code: "bad_args" }), config);
               return;
             }
-            if (!viewerRowSafe(viewerId)) {
+            const registration = viewerRowSafe(viewerId);
+            if (registration === undefined) return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
+            if (!registration) {
               send(socket, ackFrame(origId, false, { error: "Viewer not found", code: "not_found", viewerId }), config);
               return;
             }

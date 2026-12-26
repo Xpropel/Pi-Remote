@@ -38,21 +38,24 @@ function SettingsLoadingFallback() {
  *
  * Settings internals are unchanged; this file handles host wiring only.
  */
-export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: SettingsTheme }) {
+export function SettingsRoute({ p, theme, identityOnly = false }: { p: PiContainerProps; theme?: SettingsTheme; identityOnly?: boolean }) {
+  // A denied viewer may manage the local key. No cached workspace pages,
+  // remote actions or pair/diagnostic overlays are reachable in that mode.
+  const recovery = identityOnly ? { identityOnly, page: "devices" as const } : {}
   if (p.variant === "phone") {
     return (
       <>
         <Suspense fallback={<SettingsLoadingFallback />}>
-          <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} />
+          <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} {...recovery} />
         </Suspense>
-        <PairingContainer {...p} />
-        <HostDiagContainer {...p} />
+        {!identityOnly && <PairingContainer {...p} />}
+        {!identityOnly && <HostDiagContainer {...p} />}
       </>
     )
   }
   return (
     <Suspense fallback={<SettingsLoadingFallback />}>
-      <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} />
+      <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} {...recovery} />
     </Suspense>
   )
 }

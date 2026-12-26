@@ -785,7 +785,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       const row = index.getDeviceRow(accountId, deviceId);
       return !!(row && Number(row.pairedAt) > 0);
     } catch {
-      return false;
+      // A read failure cannot authorize an unbound connection.
+      return true;
     }
   };
   const rejectLegacyPaired = (socket, what, deviceId) => {
@@ -1423,7 +1424,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           }
           const fail = (code, error) => {
             send(socket, { type: "auth_result", ok: false, error: error || PROTOCOL.errors[code].message, code, ...(code === "server_error" ? { retryable: true } : {}) }, config);
-            socket.close(4003, "unauthorized");
+            if (code === "server_error") socket.close(1013, "registration pending");
+            else socket.close(4003, "unauthorized");
           };
           // Challenge-signature auth (crypto foundation phase 1, design section 3.3): auth with keyFp
           // returns a challenge; auth_response verifies and consumes the single-use nonce within authTimer.

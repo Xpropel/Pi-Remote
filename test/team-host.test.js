@@ -170,11 +170,10 @@ test("a reviewer change previews all affected work and rejects a stale confirmat
   await f.owner.edit(reviewer.member.id, { [p.id]: 35 });
   const current = await f.login(reviewer.key);
   const decision = await f.owner.submit(thread.id, { message: "review", operationId: randomUUID() });
-  const stale = await f.owner.guard(reviewer.member.id);
+  const body = await f.owner.planEdit(reviewer.member.id, undefined, { active: false });
   await current.decide(decision.id, { action: "approve" });
   const status = (await f.owner.call("admin/members")).items.find(m => m.id === reviewer.member.id);
   assert.equal(status.impact.queued, 1);
-  const body = { ...stale, active: false, role: "member" };
   await f.owner.call("admin/members/" + status.id, body, 409, "PATCH");
   assert.equal((await current.call("me")).member.name, "Reviewer");
   body.impact = status.impact;

@@ -16,6 +16,7 @@
  * Stop the relay before any offline repair.
  */
 const { Catalogs } = require("./catalogStore");
+const { CredentialFiles, rosterInfo } = require("./credentialFiles");
 const { nextPolicy, validate: validatePolicy } = require("./sessionAccess");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -31,19 +32,6 @@ function safeKey(id) {
   const sanitized = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "_";
   const hash = crypto.createHash("sha1").update(raw).digest("hex").slice(0, 8);
   return sanitized + "-" + hash;
-}
-
-// Only the process holding the account-directory lease may replace a
-// roster. A dangling link must not become an endless open/create loop.
-function rosterInfo(file) {
-  const info = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!info) return null;
-  if (!info.isFile() || info.nlink !== 1) {
-    throw Object.assign(new Error("Expected a private roster file"), {
-      code: info.isDirectory() ? "EISDIR" : "roster_file",
-    });
-  }
-  return info;
 }
 
 function readMap(file) {
@@ -81,8 +69,9 @@ function readMap(file) {
 // fstat checks, ftruncate rollbacks, and fsync all operate on one descriptor
 // across both POSIX and Windows (avoiding O_APPEND ftruncate failures and
 // mixed path-level appendFileSync/statSync calls).
-function openForAppendRw(file) {
+function openForAppendRw(file, expected) {
   const before = rosterInfo(file);
+  if (expected !== undefined && !sameRevision(before, expected)) throw new Error("Roster changed before append");
   const fd = fs.openSync(file, before ? "r+" : "wx+", 0o600);
   try {
     const opened = fs.fstatSync(fd);
@@ -100,10 +89,10 @@ function openForAppendRw(file) {
 // The directory lease gives the relay exclusive write ownership. Read one
 // final byte so an unterminated (including a torn UTF-8) row cannot consume
 // the next valid record. A failed batch must not become visible on restart.
-function appendRows(file, rows, invalidate, companion) {
+function appendRows(file, rows, invalidate, companion, expected) {
   if (!rows.length) return;
   ensureParent(file);
-  const fd = openForAppendRw(file);
+  const fd = openForAppendRw(file, expected);
   try {
     const { size, dev, ino } = fs.fstatSync(fd);
     let separator = "";
@@ -125,6 +114,7 @@ function appendRows(file, rows, invalidate, companion) {
       fs.fsyncSync(fd);
       if (!size) syncParent(file);
       if (companion) companion();
+      return end;
     } catch (error) {
       // A partial batch may have one or more complete lines. Before
       // rolling it back, prove that the extra bytes belong to this write.
@@ -189,10 +179,11 @@ const TOKEN_REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
 
 // Roster snapshots and credential maintenance share the same private,
 // exclusive temp file, exact length check and metadata durability rules.
-function rewriteFromMap(file, map, progress = {}) {
+function rewriteFromMap(file, map, progress = {}, expected) {
   const rows = [...map.values()];
   const body = rows.length ? rows.map(row => JSON.stringify(row)).join("\n") + "\n" : "";
   const prior = rosterInfo(file);
+  if (expected !== undefined && !sameRevision(prior, expected)) throw new Error("Roster changed before replacement");
   progress.verifyCurrent = () => {
     if (!sameRevision(prior, rosterInfo(file))) throw new Error("Roster changed before replacement");
   };
@@ -225,6 +216,7 @@ class AccountIndex {
     this.catalogs = new Catalogs();
     /** @type {Map<string, Map<string, object>>} accountId -> (token hash -> row); memory-resident, write-through */
     this.tokenCache = new Map();
+    this.credentials = new CredentialFiles();
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
     this.lastCompactAt = new Map();
@@ -239,12 +231,14 @@ class AccountIndex {
     this.fileCache.clear();
     this.catalogs.close();
     this.tokenCache.clear();
+    this.credentials.clear();
     this.lastCompactAt.clear();
     this.lastTokenCompactAt.clear();
   }
 
   /** Cached merged map for a file. Non-ENOENT read errors propagate without caching. */
   _map(file) {
+    if (path.basename(file) === "viewers.jsonl") return this.credentials.load(file, "viewer", this.fileCache, file);
     let map = this.fileCache.get(file);
     if (!map) {
       map = readMap(file);
@@ -273,11 +267,14 @@ class AccountIndex {
     const next = new Map(map);
     next.set(row.id, row);
     const progress = {};
-    try { rewriteFromMap(file, next, progress); }
+    try { rewriteFromMap(file, next, progress, this.credentials.versions.get(map)); }
     finally {
       // If the directory sync fails after rename, the new file is
       // already visible. Never reuse a cache of the pre-rename grants.
-      if (progress.installed) map.set(row.id, row);
+      if (progress.installed) {
+        map.set(row.id, row);
+        if (row.kind === "viewer") this.credentials.committed(map);
+      }
     }
   }
 
@@ -612,13 +609,16 @@ class AccountIndex {
     if (Number.isFinite(Number(prev.updatedAt)) && updatedAt < Number(prev.updatedAt)) {
       return { ok: true, stale: true, row: prev };
     }
+    // Reusing a revoked label with a fresh identity must not silently
+    // inherit the previous owner's privileges, profile or creation date.
+    const base = prev.revokedAt && viewer.revokedAt === null ? { admin: false } : prev;
     const row = {
-      ...prev,
+      ...base,
       ...viewer,
       kind: "viewer",
       id,
       viewerId: id,
-      createdAt: num(prev.createdAt, 0) > 0 ? num(prev.createdAt, 0) : now,
+      createdAt: num(base.createdAt, 0) > 0 ? num(base.createdAt, 0) : now,
       updatedAt,
     };
     if (!sameJson(prev, row)) this._commitRoster(file, row);
@@ -643,29 +643,14 @@ class AccountIndex {
 
   _tokens(accountId) {
     const id = this._accountId(accountId);
-    let map = this.tokenCache.get(id);
-    if (map) return map;
-    map = new Map();
-    let text = "";
-    try {
-      const file = this._tokensFile(id);
-      rosterInfo(file);
-      text = fs.readFileSync(file, "utf8");
-    } catch (readError) {
-      if (!readError || readError.code !== "ENOENT") throw readError;
-    }
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const record = JSON.parse(trimmed);
-        if (record && record.kind === "token" && typeof record.hash === "string" && typeof record.deviceId === "string") map.set(record.hash, record);
-      } catch {
-        /* Skip corrupted line */
-      }
-    }
-    this.tokenCache.set(id, map);
-    return map;
+    return this.credentials.load(this._tokensFile(id), "token", this.tokenCache, id);
+  }
+
+  checkCredentials(accountId) {
+    // Mark each affected source independently. Unrelated devices and
+    // operator-authorized recovery must remain available.
+    try { this._tokens(accountId); } catch {}
+    try { this._map(this._viewersFile(accountId)); } catch {}
   }
 
   /** Pairing and revocation must not acknowledge an unsynced record. The
@@ -679,8 +664,10 @@ class AccountIndex {
     }
     const file = this._tokensFile(accountId);
     const map = this._tokens(accountId);
-    appendRows(file, rows, () => this.tokenCache.delete(this._accountId(accountId)), commitRoster);
+    const end = appendRows(file, rows, () => this.tokenCache.delete(this._accountId(accountId)),
+      commitRoster, this.credentials.versions.get(map));
     for (const row of rows) map.set(row.hash, row);
+    this.credentials.committed(map, end);
     this._compactTokensIfLarge(accountId);
   }
 
@@ -706,10 +693,15 @@ class AccountIndex {
         if (row.revokedAt && now - num(row.revokedAt, now) > TOKEN_REVOKED_KEEP_MS) continue;
         rows.push(row);
       }
-      rewriteFromMap(file, rows);
-      // Drop discarded old revocations from cache so memory matches disk
-      const kept = new Set(rows.map((row) => row.hash));
-      for (const hash of [...map.keys()]) if (!kept.has(hash)) map.delete(hash);
+      const progress = {};
+      try { rewriteFromMap(file, rows, progress, this.credentials.versions.get(map)); }
+      finally {
+        if (progress.installed) {
+          const kept = new Set(rows.map((row) => row.hash));
+          for (const hash of [...map.keys()]) if (!kept.has(hash)) map.delete(hash);
+          this.credentials.committed(map);
+        }
+      }
       return true;
     }, "[index] token file compaction failed (original file kept):");
   }
@@ -719,9 +711,16 @@ class AccountIndex {
     return [...this._tokens(accountId).values()];
   }
 
+  deviceToken(accountId, hash) {
+    return this._tokens(accountId).get(hash) || null;
+  }
+
+  pairedDevices(accountId) {
+    return this.credentials.pairedDevices(this._tokens(accountId));
+  }
+
   hasDeviceToken(accountId, deviceId) {
-    for (const row of this._tokens(accountId).values()) if (row.deviceId === deviceId && !row.revokedAt) return true;
-    return false;
+    return this.pairedDevices(accountId).has(deviceId);
   }
 
   /** Revoke all active tokens for a device; returns number revoked */

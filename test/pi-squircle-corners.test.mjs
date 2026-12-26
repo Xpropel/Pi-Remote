@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UI_SRC = path.join(ROOT, 'ui', 'src');
-const WEB_ASSETS = path.join(ROOT, 'web', 'assets');
+const WEB_ASSETS = path.join(process.env.PI_REMOTE_TEST_WEB || path.join(ROOT, 'web'), 'assets');
 
 const SQUIRCLE_CSS_FILES = [
   'ui/src/components/pi/shared/pi-theme.css',

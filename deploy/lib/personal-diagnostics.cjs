@@ -3,7 +3,7 @@
 // text, process output, configuration values, paths, names or log lines.
 const fs = require("node:fs");
 const path = require("node:path");
-const { usableToken } = require("../../relay/config.js");
+const { usableToken, normalizeAccount } = require("../../relay/config.js");
 const { privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access.js");
 const { inspectRelay } = require("../../relay/readiness.js");
 const { autoProfilePath, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
@@ -221,12 +221,39 @@ function windowState(add, root, profile, pair, env) {
   }
 }
 
+function checkRegistrations(add, root, config) {
+  // Never run migrations or reveal an account, ID, path or error detail
+  // in a shareable report. Both files can be absent on a fresh install.
+  const recover = "Keep a private copy of the data folder. Check access and free space. Restore complete registration records from a verified backup before pairing again.";
+  let failed = false;
+  try {
+    const { inspectCredentials } = require("../../relay/credentialFiles.js");
+    const { safeKey } = require("../../relay/index.js");
+    const dir = path.resolve(root, config.accountsDir || "data/accounts", safeKey(normalizeAccount(config.accountId)));
+    for (const [kind, name, label] of [
+      ["viewer", "viewers.jsonl", "Viewer registrations"],
+      ["token", "device-tokens.jsonl", "Device credentials"],
+    ]) {
+      const result = inspectCredentials(path.join(dir, name), kind);
+      if (result === "verified" || result === "absent") continue;
+      failed = true;
+      add(kind + "_records", "fail", "registration_" + result, label + " could not be verified.", recover);
+    }
+  } catch {
+    failed = true;
+    add("registration_files", "fail", "registration_check_unavailable",
+      "Registration records could not be checked.", "Check that the relay support files are installed.");
+  }
+  return failed;
+}
+
 async function checkPorts(add, root, pair, window, inspect) {
   if (!pair) {
     add("ports", "skip", "configuration", "No network check was made without valid local settings.");
     return;
   }
   try {
+    const registrationFailure = checkRegistrations(add, root, pair.config);
     const result = await inspect(pair.config, { root });
     if (result.state === "offline") {
       if (window?.running) add("ports", "fail", "unreachable", "The window is open but both ports are idle.", "Check --status after startup and review the local relay service.");
@@ -248,7 +275,11 @@ async function checkPorts(add, root, pair, window, inspect) {
       add("history", "warn", "viewer_limit", "A reply or session exceeded the viewer connection limit in the past five minutes.",
         "Read the full session in Pi. If you reduced viewerMaxBufferBytes, check its value in relay/config.json.");
     }
-    if (result.state === "ready" && result.metadataPending) {
+    if (result.state === "ready" && result.credentialsPending && !registrationFailure) {
+      add("registration_files", "fail", "registration_pending", "The relay cannot confirm its active registrations.",
+        "Check whether a synchronization tool replaced local data. Restore the last verified files and check again before changing access.");
+    }
+    if (result.state === "ready" && result.metadataPending && !result.credentialsPending) {
       add("storage", "warn", "metadata_pending", "Some relay settings or delivery records are waiting for storage.",
         "Keep Pi open. Check free space and access to the relay data folder, then run this check again before restarting.");
     }

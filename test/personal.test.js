@@ -1040,3 +1040,28 @@ test("an incomplete bundle never overwrites a custom index or follows a receipt 
   fs.symlinkSync(custom, receipt);
   assert.throws(() => lib.inspectWeb(root), /regular file/);
 });
+
+test("personal diagnostics identify damaged local registrations without creating, repairing or revealing files", async t => {
+  const { root, setup } = fixture(t);
+  setup();
+  const { safeKey } = require("../relay/index.js");
+  const dir = path.join(root, "data", "accounts", safeKey("admin"));
+  const verify = () => setup(["--diagnose", "--json"]);
+  await verify();
+  assert.ok(!fs.existsSync(dir), "diagnosis cannot create an account or start migration");
+  fs.mkdirSync(dir, { recursive: true });
+  const token = path.join(dir, "device-tokens.jsonl");
+  const viewers = path.join(dir, "viewers.jsonl");
+  const marker = "PRIVATE_DIAGNOSTIC_MARKER_12";
+  fs.writeFileSync(token, '{"hash":"' + marker);
+  fs.writeFileSync(viewers, JSON.stringify({ kind: "viewer", id: marker, viewerId: "different" }));
+  const snapshot = file => [fs.readFileSync(file, "hex"), fs.statSync(file).mtimeMs];
+  const before = [snapshot(token), snapshot(viewers)];
+  const result = await verify();
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.checks.filter(c => c.code === "registration_invalid").map(c => c.id).sort(),
+    ["token_records", "viewer_records"]);
+  assert.equal(JSON.stringify(result).includes(marker), false);
+  assert.equal(JSON.stringify(result).includes(root), false);
+  assert.deepEqual([snapshot(token), snapshot(viewers)], before);
+});

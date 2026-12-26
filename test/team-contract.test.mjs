@@ -204,9 +204,12 @@ test("an independently routed HTTP client completes every team operation using t
   assert.deepEqual(one.member, before.member)
   assert.deepEqual(one.project, before.items[0])
   assert.equal(one.project.bits, 0)
-  await call("editMember", admin, target, {
-    ...await guard(), impact: before.member.impact, role: "member", active: true, grantChanges: { [project.id]: 7 },
+  const changed = await call("editMember", admin, target, {
+    proof, memberRevision: before.member.revision, impact: before.member.impact,
+    grants: { [project.id]: { projectRevision: one.project.revision, ownerId: one.project.owner.id, before: 0, bits: 7 } },
   })
+  assert.deepEqual(changed, { id: invitation.id, memberRevision: before.member.revision + 1,
+    version: before.version + 1, invitation: null, changed: true })
   const directory = await call("projectMembers", admin, p)
   assert.equal(directory.owner.id, member.id)
   const contact = await call("assignOwner", admin, p, { ...await guard(), projectRevision: 1, ownerId: invitation.id })
@@ -288,4 +291,33 @@ test("the service rejects old paths and partially upgraded writes before committ
   assert.equal((await f.owner.call("tasks/" + task.id)).state, "queued")
   await f.owner.call("threads/" + th.id, { projectRevision: 1, operationId: randomUUID() }, 403, "DELETE")
   assert.equal((await f.owner.history(th.id)).thread.id, th.id)
+})
+
+test("the member edit contract distinguishes account changes from nonempty guarded grants", () => {
+  const raw = openapi.paths[BASE + "admin/members/{memberId}"].patch.requestBody.content["application/json"].schema
+  assert.equal(raw.$ref, "#/components/schemas/MemberEdit")
+  assert.equal(openapi.components.schemas.MemberEdit.oneOf.length, 3)
+  assert.equal(openapi.components.schemas.GrantEdits.minProperties, 1)
+  assert.equal(openapi.components.schemas.GrantEdits.maxProperties, openapi["x-limits"].grantChanges)
+  const observed = { memberRevision: 8, impact: { revision: 2, queued: 0, running: 0 } }
+  const project = opaqueId()
+  const change = { projectRevision: 1, ownerId: null, before: 1, bits: 7 }
+  const account = { version: 12, role: "admin", active: true }
+  const grant = { ...observed, grants: { [project]: change } }
+  for (const table of [operations, browser]) {
+    const valid = table.editMember.body.is
+    for (const value of [grant, { ...grant, account }, { ...observed, account },
+      { ...observed, account: { ...account, active: false } }]) assert(valid(value))
+    for (const value of [observed, { ...observed, grants: {} }, { ...grant, version: 12 },
+      { ...grant, memberRevision: 0 }, { ...grant, account: { ...account, active: false } },
+      { ...grant, account: { role: "admin", active: true } }, { ...grant, grants: { x: change } },
+      { version: 1, impact: observed.impact, active: true, role: "member", grantChanges: { [project]: 7 } }]) {
+      assert(!valid(value))
+    }
+    for (const key of Object.keys(change)) {
+      const missing = { ...change }
+      delete missing[key]
+      assert(!valid({ ...observed, grants: { [project]: missing } }))
+    }
+  }
 })

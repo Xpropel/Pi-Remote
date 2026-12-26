@@ -5,7 +5,7 @@
 // 4. Models 68/24/8, heatmap long-tail buckets, today cell and most-active day tooltip data;
 // 5. empty / short / longtail boundaries (zeros, accumulating data, 9 days = 80%, top 4 + other);
 // 6. Static JSON snapshots (`.agents/.../usage-fixtures/`) match generator with no sensitive keys;
-// 7. Production code never imports fixture JSON; package.json registers this test.
+// 7. Production code never imports fixture JSON; the npm test manifest includes this file.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -390,9 +390,9 @@ test("production isolation: variants/settings do not reference dev fixtures or o
   assert.deepEqual(mountChecks, [])
 })
 
-test("package.json registers this test (covered by npm test)", () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
-  assert.ok(pkg.scripts.test.includes("test/pi-ui-usage-mock.test.mjs"))
+test("the npm test manifest includes this file (covered by npm test)", () => {
+  const suite = JSON.parse(fs.readFileSync(path.join(ROOT, "test/suite.json"), "utf8"))
+  assert.ok(suite.parallel.includes("test/pi-ui-usage-mock.test.mjs"))
 })
 
 test("fixture lookup fallbacks and meta consistency", () => {

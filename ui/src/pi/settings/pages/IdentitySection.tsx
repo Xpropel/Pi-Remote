@@ -22,7 +22,8 @@
  * persisted, or sent anywhere.
  */
 import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
+import { useNow } from "@/pi/hooks/useNow"
 import { KeyRound, MonitorSmartphone, ShieldCheck } from "lucide-react"
 import { useSettings } from "../SettingsContext"
 import { SettingsGroup, SettingsNote, SettingsRow } from "../ui"
@@ -37,7 +38,6 @@ import {
   type IdentityBackupPackage,
 } from "./identityBackup"
 import {
-  authorizedViewerRowsOf,
   backupStatusTextOf,
   formatFingerprintText,
   identityStateViewOf,
@@ -51,25 +51,17 @@ import {
   IDENTITY_PHASE_NOTE,
   IDENTITY_UNRECOVERABLE_WARNING,
   IDENTITY_WAITING_ACK_TEXT,
-  VIEWERS_ADMIN_ONLY_TEXT,
   VIEWERS_UNSUPPORTED_TEXT,
   VIEWER_REVOKE_ACK_NOTICE,
   viewerRosterAdminOnlyOf,
-  type AuthorizedViewerRow,
-  type IdentityStateView,
 } from "./identityLogic"
-import { loadIdentityBridge, type IdentityBridge } from "./identityApi"
+import { useViewerRegistry } from "./useViewerRegistry"
+import { ViewerKeyAlert, ViewerRegistryAccess } from "./ViewerRegistry"
+import { identityActions } from "./identityApi"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { t, tpl } from "../../../i18n/index.ts"
 
 type PanelKind = "none" | "enable" | "export" | "import" | "forget"
-
-type RosterState =
-  | { phase: "loading" }
-  | { phase: "unsupported" }
-  | { phase: "admin-only" }
-  | { phase: "error"; text: string }
-  | { phase: "ready"; rows: AuthorizedViewerRow[] }
 
 function errorTextOf(error: unknown): string {
   if (error instanceof IdentityBackupError) {
@@ -95,89 +87,22 @@ function errorTextOf(error: unknown): string {
 
 export function IdentitySection() {
   const { p, act } = useSettings()
-  const relayRef = useRef(p.relay)
-  relayRef.current = p.relay
-  const [bridge, setBridge] = useState<IdentityBridge | null | undefined>(undefined)
-  const [view, setView] = useState<IdentityStateView | null>(null)
-  const [stateError, setStateError] = useState<string | null>(null)
-  const [roster, setRoster] = useState<RosterState>({ phase: "loading" })
+  const identitySignal = p.relay.viewerIdentity
+  const bridge = identitySignal.available ? identityActions(p.relay) : null
+  const view = identityStateViewOf({ ...identitySignal, webCryptoSupported: !!globalThis.crypto?.subtle })
+  const phase = bridge ? view.phase : "unavailable"
+  const { roster, refreshRoster, revokeTarget, setRevokeTarget, isCurrent } = useViewerRegistry(p.relay)
   const [panel, setPanel] = useState<PanelKind>("none")
   const [justEnabled, setJustEnabled] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
-  const now = Date.now()
-
-  const refreshRoster = useCallback(async (active: IdentityBridge) => {
-    if (!active.listViewers) {
-      setRoster({ phase: "unsupported" })
-      return
-    }
-    try {
-      const raw = await active.listViewers()
-      setRoster({ phase: "ready", rows: authorizedViewerRowsOf(raw) })
-    } catch (error) {
-      setRoster(viewerRosterAdminOnlyOf(error) ? { phase: "admin-only" } : { phase: "error", text: errorTextOf(error) })
-    }
-  }, [])
-
-  const refresh = useCallback(
-    async (active: IdentityBridge) => {
-      try {
-        setView(identityStateViewOf(await active.getState()))
-        setStateError(null)
-      } catch (error) {
-        setStateError(errorTextOf(error))
-      }
-      await refreshRoster(active)
-    },
-    [refreshRoster],
-  )
-
-  useEffect(() => {
-    let cancelled = false
-    void loadIdentityBridge(relayRef.current).then((loaded) => {
-      if (cancelled) return
-      setBridge(loaded)
-      if (loaded) void refresh(loaded)
-      else setRoster({ phase: "unsupported" })
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [refresh])
-
-  // A3-F2 / A3-F3: state and roster used to be read only on mount and after
-  // this section's own actions. Enabling identity reconnects the socket for
-  // key auth, so the immediate post-enable read raced the reconnect and its
-  // error stuck for the whole session; an ACK delivered later never updated
-  // the page either. Re-read whenever the relay reports a new auth or
-  // identity state. The mount load above covers the first signal.
-  const relayIdentity = p.relay.viewerIdentity
-  const identitySignal = [
-    p.relay.authed ? "authed" : "unauthed",
-    relayIdentity?.registered ? "registered" : "unregistered",
-    relayIdentity?.hasAck ? "ack" : "no-ack",
-    relayIdentity?.ackFp ?? "",
-    relayIdentity?.keyFp ?? "",
-  ].join("|")
-  const seenSignalRef = useRef<string | null>(null)
-  useEffect(() => {
-    if (seenSignalRef.current === null) {
-      seenSignalRef.current = identitySignal
-      return
-    }
-    if (seenSignalRef.current === identitySignal) return
-    seenSignalRef.current = identitySignal
-    if (bridge) void refresh(bridge)
-  }, [identitySignal, bridge, refresh])
-
-  const phase = bridge === undefined ? "loading" : bridge === null ? "unavailable" : (view?.phase ?? "none")
+  const now = useNow(60_000)
 
   /* ---------------- enable ---------------- */
 
   const registration = useRegistrationToken(p.relay.adminToken || "", false)
   const [enableAcked, setEnableAcked] = useState(false)
   const enableIdentity = async () => {
-    if (!bridge || busy) return
+    if (!bridge || busy || !p.relay.authed) return
     setBusy("enable")
     try {
       await bridge.enable(registration.token || undefined)
@@ -185,7 +110,6 @@ export function IdentitySection() {
       setPanel("none")
       setEnableAcked(false)
       setJustEnabled(true)
-      await refresh(bridge)
       act.notify(t("Viewer identity enabled. This browser will use a key to sign in from now on."))
     } catch (error) {
       if (viewerRosterAdminOnlyOf(error)) registration.reject()
@@ -235,7 +159,6 @@ export function IdentitySection() {
       setExportPass2("")
       setPanel("none")
       setJustEnabled(false)
-      await refresh(bridge)
       act.notify(t("Password-protected backup created and downloaded. Store the file and password separately."))
     } catch (error) {
       setExportError(errorTextOf(error))
@@ -278,7 +201,6 @@ export function IdentitySection() {
       setImportPkg(null)
       setImportName(null)
       setPanel("none")
-      await refresh(bridge)
       act.notify(t("Content key restored from backup"))
     } catch (error) {
       setImportError(errorTextOf(error))
@@ -297,7 +219,6 @@ export function IdentitySection() {
       await bridge.forget()
       setPanel("none")
       setJustEnabled(false)
-      await refresh(bridge)
       act.notify(t("Local identity forgotten. Local key and content key copies cleared."))
     } catch (error) {
       act.notify(tpl`Failed to forget local identity: ${errorTextOf(error)}`, "bad")
@@ -308,16 +229,18 @@ export function IdentitySection() {
 
   /* ---------------- revoke ---------------- */
 
-  const [revokeTarget, setRevokeTarget] = useState<AuthorizedViewerRow | null>(null)
   const runRevoke = async () => {
-    if (!bridge?.revokeViewer || !revokeTarget || busy) return
+    if (!bridge?.revokeViewer || !revokeTarget || busy || !isCurrent()) return
     setBusy("revoke")
     try {
       await bridge.revokeViewer(revokeTarget.viewerId)
+      if (!isCurrent()) return
       setRevokeTarget(null)
-      await refreshRoster(bridge)
+      await refreshRoster()
+      if (!isCurrent()) return
       act.notify(tpl`Sign-in access revoked for viewer “${revokeTarget.name}”`)
     } catch (error) {
+      if (!isCurrent()) return
       act.notify(tpl`Revocation failed: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
@@ -329,32 +252,20 @@ export function IdentitySection() {
   return (
     <>
       <SettingsGroup label={t("Viewer identity")} tooltip={IDENTITY_PHASE_NOTE}>
-        {phase === "loading" ? (
-          <div className="settings-row">
-            <span className="settings-device-empty">{t("Reading local identity status…")}</span>
-          </div>
-        ) : null}
-
         {phase === "unavailable" ? (
           <div className="settings-row">
-            <span className="settings-device-empty">{t("Identity core is not connected in this version. This feature is not available yet; upgrade to a version with identity core to enable it.")}</span>
+            <span className="settings-device-empty">{t("Viewer identity needs WebCrypto and browser storage. Use HTTPS or open the relay locally, and allow site storage.")}</span>
           </div>
         ) : null}
 
-        {stateError ? (
-          <div className="settings-row">
-            <span className="settings-identity-error">{t("Failed to read identity status:")}{stateError}</span>
-          </div>
-        ) : null}
-
-        {relayIdentity?.keyMismatch && <p role="alert" className="settings-identity-error">{t("Content keys differ. Your saved keys are unchanged. Check the fingerprints in Settings.")}</p>}
+        <ViewerKeyAlert relay={p.relay} phone={false} />
         {phase === "none" ? (
           <>
             <SettingsRow title={t("Local viewer identity")} tooltip={IDENTITY_ENABLE_INTRO}>
               <button
                 type="button"
                 className="settings-device-action"
-                disabled={busy !== null || view?.webCryptoSupported === false}
+                disabled={busy !== null || !p.relay.authed || view?.webCryptoSupported === false}
                 onClick={() => { registration.clear(); setPanel(panel === "enable" ? "none" : "enable") }}
               >{t("Enable viewer identity")}</button>
             </SettingsRow>
@@ -406,7 +317,7 @@ export function IdentitySection() {
                         fingerprint line. */}
                     <span className="settings-identity-backup">
                       <span className="settings-device-sep">·</span>
-                      <span>{backupStatusTextOf(view as IdentityStateView)}</span>
+                      <span>{backupStatusTextOf(view)}</span>
                       {view?.backedUpAt ? <span>{t("(")}{lastOnlineTextOf(view.backedUpAt, now)}{t(")")}</span> : null}
                     </span>
                   </span>
@@ -420,7 +331,7 @@ export function IdentitySection() {
                   <button
                     type="button"
                     className="settings-device-action"
-                    disabled={busy !== null || (phase === "not-registered" && registration.missing)}
+                    disabled={busy !== null || !p.relay.authed || (phase === "not-registered" && registration.missing)}
                     onClick={() => void enableIdentity()}
                   >
                     {busy === "enable" ? t("Registering…") : t("Register again")}
@@ -600,11 +511,7 @@ export function IdentitySection() {
             <span className="settings-device-empty">{VIEWERS_UNSUPPORTED_TEXT}</span>
           </div>
         ) : null}
-        {roster.phase === "admin-only" ? (
-          <div className="settings-row">
-            <span className="settings-device-empty">{VIEWERS_ADMIN_ONLY_TEXT}</span>
-          </div>
-        ) : null}
+        <ViewerRegistryAccess key={p.relay.viewerGrant.owner} relay={p.relay} phone={false} phase={roster.phase} refresh={refreshRoster} />
         {roster.phase === "error" ? (
           <div className="settings-row">
             <span className="settings-identity-error">{t("Failed to read viewer registry:")}{roster.text}</span>

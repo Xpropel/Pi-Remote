@@ -122,7 +122,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       channel.disconnected()
       // An interrupted write has an unknown outcome.
       rejectActions(new RelayError("offline", t("Connection disconnected")))
-      if (!tokenRef.current) {
+      if (!tokenRef.current || keyAuthBlockedFpRef.current) {
         setStatus(t("Not connected"))
         setRetryAt(null)
         channel.dispose(t("Connection closed"))
@@ -141,7 +141,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
     }
     socketWatchRef.current = watchRelaySocket(ws, () => authedRef.current, disconnected)
-  }, [authedRef, backoffRef, channel, connectRef, genRef, rejectActions, setAuthed,
+  }, [authedRef, backoffRef, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions, setAuthed,
     setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
@@ -201,11 +201,16 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   )
 
   const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
-    const state = await viewerIdentityFacade.enable(registrationToken)
-    keyAuthBlockedFpRef.current = null
-    syncIdentityState()
-    reconnect(true)
-    return state
+    try {
+      const state = await viewerIdentityFacade.enable(registrationToken)
+      keyAuthBlockedFpRef.current = null
+      reconnect(true)
+      return state
+    } finally {
+      // Rejected registrations still leave a local key pair that the
+      // owner can retry or discard from this same settings screen.
+      syncIdentityState()
+    }
   }, [keyAuthBlockedFpRef, reconnect, syncIdentityState])
 
   const disableViewerIdentity = useCallback(async () => {

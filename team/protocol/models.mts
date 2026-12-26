@@ -85,6 +85,17 @@ export const thread = model("Thread", object({ id, title, updated: timestamp }))
 export const initialGrants = model("InitialGrants", dictionary(id, object({
   projectRevision: revision, bits: integer(1, 127),
 }), limits.grantChanges))
+// A grant can lose its meaning even if the member has not changed, e.g.
+// the device was replaced or the target became its designated contact.
+export const grantEdits = model("GrantEdits", dictionary(id, object({
+  projectRevision: revision, ownerId: nullable(id), before: bits, bits,
+}), limits.grantChanges, 1))
+const editGuard = { proof: optional(credential), memberRevision: revision, impact }
+export const memberEdit = model("MemberEdit", union(
+  object({ ...editGuard, grants: grantEdits }),
+  object({ ...editGuard, account: object({ version: revision, role, active: literal(true) }), grants: optional(grantEdits) }),
+  object({ ...editGuard, account: object({ version: revision, role, active: literal(false) }) }),
+))
 export const invitation = model("Invitation", object({ id, name, code: credential, expires: timestamp, grantCount: integer() }))
 export const enrollment = model("Enrollment", object({ id, name, device: name, code: credential, expires: timestamp }))
 // Known labels are selectable by independent clients. Keep the stored

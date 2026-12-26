@@ -261,6 +261,20 @@ test("the enrollment filter has a separate cursor and a maximum invitation remai
   assert.equal(page.items.length, limits.page);
   assert(page.items.every(item => item.bits === selected[item.id].bits));
   assert(Buffer.byteLength(JSON.stringify(invitee)) < 512);
+  const memberPath = "admin/members/" + invitee.id;
+  const changes = Object.fromEntries(Object.keys(selected).map((id, n) => [id, n % 2 ? 0 : 9]));
+  const update = await f.owner.planEdit(invitee.id, changes);
+  assert.equal(Object.keys(update.grants).length, limits.grantChanges);
+  assert(Buffer.byteLength(JSON.stringify(update)) < 200 * 1024);
+  const oversized = { ...update, grants: { ...update.grants, [opaqueId()]: Object.values(update.grants)[0] } };
+  await f.owner.call(memberPath, oversized, 400, "PATCH");
+  assert.equal((await account.call("projects")).total, limits.grantChanges);
+  const result = await f.owner.call(memberPath, update, 200, "PATCH");
+  assert.equal(result.memberRevision, account.member.revision + 1);
+  await account.call("me", undefined, 401);
+  const visible = await (await f.login(account.key)).call("projects");
+  assert.equal(visible.total, limits.grantChanges / 2);
+  assert(visible.items.every(item => item.bits === 9));
 });
 
 test("a demoted issuer's unclaimed invitations cannot survive demotion and a later promotion", async t => {

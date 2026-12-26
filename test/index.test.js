@@ -552,15 +552,17 @@ test("device-tokens.jsonl compacts safely when oversized: keeps valid tokens and
   const file = path.join(dir, safeKey("admin"), "device-tokens.jsonl");
   const before = fs.statSync(file).size;
   assert.ok(before > 0);
-  // Simulate legacy garbage/duplicate lines bloating the file (skipped during parse).
-  fs.appendFileSync(file, ("x".repeat(1024) + "\n").repeat(300), "utf8");
+  // Complete duplicate observations can safely be compacted. Corrupt
+  // records must instead preserve the entire file for operator recovery.
+  const copy = JSON.stringify(idx.deviceTokens("admin").find(row => row.hash === "validhash")) + "\n";
+  fs.appendFileSync(file, copy.repeat(Math.ceil(300 * 1024 / copy.length)), "utf8");
   assert.ok(fs.statSync(file).size > 300 * 1024);
 
   idx.issueDeviceToken("admin", "d4", "newhash", now);
   await compactTick();
 
   assert.ok(fs.statSync(file).size < 64 * 1024, "file shrinks significantly after compaction");
-  assert.equal(fs.readFileSync(file, "utf8").includes("x".repeat(1024)), false, "garbage lines removed");
+  assert.equal(fs.readFileSync(file, "utf8").split(copy).length, 2, "one exact copy of the active credential");
   assert.equal(idx.hasDeviceToken("admin", "d1"), true, "valid token preserved");
   assert.equal(idx.hasDeviceToken("admin", "d4"), true);
   assert.equal(idx.hasDeviceToken("admin", "d2"), false, "recent revocation stays ineffective");
@@ -997,4 +999,83 @@ test("forgetSessions skips pointless rewrite when minimal tombstone is already c
   rename.mock.restore();
   index.release();
   reopened.release();
+});
+
+test("unverified credential rows preserve the file and cannot revive an older decision on restart", async t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = new AccountIndex(root);
+  source.issueDeviceToken("admin", "pc", "one", 1000);
+  source.revokeDeviceTokens("admin", "pc", 2000);
+  source.issueDeviceToken("admin", "desk", "two", 3000);
+  source.upsertViewer("admin", { viewerId: "review", signPub: "public", admin: true }, 1000);
+  const viewerFile = source._viewersFile("admin");
+  const tokenFile = source._tokensFile("admin");
+  const originalViewer = fs.readFileSync(viewerFile);
+  const originalToken = fs.readFileSync(tokenFile);
+  for (const [file, original, kind] of [[tokenFile, originalToken, "token"], [viewerFile, originalViewer, "viewer"]]) {
+    const lines = original.toString("utf8").trim().split("\n");
+    const probe = store => kind === "token" ? store.deviceTokens("admin") : store.getViewerRow("admin", "review");
+    const write = store => kind === "token" ? store.issueDeviceToken("admin", "next", "new") :
+      store.upsertViewer("admin", { viewerId: "new", signPub: "public" });
+    const first = JSON.parse(lines[0]);
+    for (const damage of [
+      Buffer.from(lines[0] + "\n" + '{"private":"not for logs"'),
+      Buffer.concat([original, Buffer.from([0xc0, 0xaf])]),
+      Buffer.from([lines[0], "not for logs", ...lines.slice(1)].join("\n") + "\n"),
+      Buffer.from([lines[0], JSON.stringify({ ...first, revokedAt: false })].join("\n") + "\n"),
+      Buffer.from([lines[0], JSON.stringify({ ...first, kind: "device" })].join("\n") + "\n"),
+    ]) {
+      fs.writeFileSync(file, damage);
+      const restarted = new AccountIndex(root);
+      for (const store of [source, restarted]) {
+        assert.throws(() => probe(store), error => /Cannot verify/.test(error.message) && !error.message.includes("not for logs"));
+        assert.equal(store.credentials.readPending, true);
+        assert.throws(() => write(store));
+        store.credentials.retry();
+        assert.equal(store.credentials.readPending, true);
+      }
+      await compactTick();
+      assert.deepEqual(fs.readFileSync(file), damage);
+      fs.writeFileSync(file, original);
+      for (const store of [source, restarted]) {
+        store.credentials.retry();
+        assert.equal(store.credentials.readPending, false);
+        assert.equal(store.hasDeviceToken("admin", "pc"), false);
+        assert.equal(store.hasDeviceToken("admin", "desk"), true);
+        assert.equal(store.getViewerRow("admin", "review").admin, true);
+      }
+      restarted.release();
+    }
+  }
+  source.release();
+});
+
+test("the verified device-token set is rebuilt on rotation and rejects a missing or contradictory source", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const index = new AccountIndex(dir);
+  index.issueDeviceToken("admin", "a", "first", 1);
+  const file = index._tokensFile("admin");
+  const before = fs.readFileSync(file);
+  assert.equal(index.hasDeviceToken("admin", "a"), true);
+  index.issueDeviceToken("admin", "a", "second", 2);
+  assert.equal(index.deviceToken("admin", "first").revokedAt, 2);
+  index.revokeDeviceTokens("admin", "a", 3);
+  assert.equal(index.hasDeviceToken("admin", "a"), false);
+  const after = fs.readFileSync(file);
+  fs.renameSync(file, file + ".away");
+  assert.throws(() => index.hasDeviceToken("admin", "a"), /Cannot verify/);
+  assert.ok(!fs.existsSync(file));
+  fs.writeFileSync(file, before);
+  assert.throws(() => index.deviceToken("admin", "first"), /Cannot verify/);
+  fs.writeFileSync(file, Buffer.concat([after, before]));
+  const restarted = new AccountIndex(dir);
+  assert.throws(() => restarted.deviceTokens("admin"), /Cannot verify/);
+  fs.writeFileSync(file, after);
+  for (const store of [index, restarted]) {
+    assert.equal(store.hasDeviceToken("admin", "a"), false);
+    assert.equal(store.credentials.readPending, false);
+    store.release();
+  }
 });

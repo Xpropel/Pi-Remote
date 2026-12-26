@@ -82,6 +82,7 @@ export const DATA_LIMITS = {
   modelImport: 200, modelPage: 100, modelBytes: 262144,
   requestId: 64, usageDays: 400, models: 8,
   minCatalogCheck: 256, catalogReplacements: 64, patchBytes: 98304, batchRows: 16384, batchParts: 128, removals: 200,
+  inventoryRows: 262144, inventoryParts: 16384,
 }
 const bool = codec         ({ type: "boolean" }, x => typeof x === "boolean")
 const count = integer()
@@ -625,6 +626,8 @@ export const queryError = named("QueryError", object({
   code, message: text(1, 1024), retryable: bool, retryAfterMs: optional(integer(1, 60000)),
 }))
 
+const viewerAccess = named("ViewerAccess", object({ accountId: id, viewerId: sessionId, viewerAdmin: bool }))
+
 export function isQueryOp(op         )                {
   return typeof op === "string" && Object.hasOwn(operations, op)
 }
@@ -645,6 +648,7 @@ function frames(op         ) {
 }
 const envelopes = Object.fromEntries(names.map(op => [op, frames(op)]))
 const update = oneOf(
+  object({ type: literal("update"), op: literal("viewer.access"), data: viewerAccess }),
   object({ type: literal("update"), op: literal("mcp"), data: mcpChanged }),
   object({ type: literal("update"), op: literal("models"), data: modelsChanged }),
   object({ type: literal("update"), op: literal("sessions.check"), data: sessionCheck.data }),
@@ -676,6 +680,10 @@ const mutations = {
   "sessions.delete": sessionDelete,
 }
 const idempotencyKey = named("IdempotencyKey", text(16, 64, /^[a-zA-Z0-9_-]+$/))
+const signedAdminFields = {
+  adminSig: text(1, 1024), adminBy: sessionId, adminTs: version, adminNonce: text(8, 128),
+}
+export const signedAdmin = named("SignedAdmin", object(signedAdminFields))
 
 export function isMutationOp(op         )                   {
   return typeof op === "string" && Object.hasOwn(mutations, op)
@@ -689,7 +697,7 @@ function mutationFrames(op            ) {
   return {
     request: oneOf(
       object({ ...intent, adminToken: optional(text(1, 4096)) }),
-      object({ ...intent, adminSig: text(1, 1024), adminBy: optional(id), adminTs: version, adminNonce: text(8, 128) }),
+      object({ ...intent, ...signedAdminFields }),
     ),
     result: oneOf(
       object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
@@ -725,28 +733,45 @@ const location = { root: text(1), coverage: choices("tree", "flat", "both", "lis
 // A proof is useful only for a complete observation. The relay checks
 // against its own last committed proof, never a sender-provided revision.
 const digest = text(64, 64, /^[0-9a-f]+$/)
-const certified = {
-  ...transaction, ...location, batchId: generation, resyncId: optional(generation),
-  total: integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.batchRows),
-}
-export const catalogCheck = named("CatalogCheck", object({
-  type: literal("session_catalog_check"), ...certified, digest,
-}))
+const certified = { ...transaction, ...location, batchId: generation, resyncId: optional(generation) }
+const atomic = { total: integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.batchRows) }
+const inventoryTotal = integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.inventoryRows)
+const presence = { total: inventoryTotal, presence: literal(true) }
+const observationCheck = { type: literal("session_catalog_check"), ...certified, digest }
+export const catalogCheck = named("CatalogCheck", oneOf(
+  object({ ...observationCheck, ...atomic }), object({ ...observationCheck, ...presence }),
+))
 // A patch can only replace existing observations against an exact base.
 // It can never imply an addition, removal, or restoration.
-export const catalogPatch = named("CatalogPatch", object({
+const observationPatch = {
   type: literal("session_catalog_patch"), ...certified, baseDigest: digest,
   replacements: list(observed, DATA_LIMITS.catalogReplacements, 1),
-}))
-export const catalogPage = named("CatalogPage", object({
+}
+export const catalogPatch = named("CatalogPatch", oneOf(
+  object({ ...observationPatch, ...atomic }), object({ ...observationPatch, ...presence }),
+))
+const observationPage = {
   type: literal("session_manifest"), ...transaction, scope: literal("device"),
-  ...location, full: bool, truncated: bool, updatedAt: version, resyncId: optional(generation),
-  batch: object({
-    id: generation, index: integer(0, DATA_LIMITS.batchParts - 1), count: integer(1, DATA_LIMITS.batchParts),
-    total: integer(0, DATA_LIMITS.batchRows),
-  }),
-  sessions: list(observed, DATA_LIMITS.batchRows), removed: optional(list(sessionId, DATA_LIMITS.removals, 1)),
+  ...location, updatedAt: version, resyncId: optional(generation), sessions: list(observed, DATA_LIMITS.batchRows),
+}
+// A large inventory certifies presence across consecutive, independently
+// acknowledged pages. None of the pages has authority to infer absence.
+export const catalogInventory = named("CatalogInventory", object({
+  id: generation, index: integer(0, DATA_LIMITS.inventoryParts - 1),
+  count: integer(2, DATA_LIMITS.inventoryParts), total: inventoryTotal,
 }))
+export const catalogPage = named("CatalogPage", oneOf(
+  object({ ...observationPage, full: bool, truncated: bool,
+    batch: object({
+      id: generation, index: integer(0, DATA_LIMITS.batchParts - 1), count: integer(1, DATA_LIMITS.batchParts),
+      total: integer(0, DATA_LIMITS.batchRows),
+    }),
+    removed: optional(list(sessionId, DATA_LIMITS.removals, 1)),
+  }),
+  object({ ...observationPage, full: literal(true), truncated: literal(true), inventory: catalogInventory,
+    batch: object({ id: generation, index: literal(0), count: literal(1), total: integer(1, DATA_LIMITS.batchRows) }),
+  }),
+))
 export const catalogReceipt = named("CatalogReceipt", oneOf(
   object({ ...receipt, ok: literal(true), catalogDigest: optional(digest) }),
   object({ ...receipt, ok: literal(false), code, retryAfterMs: optional(integer(1, 60000)) }),

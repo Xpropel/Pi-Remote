@@ -1676,7 +1676,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -1696,6 +1696,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -1864,7 +1865,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -1884,6 +1885,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -2010,7 +2012,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -2030,6 +2032,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -2156,7 +2159,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -2176,6 +2179,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -2302,7 +2306,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -2322,6 +2326,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -2448,7 +2453,7 @@
               "maxLength": 1024
             },
             "adminBy": {
-              "$ref": "#/$defs/Identity"
+              "$ref": "#/$defs/SessionId"
             },
             "adminTs": {
               "type": "integer",
@@ -2468,6 +2473,7 @@
             "idempotencyKey",
             "params",
             "adminSig",
+            "adminBy",
             "adminTs",
             "adminNonce"
           ],
@@ -2537,6 +2543,26 @@
     },
     {
       "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "update"
+            },
+            "op": {
+              "const": "viewer.access"
+            },
+            "data": {
+              "$ref": "#/$defs/ViewerAccess"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "data"
+          ],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {
@@ -8210,11 +8236,61 @@
       ],
       "additionalProperties": false
     },
+    "ViewerAccess": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/Identity"
+        },
+        "viewerId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "viewerAdmin": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accountId",
+        "viewerId",
+        "viewerAdmin"
+      ],
+      "additionalProperties": false
+    },
     "IdempotencyKey": {
       "type": "string",
       "minLength": 16,
       "maxLength": 64,
       "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "SignedAdmin": {
+      "type": "object",
+      "properties": {
+        "adminSig": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "adminBy": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "adminTs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "adminNonce": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "adminSig",
+        "adminBy",
+        "adminTs",
+        "adminNonce"
+      ],
+      "additionalProperties": false
     },
     "Observation": {
       "type": "object",
@@ -8351,241 +8427,520 @@
       "additionalProperties": false
     },
     "CatalogCheck": {
-      "type": "object",
-      "properties": {
-        "type": {
-          "const": "session_catalog_check"
-        },
-        "deviceId": {
-          "$ref": "#/$defs/SessionId"
-        },
-        "generation": {
-          "$ref": "#/$defs/Token32"
-        },
-        "sequence": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "root": {
-          "type": "string",
-          "minLength": 1
-        },
-        "coverage": {
-          "enum": [
-            "tree",
-            "flat",
-            "both",
-            "listed"
-          ]
-        },
-        "batchId": {
-          "$ref": "#/$defs/Token32"
-        },
-        "resyncId": {
-          "$ref": "#/$defs/Token32"
-        },
-        "total": {
-          "type": "integer",
-          "minimum": 256,
-          "maximum": 16384
-        },
-        "digest": {
-          "type": "string",
-          "minLength": 64,
-          "maxLength": 64,
-          "pattern": "^[0-9a-f]+$"
-        }
-      },
-      "required": [
-        "type",
-        "deviceId",
-        "generation",
-        "sequence",
-        "root",
-        "coverage",
-        "batchId",
-        "total",
-        "digest"
-      ],
-      "additionalProperties": false
-    },
-    "CatalogPatch": {
-      "type": "object",
-      "properties": {
-        "type": {
-          "const": "session_catalog_patch"
-        },
-        "deviceId": {
-          "$ref": "#/$defs/SessionId"
-        },
-        "generation": {
-          "$ref": "#/$defs/Token32"
-        },
-        "sequence": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "root": {
-          "type": "string",
-          "minLength": 1
-        },
-        "coverage": {
-          "enum": [
-            "tree",
-            "flat",
-            "both",
-            "listed"
-          ]
-        },
-        "batchId": {
-          "$ref": "#/$defs/Token32"
-        },
-        "resyncId": {
-          "$ref": "#/$defs/Token32"
-        },
-        "total": {
-          "type": "integer",
-          "minimum": 256,
-          "maximum": 16384
-        },
-        "baseDigest": {
-          "type": "string",
-          "minLength": 64,
-          "maxLength": 64,
-          "pattern": "^[0-9a-f]+$"
-        },
-        "replacements": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Observation"
-          },
-          "minItems": 1,
-          "maxItems": 64
-        }
-      },
-      "required": [
-        "type",
-        "deviceId",
-        "generation",
-        "sequence",
-        "root",
-        "coverage",
-        "batchId",
-        "total",
-        "baseDigest",
-        "replacements"
-      ],
-      "additionalProperties": false
-    },
-    "CatalogPage": {
-      "type": "object",
-      "properties": {
-        "type": {
-          "const": "session_manifest"
-        },
-        "deviceId": {
-          "$ref": "#/$defs/SessionId"
-        },
-        "generation": {
-          "$ref": "#/$defs/Token32"
-        },
-        "sequence": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "scope": {
-          "const": "device"
-        },
-        "root": {
-          "type": "string",
-          "minLength": 1
-        },
-        "coverage": {
-          "enum": [
-            "tree",
-            "flat",
-            "both",
-            "listed"
-          ]
-        },
-        "full": {
-          "type": "boolean"
-        },
-        "truncated": {
-          "type": "boolean"
-        },
-        "updatedAt": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "resyncId": {
-          "$ref": "#/$defs/Token32"
-        },
-        "batch": {
+      "anyOf": [
+        {
           "type": "object",
           "properties": {
-            "id": {
+            "type": {
+              "const": "session_catalog_check"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
               "$ref": "#/$defs/Token32"
             },
-            "index": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 127
-            },
-            "count": {
+            "sequence": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 128
+              "maximum": 9007199254740991
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "batchId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]+$"
             },
             "total": {
               "type": "integer",
-              "minimum": 0,
+              "minimum": 256,
               "maximum": 16384
             }
           },
           "required": [
-            "id",
-            "index",
-            "count",
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "root",
+            "coverage",
+            "batchId",
+            "digest",
             "total"
           ],
           "additionalProperties": false
         },
-        "sessions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Observation"
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_catalog_check"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "batchId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]+$"
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 256,
+              "maximum": 262144
+            },
+            "presence": {
+              "const": true
+            }
           },
-          "maxItems": 16384
+          "required": [
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "root",
+            "coverage",
+            "batchId",
+            "digest",
+            "total",
+            "presence"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CatalogPatch": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_catalog_patch"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "batchId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "baseDigest": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]+$"
+            },
+            "replacements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Observation"
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 256,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "root",
+            "coverage",
+            "batchId",
+            "baseDigest",
+            "replacements",
+            "total"
+          ],
+          "additionalProperties": false
         },
-        "removed": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionId"
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_catalog_patch"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "batchId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "baseDigest": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]+$"
+            },
+            "replacements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Observation"
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 256,
+              "maximum": 262144
+            },
+            "presence": {
+              "const": true
+            }
           },
-          "minItems": 1,
-          "maxItems": 200
+          "required": [
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "root",
+            "coverage",
+            "batchId",
+            "baseDigest",
+            "replacements",
+            "total",
+            "presence"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CatalogInventory": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Token32"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16383
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16384
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 262144
         }
       },
       "required": [
-        "type",
-        "deviceId",
-        "generation",
-        "sequence",
-        "scope",
-        "root",
-        "coverage",
-        "full",
-        "truncated",
-        "updatedAt",
-        "batch",
-        "sessions"
+        "id",
+        "index",
+        "count",
+        "total"
       ],
       "additionalProperties": false
+    },
+    "CatalogPage": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_manifest"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "scope": {
+              "const": "device"
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "updatedAt": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sessions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Observation"
+              },
+              "maxItems": 16384
+            },
+            "full": {
+              "type": "boolean"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "batch": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Token32"
+                },
+                "index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 128
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 16384
+                }
+              },
+              "required": [
+                "id",
+                "index",
+                "count",
+                "total"
+              ],
+              "additionalProperties": false
+            },
+            "removed": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionId"
+              },
+              "minItems": 1,
+              "maxItems": 200
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "scope",
+            "root",
+            "coverage",
+            "updatedAt",
+            "sessions",
+            "full",
+            "truncated",
+            "batch"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "session_manifest"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "generation": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "scope": {
+              "const": "device"
+            },
+            "root": {
+              "type": "string",
+              "minLength": 1
+            },
+            "coverage": {
+              "enum": [
+                "tree",
+                "flat",
+                "both",
+                "listed"
+              ]
+            },
+            "updatedAt": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "resyncId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "sessions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Observation"
+              },
+              "maxItems": 16384
+            },
+            "full": {
+              "const": true
+            },
+            "truncated": {
+              "const": true
+            },
+            "inventory": {
+              "$ref": "#/$defs/CatalogInventory"
+            },
+            "batch": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Token32"
+                },
+                "index": {
+                  "const": 0
+                },
+                "count": {
+                  "const": 1
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16384
+                }
+              },
+              "required": [
+                "id",
+                "index",
+                "count",
+                "total"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "generation",
+            "sequence",
+            "scope",
+            "root",
+            "coverage",
+            "updatedAt",
+            "sessions",
+            "full",
+            "truncated",
+            "inventory",
+            "batch"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "CatalogReceipt": {
       "anyOf": [

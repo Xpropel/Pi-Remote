@@ -324,7 +324,7 @@ ls /opt/pi-remote/app/data/accounts/admin-*/devices.jsonl
 curl -s http://127.0.0.1:7002/healthz
 ```
 
-`data/accounts` should stay in the KB range. Check the `/healthz` body (`"ok":true` and `proto`); older relays without `/healthz` return the index page with status `200`, so checking only status code cannot distinguish versions.
+The account directory grows with the number of computers and indexed sessions. Check for JSON with `ok:true` and `proto:5` at `/healthz`. A successful HTML response does not establish relay readiness.
 
 | Symptom | Check first |
 |---|---|
@@ -332,8 +332,8 @@ curl -s http://127.0.0.1:7002/healthz
 | Adding device returns `admin_required` / buttons disabled | Verify `PI_REMOTE_ADMIN_TOKEN` is configured (>= 16 chars, distinct from the other two) and matches the token entered in web UI; restart relay after editing env |
 | Web 403 / blank screen / lazy chunk 404 | Re-run `deploy-web.sh` (or `.ps1`); it normalizes permissions and carries over assets from the last 7 days. Check `/opt/pi-remote/app/web.prev/` and `web-legacy-backup/` |
 | All web clients disconnect | `systemctl status`; check whether tokens changed; verify `ss` is still listening on `7001`/`7002` |
-| Device registers but is hidden in web UI | Check `room_list.devices` for the `deviceId` and verify rows exist in `data/accounts/admin-<hash>/devices.jsonl` |
-| Session list is empty | Check whether `attach` is running and the extension is reporting while open; inspect `data/accounts/admin-<hash>/sessions/<deviceId>-<hash>.jsonl` |
+| Device registers but is hidden in the web UI | Check the signed-in account, the selected computer and its shared projects. Compare `auth_result.devices` with a fresh `roster.get` response. |
+| Session list is empty | Check that attach is running and can read the selected folders. The per-device catalog is `data/accounts/<account>/sessions/<device>.sqlite`. Directory and file names include short ID digests. |
 | `data/rooms` keeps growing | Check if `PI_REMOTE_PERSIST_TRANSCRIPTS` is set in `/etc/pi-remote.env` or a drop-in. Deploy scripts warn but will not edit it |
 | Extension connects and drops | Local `PI_REMOTE_TOKEN` mismatches server `localToken`. Restart `pi` after editing `.env` |
 | Page 404 / blank | Re-run `deploy-web.ps1` and check `verify.html` |
@@ -438,12 +438,21 @@ Keep the whole device kit together, including the protocol copies, relay support
 
 A device package updates the launcher and extension. A full checkout uses `npm run personal` to build and verify the web app. `--rollback-web` restores the earlier web build only. It has no effect on the device package or Pi installation.
 
-## 11. Security Boundaries
+### Registration recovery
 
-- Port `7001` accepts only `role=local` with `localToken` (or device credentials); port `7002` accepts only `role=viewer` with `viewerToken`.
-- The relay has no file upload, download, or arbitrary path endpoints and never reads model API keys.
-- Copying index files reveals no conversation transcripts.
-- Add Caddy in front later to terminate `wss` with no changes to relay or UI.
+Run `npm run personal -- --diagnose` on a co-located installation. The read-only report distinguishes an unreadable registry from invalid data and never includes record contents or paths. A new installation may have no registration files yet. On a separate relay host, check the account directory configured by `accountsDir`. The default is `data/accounts`.
+
+1. If the issue is temporary, check disk space, volume mounts, owner permissions and synchronization activity. Restore normal access and retry. Do not issue a replacement credential to fix a read error.
+2. Before restoring data, stop the relay and save a private copy of the **entire** data directory, including the damaged files. Keep the configuration, account and device records together.
+3. Restore the latest verified matching backup. `viewers.jsonl` contains registered viewers and their roles. `device-tokens.jsonl` contains device credential hashes and revocations. The relay requires a complete, private regular file for each existing registry. A missing record can change which devices still have access. Never delete suspect lines or replace a registry with an empty file.
+4. If the backup predates any revocations, keep the service isolated until you have reapplied them. Review both device and viewer access. Replace the account content key when removing a former key holder's access to future encrypted content.
+5. Run diagnostics again and check a trusted device before making the relay reachable. If you cannot verify the backup, keep it offline while rebuilding access from trusted records.
+
+## 11. Security boundaries
+
+Personal protocol 5 serves the computer channel on `7001` and the viewer channel on `7002` by default. A computer can use its paired identity, its device token, or the shared local token when the operator enables it. A viewer can authenticate with a registered key or the viewer token. Use a private connection and TLS outside loopback.
+
+The relay can forward prompts, read requests and authorized changes to a connected computer. Review the shared project list and remote command settings. Keep account data private even when transcript persistence is off. The index can contain paths, names and first-message excerpts. The [personal data contract](../DOC/personal-data-api.md) describes authorization, encrypted content and server checks.
 
 ## 12. Acceptance Checklist (Run on Server; Scripts Do Not Replace This)
 

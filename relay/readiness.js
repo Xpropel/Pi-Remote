@@ -23,6 +23,7 @@ function proof(cfg, info, nonce, root) {
     cfg.localHost || "127.0.0.1", cfg.viewerHost || "0.0.0.0", String(cfg.viewerToken || "").trim(),
     String(cfg.adminToken || "").trim(),
   ];
+  if (info.credentialsPending === true) fields.push("credentials_pending");
   return crypto.createHmac("sha256", String(cfg.localToken || "").trim()).update(JSON.stringify(fields)).digest("hex");
 }
 
@@ -80,6 +81,7 @@ function serveReadiness(request, response, channel, config, context) {
   if (pressure?.stalled) info.viewerStall = true;
   if (pressure?.limited) info.viewerLimited = true;
   if (context.metadataPending?.()) info.metadataPending = true;
+  if (context.credentialsPending?.()) info.credentialsPending = true;
   if (context.cachePressure?.()) info.cachePressure = true;
   response.writeHead(200, headers);
   response.end(JSON.stringify({ ...info, proof: proof(config, info, nonce, ROOT) }));
@@ -137,7 +139,7 @@ async function channelStatus(cfg, root, channel, timeout) {
     return { state: "different" };
   }
   return { state: "verified", instance: info.instance, lanReady: info.lanReady,
-    metadataPending: info.metadataPending === true,
+    metadataPending: info.metadataPending === true, credentialsPending: info.credentialsPending === true,
     cachePressure: info.cachePressure === true, viewerStall: info.viewerStall === true, viewerLimited: info.viewerLimited === true };
 }
 
@@ -165,6 +167,7 @@ async function inspectRelay(config, { root = ROOT, timeout = 1200, web = true } 
     ...(local.viewerStall && viewer.viewerStall ? { viewerStall: true } : {}),
     ...(local.viewerLimited && viewer.viewerLimited ? { viewerLimited: true } : {}),
     ...(local.metadataPending && viewer.metadataPending ? { metadataPending: true } : {}),
+    ...(local.credentialsPending && viewer.credentialsPending ? { credentialsPending: true } : {}),
     ...(local.cachePressure && viewer.cachePressure ? { cachePressure: true } : {}) };
 }
 

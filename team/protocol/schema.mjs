@@ -61,13 +61,14 @@ export function array   (entry           , maxItems        , minItems = 0) {
   return rule     ({ type: "array", items: entry.json, minItems, maxItems }, value =>
     Array.isArray(value) && value.length >= minItems && value.length <= maxItems && value.every(entry.is))
 }
-export function dictionary   (key                , entry           , maxProperties        ) {
+export function dictionary   (key                , entry           , maxProperties        , minProperties = 0) {
   return rule                   ({
-    type: "object", propertyNames: key.json, additionalProperties: entry.json, maxProperties,
+    type: "object", propertyNames: key.json, additionalProperties: entry.json, maxProperties, minProperties,
   }, value => {
     if (!objectValue(value)) return false
     const names = Object.keys(value)
-    return names.length <= maxProperties && names.every(name => key.is(name) && entry.is(value[name]))
+    return names.length >= minProperties && names.length <= maxProperties &&
+      names.every(name => key.is(name) && entry.is(value[name]))
   })
 }
 

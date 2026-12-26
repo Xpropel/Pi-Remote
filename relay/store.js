@@ -46,6 +46,7 @@ const {
   deviceSegment,
 } = require("./store/codec");
 const layoutMethods = require("./store/layout");
+const directories = require("./store/roomDirectory");
 const indexingMethods = require("./store/indexing");
 const { StoreRooms, TranscriptBudget } = require("./store/pressure");
 const writeMethods = require("./store/writes");
@@ -137,11 +138,8 @@ class RoomStore {
     this.migrations = new MigrationPages(this);
     this.sources = new SourceChecks(this);
     // Disk-probe cache for encInfo() on rooms that are not loaded yet:
-    // roomId -> {sig, meta}; sig pins the first segment's (mtime, size) + total size.
+    // Entries bind every segment and both optional sidecars.
     this._encProbeCache = new Map();
-    // Same style of probe cache for capInfo() on unloaded rooms:
-    // roomId -> {sig, cap}; sig pins the active segment's (mtime, size) + total size.
-    this._capProbeCache = new Map();
     // Optional observer for cap-state transitions (soft warning latched /
     // hard cap latched): Rooms.bindStore hooks it to rebroadcast room_list so
     // viewers learn the new fileWarned/fileCapped flags without reconnecting.
@@ -158,16 +156,9 @@ class RoomStore {
     this._prewarmPending = 0;
     this._prewarmWaiters = [];
     fs.mkdirSync(this.dir, { recursive: true });
-    // Clean up orphaned checkpoint temp files left by an abnormal exit (async and cheap: only lists filenames, reads no content).
-    setImmediate(() => {
-      if (this._closing) return;
-      try {
-        this._cleanupOrphanTemps();
-      } catch (cleanupError) {
-        console.warn("[store] failed to clean up checkpoint temp files:", cleanupError.message);
-      }
-    });
-    if (this.prewarm) {
+    // Persisted stores perform one asynchronous startup walk for both
+    // orphan cleanup and optional prewarming. Shutdown drains that walk.
+    if (this.persist) {
       this._prewarmScheduled = true;
       // Keep the constructor free of O(file) work: defer directory listing and chunked scanning to the event loop.
       setImmediate(() => {
@@ -206,7 +197,6 @@ class RoomStore {
   releaseHints(id) {
     if (this.rooms.has(id) || this._prewarmed.has(id) || this._indexJobs.has(id)) return;
     this._roomDirs.delete(id);
-    this._capProbeCache.delete(id);
     this._encProbeCache.delete(id);
   }
 
@@ -249,8 +239,8 @@ class RoomStore {
     this.rooms.clear();
     this._pendingDropDirs.clear();
     this._roomDirs.clear();
+    directories.release(this);
     this._encProbeCache.clear();
-    this._capProbeCache.clear();
     this._locator = null;
     this.onCapState = null;
   }

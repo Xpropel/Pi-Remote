@@ -39,9 +39,10 @@ function seed(t, count, busy = false) {
       const invitation = store.invite(owner, { name: "Reviewer", proof: setup.first.key, version: version() });
       const peer = store.join({ name: invitation.name, code: invitation.code });
       store.login({ key: peer.key });
+      const { member } = store.grant(owner, invitation.id, project.id);
       store.edit(owner, invitation.id, {
-        version: version(), proof: setup.first.key, role: "member", active: true, impact: store.grants(owner, invitation.id).member.impact,
-        grantChanges: { [project.id]: 35 },
+        memberRevision: member.revision, proof: setup.first.key, impact: member.impact,
+        grants: { [project.id]: { projectRevision: 1, ownerId: owner.id, before: 0, bits: 35 } },
       });
       const reviewer = store.session(store.login({ key: peer.key }).session);
       const host = store.host(key);
@@ -331,11 +332,13 @@ test("administrative confirmation tracks replacement work even when the counts a
   assert.equal(stale.impact.queued, current.impact.queued);
   assert.equal(current.impact.revision, stale.impact.revision + 2);
   const path = "admin/members/" + account.member.id;
-  const disable = { role: "member", active: false };
-  await f.owner.call(path, { ...stale, ...disable }, 409, "PATCH");
+  const disable = ({ proof, version, impact }) => ({
+    memberRevision: account.member.revision, proof, impact, account: { version, role: "member", active: false },
+  });
+  await f.owner.call(path, disable(stale), 409, "PATCH");
   await f.owner.call(path + "/invitations", stale, 409);
   assert.equal((await account.call("tasks/" + second.id)).state, "queued");
-  await f.owner.call(path, { ...current, ...disable }, 200, "PATCH");
+  await f.owner.call(path, disable(current), 200, "PATCH");
   await account.call("tasks/" + second.id, null, 401);
 });
 
@@ -725,9 +728,10 @@ test("a single project grant is an administrator-only snapshot guarded by the sa
   assert.equal(before.project.bits, 35);
   const th = await start(active, first, "Unrelated project");
   const job = await submit(active, th, "A pending job in a different project");
+  const edit = (project, bits) => ({ projectRevision: project.revision, ownerId: project.owner?.id ?? null, before: project.bits, bits });
   const body = {
-    version: before.version, active: true, role: before.member.role,
-    proof: f.owner.key, impact: before.member.impact, grantChanges: { [second.id]: 1 },
+    memberRevision: before.member.revision, proof: f.owner.key, impact: before.member.impact,
+    grants: { [second.id]: edit(before.project, 1) },
   };
   assert.equal((await f.owner.call(change, body, 409, "PATCH")).code, "conflict");
   const current = await read();
@@ -742,8 +746,8 @@ test("a single project grant is an administrator-only snapshot guarded by the sa
   assert.equal((await fresh.call(projectPath(second))).project.bits, 1);
   assert.equal((await fresh.summary(first.id)).total, 0);
   const self = await fresh.call(grant);
-  await fresh.call(change, { ...body, proof: person.key, version: self.version, impact: self.member.impact,
-    grantChanges: { [second.id]: 127 } }, 403, "PATCH");
+  await fresh.call(change, { ...body, proof: person.key, memberRevision: self.member.revision, impact: self.member.impact,
+    grants: { [second.id]: edit(self.project, 127) } }, 403, "PATCH");
   assert.equal((await read()).project.bits, 1);
   await f.owner.edit(id, {}, { active: false });
   const disabled = await read();
@@ -1167,4 +1171,152 @@ test("search makes bounded forward progress across empty pages and never promote
   const fresh = await rebooted.owner.call(path, request);
   assert.notEqual(fresh.page.next, saved);
   assert.equal(fresh.upper, n);
+});
+
+test("administrators can grant unrelated members concurrently, but cannot overwrite a colleague or demote a target by accident", async t => {
+  const f = await service(t);
+  const project = await f.project("Design");
+  const managers = [f.owner];
+  for (let i = 1; i < 4; i++) {
+    const next = await f.member("Manager " + i);
+    await f.owner.edit(next.member.id, {}, { role: "admin" });
+    managers.push(await f.login(next.key));
+  }
+  const authors = [];
+  for (let i = 0; i < 16; i++) authors.push(await f.member("Author " + i));
+  const plans = await Promise.all(authors.map(async ({ member }, index) => {
+    const manager = managers[index % managers.length];
+    const body = await manager.planEdit(member.id, { [project.id]: 7 });
+    assert(!body.account && !body.version);
+    const submit = (expected = 200) => manager.call("admin/members/" + member.id, body, expected, "PATCH");
+    return { submit, member, body };
+  }));
+  const prior = (await f.owner.guard()).version;
+  const results = await Promise.all(plans.map(plan => plan.submit()));
+  assert.deepEqual(results.map(item => item.version).sort((a, b) => a - b), plans.map((_, i) => prior + i + 1));
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.id, plans[i].member.id);
+    assert.equal(result.memberRevision, plans[i].body.memberRevision + 1);
+    assert(result.changed && !result.invitation);
+    await authors[i].call("me", undefined, 401);
+  }
+  assert.equal((await plans[0].submit(409)).code, "conflict");
+  const first = plans[0].member.id;
+  const path = "admin/members/" + first;
+  const left = await managers[1].planEdit(first, { [project.id]: 9 });
+  const right = await managers[2].planEdit(first, { [project.id]: 35 });
+  await managers[1].call(path, left, 200, "PATCH");
+  assert.equal((await managers[2].call(path, right, 409, "PATCH")).code, "conflict");
+  assert.equal((await f.owner.call(path + "/grants/" + project.id)).project.bits, 9);
+  const admin = managers[3];
+  const update = await f.owner.edit(admin.member.id, { [project.id]: 1 });
+  assert(update.changed);
+  await admin.call("me", undefined, 401);
+  const retained = await f.login(admin.key);
+  assert.equal(retained.member.role, "admin");
+  await retained.edit(retained.member.id, { [project.id]: 7 }, {}, 403);
+  const another = await f.owner.edit(admin.member.id, { [project.id]: 1 });
+  assert.deepEqual(another, { ...update, changed: false });
+  assert.equal((await retained.call("me")).member.revision, update.memberRevision);
+});
+
+test("a grant batch binds the old masks, contact, enrolled worker, member and exact workload, including a changed job elsewhere", async t => {
+  const f = await service(t);
+  const [a, b, c] = [await f.project("A"), await f.project("B"), await f.project("C")];
+  const target = await f.member("Analyst");
+  const id = target.member.id, path = "admin/members/" + id;
+  await f.owner.edit(id, { [a.id]: 3, [b.id]: 7 });
+  const author = await f.login(target.key);
+  const session = await author.start(b.id, { title: "Keep" });
+  const pending = await author.submit(session.id, { message: "In progress" });
+  const plan = await f.owner.planEdit(id, { [a.id]: 7, [b.id]: 0, [c.id]: 1 });
+  const attempt = (body, expected = 409) => f.owner.call(path, body, expected, "PATCH");
+  const revise = patch => ({ ...plan, grants: { ...plan.grants, [b.id]: { ...plan.grants[b.id], ...patch } } });
+  assert.equal((await attempt(revise({ before: 0 }))).code, "conflict");
+  assert.equal((await attempt(revise({ ownerId: null }))).code, "conflict");
+  assert.equal((await attempt(revise({ projectRevision: 2 }))).code, "conflict");
+  assert.equal((await attempt(revise({ bits: 4 }), 400)).code, "prerequisite");
+  await attempt({ ...plan, memberRevision: plan.memberRevision + 1 });
+  await attempt({ ...plan, impact: { ...plan.impact, queued: 0 } });
+  const assign = async ownerId => f.owner.call("admin/projects/" + b.id, {
+    ...await f.owner.guard(), projectRevision: 1, ownerId,
+  }, 200, "PATCH");
+  await assign(id);
+  assert.equal((await attempt(plan)).code, "conflict");
+  await assign(f.owner.member.id);
+  const replacement = await f.owner.call("admin/projects/" + c.id + "/replacements", {
+    ...await f.owner.guard(), projectRevision: c.revision,
+  });
+  await f.enroll({ projectId: c.id, code: replacement.code, grantOwner: true, approval: false });
+  const latest = await f.owner.planEdit(id, { [a.id]: 7, [b.id]: 0, [c.id]: 1 });
+  assert.equal(latest.memberRevision, plan.memberRevision);
+  assert.deepEqual(latest.impact, plan.impact);
+  assert.deepEqual(latest.grants, { ...plan.grants, [c.id]: { ...plan.grants[c.id], projectRevision: 2 } });
+  assert.equal((await attempt(plan)).code, "conflict");
+  assert.deepEqual((await author.call("projects")).items.map(row => row.bits), [3, 7]);
+  assert.equal((await author.call("tasks/" + pending.id)).state, "queued");
+  await author.decide(pending.id, { action: "cancel" });
+  const another = await author.submit(session.id, { message: "Still in progress" });
+  assert.equal((await attempt(latest)).code, "conflict");
+  assert.equal((await author.call("tasks/" + another.id)).state, "queued");
+  assert.equal((await f.owner.call(path + "/grants")).member.revision, plan.memberRevision);
+  assert.equal((await attempt(await f.owner.planEdit(id, { [a.id]: 7, [b.id]: 0, [c.id]: 1 }), 200)).changed, true);
+  await author.call("me", undefined, 401);
+  const fresh = await f.login(target.key);
+  assert.deepEqual((await fresh.call("projects")).items.map(row => row.bits), [7, 1]);
+  await fresh.call("tasks/" + another.id, undefined, 404);
+});
+
+test("grant-only changes require the acting administrator at commit time even when fresh proof is optional", async t => {
+  const f = await service(t, undefined, { requireAdminProof: false });
+  const p = await f.project("Edit");
+  const peer = await f.member("Backup"), target = await f.member("Member");
+  await f.owner.edit(peer.member.id, {}, { role: "admin" });
+  const manager = await f.login(peer.key);
+  const path = "admin/members/" + target.member.id;
+  const plan = await manager.planEdit(target.member.id, { [p.id]: 127 });
+  await manager.call(path, { ...plan, proof: f.owner.key }, 403, "PATCH");
+  delete plan.proof;
+  await target.call(path, plan, 403, "PATCH");
+  // The request headers and part of its body precede demotion. Its final
+  // byte arrives later, so neither the prior role nor login can authorize it.
+  const { request } = require("node:http");
+  const { once } = require("node:events");
+  const data = JSON.stringify(plan);
+  const upload = request(f.api + path, { method: "PATCH", headers: {
+    Authorization: "Bearer " + manager.session, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data),
+  } });
+  const response = once(upload, "response");
+  try {
+    await new Promise((resolve, reject) => upload.write(data.slice(0, -1), err => err ? reject(err) : resolve()));
+    await f.owner.edit(peer.member.id, {}, { role: "member" });
+    upload.end(data.slice(-1));
+    const [res] = await response;
+    res.resume();
+    assert.equal(res.statusCode, 401);
+  } finally { upload.destroy(); }
+  await (await f.login(peer.key)).call(path, plan, 403, "PATCH");
+  assert.equal((await target.call("projects")).total, 0);
+  await f.owner.call(path, plan, 200, "PATCH");
+  assert.equal((await (await f.login(target.key)).call("projects")).items[0].bits, 127);
+});
+
+test("a storage failure rolls back the entire account and grant edit, including login revocation", async t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  db.db.exec("CREATE TRIGGER deny_permission_audit BEFORE INSERT ON audit WHEN new.action='permissions' " +
+    "BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");
+  db.close();
+  const f = await service(t, setup);
+  const a = await f.project("One"), b = await f.project("Two");
+  const account = await f.member("Analyst");
+  const target = account.member.id;
+  const draft = await f.owner.planEdit(target, { [a.id]: 7, [b.id]: 35 }, { role: "admin" });
+  await f.owner.call("admin/members/" + target, draft, 503, "PATCH");
+  assert.deepEqual((await account.call("me")).member, account.member);
+  assert.equal((await account.call("projects")).total, 0);
+  const after = await f.owner.planEdit(target, { [a.id]: 7, [b.id]: 35 }, { role: "admin" });
+  assert.deepEqual(after.account, draft.account);
+  assert.deepEqual(after.impact, draft.impact);
+  assert.deepEqual(after.grants, draft.grants);
 });

@@ -665,6 +665,25 @@ test("keeper checks both channels of a real relay, rejects another install and p
     const results = await Promise.all(Array.from({ length: 12 }, () => keeper.ensureRelay()));
     assert(results.every(r => r.healthy && r.webReady && !r.owned));
     assert.equal(attempts, 0);
+
+    // A damaged registration is specific to this running installation.
+    // The two local checks agree without disclosing any identity or file.
+    first.index.issueDeviceToken("admin", "test-private-device", "test-private-record");
+    const credential = first.index._tokensFile("admin");
+    const original = fs.readFileSync(credential);
+    fs.appendFileSync(credential, "{partial");
+    assert.throws(() => first.index.deviceTokens("admin"));
+    const failed = await inspectRelay(config, { root });
+    assert.equal(failed.state, "ready");
+    assert.equal(failed.credentialsPending, true);
+    assert.equal(failed.metadataPending, true);
+    assert.ok(!JSON.stringify(failed).includes("test-private"));
+    const health = await (await fetch("http://127.0.0.1:" + config.viewerPort + "/healthz")).json();
+    assert.ok(!Object.hasOwn(health, "credentialsPending"));
+    fs.writeFileSync(credential, original);
+    first.index.credentials.retry();
+    assert.equal((await inspectRelay(config, { root })).credentialsPending, undefined);
+
     fs.writeFileSync(entry, "");
     assert.equal((await inspectRelay(config, { root })).webReady, false);
     fs.rmSync(entry);

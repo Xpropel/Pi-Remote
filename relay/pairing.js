@@ -264,18 +264,12 @@ function notePairFailure(failures, source, now) {
   if (failures.size > PAIR_FAIL_SOURCES_MAX) failures.delete(failures.keys().next().value);
 }
 
-/**
- * v4 device auth: constant-time compare token sha256 against every row under the account.
- * Wrong device -> device_mismatch; revoked -> device_revoked; no match -> auth_failed.
- */
+/** Look up the device token in the verified account index. */
 function checkDeviceToken(index, devices, config, deviceId, token) {
   const accountId = boundAccount(index, devices, deviceId, config.accountId);
   const hash = sha256hex(token);
-  let hit = null;
-  for (const row of index.deviceTokens(accountId)) {
-    if (safeEqual(row.hash, hash)) { hit = row; break; }
-  }
-  if (!hit) return { ok: false, code: "auth_failed" };
+  const hit = index.deviceToken(accountId, hash);
+  if (!hit || !safeEqual(hit.hash, hash)) return { ok: false, code: "auth_failed" };
   if (hit.deviceId !== deviceId) return { ok: false, code: "device_mismatch" };
   if (hit.revokedAt) return { ok: false, code: "device_revoked" };
   return { ok: true, accountId };

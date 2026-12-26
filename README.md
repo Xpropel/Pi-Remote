@@ -228,6 +228,7 @@ If reopening fails, confirm which file is open in Pi. Keep the original at its o
 
 If you need a separate disk copy of the messages, set `persistTranscripts` to `true` in `relay/config.json` and restart the relay. Check for a `PI_REMOTE_PERSIST_TRANSCRIPTS` override. Protect the data directory and keep the original Pi files. The relay maintains a copy of the current branch, with a default 256 MiB file budget per session and a separate retention policy. The browser normally loads up to 10,000 recent messages or 24 MiB. A short view alone does not mean the original is gone.
 
+- **Registration records cannot be verified.** Run `npm run personal -- --diagnose` to distinguish viewer registrations and device credentials. Stop the relay before restoring files. Preserve a private copy, including the damaged file. Follow [registration recovery](deploy/README.md#registration-recovery) to avoid reactivating a retired device.
 - **Delivery records or settings are waiting for storage.** Run `npm run personal -- --diagnose`. Keep Pi open while checking free space and write access. If storage remains unavailable at shutdown the relay exits with an error identifying any unsaved tables. Check pending cancellations and messages in Pi after restart.
 - **Delivery records are unavailable.** Check the conversation on your computer before sending the same message again. Pi keeps a small recovery copy of recent receipts while it is running. The warning clears when the relay can verify and save them. Check disk space, folder access and any sync client that might replace files while the relay runs. Stop the relay before restoring a backup.
 - **Changing the personal account.** Only the configured profile runs its timers. Stop the relay before changing configuration and keep the original account and data directories together. Include the hidden `.pi-remote-profile.json` and `.profiles/` entries in backups. A different profile uses its own transcript directory. Switching back restores the original data and normal missed-run rules apply. A device registered under a different profile cannot join the current one. Check the account before pairing again. If old files have several possible owners the relay leaves them in place. Check the originals in Pi before any migration.
@@ -396,22 +397,38 @@ The following settings cover the personal relay. The [team service](DOC/90-priva
 
 ## Development & Verification
 
-```bash
-npm install
-npm --prefix ui install
+Use Node.js 22.18 or later and install both sets of locked dependencies. The full test runner builds temporary web assets and leaves any installed personal page untouched. Add new tests to [test/suite.json](test/suite.json). CI and local runs verify that each test file appears exactly once.
 
-npm run build:extension    # assemble extension/pi-remote-sync.ts from extension/src/*.ts
-npm run check:extension    # verify extension bundle is up to date
-npm run check:types        # typecheck extension/src
-npm run check:js           # static syntax & reference guard for relay/deploy/scripts
-npm run check:tests        # verify all test files are registered
-npm run test:i18n          # verify 6-language i18n parity
-npm --prefix ui run test:queue  # connections, queues, mobile views and session paging in Chromium
-npm --prefix ui run test:team   # private team browser workflows
-node test/labs/relay-interface.mjs  # local payload comparison with synthetic sessions
-node test/labs/session-window.mjs   # paged and incremental refresh of a 6,301-session library
-npm test                   # run full unit & protocol test suite
-cd ui && npx tsc -b && npm run build
+```bash
+npm ci
+npm --prefix ui ci
+npm run check:protocol
+npm run check:extension
+npm run check:deploy
+npm run check:types
+npm run check:js
+npm run check:tests
+npm run test:i18n
+npm test
+```
+
+For browser workflows, install Playwright Chromium once. Build the production UI first. This writes to `web/` in the checkout. To reuse that build in the Node suite, run `npm test -- --built-web`.
+
+```bash
+npm --prefix ui exec -- playwright install chromium
+npm --prefix ui run build
+npm --prefix ui run test:queue
+npm --prefix ui run test:i18n
+npm --prefix ui run test:team
+```
+
+Use synthetic sessions to measure page refreshes, file reads and roster costs locally.
+
+```bash
+node test/labs/relay-interface.mjs
+node test/labs/session-window.mjs
+node --expose-gc test/labs/relay-archive.mjs 5000 32 64
+node --expose-gc test/labs/relay-roster.mjs 250 40
 ```
 
 ---
@@ -432,14 +449,14 @@ If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues
 
 ## Documentation
 
-- [Personal data API, compatibility and verification](DOC/personal-data-api.md)
+- [Personal data API, upgrades and verification](DOC/personal-data-api.md)
 - [Team data API and database upgrade notes](DOC/team-api.md)
 - Deployment & troubleshooting: [deploy/README.md](deploy/README.md)
 - Docker Compose deployment: [deploy/docker/README.md](deploy/docker/README.md)
 - Server-only relay config template: [relay/config.example.json](relay/config.example.json)
 - Private team mode & config template: [DOC/90-private-team-mode.md](DOC/90-private-team-mode.md), [team/config.example.json](team/config.example.json)
 - UI development: [ui/README.md](ui/README.md)
-- Sync protocol & command specs: [readyUI/data-interface.md](readyUI/data-interface.md)
+- [Personal synchronization and commands](protocol/relay-sync.md)
 - Terminal vs. remote capability inventory: [readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
 
 ## Credits

@@ -24,7 +24,7 @@ test("scripts/check-js-refs.mjs exits 0 on the repository JS/CJS/MJS files", () 
   assert.match(res.stdout, /check-js-refs: OK/);
 });
 
-test("scripts/check-tests-listed.mjs verifies every test file is in package.json scripts.test", () => {
+test("the full runner and CI verify every test file in the same manifest", () => {
   const res = spawnSync(process.execPath, [path.join(ROOT, "scripts", "check-tests-listed.mjs")], {
     cwd: ROOT,
     encoding: "utf8",
@@ -80,4 +80,40 @@ test("the release workflow starts both packaged services before uploading any ZI
   ].map(step => yml.indexOf(step));
   assert.ok(position[0] >= 0 && position[1] > position[0] && position[2] > position[1]);
   assert.doesNotMatch(yml.slice(0, position[2]), /\bzip -[a-z]*r/, "never recursively package a runtime directory");
+});
+
+test("the launcher stays short on Windows and visits every registered case exactly once", async () => {
+  const { testPlan, batches } = await import("../scripts/test-plan.mjs");
+  const plan = testPlan();
+  assert.ok(plan.isolated.includes("test/store.test.js"));
+  const all = [...plan.isolated, ...plan.parallel];
+  assert.ok(all.length > 200);
+  assert.equal(plan.count, all.length);
+  const upcoming = Array.from({ length: 12 }, (_, round) => plan.parallel.map(name => name + "-" + round)).flat();
+  const work = batches(upcoming);
+  assert.ok(work.length > 1);
+  assert.deepEqual(work.flat(), upcoming);
+  assert.ok(work.every(group => group.map(file => JSON.stringify(file)).join(" ").length <= 16000));
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  assert.ok(pkg.scripts.test.length < 256);
+  assert.equal(pkg.scripts.test, "node scripts/run-tests.mjs");
+});
+
+test("the test plan rejects an omitted, duplicate, absent or unrecognized test", async t => {
+  const { testPlan } = await import("../scripts/test-plan.mjs");
+  const root = fs.mkdtempSync(path.join((await import("node:os")).tmpdir(), "pi-test-plan-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node scripts/run-tests.mjs" } }));
+  fs.mkdirSync(path.join(root, "test"));
+  const isolated = ["test/one.test.mjs"], parallel = ["test/two.test.cjs", "test/three.test.js"];
+  for (const file of [...isolated, ...parallel]) fs.writeFileSync(path.join(root, file), "");
+  function load(extra) {
+    fs.writeFileSync(path.join(root, "test/suite.json"), JSON.stringify({ isolated, parallel, ...extra }));
+    return testPlan(root);
+  }
+  assert.equal(load().count, 3);
+  assert.throws(() => load({ parallel: parallel.slice(0, 1) }), /missing from test/);
+  assert.throws(() => load({ parallel: [...parallel, ...isolated] }), /Duplicate/);
+  assert.throws(() => load({ parallel: [...parallel, "test/absent.test.js"] }), /missing from checkout/);
+  assert.throws(() => load({ unrecognized: [] }), /Unknown test group/);
 });

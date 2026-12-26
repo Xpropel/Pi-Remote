@@ -9,7 +9,7 @@ import { Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
 import type { Result } from "./generated/contract"
 import { hasTeamCredential, limits } from "./generated/models"
-import { taskIssues, taskNames } from "./labels"
+import { draftLimitMessage, taskIssues, taskNames } from "./labels"
 import { usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
@@ -168,7 +168,7 @@ function TaskCard({ item, client, project, current, refresh, open, detail, show,
     if (busy || !current || waiting || pending || !has(project.bits, "prompt")) return
     const status = client.drafts.revise(project.id, project.revision, item, complete?.prompt ?? item.preview)
     if (status === "ready") showThread()
-    else setProblem({ message: status === "busy" ? t("Request in progress") : status === "other"
+    else setProblem({ message: status === "limit" ? draftLimitMessage() : status === "busy" ? t("Request in progress") : status === "other"
       ? t("Finish editing the other request in this session first.")
       : t("This request changed. Open Tasks to check its current status.") })
   }

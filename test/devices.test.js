@@ -1832,3 +1832,30 @@ test("cross-account viewer isolation: blocks actions, switches, broadcasts, inbo
   assert.equal(relay.schedule.create("admin", { roomId: "room-bob", text: "x", segment: "steer", kind: "once", at: ts + 60000 }).code, "no_room");
   assert.equal(bobExt.frames.some(f => f.type === "message" || f.type === "command" || f.type === "dialog_answer" || f.type === "abort"), false);
 });
+
+test("an unavailable device registry pauses token login and rotation without erasing the pairing", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const admin = await authedViewer(relay);
+  t.after(() => admin.close());
+  const { result } = await pairDevice(relay, admin, { id: DEV });
+  assert.ok(result.ok);
+  const source = relay.index._tokensFile("admin");
+  const valid = fs.readFileSync(source);
+  fs.appendFileSync(source, '{"private":"unavailable"}\n');
+  const damaged = fs.readFileSync(source);
+  const pending = await tokenLocal(relay, DEV, result.deviceToken);
+  assert.equal(pending.auth.ok, false);
+  assert.equal(pending.auth.code, "server_error");
+  assert.equal(pending.auth.retryable, true);
+  assert.equal(JSON.stringify(pending.auth).includes("private"), false);
+  assert.ok(relay.index.credentials.readPending);
+  admin.send({ type: "device_revoke", id: "locked", deviceId: DEV, adminToken: ADMIN_TOKEN });
+  assert.equal((await admin.type("ack", f => f.id === "locked")).code, "server_error");
+  assert.deepEqual(fs.readFileSync(source), damaged);
+  fs.writeFileSync(source, valid);
+  const restored = await tokenLocal(relay, DEV, result.deviceToken);
+  t.after(() => restored.c.close());
+  assert.ok(restored.auth.ok);
+  assert.equal(relay.index.credentials.readPending, false);
+});

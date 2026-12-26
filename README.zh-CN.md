@@ -228,6 +228,7 @@ Pi 在电脑上保留自己的会话文件。中继默认只在内存中缓存�
 
 确实需要额外保存消息正文时，在 `relay/config.json` 中把 `persistTranscripts` 设为 `true` 后重启中继，并检查环境变量 `PI_REMOTE_PERSIST_TRANSCRIPTS` 是否覆盖了配置。请保护数据目录并保留 Pi 原文件。中继保存当前分支的副本，每个会话默认文件上限为 256 MiB，另有历史保留策略。浏览器默认最多加载最近 10,000 条或 24 MiB。只看到部分记录时，可先在 Pi 中核对原文。
 
+- **无法核对登记记录**　运行 `npm run personal -- --diagnose`，检查是查看端登记还是设备凭据出了问题。恢复文件前先停止中继，私下备份全部数据，包括受损文件。请按[登记记录恢复说明](deploy/README.md#registration-recovery)操作，防止已撤销的设备重新获得权限。
 - **设置或投递记录正在等待保存**　运行 `npm run personal -- --diagnose`。检查磁盘空间和写入权限，期间请让 Pi 保持运行。如果退出时仍有变更无法写入，中继会报错并列出受影响的数据类型。重启后请核对取消操作和消息的实际状态。
 - **暂时无法核实投递记录**　重发前先在电脑上的 Pi 核对对话。Pi 运行期间会暂存近期的投递回执，服务器能重新核实并保存后，提示会自动消失。请检查磁盘空间、目录权限和可能替换文件的同步软件。恢复备份前先停止中继。
 - **更换个人账号**　中继只运行当前配置的定时任务。更换配置前先停服，备份时把账号目录、数据目录和隐藏的 `.pi-remote-profile.json`、`.profiles/` 一起保留。其他配置使用独立的聊天记录目录。切回后恢复原数据，错过的定时任务按原规则处理。已绑定其他个人配置的设备不能直接接入当前配置，请先检查账号。当旧目录可能有多个归属时，原文件留在原处。迁移前先在 Pi 核对原记录。
@@ -396,22 +397,38 @@ tailscale serve --bg https / http://127.0.0.1:7002
 
 ## 开发与校验
 
-```bash
-npm install
-npm --prefix ui install
+开发环境使用 Node.js 22.18 或更新版本。根目录和前端都需要按锁文件安装依赖。完整测试在临时目录构建网页，不会覆盖当前个人版网页。新增测试请登记到 [test/suite.json](test/suite.json)，本地和 CI 都会检查遗漏和重复。
 
-npm run build:extension    # 从 extension/src/*.ts 组装 extension/pi-remote-sync.ts
-npm run check:extension    # 校验扩展产物同步状态
-npm run check:types        # 检查 extension/src 类型
-npm run check:js           # 检查 relay/deploy/scripts 的静态语法与引用
-npm run check:tests        # 校验全部测试文件已纳入清单
-npm --prefix ui run test:queue  # 用 Playwright Chromium 复测正式网页离线队列
-npm --prefix ui run test:team   # 私人团队浏览器流程
-node test/labs/relay-interface.mjs  # 在本机用合成会话对比传输量
-node test/labs/session-window.mjs   # 对比 6,301 条会话的分页刷新与增量刷新
-npm run test:i18n          # 校验 6 国语言翻译完整性
-npm test                   # 运行单元与协议测试（不依赖 pi 或模型）
-cd ui && npx tsc -b && npm run build
+```bash
+npm ci
+npm --prefix ui ci
+npm run check:protocol
+npm run check:extension
+npm run check:deploy
+npm run check:types
+npm run check:js
+npm run check:tests
+npm run test:i18n
+npm test
+```
+
+浏览器测试需要先安装 Playwright Chromium，再构建正式网页。这一步会更新项目下的 `web/`。如果已经构建过，可以运行 `npm test -- --built-web` 复用这份网页。
+
+```bash
+npm --prefix ui exec -- playwright install chromium
+npm --prefix ui run build
+npm --prefix ui run test:queue
+npm --prefix ui run test:i18n
+npm --prefix ui run test:team
+```
+
+以下脚本使用合成数据，在本机测量分页刷新、档案读取和设备列表开销。
+
+```bash
+node test/labs/relay-interface.mjs
+node test/labs/session-window.mjs
+node --expose-gc test/labs/relay-archive.mjs 5000 32 64
+node --expose-gc test/labs/relay-roster.mjs 250 40
 ```
 
 ---
@@ -432,14 +449,14 @@ cd ui && npx tsc -b && npm run build
 
 ## 更多文档
 
-- [个人数据接口、版本兼容和验证说明](DOC/personal-data-api.md)
+- [个人数据接口、升级和验证说明](DOC/personal-data-api.md)
 - [团队数据接口和数据库升级说明](DOC/team-api.md)
 - 部署与排障：[deploy/README.md](deploy/README.md)
 - Docker Compose 部署：[deploy/docker/README.md](deploy/docker/README.md)
 - 个人中继服务端配置模板：[relay/config.example.json](relay/config.example.json)
 - 私人团队模式与配置模板：[DOC/90-private-team-mode.zh-CN.md](DOC/90-private-team-mode.zh-CN.md)、[team/config.example.json](team/config.example.json)
 - 界面开发：[ui/README.md](ui/README.md)
-- 同步协议与命令定义：[readyUI/data-interface.md](readyUI/data-interface.md)
+- [个人版同步协议与命令定义](protocol/relay-sync.md)
 - 终端与远端能力对照：[readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
 
 ## 致谢

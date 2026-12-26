@@ -14,10 +14,11 @@ import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 import { usePager } from "./Pager"
 import { auditLabels, id, limits, searchKey, type Audit, type AuditLabel } from "./generated/models"
-import type { Result } from "./generated/contract"
+import type { Body, Result } from "./generated/contract"
 
 type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "register" }
 type Draft = { action: Action; version: number; administrators: number }
+type GrantEdit = Granted & { before: number }
 
 const titles = {
   edit: t("Edit member"), reset: t("Reset login key"), revoke: t("Revoke project"), renew: t("New enrollment code"),
@@ -131,7 +132,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
         close={() => { invite(undefined); channel.changed("", "directory") }} />}
       {access && (access.memberId ? (
         <ProjectGrant client={client} self={self} channel={channel} memberId={access.memberId}
-          project={access.project} version={access.version} latest={version}
+          project={access.project}
           completed={() => { viewAccess(undefined); completed() }}
           close={() => viewAccess({ ...access, memberId: undefined })} />
       ) : (
@@ -164,14 +165,14 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
 
 // A project-centric edit starts with the same member and impact snapshot
 // as a directory edit. Keep this snapshot when another administrator writes.
-function ProjectGrant({ client, self, channel, project, memberId, version, latest, completed, close }: {
+function ProjectGrant({ client, self, channel, project, memberId, completed, close }: {
   client: TeamClient; self: Self; channel: Channel; project: Device; memberId: string
-  version: number; latest?: number; completed: () => void; close: () => void
+  completed: () => void; close: () => void
 }) {
   const [first, capture] = useState<Result<"grant">>()
   const { data, error } = useTeamData(client, client.resource("grant", { memberId, projectId: project.id }),
     channel.directory, { onData: value => capture(old => old ?? value) })
-  const stale = first && (first.version !== version || first.project.revision !== project.revision ||
+  const stale = first && (first.project.revision !== project.revision || first.project.owner?.id !== project.owner?.id ||
     !first.member.active || first.member.id === self.member.id)
   if (!first || stale) {
     return (
@@ -185,10 +186,12 @@ function ProjectGrant({ client, self, channel, project, memberId, version, lates
       </Dialog>
     )
   }
+  const fresh = data && !error && data.project.revision === first.project.revision &&
+    data.project.owner?.id === first.project.owner?.id && data.project.bits === first.project.bits
   return (
     <Editor client={client} self={self} channel={channel} scope={first.project} completed={completed} close={close}
-      draft={{ action: { type: "edit", member: first.member }, version, administrators: 0 }}
-      version={error || latest !== version ? undefined : data?.version} entries={data ? [data.member] : undefined} />
+      draft={{ action: { type: "edit", member: first.member }, version: first.version, administrators: 0 }}
+      version={fresh ? data.version : undefined} entries={data ? [data.member] : undefined} />
   )
 }
 
@@ -225,13 +228,15 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const own = member?.id === self.member.id
   const [active, setActive] = useState(!!member?.active)
   const [role, setRole] = useState(member?.active ? member.role : "member")
-  const [changes, setChanges] = useState<Record<string, Granted>>({})
+  const [changes, setChanges] = useState<Record<string, GrantEdit>>({})
   const [name, setName] = useState("")
   const [device, setDevice] = useState("")
   const [proof, setProof] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<TeamProblem>()
-  const [review, setReview] = useState(false)
+  const [stale, block] = useState(false)
+  const [reviewed, setReviewed] = useState<Entry["impact"]>()
+  const review = !!reviewed
   const edit = action.type === "edit"
   const resetting = action.type === "reset" && !!member?.grantCount
   const pager = usePager()
@@ -240,39 +245,67 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const grants = useTeamData(client, (edit || resetting) && member && !scope ?
     client.resource("grants", { memberId: member.id }, query) : undefined, channel.directory, { onData: pager.received })
   const current = member && entries?.find(item => item.id === member.id)
-  const conflict = draft.version !== version || (!!member && member.impact.revision !== current?.impact.revision) ||
-    (!!grants.data && (draft.version !== grants.data.version || member?.impact.revision !== grants.data.member.impact.revision))
+  // Permission-only writes use the member and selected projects, not the
+  // version of unrelated invitations or registrations. The server checks
+  // every edited project, including those no longer on the visible page.
+  const accountChange = !!member && (member.active !== active || member.role !== role)
+  const directoryChanged = draft.version !== version || (!!grants.data && draft.version !== grants.data.version)
+  const observations = [current, grants.data?.member]
+  const memberChanged = !!member && ((!current && !grants.data) || observations.some(row =>
+    row && member.revision !== row.revision))
+  // Work can start between opening a directory and reading one member.
+  // Freeze the highest observed workload only when it is shown for review.
+  // A later work revision invalidates that exact confirmation.
+  let latestImpact = member?.impact
+  for (const row of observations) {
+    if (row && latestImpact && latestImpact.revision < row.impact.revision) latestImpact = row.impact
+  }
+  const impact = edit ? reviewed : member?.impact
+  const workChanged = !!impact && impact.revision !== latestImpact?.revision
+  const projectChanged = grants.data?.items.some(p => {
+    const original = changes[p.id]
+    return original && (original.revision !== p.revision || original.owner?.id !== p.owner?.id || original.before !== p.bits)
+  })
+  const accessChanged = stale || !version || memberChanged || !!projectChanged || ((!edit || accountChange) && directoryChanged)
+  const conflict = accessChanged || workChanged
   const lastAdmin = member?.role === "admin" && member.activated && member.active && draft.administrators === 1
   const unavailable = resetting && (!grants.data || !!grants.error)
   const changed = Object.values(changes)
-  const edited = member && (member.active !== active || member.role !== role || !!changed.length)
+  const edited = accountChange || !!changed.length
   const registration = action.type === "register"
   const proofRequired = client.requireAdminProof || action.type === "replace"
   const title = scope ? t("Edit access") : action.type === "reset" && !member?.activated ? t("New invitation") : titles[action.type]
   const change = useCallback((item: Granted, update: (bits: number) => number) => {
     setChanges(old => {
-      const bits = update(old[item.id]?.bits ?? item.bits)
+      const original = old[item.id] ?? { ...item, before: item.bits }
+      const bits = update(original.bits)
       const next = { ...old }
-      if (bits === item.bits) delete next[item.id]
-      else next[item.id] = { ...item, bits }
+      if (bits === original.before) delete next[item.id]
+      else next[item.id] = { ...original, bits }
       return next
     })
   }, [])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (busy || conflict || unavailable || error?.privateText || (edit && !edited)) return
-    if (edit && !review) { setReview(true); return }
+    if (edit && !review) { setReviewed(latestImpact); return }
     if (proofRequired && !proof.trim()) return
     setBusy(true)
     setError(undefined)
-    const guard = { ...(proofRequired ? { proof: proof.trim() } : {}), version: draft.version }
+    const verification = proofRequired ? { proof: proof.trim() } : {}
+    const guard = { ...verification, version: draft.version }
     try {
       switch (action.type) {
         case "edit": {
-          const grantChanges = own || !active ? undefined : Object.fromEntries(changed.map(p => [p.id, p.bits]))
-          const result = await write("editMember", { memberId: action.member.id }, {
-            ...guard, impact: action.member.impact, role, active, grantChanges,
-          })
+          const target = { ...verification, memberRevision: action.member.revision, impact: reviewed! }
+          const grants = Object.fromEntries(changed.map(p => [p.id, {
+            projectRevision: p.revision, ownerId: p.owner?.id ?? null, before: p.before, bits: p.bits,
+          }]))
+          const account = { version: draft.version, role }
+          const body: Body<"editMember"> = !active ? { ...target, account: { ...account, active: false } }
+            : accountChange ? { ...target, account: { ...account, active: true }, ...(changed.length ? { grants } : {}) }
+              : { ...target, grants }
+          const result = await write("editMember", { memberId: action.member.id }, body)
           completed(result.invitation ?? undefined)
           break
         }
@@ -293,7 +326,10 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           completed(await write("renewProject", { projectId: action.project.id }, { ...guard, projectRevision: action.project.revision }))
           break
       }
-    } catch (err) { setError(problemOf(err)); setProof(""); setBusy(false) }
+    } catch (err) {
+      if (edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")) block(true)
+      setError(problemOf(err)); setProof(""); setBusy(false)
+    }
   }
   return (
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
@@ -349,19 +385,20 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
             <div className="pt-stack pt-grant-pages" key={JSON.stringify(query)}>
               {grants.data?.items.map(p => (
                 <Grant key={p.id} project={p} bits={changes[p.id]?.bits ?? p.bits} change={change}
-                  disabled={own || !active || (!changes[p.id] && changed.length >= limits.grantChanges)} />
+                  disabled={own || !active || stale || memberChanged || !!projectChanged || (!changes[p.id] && changed.length >= limits.grantChanges)} />
               ))}
             </div>
           </>
         )}
         {review && (
           <>
-            <p>{active ? roleLabel(role) : t("Disabled")}</p>
+            {accountChange && <p>{active ? roleLabel(role) : t("Disabled")}</p>}
             {!active && <small>{t("Disabling clears the member’s administrator role and project permissions.")}</small>}
             {active && changed.map(p => (
               <div key={p.id}>
                 <strong><bdi>{p.device}</bdi> · <bdi>{p.name}</bdi></strong>
-                <p>{permissionList(p.bits)}</p>
+                <p>{t("Current permissions")} · {permissionList(p.before)}</p>
+                <p className="pt-proposed">{t("Proposed permissions")} · {permissionList(p.bits)}</p>
               </div>
             ))}
             {active && <small>{t("Other projects keep their current permissions.")}</small>}
@@ -398,16 +435,21 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         )}
         {action.type === "replace" && <p>{t("Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.")}</p>}
         {action.type === "revoke" && <p>{t("This disconnects the device and removes all project access. Running work may already have reached Pi.")}</p>}
-        {member && (review || !edit) && <div>
-          <p>{tpl`Running ${member.impact.running} · Pending ${member.impact.queued}`}</p>
+        {impact && <div>
+          <p>{tpl`Running ${impact.running} · Pending ${impact.queued}`}</p>
           <small>{t("This includes work the member approved for others. A stop request cannot undo work already performed.")}</small>
         </div>}
-        {proofRequired && (!edit || review) && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
-        {conflict ? <Problem problem={{ message: t("The server changed. Review the latest details and try again.") }} />
+        {proofRequired && !conflict && (!edit || review) && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {conflict ? <Problem problem={{ message: t("The server changed. Review the latest details and try again."), requestId: error?.requestId }} />
           : error && <Problem problem={error} />}
+        {review && workChanged && !accessChanged && (
+          <button type="button" className="pt-link" disabled={busy} onClick={() => {
+            setProof(""); setError(undefined); setReviewed(latestImpact)
+          }}>{t("Review changes")}</button>
+        )}
         <div className="pt-row">
           <button type="button" className="pt-action" disabled={busy} onClick={() => {
-            if (review && !conflict) { setReview(false); setProof(""); setError(undefined) } else close()
+            if (review && !conflict) { setReviewed(undefined); setProof(""); setError(undefined) } else close()
           }}>{review && !conflict ? t("Back") : t("Cancel")}</button>
           <button type="submit" className="pt-action primary" disabled={busy || conflict || unavailable || error?.privateText || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
             {busy ? t("Saving…") : edit ? review ? t("Apply changes") : t("Review changes") : title}
