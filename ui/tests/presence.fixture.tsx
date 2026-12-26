@@ -22,9 +22,9 @@ window.setInterval = ((fn: TimerHandler, delay: number, ...args: unknown[]) => {
   intervals.set(id, delay)
   return id
 }) as typeof window.setInterval
-window.clearInterval = (id?: number) => {
+window.clearInterval = id => {
   clear(id)
-  if (id !== undefined) intervals.delete(id)
+  if (typeof id === "number") intervals.delete(id)
 }
 
 function Badge({ turnEnd, enabled, awayOnly, waiting }: {

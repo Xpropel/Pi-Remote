@@ -4,13 +4,14 @@ import { build } from "vite"
 
 /** Compile only the test entry in memory. Unhandled network requests stay
  * blocked, including on fixture pages using the native platform adapters. */
-export function browserFixture(entry: string, openDefault = false) {
+export function browserFixture(entry: string, { openDefault = false, development = false } = {}) {
   let styles = ""
   const files = new Map<string, string | Buffer>()
   test.beforeAll(async () => {
     const root = resolve(import.meta.dirname, "..")
     const result = await build({
       root, configFile: false, publicDir: false, logLevel: "error",
+      define: development ? { "process.env.NODE_ENV": JSON.stringify("development") } : undefined,
       resolve: { alias: { "@": resolve(root, "src") } },
       build: { write: false, target: "esnext", rolldownOptions: {
         input: resolve(root, "tests", entry),

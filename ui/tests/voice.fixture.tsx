@@ -3,7 +3,7 @@ import { useVoiceDictation } from "../src/pi/hooks/useVoiceDictation"
 import { DesktopSttSettingsRows, MobileSttSettingsRows } from "../src/pi/settings/pages/SttSection"
 import { SettingsProvider } from "../src/pi/settings/SettingsContext"
 import type { SettingsContextValue } from "../src/pi/settings/types"
-import { notifySttConfigChanged, type SttConfigSnapshot } from "../src/relay/stt"
+import { notifySttConfigChanged, type SttProviderSummary } from "../src/relay/stt"
 
 const relayUrl = "ws://127.0.0.1/"
 const token = "speech-fixture"
@@ -80,10 +80,15 @@ export function SpeechSettings({ mobile }: { mobile: boolean }) {
     p: { relay: { relayUrl, token, authed: true, browserOnline: true, settingsSession: { id: String(login) } } },
     act: { notify: () => {} },
   } as unknown as SettingsContextValue
+  const provider = (id: string, name: string): SttProviderSummary => ({
+    id, name, protocol: "openai_whisper", baseUrl: "http://127.0.0.1/", model: "standard",
+    models: ["standard"], prompt: "", builtin: false, hasApiKey: false, apiKeyHint: null, keySource: null,
+  })
   const switchDefault = () => notifySttConfigChanged({
     configured: false, activeProviderId: "next", updatedAt: 200,
-    providers: [{ id: "first", name: "Provider", models: [] }, { id: "next", name: "Second", models: [] }],
-  } as SttConfigSnapshot, { relayUrl, token })
+    providers: [provider("first", "Provider"), provider("next", "Second")],
+    maxBytes: 8_388_608, maxDurationSec: 90, protocols: [],
+  }, { relayUrl, token })
   return <SettingsProvider {...context}>
     <button onClick={() => signIn(n => n + 1)}>New login</button>
     <button onClick={switchDefault}>Change default</button>

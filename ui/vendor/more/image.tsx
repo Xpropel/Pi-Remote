@@ -1,7 +1,7 @@
 "use client"
 
 import { cn } from "@/lib/utils"
-import { useEffect, useState, type ImgHTMLAttributes } from "react"
+import { useCallback, type ImgHTMLAttributes } from "react"
 
 export type GeneratedImageLike = {
   base64?: string
@@ -32,25 +32,22 @@ export const Image = ({
   alt,
   ...props
 }: ImageProps) => {
-  const [objectUrl, setObjectUrl] = useState<string | undefined>(undefined)
-
-  useEffect(() => {
-    if (uint8Array && mediaType) {
-      const blob = new Blob([uint8Array as BlobPart], { type: mediaType })
-      const url = URL.createObjectURL(blob)
-      setObjectUrl(url)
-      return () => {
-        URL.revokeObjectURL(url)
-      }
+  const src = getImageSrc({ base64, mediaType })
+  const bytes = !src && mediaType ? uint8Array : undefined
+  // The mounted img owns its URL. Assign it before paint and revoke it on
+  // replacement or unmount. A data URI never needs a parallel blob.
+  const attach = useCallback((image: HTMLImageElement | null) => {
+    if (!image || !bytes) return
+    const blob = new Blob([bytes as BlobPart], { type: mediaType })
+    const url = URL.createObjectURL(blob)
+    image.src = url
+    return () => {
+      if (image.getAttribute("src") === url) image.removeAttribute("src")
+      URL.revokeObjectURL(url)
     }
-    setObjectUrl(undefined)
-    return
-  }, [uint8Array, mediaType])
+  }, [bytes, mediaType])
 
-  const base64Src = getImageSrc({ base64, mediaType })
-  const src = base64Src ?? objectUrl
-
-  if (!src) {
+  if (!src && !bytes) {
     return (
       <div
         aria-label={alt}
@@ -66,6 +63,7 @@ export const Image = ({
 
   return (
     <img
+      ref={attach}
       src={src}
       alt={alt}
       className={cn("h-auto max-w-full overflow-hidden rounded-md", className)}

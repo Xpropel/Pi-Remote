@@ -3,7 +3,7 @@ import { browserFixture } from "./browserFixture"
 
 // Render real settings and event handlers. Hold the device responses until
 // after a navigation that reuses a local device ID on another server.
-browserFixture("lifecycle.fixture.tsx", true)
+browserFixture("lifecycle.fixture.tsx", { openDefault: true })
 
 for (const action of ["finish", "reject"]) {
   test("a late sleep-prevention " + action + " cannot settle a different computer's save", async ({ page }) => {

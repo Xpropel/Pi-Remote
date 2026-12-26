@@ -5,9 +5,9 @@ import {
   Children,
   cloneElement,
   createContext,
-  useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
 } from "react"
@@ -39,59 +39,54 @@ function FileUpload({
 }: FileUploadProps) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [isDragging, setIsDragging] = useState(false)
-  const dragCounter = useRef(0)
-
-  const handleFiles = useCallback(
-    (files: FileList) => {
-      const newFiles = Array.from(files)
-      if (multiple) {
-        onFilesAdded(newFiles)
-      } else {
-        onFilesAdded(newFiles.slice(0, 1))
-      }
-    },
-    [multiple, onFilesAdded]
-  )
+  const handleFiles = (files: FileList) => {
+    if (disabled || files.length === 0) return
+    onFilesAdded(multiple ? Array.from(files) : [files[0]])
+  }
+  const receiveDrop = useEffectEvent(handleFiles)
 
   useEffect(() => {
+    if (disabled) return
+    let depth = 0
+    const carryingFiles = (e: DragEvent) => e.dataTransfer?.types.includes("Files") || e.dataTransfer?.files.length
     const handleDrag = (e: DragEvent) => {
+      if (!carryingFiles(e)) return false
       e.preventDefault()
       e.stopPropagation()
+      return true
     }
-
+    const reset = () => {
+      if (depth) setIsDragging(false)
+      depth = 0
+    }
     const handleDragIn = (e: DragEvent) => {
-      handleDrag(e)
-      dragCounter.current++
-      if (e.dataTransfer?.items.length) setIsDragging(true)
+      if (!handleDrag(e)) return
+      if (depth++ === 0) setIsDragging(true)
     }
-
-    const handleDragOut = (e: DragEvent) => {
-      handleDrag(e)
-      dragCounter.current--
-      if (dragCounter.current === 0) setIsDragging(false)
+    const handleDragOut = () => {
+      if (depth === 1) reset()
+      else if (depth > 1) depth--
     }
-
     const handleDrop = (e: DragEvent) => {
-      handleDrag(e)
-      setIsDragging(false)
-      dragCounter.current = 0
-      if (e.dataTransfer?.files.length) {
-        handleFiles(e.dataTransfer.files)
-      }
+      reset()
+      if (handleDrag(e) && e.dataTransfer) receiveDrop(e.dataTransfer.files)
     }
 
     window.addEventListener("dragenter", handleDragIn)
     window.addEventListener("dragleave", handleDragOut)
     window.addEventListener("dragover", handleDrag)
     window.addEventListener("drop", handleDrop)
+    window.addEventListener("dragend", reset)
 
     return () => {
       window.removeEventListener("dragenter", handleDragIn)
       window.removeEventListener("dragleave", handleDragOut)
       window.removeEventListener("dragover", handleDrag)
       window.removeEventListener("drop", handleDrop)
+      window.removeEventListener("dragend", reset)
+      reset()
     }
-  }, [handleFiles, onFilesAdded, multiple])
+  }, [disabled])
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.length) {
@@ -131,7 +126,10 @@ function FileUploadTrigger({
   ...props
 }: FileUploadTriggerProps) {
   const context = useContext(FileUploadContext)
-  const handleClick = () => context?.inputRef.current?.click()
+  const disabled = context?.disabled || props.disabled
+  const handleClick = () => {
+    if (!disabled) context?.inputRef.current?.click()
+  }
 
   if (asChild) {
     const child = Children.only(children) as React.ReactElement<
@@ -140,9 +138,11 @@ function FileUploadTrigger({
     return cloneElement(child, {
       ...props,
       role: "button",
+      "aria-disabled": disabled,
       className: cn(className, child.props.className),
       onClick: (e: React.MouseEvent) => {
         e.stopPropagation()
+        if (disabled) { e.preventDefault(); return }
         handleClick()
         child.props.onClick?.(e as React.MouseEvent<HTMLElement>)
       },
@@ -155,6 +155,7 @@ function FileUploadTrigger({
       className={className}
       onClick={handleClick}
       {...props}
+      disabled={disabled}
     >
       {children}
     </button>
@@ -165,14 +166,7 @@ type FileUploadContentProps = React.HTMLAttributes<HTMLDivElement>
 
 function FileUploadContent({ className, ...props }: FileUploadContentProps) {
   const context = useContext(FileUploadContext)
-  const [mounted, setMounted] = useState(false)
-
-  useEffect(() => {
-    setMounted(true)
-    return () => setMounted(false)
-  }, [])
-
-  if (!context?.isDragging || !mounted || context?.disabled) {
+  if (!context?.isDragging || context.disabled || typeof document === "undefined") {
     return null
   }
 
