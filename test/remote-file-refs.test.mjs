@@ -13,6 +13,7 @@ import {
   normalizeFileTarget,
   parseFileLinkTarget,
   parseFileTarget,
+  fileRefChoices,
   resolveFileRefFromItems,
   resolveRelativeFilePath,
   splitBareFileRefs,
@@ -188,6 +189,27 @@ describe("ui/src/shell/filePreview.ts: file reference parsing and bare path dete
       const out = splitBareFileRefs(plain)
       assert.equal(out.filter((s) => s.kind === "file").length, 0, `should not match file: ${plain}`)
     }
+  })
+
+  test("short citations are bound to the reply, block, and turn that supplied them", () => {
+    const read = path => ({ kind: "tool", input: { path } })
+    const items = [
+      { kind: "user", key: "q1" },
+      { kind: "assistant", key: "a1", blocks: [read("alpha/index.ts"), { kind: "text" }, read("later/index.ts")] },
+      { kind: "user", key: "q2" },
+      { kind: "assistant", key: "tools", blocks: [read("beta/index.ts")] },
+      { kind: "assistant", key: "a2", blocks: [{ kind: "text" }] },
+    ]
+    const first = { itemKey: "a1", blockIndex: 1 }
+    const second = { itemKey: "a2", blockIndex: 0 }
+    assert.deepEqual(fileRefChoices("index.ts:2-4", items, first), ["alpha/index.ts#L2-L4"])
+    assert.deepEqual(fileRefChoices("index.ts:2", items, second), ["beta/index.ts#L2"])
+    assert.deepEqual(fileRefChoices("index.ts", items, { itemKey: "evicted", blockIndex: 0 }), ["index.ts"])
+    items[3].blocks.push(read("gamma/index.ts"), read("beta/index.ts"))
+    assert.deepEqual(fileRefChoices("index.ts:2", items, second).sort(), ["beta/index.ts#L2", "gamma/index.ts#L2"])
+    assert.deepEqual(fileRefChoices("./index.ts:2", items, second), ["./index.ts#L2"])
+    assert.deepEqual(fileRefChoices("alpha/index.ts:2", items, second), ["alpha/index.ts#L2"])
+    assert.equal(resolveFileRefFromItems("index.ts", items, second), "index.ts")
   })
 
   test("resolveRelativeFilePath and resolveFileRefFromItems resolve relative paths and short filenames", () => {
@@ -570,7 +592,7 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
     assert.match(container, /forceRefresh: true/)
 
     const transcript = readSource("ui/src/pi/containers/TranscriptContainer.tsx")
-    assert.match(transcript, /resolveFileRefFromItems\(path, itemsRef\.current\)/)
+    assert.match(transcript, /fileRefChoices\(path, itemsRef\.current, origin\)/)
 
     const relay = readSource("ui/src/relay/useRelay.ts")
     assert.match(relay, /runDeviceCommand\(deviceId, "get_file", args\)/)

@@ -12,7 +12,7 @@ import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
 import { hapticSelection } from "@/platform/haptics"
 import { parseStreamingTail, splitStreamingMarkdown } from "@/components/ui/streaming-markdown-core"
 import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarget, splitBareFileRefs } from "@/shell/filePreview"
-import { usePiTranscriptActions } from "./actions"
+import { FileRefOriginContext, usePiTranscriptActions } from "./actions"
 import { PiDisclosure } from "./PiCard"
 import { PiCodeBlock } from "./PiCodeBlock"
 import { closeOpenMarkdown, stableChunksOf } from "./streamChunks"
@@ -45,6 +45,7 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
   const nested = useContext(InsideFileLinkContext)
   const isStatic = usePiStatic()
   const open = actions?.openFile
+  const origin = useContext(FileRefOriginContext)
   const target = formatFileTarget(path, line, endLine)
   const lineSuffix = formatChipLineSuffix(line, endLine)
   const lineBadge = formatCitationLineBadge(line, endLine)
@@ -68,7 +69,7 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
         open
           ? () => {
               hapticSelection()
-              open(target)
+              open(target, origin)
             }
           : undefined
       }

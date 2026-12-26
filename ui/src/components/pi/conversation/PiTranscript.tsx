@@ -21,7 +21,7 @@ import { usePiStatic } from "@/components/pi/shared/layers"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { usePiStickToBottom } from "@/pi/hooks/usePiStickToBottom"
 import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, showEarlierText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
-import { PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
+import { FileRefOriginContext, PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
 import { PiSelectionToolbar } from "./PiSelectionToolbar"
@@ -670,18 +670,18 @@ function AssistantView({
       placeSub()
       const maxHeight = phone ? 220 : 180
       out.push(
-        b.prose ? (
-          <PiProse key={key} nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
-        ) : (
-          // Production (P5.4): text blocks are raw Markdown rendered with react-markdown; active tail streams (unclosed fences stay plain text).
-          <PiProse
-            key={key}
-            markdown={b.text}
-            streaming={isLiveTail(blocks, i, item.live)}
-            cut={i === cutAt}
-            fold={fold.has(key) ? { maxHeight } : foldLong ? { maxHeight, auto: true } : undefined}
-          />
-        ),
+        <FileRefOriginContext.Provider key={key} value={{ itemKey: item.key, blockIndex: i }}>
+          {b.prose ? (
+            <PiProse nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
+          ) : (
+            <PiProse
+              markdown={b.text}
+              streaming={isLiveTail(blocks, i, item.live)}
+              cut={i === cutAt}
+              fold={fold.has(key) ? { maxHeight } : foldLong ? { maxHeight, auto: true } : undefined}
+            />
+          )}
+        </FileRefOriginContext.Provider>,
       )
       i++
       continue

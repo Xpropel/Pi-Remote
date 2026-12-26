@@ -39,8 +39,9 @@ import { forkedSessionRow } from "@/relay/useRelay"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useSessionLaunching } from "@/pi/model/sessionLaunch"
 import type { Item } from "@/relay/transcript"
-import { resolveFileRefFromItems } from "@/shell/filePreview"
-import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
+import { fileRefChoices } from "@/shell/filePreview"
+import { PiDialog } from "@/components/pi/shared/PiOverlay"
+import { openPiDialog, piLayoutOf, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
 import { commandErrorText, openQueueEdit, runRegenerateNow, useLegacyStyle } from "./cShared"
 import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
 import { t, tpl } from "../../i18n/index.ts"
@@ -245,9 +246,15 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     lazyTargetPathRef.current = lazyTargetPath
     legacyRef.current = legacy
   }, [relay.busy, lazyTargetPath, legacy])
+  const [choices, setChoices] = useState<string[]>([])
+  useEffect(() => setChoices([]), [roomId, relay.relayUrl])
   const actions = useMemo<PiTranscriptActions>(
     () => ({
-      openFile: (path) => act.openFile(resolveFileRefFromItems(path, itemsRef.current)),
+      openFile: (path, origin) => {
+        const targets = fileRefChoices(path, itemsRef.current, origin)
+        if (targets.length > 1) setChoices(targets)
+        else act.openFile(targets[0])
+      },
       retrySend,
       // F4: queued-bubble actions. Send-now shares the queue panel's lock
       // and honors the same "send-now behavior" preference; cancel drops
@@ -433,6 +440,19 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           )}
           {missingHistory && <div>{t("Some messages could not be saved on the relay. Check the original session on your computer.")}</div>}
         </div>
+      )}
+      {choices.length > 1 && (
+        <PiDialog title={t("Open file")} viewport={piLayoutOf(variant)} open onOpenChange={open => { if (!open) setChoices([]) }}>
+          <div className="flex flex-col gap-1">
+            {choices.map(target => (
+              <button type="button" key={target} dir="auto"
+                className="min-h-11 rounded-lg px-3 py-2 text-left font-mono text-sm wrap-anywhere hover:bg-(--cw-surface-hover)"
+                onClick={() => { setChoices([]); act.openFile(target) }}>
+                {target}
+              </button>
+            ))}
+          </div>
+        </PiDialog>
       )}
       <PiTranscript
         ref={stickRef}

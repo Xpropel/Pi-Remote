@@ -11,7 +11,7 @@ const reply = [
   "```txt\nnot-clickable.csv\n```",
 ].join("\n\n")
 
-async function personal(page: Page, native: boolean, content = reply) {
+async function personal(page: Page, native: boolean, content: string | Record<string, unknown>[] = reply) {
   const reads: string[] = []
   await page.addInitScript(native => {
     if (native) {
@@ -36,7 +36,7 @@ async function personal(page: Page, native: boolean, content = reply) {
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({ type: "snapshot", room, rev: "first", seq: 0, busy: false, messages: [
           { role: "user", content: "Show the review files", timestamp: Date.now() - 2000 },
-          { role: "assistant", content, timestamp: Date.now() },
+          ...(Array.isArray(content) ? content : [{ role: "assistant", content, timestamp: Date.now() }]),
         ] })
       } else if (type === "command" && command === "get_file") {
         reads.push(args.path)
@@ -58,6 +58,32 @@ async function personal(page: Page, native: boolean, content = reply) {
 }
 
 for (const layout of ["desktop", "Android"] as const) {
+  for (const ambiguous of [false, true]) {
+    test(layout + " file links stay with their source turn" + (ambiguous ? " and offer a choice for duplicate paths" : ""), async ({ page }) => {
+      const phone = layout === "Android"
+      await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1440, height: 900 })
+      const read = (dir: string) => [
+        { role: "assistant", content: [{ type: "toolCall", id: dir, name: "read", arguments: { path: dir + "/index.ts" } }] },
+        { role: "toolResult", toolCallId: dir, toolName: "read", content: [{ type: "text", text: dir }] },
+      ]
+      const reads = await personal(page, phone, [
+        ...read("alpha"), ...(ambiguous ? read("gamma") : []),
+        { role: "assistant", content: "First \`index.ts:2-3\`" },
+        { role: "user", content: "Second project" },
+        ...read("beta"), { role: "assistant", content: "Second \`index.ts:4\`" },
+      ].map((item, i) => ({ ...item, timestamp: Date.now() + i })))
+      await page.locator('[data-pi-citation-pill][title="index.ts:2-3"]').click()
+      if (ambiguous) {
+        const picker = page.getByRole("dialog")
+        await expect(picker).toContainText("gamma/index.ts")
+        await expect(picker).not.toContainText("beta/index.ts")
+        expect(reads).toEqual([])
+        await picker.getByRole("button", { name: /alpha\/index\.ts/ }).click()
+      }
+      await expect.poll(() => reads.at(-1)).toBe("alpha/index.ts")
+    })
+  }
+
   test(layout + " file references have type-specific icons and preserve the selected path", async ({ page }) => {
     const phone = layout === "Android"
     await page.setViewportSize(phone ? { width: 360, height: 800 } : { width: 1440, height: 900 })

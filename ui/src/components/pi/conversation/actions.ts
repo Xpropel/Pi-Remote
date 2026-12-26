@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react"
+import type { FileRefOrigin } from "@/shell/filePreview"
 import { dataUrlFor } from "@/conversation/remoteImage"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
@@ -19,7 +20,7 @@ export type PiImageLoad = {
 
 export interface PiTranscriptActions {
   /** File reference inside prose (FileChip / path-like inline code): open file pane. */
-  openFile?: (path: string) => void
+  openFile?: (path: string, origin?: FileRefOrigin) => void
   /** A scoped viewer can restrict references to its explicitly shared files. */
   canOpenFile?: (path: string) => boolean
   /** User card "Send failed · Retry". */
@@ -45,6 +46,7 @@ export interface PiTranscriptActions {
   quoteSelection?: (text: string) => void
 }
 
+export const FileRefOriginContext = createContext<FileRefOrigin | undefined>(undefined)
 export const PiTranscriptActionsContext = createContext<PiTranscriptActions | null>(null)
 
 /** Read transcript callbacks inside leaf widgets; null in static mode or outside a transcript. */
