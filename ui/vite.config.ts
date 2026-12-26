@@ -3,6 +3,7 @@ import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { defineConfig, type Plugin } from "vite"
 import { piI18n } from "./i18n-plugin.ts"
+import { DATA_PROTOCOL } from "./src/relay/data/contract.generated.ts"
 
 /**
  * Build entry points (impl plan D1, D6):
@@ -88,8 +89,12 @@ function personalEntryHint(): Plugin {
     apply: "build",
     transformIndexHtml(_html, { bundle }) {
       const entry = Object.values(bundle ?? {}).find(item => item.type === "chunk" && item.name === "PiApp")
-      if (!entry) return
-      return [{ tag: "meta", attrs: { name: "pi-personal-entry", content: entry.fileName }, injectTo: "head" }]
+      // An installer can check the actual viewer before switching sites,
+      // including an offline rollback with no source checkout available.
+      const info = (name: string, content: string) => ({ tag: "meta", attrs: { name, content }, injectTo: "head" as const })
+      const tags = [info("pi-relay-protocol", String(DATA_PROTOCOL))]
+      if (entry) tags.push(info("pi-personal-entry", entry.fileName))
+      return tags
     },
   }
 }

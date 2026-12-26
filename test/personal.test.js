@@ -27,6 +27,8 @@ function fixture(t) {
     "": spec, "node_modules/ws": { version: "8.22.0" },
   } }));
   const ui = path.join(root, "ui");
+  fs.mkdirSync(path.join(ui, "src/relay/data"), { recursive: true });
+  fs.writeFileSync(path.join(ui, "src/relay/data/contract.generated.ts"), "export const DATA_PROTOCOL = 5 as const\n");
   fs.writeFileSync(path.join(ui, "index.html"), "<html>Pi-Remote</html>");
   fs.writeFileSync(path.join(ui, "package.json"), "{}");
   fs.writeFileSync(path.join(ui, "package-lock.json"), '{"packages":{}}');
@@ -36,7 +38,7 @@ function fixture(t) {
       const dest = args[args.indexOf("--outDir") + 1];
       fs.mkdirSync(path.join(dest, "assets"), { recursive: true });
       fs.writeFileSync(path.join(dest, "assets/app.js"), "ready");
-      fs.writeFileSync(path.join(dest, "index.html"), '<script type="module" src="/assets/app.js"></script>');
+      fs.writeFileSync(path.join(dest, "index.html"), '<meta name="pi-relay-protocol" content="5"><script type="module" src="/assets/app.js"></script>');
       return;
     }
     if (path.basename(dir) === "ui") {
@@ -302,7 +304,7 @@ function releaseFixture(t) {
     fs.writeFileSync(path.join(dest, "assets/entry-" + name + ".js"), "entry-" + name);
     fs.writeFileSync(path.join(dest, "assets/late-" + name + ".js"), "late-" + name);
     fs.writeFileSync(path.join(dest, "favicon.svg"), name);
-    fs.writeFileSync(path.join(dest, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-' + name + '.js"></script>');
+    fs.writeFileSync(path.join(dest, "index.html"), '<title>Pi-Remote</title><meta name="pi-relay-protocol" content="5"><script src="/assets/entry-' + name + '.js"></script>');
   };
   const install = (args = [], runner = build) => configure({ root, env, args, write() {}, run: runner, inspectPi });
   version("first123");
@@ -342,6 +344,68 @@ test("web lifecycle: preserve the previous build for an open tab, recover missin
   assert.equal(read(asset("next2222")), "user modified this");
   assert.equal(read(local), "private customization");
   assert.equal(fs.readdirSync(path.join(root, ".personal-web")).filter(n => /^[0-9a-f]{64}$/.test(n)).length, 2);
+});
+
+test("web rollback refuses a pre-installation site of unknown protocol without losing the old files", t => {
+  const { root, setup } = fixture(t);
+  const web = path.join(root, "web");
+  const index = path.join(web, "index.html");
+  fs.mkdirSync(path.join(web, "assets"), { recursive: true });
+  fs.writeFileSync(index, '<title>Pi-Remote</title><script src="/assets/app-old00000.js"></script>');
+  fs.writeFileSync(path.join(web, "assets/app-old00000.js"), "old viewer");
+  setup();
+  const stateFile = path.join(root, ".personal-web/state.json");
+  const before = fs.readFileSync(stateFile);
+  const entry = fs.readFileSync(index);
+  assert.throws(() => setup(["--rollback-web"]), /protocol 5.*kept/i);
+  assert.deepEqual(fs.readFileSync(stateFile), before);
+  assert.deepEqual(fs.readFileSync(index), entry);
+  assert.equal(fs.readFileSync(path.join(web, "assets/app-old00000.js"), "utf8"), "old viewer");
+  setup(["--check"]);
+});
+
+test("web rollback checks the target version even without sources and ignores an incompatible hold", t => {
+  const { root, ui, read, index, install, version } = releaseFixture(t);
+  const stateFile = path.join(root, ".personal-web/state.json");
+  version("next2222");
+  install();
+  const state = JSON.parse(read(stateFile));
+  const { source } = state.current;
+  fs.renameSync(ui, ui + "-offline");
+  for (const proto of [undefined, 4, "5", 6]) {
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state, previous: { ...state.previous, proto } }));
+    const before = read(stateFile);
+    assert.throws(() => install(["--rollback-web"]), /protocol 5.*kept/i);
+    assert.equal(read(stateFile), before);
+    assert.match(read(index), /next2222/);
+  }
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  fs.renameSync(ui + "-offline", ui);
+  install(["--rollback-web"]);
+  assert.match(read(index), /first123/);
+  const old = JSON.parse(read(stateFile));
+  assert.equal(old.hold, source);
+  delete old.current.proto;
+  fs.writeFileSync(stateFile, JSON.stringify(old));
+  assert.throws(() => install(["--check"]), /web app/i);
+  install();
+  assert.match(read(index), /next2222/);
+  install(["--check"]);
+});
+
+test("a mismatched viewer contract cannot be built or certified as a compatible rollback", t => {
+  const { root, ui, read, index, install, builds } = releaseFixture(t);
+  const stateFile = path.join(root, ".personal-web/state.json");
+  const before = read(stateFile);
+  const file = path.join(ui, "src/relay/data/contract.generated.ts");
+  for (const version of [4, 6, null]) {
+    if (version) fs.writeFileSync(file, "export const DATA_PROTOCOL = " + version + " as const\r\n");
+    else fs.unlinkSync(file);
+    assert.throws(() => install(["--rebuild"]), /web.*protocol 5/i);
+    assert.equal(read(stateFile), before);
+    assert.match(read(index), /first123/);
+    assert.equal(builds.length, 1);
+  }
 });
 
 test("web lifecycle: reject source changes during compilation and roll back a failed index rename", t => {
@@ -977,7 +1041,7 @@ function bundledFixture(t) {
   const receipt = path.join(root, "deploy", "web-build.json");
   const late = path.join(web, "assets/secondary-12345678.js");
   fs.mkdirSync(path.join(web, "assets"), { recursive: true });
-  fs.writeFileSync(path.join(web, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-bundle123.js"></script>');
+  fs.writeFileSync(path.join(web, "index.html"), '<title>Pi-Remote</title><meta name="pi-relay-protocol" content="5"><script src="/assets/entry-bundle123.js"></script>');
   fs.writeFileSync(path.join(web, "assets/entry-bundle123.js"), "bundle");
   fs.writeFileSync(late, "secondary");
   fs.mkdirSync(path.join(root, "ui", "public"));
@@ -1019,7 +1083,7 @@ function overlayDeviceArchive(t) {
   fs.writeFileSync(path.join(incoming, "ui/index.html"), "updated source");
   const next = path.join(incoming, "web");
   fs.mkdirSync(path.join(next, "assets"), { recursive: true });
-  fs.writeFileSync(path.join(next, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-second123.js"></script>');
+  fs.writeFileSync(path.join(next, "index.html"), '<title>Pi-Remote</title><meta name="pi-relay-protocol" content="5"><script src="/assets/entry-second123.js"></script>');
   fs.writeFileSync(path.join(next, "assets/entry-second123.js"), "second entry");
   fs.writeFileSync(path.join(next, "assets/worker-second123.js"), "new worker");
   fs.writeFileSync(path.join(next, "favicon.svg"), "mark");

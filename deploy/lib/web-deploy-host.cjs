@@ -57,12 +57,21 @@ function inventory(root, strict = true) {
   return files.sort();
 }
 
+// Read the marker emitted by the production build. A healthy relay alone
+// says nothing about the viewer in a previous or manually copied site.
+const VIEWER_PROTOCOL = 5;
+function hasViewerProtocol(html, expected = VIEWER_PROTOCOL) {
+  const tags = html.replace(/<!--[\s\S]*?-->/g, "").match(/<meta name="pi-relay-protocol"[^>]*>/g);
+  return tags?.length === 1 && tags[0] === `<meta name="pi-relay-protocol" content="${expected}">`;
+}
+
 function checks(root, files = inventory(root)) {
   const names = new Set(files);
   for (const name of ["index.html", "favicon.svg", "verify.html"]) {
     if (!names.has(name)) fail("The viewer package is incomplete.");
   }
   const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  if (!hasViewerProtocol(html)) fail(`The viewer must be built for protocol ${VIEWER_PROTOCOL}. Deploy a matching build.`);
   const refs = new Set([...html.matchAll(/(?:src|href)=["']\/(assets\/[^"']+)["']/g)].map(m => m[1]));
   if (![...refs].some(n => n.endsWith(".js")) || ![...refs].some(n => n.endsWith(".css")) ||
       [...refs].some(n => !asset.test(n) || !names.has(n))) fail("Missing entry assets in the viewer package.");
@@ -121,7 +130,7 @@ async function verify(base, samples) {
   }
   try {
     const health = JSON.parse((await read("healthz", 65536)).toString("utf8"));
-    if (health?.ok !== true || health.proto !== 5) fail("A protocol 5 relay is required.");
+    if (health?.ok !== true || health.proto !== VIEWER_PROTOCOL) fail(`A protocol ${VIEWER_PROTOCOL} relay is required.`);
     for (let i = 0; i < samples.length; i += 4) {
       await Promise.all(samples.slice(i, i + 4).map(async row => {
         const bytes = await read(row.name, row.size);
@@ -453,4 +462,4 @@ if (require.main === module) {
     process.exitCode = 1;
   }).finally(() => process.stdin.destroy());
 }
-module.exports = { digest, inventory, checks, verify, loopback, recover, publish };
+module.exports = { digest, inventory, checks, verify, loopback, recover, publish, hasViewerProtocol };

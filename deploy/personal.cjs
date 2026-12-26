@@ -48,7 +48,7 @@ npm run personal -- --relocate
 npm run personal -- --rebuild
   Rebuild web assets from this checkout.
 npm run personal -- --rollback-web
-  Restore the previous web app without changing Pi or credentials.`;
+  Restore the previous compatible web app without changing Pi or credentials.`;
 
 function readyNode(value) {
   const [major, minor] = value.split(".").map(Number);

@@ -4,7 +4,7 @@
 
 > **Contract delta** shared by all endpoints. Defines added and updated frames, commands, error codes, state machines, and parameters.
 > Existing session frames (`snapshot` / `room_event` / `command` / `ack` / `room_list` / `usage_state` …) are **unchanged** unless noted.
-> This content has been merged into `readyUI/data-interface.md` (v3.1); day-to-day development should reference that file. This doc retains the design background for the delta.
+> This change was incorporated in the archived v3.1 interface. The following sections retain its original design background.
 
 ## 0. Design Constraints (Common Rules)
 

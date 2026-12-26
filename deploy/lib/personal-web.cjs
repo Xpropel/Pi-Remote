@@ -1,6 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { proto } = require("../../protocol/v5.json");
 const { spawnSync } = require("node:child_process");
 const { hash, tree, stateOf, release, manifest, corresponds, webReady, saveRelease, activate, rollbackWeb } = require("./web-releases.cjs");
 
@@ -11,14 +12,22 @@ function inputs(root) {
   for (const folder of ["src", "public", "vendor"]) {
     names.push(...tree(path.join(ui, folder)).map(key => folder + "/" + key));
   }
+  let viewerProtocol;
   const records = names.sort().map(name => {
     const file = path.join(ui, name);
     if (!fs.lstatSync(file).isFile()) throw new Error("Unexpected link in web build inputs. Check the source directory.");
-    return [name, hash(fs.readFileSync(file))];
+    const bytes = fs.readFileSync(file);
+    if (name === "src/relay/data/contract.generated.ts") {
+      viewerProtocol = /^export const DATA_PROTOCOL = (\d+) as const;?\r?$/m.exec(bytes.toString("utf8"))?.[1];
+    }
+    return [name, hash(bytes)];
   });
   const packages = records.filter(([name]) => name === "package.json" || name === "package-lock.json");
   if (packages.length !== 2 || !names.includes("index.html")) {
     throw new Error("The UI sources are incomplete. Restore ui/index.html, ui/package.json and ui/package-lock.json.");
+  }
+  if (viewerProtocol !== String(proto)) {
+    throw new Error(`The web sources must include the viewer contract for protocol ${proto}. Restore ui/ from the same release as the relay.`);
   }
   return { names, source: hash(JSON.stringify(records)), dependencies: hash(JSON.stringify(packages)) };
 }
@@ -30,7 +39,7 @@ function inputs(root) {
 const receipt = root => path.join(root, "deploy", "web-build.json");
 function bundleInventory(root, snapshot = inputs(root), selected = null) {
   const output = path.join(root, "web");
-  if (!webReady(output, selected)) throw new Error("The packaged web app is incomplete.");
+  if (!webReady(output, selected, true)) throw new Error(`The packaged web app is incomplete or incompatible with protocol ${proto}.`);
   const assets = new Set(snapshot.names.filter(name => name.startsWith("public/")).map(name => name.slice(7)));
   const names = tree(output).filter(name => !selected || selected.has(name));
   const files = names.map(name => {
@@ -68,13 +77,13 @@ function inspectWeb(root) {
   const snapshot = inputs(root);
   const current = state.current;
   const web = path.join(root, "web");
-  const changed = !current || (current.source !== snapshot.source && state.hold !== snapshot.source);
+  const changed = current?.proto !== proto || (current.source !== snapshot.source && state.hold !== snapshot.source);
   let files;
   if (current) {
     try { files = manifest(root, current); }
     catch { /* Neither tree can be trusted without its inventory. Rebuild from source. */ }
   }
-  const intact = !!files && webReady(web) && corresponds(web, files);
+  const intact = !!files && webReady(web, null, true) && corresponds(web, files);
   const saved = !!files && corresponds(path.join(release(root, current.id), "web"), files);
   const bundled = !state.pending && changed ? packagedWeb(root, snapshot, !!current) : undefined;
   return { state, snapshot, files, changed, intact, saved, bundled, ready: !state.pending && !changed && intact && saved };
@@ -180,8 +189,8 @@ function previousInstall(root, dependencies, damaged = false) {
     throw new Error("Unrecognized web/index.html. Back up and move the custom web app before installing.");
   }
   if (damaged || !webReady(web)) return null;
-  // A working pre-manifest build can be the first rollback target. Only
-  // adopt the entry point, hashed build assets and standard public files.
+  // Preserve the original entry and assets for open tabs and failed
+  // publication. Its protocol is unknown, so it cannot be selected later.
   const names = ["index.html"];
   for (const name of tree(path.join(web, "assets"))) {
     if (/^[\w.-]+-[\w-]{6,}\.[a-z0-9]+$/.test(name)) names.push("assets/" + name);
@@ -192,6 +201,13 @@ function previousInstall(root, dependencies, damaged = false) {
   const html = fs.readFileSync(path.join(web, "index.html"), "utf8");
   for (const match of html.matchAll(/(?:src|href)=["']\/(assets\/[a-zA-Z0-9_.-]+)["']/g)) names.push(match[1]);
   return saveRelease(root, web, hash("legacy"), dependencies, [...new Set(names)].sort());
+}
+
+// Only builds tied to verified sources qualify for a protocol-specific
+// rollback. Files recovered from a previous installation have no such proof.
+function saveBuild(root, dir, snapshot, names) {
+  if (!webReady(dir, null, true)) throw new Error(`The web build is incomplete or incompatible with protocol ${proto}.`);
+  return { ...saveRelease(root, dir, snapshot.source, snapshot.dependencies, names), proto };
 }
 
 function prepareWeb(root, rebuild, run, write = () => {}) {
@@ -206,7 +222,7 @@ function prepareWeb(root, rebuild, run, write = () => {}) {
     return false;
   }
   if (!rebuild && !changed && files && intact && !saved) {
-    saveRelease(root, path.join(root, "web"), snapshot.source, snapshot.dependencies, files.map(([name]) => name));
+    saveBuild(root, path.join(root, "web"), snapshot, files.map(([name]) => name));
     write("Repaired the local recovery copy from verified web files.");
     return false;
   }
@@ -217,7 +233,7 @@ function prepareWeb(root, rebuild, run, write = () => {}) {
     return false;
   }
   if (!rebuild && bundled) {
-    const current = saveRelease(root, path.join(root, "web"), snapshot.source, snapshot.dependencies,
+    const current = saveBuild(root, path.join(root, "web"), snapshot,
       bundled.files.map(([name]) => name));
     if (current.id !== bundled.id || inputs(root).source !== snapshot.source) {
       throw new Error("The packaged web files changed during setup. Check the archive and retry.");
@@ -234,7 +250,7 @@ function prepareWeb(root, rebuild, run, write = () => {}) {
   let current;
   try {
     const result = build(root, work, snapshot, before, run, write);
-    current = saveRelease(root, result, snapshot.source, snapshot.dependencies);
+    current = saveBuild(root, result, snapshot);
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
   const previous = before?.id === current.id ? state.previous : before;
   activate(root, { ...state, current: before }, { current, previous }, write);

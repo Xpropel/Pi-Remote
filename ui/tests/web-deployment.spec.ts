@@ -50,6 +50,25 @@ for (const phone of [false, true]) {
         await expect(page.locator("#go")).toBeDisabled()
         expect(sockets).toEqual([])
 
+        // A healthy service can still be behind a cache serving an earlier
+        // viewer. Require both parts of the sign-in path to be current.
+        await page.route(origin + "/", async route => {
+          const response = await route.fetch()
+          const body = (await response.text()).replace('name="pi-relay-protocol" content="5"', 'name="pi-relay-protocol" content="4"')
+          await route.fulfill({ response, body })
+        }, { times: 1 })
+        await page.locator("#retry").click()
+        await expect(page.locator("#health")).toHaveAttribute("data-state", "ok")
+        await expect(page.locator("#assets")).toHaveAttribute("data-state", "bad")
+        await expect(page.locator("#go")).toBeDisabled()
+        await expect(page.locator("#retry")).toBeEnabled()
+        await page.route(origin + "/assets/*.js", route => route.fulfill({ contentType: "text/html", body: "Fallback" }), { times: 1 })
+        await page.locator("#retry").click()
+        await expect(page.locator("#retry")).toBeEnabled()
+        await expect(page.locator("#assets")).toHaveAttribute("data-state", "bad")
+        await expect(page.locator("#go")).toBeDisabled()
+        expect(sockets).toEqual([])
+
         let release!: () => void
         const gate = new Promise<void>(resolve => { release = resolve })
         await page.route(origin + "/assets/*.js", async route => { await gate; await route.continue() }, { times: 1 })

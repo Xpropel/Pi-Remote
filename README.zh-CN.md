@@ -131,7 +131,7 @@ npm run build:ios
 | 网页界面 | `ui/` | 基于 React + Vite 的 Cursor 风格桌面/平板/移动端界面 |
 | 手机端 App | `android/` 与 `ios/` | 基于 Capacitor 7 的原生 Android 与 iOS 工程，提供 Android 流体云/实时更新、iOS 灵动岛、多服务器切换与原生文件导出 |
 
-完整协议帧定义见 [readyUI/data-interface.md](readyUI/data-interface.md)。
+个人版请查阅[实时同步和命令](protocol/relay-sync.md)及[数据查询和修改](DOC/personal-data-api.md)。[团队接口](DOC/team-api.md)独立处理登录、项目授权和实时事件。
 
 ---
 
@@ -146,7 +146,7 @@ pi --version
 
 **和熟人共用一个私人团队时**，在登录页选择「团队」，填写团队服务器地址和自己的成员登录密钥。首次加入可凭邀请领取密钥。独立服务的安装、首位管理员、设备登记、项目授权和恢复步骤请看[私人团队模式使用指南](DOC/90-private-team-mode.zh-CN.md)。个人模式仍可独立使用。
 
-本分支的个人服务只接受 [WebSocket 协议 5](protocol/v5.json)，私人团队使用[独立的 HTTP 和 WebSocket API v2](DOC/team-api.md)。升级时请同时更新服务、电脑端扩展和浏览器或移动客户端，并先备份已有数据。旧版本连接会被明确拒绝。团队成员使用各自的密钥，管理员按项目授权。[Docker 部署指南](deploy/docker/README.md)提供两套独立配置。
+本分支的个人服务只接受 [WebSocket 协议 5](protocol/v5.json)，私人团队使用[独立的 HTTP 和 WebSocket API v2](DOC/team-api.md)。升级前请先[备份个人中继](#备份个人中继)或[保存团队备份](DOC/90-private-team-mode.zh-CN.md#备份恢复与退回个人模式)。服务、电脑端连接进程、Pi 扩展、团队工作进程和浏览器或移动客户端应使用同一版本。旧版本连接会被明确拒绝。团队成员使用各自的密钥，管理员按项目授权。[Docker 部署指南](deploy/docker/README.md)提供两套独立配置。
 
 ### 本机个人使用
 
@@ -309,7 +309,8 @@ node deploy/personal.cjs --restore-backup=../private-copy --out=../recovery --ex
 - 更新源码后运行 `npm run personal`。需要强制构建时用 `npm run personal -- --rebuild`。发现构建依赖损坏时，安装器会使用独立目录，保留开发者现有依赖。
 - 构建网页时，安装器会让 npm 安装开发工具、当前平台组件和本地命令链接，不会改动你的 npm 配置。已有编译器运行失败时，安装器可在临时目录自动重试一次。离线缓存不足时，恢复对 npm 仓库的访问后重新执行原命令即可。请保留锁文件和本地依赖。
 - 请保留 `.personal-web/`。已校验的网页版本存放在此目录，浏览器不能直接访问。更新中断后，重新运行安装命令即可。如果中断后又手动改过网页，请先保留改动副本。
-- 执行 `npm run personal -- --rollback-web` 可以恢复上一版网页，随后刷新页面即可。此操作仅切换网页版本，保留服务器、Pi、凭据、会话和 `web/` 中其他文件。普通重跑会继续使用回退后的版本，直到源码更新或显式执行 `--rebuild`。
+- 执行 `npm run personal -- --rollback-web` 可以恢复兼容的上一版网页，随后刷新页面即可。此操作仅切换网页版本，保留服务器、Pi、凭据、会话和 `web/` 中其他文件。普通重跑会继续使用回退后的版本，直到源码更新或显式执行 `--rebuild`。
+- 切换网页前，安装器会核对网页声明的协议版本。旧版网页或缺少协议标记的网页无法用于回滚。请保留当前安装，用同版本源码执行 `npm run personal -- --rebuild`。跨版本切换时，请将配套程序与升级前的数据备份一并保留。
 - 当前和上一版的资源会同时保留，升级过程中旧页面仍能打开设置。更早的标签页可能需要刷新，刷新前请保存未发送的草稿。
 
 #### 更新 Pi 和设备端组件
@@ -494,7 +495,7 @@ node --expose-gc test/labs/relay-roster.mjs 250 40
 - 私人团队模式与配置模板：[DOC/90-private-team-mode.zh-CN.md](DOC/90-private-team-mode.zh-CN.md)、[team/config.example.json](team/config.example.json)
 - 界面开发：[ui/README.md](ui/README.md)
 - [个人版同步协议与命令定义](protocol/relay-sync.md)
-- 终端与远端能力对照：[readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
+- [早期 Pi 能力对照表](readyUI/pi-interface-inventory.md)
 
 ## 致谢
 

@@ -21,7 +21,7 @@ function write(file, body) {
 }
 function build(root, revision = "123456") {
   const site = path.join(root, "web");
-  write(path.join(site, "index.html"), `<script src="/assets/index-${revision}.js"></script><link href="/assets/index-${revision}.css">`);
+  write(path.join(site, "index.html"), `<meta name="pi-relay-protocol" content="5"><script src="/assets/index-${revision}.js"></script><link href="/assets/index-${revision}.css">`);
   write(path.join(site, "favicon.svg"), "<svg/>");
   write(path.join(site, "verify.html"), "Check " + revision);
   for (const file of [`index-${revision}.js`, `index-${revision}.css`, `lazy-${revision}.js`]) {
@@ -348,6 +348,29 @@ test("web rotation keeps unknown and edited copies privately and retires only un
   assert.equal(read(".pi-remote-web.json"), "operator file");
   assert.equal(saved().length, 3);
   checkData();
+});
+
+test("a protocol 5 relay cannot justify installing or rolling back to an incompatible viewer", linux, async t => {
+  const { app, rootDir, home, read, checkData } = fixture(t);
+  build(app);
+  build(rootDir, "654321");
+  const stamp = '<meta name="pi-relay-protocol" content="5">';
+  const prior = path.join(app, "web.prev");
+  fs.renameSync(path.join(rootDir, "web"), prior);
+  const entry = path.join(prior, "index.html");
+  const saved = read("web.prev/index.html");
+  const current = read("web/index.html");
+  for (const value of ["", stamp.replace('"5"', '"4"'), stamp + stamp, "<!-- " + stamp + " -->"]) {
+    const html = saved.replace(stamp, value);
+    fs.writeFileSync(entry, html);
+    await assert.rejects(publish(app, home(), "rollback", assert.fail), /viewer.*protocol 5/i);
+    assert.equal(read("web/index.html"), current);
+    assert.equal(read("web.prev/index.html"), html);
+    assert.equal(fs.existsSync(path.join(app, ".web-pending")), false);
+    checkData();
+  }
+  fs.renameSync(prior, path.join(rootDir, "web"));
+  assert.throws(() => pack(rootDir), /viewer.*protocol 5/i);
 });
 
 test("rollback declines a changed lazy chunk even if the previous site still has a valid entry", linux, t => {

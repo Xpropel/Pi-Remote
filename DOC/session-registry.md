@@ -6,8 +6,7 @@
 
 > This document designs the **session management component**: the server stores only a three-tier `"account -> device -> session manifest"` index (KB-scale)
 > and **no longer stores any chat transcripts**; the single copy of conversation content lives on the local device.
-> The device and connection model is specified in `DOC/device-harness.md`, and transport details remain in `readyUI/data-interface.md`;
-> new frames are merged into that contract as they land.
+> The original device and connection model is described in `DOC/device-harness.md`. The corresponding frames are archived in `readyUI/data-interface.md`.
 
 ## 1. Why Change (Cost)
 

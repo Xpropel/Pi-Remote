@@ -131,7 +131,7 @@ npm run build:ios
 | Web UI | `ui/` | Cursor-style desktop, tablet, and mobile interface built with React + Vite |
 | Mobile apps | `android/` & `ios/` | Native Capacitor wrappers adding Android 16 Live Updates / Fluid Cloud, iOS Dynamic Island Live Activities, multi-server profiles, and native file export |
 
-Full wire protocol details: [readyUI/data-interface.md](readyUI/data-interface.md).
+For personal clients, see [live synchronization and commands](protocol/relay-sync.md) and [queries and mutations](DOC/personal-data-api.md). The [team API](DOC/team-api.md) has its own sign-in, project permissions and event stream.
 
 ---
 
@@ -146,7 +146,7 @@ pi --version
 
 **Using Pi Remote with a private group?** Choose **Team** on the sign-in screen and enter the team server address and your own member key. First-time members can redeem an invitation there. See [Set up a private team](DOC/90-private-team-mode.md) for the separate service, first administrator, project grants and recovery. Personal setup remains independent.
 
-This branch uses [WebSocket protocol 5](protocol/v5.json) for personal service and the separate [team HTTP and WebSocket API v2](DOC/team-api.md). Back up your data before upgrading. Update the service, host extension and browser or mobile client together. Older network versions are rejected. Teams use individual member keys and project grants. The [Docker guide](deploy/docker/README.md) includes standalone configurations for both modes.
+This branch uses [WebSocket protocol 5](protocol/v5.json) for personal service and the separate [team HTTP and WebSocket API v2](DOC/team-api.md). Before upgrading, [back up the personal relay](#back-up-a-personal-relay) or [save a private team backup](DOC/90-private-team-mode.md#storage-and-recovery). Use the same release for the service, attach process, Pi extension, workers and web or mobile clients. Older network versions are rejected. Teams use individual member keys and project grants. The [Docker guide](deploy/docker/README.md) includes standalone configurations for both modes.
 
 ### Personal setup on this computer
 
@@ -309,7 +309,8 @@ Run `npm run personal` first. Close Pi, run `node deploy/attach.cjs --stop` and 
 - After updating this checkout run `npm run personal`. To request a fresh build use `npm run personal -- --rebuild`. If local build dependencies need replacing, the installer can use a separate directory to preserve developer packages.
 - For this web build, npm installs the development tools, platform-specific packages and local command links. Your npm settings stay unchanged. If an existing compiler fails, setup can retry once in a temporary directory. With an empty cache, reconnect to the npm registry and rerun the command. Keep your lockfile and any local packages.
 - Leave `.personal-web/` in place. It contains verified web builds outside the served directory. If an update stops midway, run the same setup command again. For manual edits made after a crash, save your version of the affected file before retrying.
-- To restore the previous web release run `npm run personal -- --rollback-web`, then refresh open pages. This only changes the web app. It preserves the relay, Pi, credentials, conversations and unrelated files in `web/`. The restored version stays selected across ordinary reruns until the web sources change or you use `--rebuild`.
+- To restore the previous compatible web release run `npm run personal -- --rollback-web`, then refresh open pages. This only changes the web app. It preserves the relay, Pi, credentials, conversations and unrelated files in `web/`. The restored version stays selected across ordinary reruns until the web sources change or you use `--rebuild`.
+- Setup checks the viewer’s protocol before switching builds. An old or unmarked viewer cannot be selected for rollback. Keep the current installation and run `npm run personal -- --rebuild` from matching sources. For a version change, keep the matching software and data backup together.
 - The current and previous releases are kept so older pages can open settings during an upgrade. A tab older than that may need a reload. Save any unsent draft before refreshing.
 
 #### Update Pi and the device launcher
@@ -494,7 +495,7 @@ If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues
 - Private team mode & config template: [DOC/90-private-team-mode.md](DOC/90-private-team-mode.md), [team/config.example.json](team/config.example.json)
 - UI development: [ui/README.md](ui/README.md)
 - [Personal synchronization and commands](protocol/relay-sync.md)
-- Terminal vs. remote capability inventory: [readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
+- [Historical Pi capability inventory](readyUI/pi-interface-inventory.md)
 
 ## Credits
 

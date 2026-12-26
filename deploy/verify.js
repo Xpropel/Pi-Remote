@@ -117,6 +117,12 @@ async function service() {
 
 async function assets() {
   const html = await (await get("")).text();
+  // A cache can serve a different release from the relay behind it. Read
+  // the build marker as text so this check never loads embedded resources.
+  const tags = html.replace(/<!--[\s\S]*?-->/g, "").match(/<meta name="pi-relay-protocol"[^>]*>/g);
+  if (tags?.length !== 1 || tags[0] !== '<meta name="pi-relay-protocol" content="5">') {
+    return status("assets", "bad", "incompatible");
+  }
   const files = [...html.matchAll(/(?:src|href)=["']\/(assets\/[a-zA-Z0-9_.-]+\.(?:js|css))["']/g)].map(match => match[1]);
   const names = [".js", ".css"].map(ext => files.find(name => name.endsWith(ext)));
   await Promise.all(names.map(async name => {
@@ -126,6 +132,7 @@ async function assets() {
     if (!(name.endsWith(".js") ? /javascript/i : /text\/css/i).test(type) || !(await response.blob()).size) throw new Error();
   }));
   status("assets", "ok");
+  return true;
 }
 
 async function check() {
@@ -133,11 +140,11 @@ async function check() {
   status("health", "pending");
   status("assets", "pending");
   status("auth", "idle");
-  const [healthy] = await Promise.all([
+  const [healthy, ready] = await Promise.all([
     service().catch(() => status("health", "bad")),
     assets().catch(() => status("assets", "bad")),
   ]);
-  byId("go").disabled = !healthy;
+  byId("go").disabled = !(healthy && ready);
   byId("retry").disabled = false;
 }
 

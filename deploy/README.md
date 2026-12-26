@@ -125,13 +125,14 @@ then `viewerPort` from `relay/config.json`, with 7002 as the default. An explici
 reading the service’s private settings. For a reverse proxy or a server
 that binds only to a specific interface, pass `--viewer-base https://viewer.example` or
 `-ViewerBase https://viewer.example` to verify from the deployment computer. Use a credential-free
-URL without a query string or fragment. Verification checks protocol 5 health and compares the
+URL without a query string or fragment. Verification checks that the viewer build and the running relay both use protocol 5. It compares the
 actual bytes of the HTML, entry scripts, stylesheets, icon, test page, a lazy chunk and referenced
 web workers with the build.
 A response containing a fallback page or a stale script fails verification.
 
 Open `verify.html` on the deployed viewer to check the relay and static assets from a browser. These
-checks run without credentials. To check a viewer token too, enter it in the optional sign-in field.
+checks run without credentials. A stale viewer, a missing protocol marker or a failed asset check
+keeps sign-in disabled. Once both checks pass, enter a viewer token in the optional sign-in field.
 The page sends it only over the current relay’s WebSocket and clears it after submission. Use your
 trusted HTTPS address or a loopback connection. Never put a token in a deployment command or URL.
 
@@ -155,9 +156,10 @@ The installer leaves local permissions on the saved viewer unchanged.
 
 Keep the private `.pi-remote-web.json` file in the application directory. It records which viewer
 builds the installer can verify. A changed or damaged recorded build blocks rollback until you restore
-the original files or deploy a fresh build. Older sites without a record still receive the usual
-package and HTTP checks. When rotating a modified or unrecognized copy, the installer reports a
-private `web-saved-*` directory outside `web/`. Review it for any local files you want to keep.
+the original files or deploy a fresh build. A previous site without a receipt still needs the protocol 5
+build marker and must pass the package and HTTP checks. Deploy a matching build if the marker is
+missing. When rotating a modified or unrecognized copy, the installer reports a private `web-saved-*`
+directory outside `web/`. Review it for any local files you want to keep.
 
 ### 4.1 Linux device kit
 
@@ -401,7 +403,7 @@ For several installed copies of Pi, set `PI_REMOTE_PI_BIN` to the intended execu
 
 Keep the whole device kit together, including the protocol copies, relay support modules, `deploy/lib/attach-paths.cjs` and `deploy/lib/launch-values.sh`. The supervisor handles exit code 75 for a requested restart. An update verifies the release archive and checks the combined runtime before writing. The private `.pi-remote-device.pending` record covers the changed runtime files, installed extension and restart marker. After an interruption, rerun the original attach command with the same environment and Pi profile. Preserve both the current files and the device's `component-backup/` directory if an independent edit blocks recovery. Do not publish the recovery record or logs.
 
-A device package updates the launcher and extension. A full checkout uses `npm run personal` to build and verify the web app. `--rollback-web` restores the earlier web build only. It has no effect on the device package or Pi installation.
+A device package updates the launcher and extension. A full checkout uses `npm run personal` to build and verify the web app. `--rollback-web` requires the previous local build to be verified for the running protocol. It restores only that web build. It has no effect on the device package or Pi installation.
 
 ### Registration recovery
 
