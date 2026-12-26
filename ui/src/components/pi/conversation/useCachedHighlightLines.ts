@@ -9,7 +9,7 @@
  * Unknown languages / load failures still return null (plain text) and are not cached so retries remain possible.
  * Blocks exceeding cache cap stay in local state for the current mount only.
  */
-import { useEffect, useState, useSyncExternalStore, type RefObject } from "react"
+import { createContext, useEffect, useMemo, useState, useSyncExternalStore, type RefObject } from "react"
 import type { HighlightLine } from "@/pi/model/highlight"
 import { cachedHighlight, clearHighlightCache, highlightLinesFor, touchCachedHighlight } from "./highlightCache"
 
@@ -63,24 +63,41 @@ export function useCachedHighlightLines(code: string | null, lang: string | null
   return resolved != null && resolved.code === code && resolved.lang === lang ? resolved.lines : null
 }
 
-// A late grammar or a browser search must not replace a selected text node.
-export function useCodeColors(box: RefObject<HTMLDivElement | null>, available: boolean) {
-  const [paint, setPaint] = useState(available)
-  useEffect(() => {
-    const el = box.current
-    if (!available) {
-      if (paint) setPaint(false)
-      return
+// Only token decoration is deferred. The original text stays available
+// for browser find, copying and assistive technology.
+export const DeferredCodeHighlight = createContext(false)
+
+const plain = { read: () => false, subscribe: passive }
+
+// A late grammar must not replace a selected text node. Once decoration
+// is on screen a later selection must not turn it off again.
+function colorGate(box: RefObject<HTMLDivElement | null>) {
+  let shown = false
+  const read = () => {
+    if (shown) return true
+    const node = box.current
+    const selection = node?.ownerDocument.getSelection()
+    return !node || !selection || selection.isCollapsed || !selection.containsNode(node, true)
+  }
+  function subscribe(notify: () => void) {
+    const doc = box.current?.ownerDocument
+    if (!doc || read()) {
+      shown = true
+      return () => {}
     }
-    if (!el || paint) return
     const reveal = () => {
-      const selection = el.ownerDocument.getSelection()
-      if (selection && !selection.isCollapsed && selection.containsNode(el, true)) {
-        el.ownerDocument.addEventListener("selectionchange", reveal, { once: true })
-      } else setPaint(true)
+      if (!read()) return
+      shown = true
+      doc.removeEventListener("selectionchange", reveal)
+      notify()
     }
-    reveal()
-    return () => el.ownerDocument.removeEventListener("selectionchange", reveal)
-  }, [box, available, paint])
-  return available && paint
+    doc.addEventListener("selectionchange", reveal)
+    return () => doc.removeEventListener("selectionchange", reveal)
+  }
+  return { read, subscribe }
+}
+
+export function useCodeColors(box: RefObject<HTMLDivElement | null>, available: boolean) {
+  const gate = useMemo(() => available ? colorGate(box) : plain, [box, available])
+  return useSyncExternalStore(gate.subscribe, gate.read, gate.read)
 }

@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
-const { autoProfilePath, deviceKeyFilePath, inspectAttachWindow, resolveAttachFile } = require("../lib/attach-env.cjs");
+const { autoProfilePath, deviceKeyFilePath, inspectAttachWindow, piDirectory, resolveAttachFile } = require("../lib/attach-env.cjs");
 const { liveOwner } = require("../lib/window-control.cjs");
 const { installError, syncDeviceKit } = require("../lib/sync-profile.cjs");
 const { join, dirname, basename } = path;
@@ -15,6 +15,7 @@ const sha = input => createHash("sha256").update(input).digest("hex");
 const fail = message => { throw new Error(message); };
 const changed = () => fail("The installation changed during publication. Keep both directories and the recovery record for inspection.");
 const receipt = ".pi-remote-kit.json";
+const inside = (file, root) => file === root || file.startsWith(root + "/");
 
 function identity(folder) {
   const st = info(folder);
@@ -84,7 +85,11 @@ function deviceFiles(root) {
   for (const file of [identityFile, control]) {
     const name = path.relative(root, file);
     if (name === ".." || name.startsWith("../")) {
-      if (resolvedLocation(file).startsWith(root + "/")) fail("Use the direct path to a local device file.");
+      const resolved = resolvedLocation(file);
+      if (inside(resolved, root)) fail("Use the direct path to a local device file.");
+      if ([file, resolved].some(location => inside(location, root + ".releases"))) {
+        fail("Keep the device identity and launcher state outside the rotating release directory.");
+      }
       continue;
     }
     const parts = name.split("/");
@@ -144,10 +149,15 @@ function resolvedLocation(file) {
 }
 
 function separateProfile(target) {
-  const profile = resolvedLocation(dirname(autoProfilePath()));
-  for (const dir of [target, target + ".releases"]) {
-    if (profile === dir || profile.startsWith(dir + "/")) {
-      fail("Keep the Pi profile outside the device kit and its release directory. Check PI_CODING_AGENT_DIR.");
+  const profile = dirname(autoProfilePath());
+  const override = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
+  const sessions = override ? piDirectory(override) : join(profile, "sessions");
+  // A link itself can move with the old kit, even if its destination
+  // remains accessible. Neither end may depend on a rotating directory.
+  for (const file of [profile, sessions]) {
+    if ([file, resolvedLocation(file)].some(location => inside(location, target) || inside(location, target + ".releases"))) {
+      fail("Keep the Pi profile and session directory outside the device kit and its release directory. " +
+        "Check PI_CODING_AGENT_DIR and PI_CODING_AGENT_SESSION_DIR.");
     }
   }
 }
@@ -281,9 +291,12 @@ function publish(stage, target) {
     move(loc.next, target, state.next);
     // A separate process can be interrupted mid-profile-write. Its receipt
     // and undo log decide which installation should survive.
+    // Resolve relative profile overrides from the same login directory
+    // as preflight and recovery, even after moving the candidate into place.
     const child = spawnSync(process.execPath, ["-e",
-      'require("./deploy/lib/sync-profile.cjs").syncDeviceKit("install", process.cwd())'],
-      { cwd: target, stdio: ["ignore", "ignore", "pipe"] });
+      'require(process.argv[1]).syncDeviceKit("install", process.argv[2])',
+      join(target, "deploy/lib/sync-profile.cjs"), target],
+      { stdio: ["ignore", "ignore", "pipe"] });
     if (child.status !== 0 || !syncDeviceKit("recover", target)) {
       fail("The Pi extension could not be installed. Check the device profile and available space.");
     }

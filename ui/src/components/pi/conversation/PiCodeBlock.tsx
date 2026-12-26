@@ -1,11 +1,11 @@
-import { createContext, Fragment, memo, useContext, useEffect, useRef, useState, type RefObject } from "react"
+import { Fragment, memo, useContext, useEffect, useRef, useState, type RefObject } from "react"
 import { GhostIconButton, SyntaxHighlight } from "@/components/kit"
 import { Check, Copy } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { canHighlightSource, highlightLabelOf, highlightRouteOf, type HighlightLine } from "@/pi/model/highlight"
 import { observeTranscript } from "./observeTranscript"
-import { useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
+import { DeferredCodeHighlight, useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { T_SECONDARY } from "./styles"
@@ -76,9 +76,6 @@ function foldedCode(text: string, rows: number): string | null {
   return end < 0 ? text : text.slice(0, end)
 }
 
-// Defer only token decoration. The unmodified code, heading and controls
-// remain in the document immediately, including for find and screen readers.
-export const DeferredCodeHighlight = createContext(false)
 type CodeBox = RefObject<HTMLDivElement | null>
 
 function useNearCode(box: CodeBox, useful: boolean) {
@@ -87,8 +84,7 @@ function useNearCode(box: CodeBox, useful: boolean) {
   useEffect(() => {
     const el = box.current
     if (!el || ready || !useful) return
-    const root = el.closest<HTMLElement>("[data-pi-scroller],[data-cw-scroller]")
-    if (!root) { setReady(true); return }
+    const root = el.closest<HTMLElement>("[data-pi-scroller],[data-cw-scroller]") ?? el.ownerDocument.documentElement
     return observeTranscript(root, el, near => { if (near) setReady(true) })
   }, [box, ready, useful])
   return ready

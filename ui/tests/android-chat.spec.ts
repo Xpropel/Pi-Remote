@@ -1254,3 +1254,25 @@ for (const action of ["reflow", "scroll"] as const) {
     }
   })
 }
+
+test("a streaming list keeps numbering and the draft across a large indented gap", async ({ page }) => {
+  const host = await openConversation(page, "dark", true)
+  const editor = page.locator('[data-cw-id="pi-composer-input"]:visible').first()
+  const reply = streamReply(host)
+  const lines = page.locator(scroller + " ol li")
+  reply.append("First check the report.\r\n\r\n1. Read the baseline.\r\n")
+  await expect(lines.first()).toHaveText("Read the baseline.")
+  await editor.fill("Keep the comparison")
+  reply.append("  \r\n\t\r\n".repeat(2048))
+  // The gap is still an incomplete answer. Preserve the original list
+  // when the next item arrives and keep the composer available throughout.
+  await editor.press("End")
+  await editor.press("!")
+  reply.append("2. Check the updated results.\r\n")
+  await expect(lines).toHaveCount(2)
+  await expect(page.locator(scroller + " ol")).toHaveCount(1)
+  reply.finish()
+  await expect(lines.last()).toHaveText("Check the updated results.")
+  await expect(page.locator(scroller + " ol")).toHaveCount(1)
+  await expect(editor).toHaveValue("Keep the comparison!")
+})

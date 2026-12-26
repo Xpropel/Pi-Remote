@@ -100,11 +100,13 @@ function corresponds(dir, files) {
   return true;
 }
 
-function webReady(dir) {
+function webReady(dir, selected = null) {
   try {
+    if (selected && !selected.has("index.html")) return false;
     const html = fs.readFileSync(target(dir, "index.html"), "utf8");
     const assets = [...html.matchAll(/(?:src|href)=["']\/(assets\/[a-zA-Z0-9_.-]+)["']/g)].map(m => m[1]);
-    return assets.some(name => name.endsWith(".js")) && assets.every(name => stat(target(dir, name))?.size > 0);
+    return assets.some(name => name.endsWith(".js")) &&
+      assets.every(name => (!selected || selected.has(name)) && stat(target(dir, name))?.size > 0);
   } catch { return false; }
 }
 

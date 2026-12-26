@@ -1,8 +1,8 @@
 "use strict";
-const { issuePairing } = require("./helpers/device-admin.cjs");
+const { reviewLink, lookupLink, approveLink, issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 /**
  * QR device linking (device.qr-link) + regression tests for three reviewed bugs:
- *   pair_request (local pre-auth) -> pair_lookup (viewer) -> pair_approve (admin gate + shared issuance)
+ *   pair_request (local pre-auth) -> pairings.lookup (viewer) -> pairings.approve (admin gate + shared issuance)
  *   -> pair_result on the waiting socket, run end-to-end against a real relay.
  *   Also covers: approve denied without adminToken, code expiry, socket close deleting code,
  *   re-pair old-token check, lookup rate limit, R-1 (empty viewerToken guard),
@@ -146,15 +146,14 @@ test("QR link end-to-end: request -> lookup -> approve -> pair_result, token wor
 
   const v = await authedViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_lookup", id: "lk-1", code: result.code });
-  const look = await v.type("pair_lookup_result", (f) => f.id === "lk-1");
+  const look = await reviewLink(relay, v, "lk-1", result.code);
   assert.equal(look.name, "Workstation");
   assert.equal(look.platform, "macos", "platform passes through normalizePlatform like handlePair (darwin -> macos)");
   assert.equal(look.expiresAt, result.expiresAt);
   assert.equal(look.checkDigits, result.checkDigits, "both ends display the same check digits");
 
-  v.send({ type: "pair_approve", id: "ap-1", code: result.code, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === "ap-1");
+  v.send(approveLink(relay, "ap-1", ADMIN_TOKEN, look));
+  const ack = await v.type("result", (f) => f.id === "ap-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
 
   const paired = await conn.type("pair_result");
@@ -173,13 +172,13 @@ test("QR link end-to-end: request -> lookup -> approve -> pair_result, token wor
   assert.equal(auth.auth, "token");
 
   // Single-use code: approving it again yields pair_invalid
-  v.send({ type: "pair_approve", id: "ap-2", code: result.code, adminToken: ADMIN_TOKEN });
-  const ack2 = await v.type("ack", (f) => f.id === "ap-2");
+  v.send(approveLink(relay, "ap-2", ADMIN_TOKEN, look));
+  const ack2 = await v.type("result", (f) => f.id === "ap-2");
   assert.equal(ack2.ok, false);
-  assert.equal(ack2.code, "pair_invalid");
+  assert.equal(ack2.error.code, "pair_invalid");
 });
 
-test("pair_lookup success: waiting host receives pair_claimed exactly once", async (t) => {
+test("pairings.lookup success: waiting host receives pair_claimed exactly once", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
 
@@ -188,17 +187,15 @@ test("pair_lookup success: waiting host receives pair_claimed exactly once", asy
   const v = await authedViewer(relay);
   t.after(() => v.close());
 
-  v.send({ type: "pair_lookup", id: "lk-a", code: result.code });
-  await v.type("pair_lookup_result", (f) => f.id === "lk-a");
+  await reviewLink(relay, v, "lk-a", result.code);
   await conn.type("pair_claimed");
 
-  v.send({ type: "pair_lookup", id: "lk-b", code: result.code });
-  await v.type("pair_lookup_result", (f) => f.id === "lk-b");
+  await reviewLink(relay, v, "lk-b", result.code);
   await sleep(150);
   assert.equal(conn.frames.filter((f) => f.type === "pair_claimed").length, 1, "repeated lookup must not resend pair_claimed");
 });
 
-test("pair_approve denied without adminToken keeps entry unconsumed for retry with token", async (t) => {
+test("pairings.approve denied without adminToken keeps entry unconsumed for retry with token", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { conn, result } = await requestLink(relay, { name: "Laptop", platform: "win32" });
@@ -206,16 +203,18 @@ test("pair_approve denied without adminToken keeps entry unconsumed for retry wi
 
   const v = await authedViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_approve", id: "ap-noauth", code: result.code });
-  const denied = await v.type("ack", (f) => f.id === "ap-noauth");
+  const review = await reviewLink(relay, v, "inspect", result.code);
+  v.send(approveLink(relay, "ap-noauth", undefined, review));
+  const denied = await v.type("result", (f) => f.id === "ap-noauth");
   assert.equal(denied.ok, false);
-  assert.equal(denied.code, "admin_required");
+  assert.equal(denied.error.code, "admin_required");
 
   // Entry was not consumed by rejection: lookup still works and approval with token succeeds
-  v.send({ type: "pair_lookup", id: "lk-2", code: result.code });
-  assert.equal((await v.type("pair_lookup_result", (f) => f.id === "lk-2")).name, "Laptop");
-  v.send({ type: "pair_approve", id: "ap-ok", code: result.code, adminToken: ADMIN_TOKEN });
-  assert.equal((await v.type("ack", (f) => f.id === "ap-ok")).ok, true);
+  const stillPending = await reviewLink(relay, v, "lk-2", result.code);
+  assert.equal(stillPending.name, "Laptop");
+  assert.equal(stillPending.pairRef, review.pairRef);
+  v.send(approveLink(relay, "ap-ok", ADMIN_TOKEN, stillPending));
+  assert.equal((await v.type("result", (f) => f.id === "ap-ok")).ok, true);
   assert.equal((await conn.type("pair_result")).ok, true);
 });
 
@@ -229,9 +228,9 @@ test("QR link: expired code returns pair_expired on lookup", async (t) => {
   await sleep(160);
   const v = await authedViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_lookup", id: "lk-exp", code: result.code });
-  const err = await v.type("error", (f) => f.id === "lk-exp");
-  assert.equal(err.code, "pair_expired");
+  v.send(lookupLink(relay, "lk-exp", result.code));
+  const err = await v.type("result", (f) => f.id === "lk-exp");
+  assert.equal(err.error.code, "pair_expired");
 });
 
 test("QR link: closing waiting socket deletes code so lookup returns pair_invalid", async (t) => {
@@ -246,13 +245,13 @@ test("QR link: closing waiting socket deletes code so lookup returns pair_invali
   let err = null;
   for (let i = 0; i < 20 && !err; i++) {
     const id = "lk-gone-" + i;
-    v.send({ type: "pair_lookup", id, code: result.code });
-    const f = await v.wait((m) => (m.type === "error" || m.type === "pair_lookup_result") && m.id === id, 2000, "lookup reply");
-    if (f.type === "error") err = f;
+    v.send(lookupLink(relay, id, result.code));
+    const f = await v.type("result", m => m.id === id);
+    if (!f.ok) err = f;
     else await sleep(100);
   }
   assert.ok(err, "lookup must fail after disconnect");
-  assert.equal(err.code, "pair_invalid");
+  assert.equal(err.error.code, "pair_invalid");
 });
 
 test("QR link re-pair: rejected with device_mismatch without old token, rotates token when supplied", async (t) => {
@@ -276,10 +275,10 @@ test("QR link re-pair: rejected with device_mismatch without old token, rotates 
   // Re-pair same deviceId via QR without old token: both sides receive device_mismatch
   const bad = await requestLink(relay, { id: "dev-qr-repair", name: "New Host", platform: "darwin" });
   t.after(() => bad.conn.close());
-  v.send({ type: "pair_approve", id: "ap-bad", code: bad.result.code, adminToken: ADMIN_TOKEN });
-  const ackBad = await v.type("ack", (f) => f.id === "ap-bad");
+  v.send(approveLink(relay, "ap-bad", ADMIN_TOKEN, await reviewLink(relay, v, "review-bad", bad.result.code)));
+  const ackBad = await v.type("result", (f) => f.id === "ap-bad");
   assert.equal(ackBad.ok, false);
-  assert.equal(ackBad.code, "device_mismatch");
+  assert.equal(ackBad.error.code, "device_mismatch");
   const waitBad = await bad.conn.type("pair_result");
   assert.equal(waitBad.ok, false);
   assert.equal(waitBad.code, "device_mismatch");
@@ -287,28 +286,28 @@ test("QR link re-pair: rejected with device_mismatch without old token, rotates 
   // Re-pair with old token: issues new token and invalidates the old one
   const good = await requestLink(relay, { id: "dev-qr-repair", name: "New Host", platform: "darwin" }, t1);
   t.after(() => good.conn.close());
-  v.send({ type: "pair_approve", id: "ap-good", code: good.result.code, adminToken: ADMIN_TOKEN });
-  assert.equal((await v.type("ack", (f) => f.id === "ap-good")).ok, true);
+  v.send(approveLink(relay, "ap-good", ADMIN_TOKEN, await reviewLink(relay, v, "review-good", good.result.code)));
+  assert.equal((await v.type("result", (f) => f.id === "ap-good")).ok, true);
   const second = await good.conn.type("pair_result");
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(second.deviceId, "dev-qr-repair");
   assert.notEqual(second.deviceToken, t1);
 });
 
-test("pair_lookup failures are rate-limited per source: 11th request returns rate_limited", async (t) => {
+test("pairings.lookup failures are rate-limited per source: 11th request returns rate_limited", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
   for (let i = 0; i < 10; i++) {
     const id = "lk-bad-" + i;
-    v.send({ type: "pair_lookup", id, code: "ZZZZZZZZ" });
-    const err = await v.type("error", (f) => f.id === id);
-    assert.equal(err.code, "pair_invalid", `attempt ${i + 1} should return pair_invalid`);
+    v.send(lookupLink(relay, id, "ZZZZZZZZ"));
+    const err = await v.type("result", (f) => f.id === id);
+    assert.equal(err.error.code, "pair_invalid", `attempt ${i + 1} should return pair_invalid`);
   }
-  v.send({ type: "pair_lookup", id: "lk-bad-11", code: "ZZZZZZZZ" });
-  const limited = await v.type("error", (f) => f.id === "lk-bad-11");
-  assert.equal(limited.code, "rate_limited");
+  v.send(lookupLink(relay, "lk-bad-11", "ZZZZZZZZ"));
+  const limited = await v.type("result", (f) => f.id === "lk-bad-11");
+  assert.equal(limited.error.code, "rate_limited");
 });
 
 test("R-1: empty viewer token is rejected when viewerToken is unconfigured (empty string)", async (t) => {
@@ -376,4 +375,73 @@ test("R-6: broadcast skips unserializable frames without throwing; normal frames
   assert.equal(sent.length, 0, "bad frame must not be sent");
   broadcast([fakeWs], { type: "ok" }, {});
   assert.deepEqual(sent, ['{"type":"ok"}']);
+});
+
+test("a renewed QR request needs fresh review even when the same computer displays the same code", async t => {
+  const { genDeviceKeys } = require("./helpers/key-room.cjs");
+  const { newPairCode } = require("../relay/pairing.js");
+  const { sign } = require("node:crypto");
+  const relay = await boot();
+  t.after(() => relay.close());
+  const v = await authedViewer(relay);
+  const computer = client(relay.localPort);
+  t.after(() => { v.close(); computer.close(); });
+  await computer.opened;
+  const code = newPairCode(new Map());
+  const { signPub, boxPub, signPriv } = genDeviceKeys();
+  const keys = { signPub, boxPub, pop: sign(null, Buffer.from(code), signPriv).toString("base64") };
+  const request = async name => {
+    computer.send({ type: "pair_request", proto: 5, code, keys, device: { id: "pc-qr", name, platform: "linux" } });
+    const result = await computer.type("pair_request_result");
+    assert.ok(result.ok);
+    return reviewLink(relay, v, name, result.code);
+  };
+  const first = await request("Original");
+  const current = await request("Renamed");
+  assert.notEqual(first.pairRef, current.pairRef);
+  assert.equal(first.checkDigits, current.checkDigits);
+  assert.equal(first.keyFp, current.keyFp);
+  v.send(approveLink(relay, "late", ADMIN_TOKEN, first));
+  assert.equal((await v.type("result", f => f.id === "late")).error.code, "pair_invalid");
+  assert.equal(relay.index.getDeviceRow("admin", "pc-qr"), null);
+  const accept = approveLink(relay, "approve", ADMIN_TOKEN, current);
+  for (const [field, expected] of [["ifBoot", "stale_generation"], ["ifAccountId", "session_switched"]]) {
+    v.send({ ...accept, id: field, params: { ...accept.params, [field]: "other" } });
+    assert.equal((await v.type("result", f => f.id === field)).error.code, expected);
+  }
+  v.send(accept);
+  const receipt = await v.type("result", f => f.id === accept.id);
+  assert.deepEqual(receipt.data, { accountId: "admin", boot: current.boot, deviceId: "pc-qr", name: current.name, pairRef: current.pairRef });
+  assert.equal((await computer.type("pair_result")).keyRegistered, true);
+  assert.equal(relay.index.getDeviceRow("admin", "pc-qr").pairRef, current.pairRef);
+  const next = await authedViewer(relay);
+  t.after(() => next.close());
+  next.send({ ...accept, id: "receipt" });
+  assert.deepEqual((await next.type("result", f => f.id === "receipt")).data, receipt.data);
+  next.send({ ...accept, id: "mix", params: { ...accept.params, ifPairRef: first.pairRef } });
+  assert.equal((await next.type("result", f => f.id === "mix")).error.code, "idempotency_conflict");
+  next.send(revokeRegistration(relay, "withdraw", ADMIN_TOKEN, "pc-qr", current.pairRef));
+  assert.ok((await next.type("result", f => f.id === "withdraw")).ok);
+  next.send({ ...accept, id: "after-withdraw" });
+  assert.equal((await next.type("result", f => f.id === "after-withdraw")).error.code, "access_changed");
+});
+
+test("a QR approval will not bind after the waiting computer has closed or the operator changed scope", async t => {
+  const relay = await boot({ requireAdminForCommands: false });
+  t.after(() => relay.close());
+  const viewer = await authedViewer(relay);
+  t.after(() => viewer.close());
+  const { conn, result } = await requestLink(relay, { id: "ended", name: "Ended", platform: "linux" });
+  const review = await reviewLink(relay, viewer, "review", result.code);
+  const closed = new Promise(resolve => conn.ws.once("close", resolve));
+  conn.close();
+  await closed;
+  const frame = approveLink(relay, "closed", ADMIN_TOKEN, review);
+  viewer.send(frame);
+  assert.ok(["pair_invalid", "offline"].includes((await viewer.type("result", f => f.id === "closed")).error.code));
+  assert.equal(relay.index.getDeviceRow("admin", "ended"), null);
+  for (const type of ["pair_lookup", "pair_approve"]) {
+    viewer.send({ type, id: type, code: result.code, adminToken: ADMIN_TOKEN });
+    assert.equal((await viewer.type("error", f => f.id === type)).code, "unknown_type");
+  }
 });

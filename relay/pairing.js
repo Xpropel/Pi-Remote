@@ -38,7 +38,7 @@ function formatPairCode(code) {
 /**
  * Check digits (anti-misapproval): domain-separated sha256 over the bare code, taking the first
  * two bytes modulo 100 (zero-padded to 2 digits). Computed only by the relay and returned in both
- * pair_request_result and pair_lookup so terminal and mobile approval screens show the same pair
+ * pair_request_result and pairings.lookup so terminal and mobile approval screens show the same pair
  * for human verification; display clients must never compute it themselves.
  */
 function pairCheckDigits(code) {
@@ -248,7 +248,7 @@ function requestSource(req) {
 }
 
 /**
- * Pairing failure ledger (ctx.pairFailures: source -> recent failure timestamps), shared by pair / pair_request / pair_lookup.
+ * Pairing failure ledger (ctx.pairFailures: source -> recent failure timestamps), shared by pair / pair_request / pairings.lookup.
  * pairSourceBlocked only checks without recording (returns true at limit so blocked retries don't extend the lock).
  * notePairFailure prunes old timestamps, moves the source to the Map tail (LRU order), and evicts the oldest source when full.
  */

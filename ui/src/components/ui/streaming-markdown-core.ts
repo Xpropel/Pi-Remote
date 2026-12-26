@@ -67,31 +67,12 @@ function closesFence(line: string, fence: Fence) {
   return !!match && match[1][0] === fence.char && match[1].length >= fence.length
 }
 
-function previousNonBlank(lines: string[], index: number) {
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    if (!isBlank(lines[cursor])) return lines[cursor]
-  }
-  return null
-}
-
-function nextNonBlank(lines: string[], index: number) {
-  for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
-    if (!isBlank(lines[cursor])) return lines[cursor]
-  }
-  return null
-}
-
 /**
  * Whether this blank line may serve as a prefix boundary.
  * Avoid blank lines between list items, blockquotes, or inside indented code: better to split less
  * than cause "numbering restarts at 1" or split code blocks during streaming.
  */
-function canSplitAtBlank(lines: string[], index: number) {
-  const previous = previousNonBlank(lines, index)
-  if (previous === null) return false
-  const next = nextNonBlank(lines, index)
-  if (next === null) return true
-
+function canSplitAtBlank(previous: string, next: string) {
   const previousIndent = indentOf(previous)
   const nextIndent = indentOf(next)
   // Both sides indented: likely fenced/indented code inside a list item. Better to keep this chunk in the active tail
@@ -109,37 +90,30 @@ function canSplitAtBlank(lines: string[], index: number) {
  * Scans only lines and fence state without running marked.lexer on the full text; callers can memoize while prefix is unchanged.
  */
 export function splitStreamingMarkdown(text: string): StreamingSplit {
-  if (!text) return { prefix: "", tail: "" }
-  const lines = text.split("\n")
-  const offsets: number[] = new Array(lines.length)
-  let offset = 0
-  for (let index = 0; index < lines.length; index += 1) {
-    offsets[index] = offset
-    offset += lines[index].length + 1
-  }
-
+  let previous: string | null = null
+  let blankThrough = 0
+  let splitAt = 0
   let fence: Fence | null = null
-  let splitAt = -1
-  // split("\n") on "a\n" leaves a trailing empty string that is just a line ending, not a blank line.
-  // Without skipping it, every newline-terminated delta would advance the prefix and re-lex the whole prefix per delta.
-  const syntheticLastLine = text.endsWith("\n") ? lines.length - 1 : -1
-  for (let index = 0; index < lines.length; index += 1) {
-    if (index === syntheticLastLine) break
-    // Windows text may be CRLF: check content without \r, advance offset by original length.
-    const line = lines[index].replace(/\r$/, "")
+  // Every blank line in a run has the same two neighbors. Check them
+  // once, at the next nonblank line, and keep the original CRLF offsets.
+  for (let start = 0; start < text.length;) {
+    const newline = text.indexOf("\n", start)
+    const end = newline === -1 ? text.length : newline
+    const line = text.slice(start, text[end - 1] === "\r" ? end - 1 : end)
+    start = newline === -1 ? end : newline + 1
     if (fence) {
       if (closesFence(line, fence)) fence = null
+    } else if (isBlank(line)) {
+      blankThrough = start
+      continue
     } else {
-      const opening = openFence(line)
-      if (opening) {
-        fence = opening
-      } else if (isBlank(line) && canSplitAtBlank(lines, index)) {
-        // Include the blank line newline in the prefix so the next segment starts right after it without sticking.
-        splitAt = offsets[index] + lines[index].length + (index < lines.length - 1 ? 1 : 0)
-      }
+      if (blankThrough && previous !== null && canSplitAtBlank(previous, line)) splitAt = blankThrough
+      blankThrough = 0
+      fence = openFence(line)
     }
+    previous = line
   }
-
+  if (blankThrough && previous !== null) splitAt = blankThrough
   if (splitAt <= 0) return { prefix: "", tail: text }
   return { prefix: text.slice(0, splitAt), tail: text.slice(splitAt) }
 }

@@ -88,7 +88,7 @@ const TASK_ONLY = /^( {0,3}(?:[-+*]|\d{1,9}[.)]))[ \t]+\[[ xX]?\]?$/
 
 /** Strip markers opened with no text yet (along with preceding whitespace); close markers that have text */
 function closeMark(body: string, mark: OpenMark): string {
-  const drop = (at: number) => body.slice(0, at).replace(/\s+$/, "")
+  const drop = (at: number) => body.slice(0, at).trimEnd()
   switch (mark.kind) {
     case "url":
       return body + mark.quote + ")".repeat(mark.depth)
@@ -116,8 +116,14 @@ export function closeOpenInline(text: string): string {
   const start = lastParagraphStart(text)
   if (start < 0 || start >= text.length) return text
   const seg = text.slice(start)
-  const trailing = /\s*$/.exec(seg)?.[0] ?? ""
-  const body = seg.slice(0, seg.length - trailing.length).replace(/(?:[*~`]+|\\)$/, "")
+  // Work backward from the end. Forward searches for a trailing run
+  // repeatedly rescan large spans of whitespace in aligned output.
+  const trimmed = seg.trimEnd()
+  const trailing = seg.slice(trimmed.length)
+  let end = trimmed.length
+  if (trimmed.endsWith("\\")) end--
+  else while (end && "*~\x60".includes(trimmed[end - 1])) end--
+  const body = trimmed.slice(0, end)
   // Suppress checkbox marker first (avoids flashing "[x]" before becoming a checkbox), keeping only the list marker (remaining "-" is held back by holdBackMarkerLine)
   const task = TASK_ONLY.exec(body)
   if (task) return text.slice(0, start) + task[1] + trailing
@@ -199,7 +205,7 @@ export function closeOpenInline(text: string): string {
   }
   if (!stack.length && body.length + trailing.length === seg.length) return text
   // Closing chars must hug text (** preceded by whitespace is not a close)
-  let out = body.replace(/\s+$/, "")
+  let out = body.trimEnd()
   for (let k = stack.length - 1; k >= 0; k--) out = closeMark(out, stack[k])
   return text.slice(0, start) + out + trailing
 }
@@ -247,7 +253,7 @@ function endsInFence(lines: readonly string[]): boolean {
  * Header must be preceded by a blank line, heading, or start of input (ignore | inside paragraph continuations); ignore fences.
  */
 export function closeOpenTable(text: string): string {
-  const end = text.replace(/\s+$/, "").length
+  const end = text.trimEnd().length
   const lines = text.slice(0, end).split("\n")
   let first = lines.length
   while (first > 0 && TABLE_LINE.test(lines[first - 1])) first--

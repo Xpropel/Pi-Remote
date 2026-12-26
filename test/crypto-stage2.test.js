@@ -1,6 +1,6 @@
 "use strict";
 const { viewerList, viewerChange, revokeViewer, reviewed } = require("./helpers/viewer-admin.cjs");
-const { issuePairing } = require("./helpers/device-admin.cjs");
+const { reviewLink, approveLink, issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Crypto Phase 2 - viewer identity (design A sections 3.2-3.5 / 7), relay side, e2e:
  *   viewer key registration + tokenless challenge-response login, forged signature and
@@ -450,7 +450,7 @@ test("ackFp divergence triggers key_mismatch on both ends; convergence re-arms t
   await dev.type("error", (f) => f.code === "key_mismatch" && f !== warnDev);
 });
 
-test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed entry carries neither", async (t) => {
+test("pairings.lookup: keyed pending entry carries keyFp + boxPub; unkeyed entry carries neither", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { conn: admin } = await authedViewer(relay);
@@ -473,8 +473,7 @@ test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed en
   const rr = await dev.type("pair_request_result");
   assert.equal(rr.ok, true, JSON.stringify(rr));
 
-  admin.send({ type: "pair_lookup", id: "lk-keyed", code: rr.code });
-  const look = await admin.type("pair_lookup_result", (f) => f.id === "lk-keyed");
+  const look = await reviewLink(relay, admin, "lk-keyed", rr.code);
   assert.equal(look.keyFp, keyFingerprint(keys.signPub));
   // The web end wraps the account content key to exactly this box key when it
   // approves with a contentKeyGrant, so the value must match the entry verbatim.
@@ -489,8 +488,7 @@ test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed en
   const rr2 = await dev2.type("pair_request_result");
   assert.equal(rr2.ok, true, JSON.stringify(rr2));
 
-  admin.send({ type: "pair_lookup", id: "lk-plain", code: rr2.code });
-  const look2 = await admin.type("pair_lookup_result", (f) => f.id === "lk-plain");
+  const look2 = await reviewLink(relay, admin, "lk-plain", rr2.code);
   assert.equal("keyFp" in look2, false);
   assert.equal("boxPub" in look2, false);
   assert.equal(look2.checkDigits, pairCheckDigits(normalizePairCode(rr2.code)), "unkeyed entries keep the v1 check digits");
@@ -908,16 +906,18 @@ test("an authenticated QR approver can supply a grant only to the pending comput
   const link = await device.type("pair_request_result");
   assert.equal(link.ok, true);
   const grant = envelope(keyFingerprint(key.signPub));
+  const review = await reviewLink(relay, viewer, "review", code);
   const approve = async (id, contentKeyGrant) => {
-    viewer.send({ type: "pair_approve", id, code, adminToken: ADMIN_TOKEN, contentKeyGrant });
-    return viewer.type("ack", f => f.id === id);
+    viewer.send(approveLink(relay, id, ADMIN_TOKEN, review, contentKeyGrant));
+    return viewer.type("result", f => f.id === id);
   };
-  assert.equal((await approve("empty", grant)).code, "crypto_required");
+  assert.equal((await approve("empty", grant)).error.code, "crypto_required");
   await reportKey(viewer, "c".repeat(16));
-  assert.equal((await approve("wrong", { ...grant, to: viewer.fp })).code, "bad_args");
-  assert.equal((await approve("rotation", { ...grant, purpose: "rotation", supersedes: "a".repeat(16) })).code, "bad_args");
+  assert.equal((await approve("wrong", { ...grant, to: viewer.fp })).error.code, "bad_args");
+  assert.equal((await approve("rotation", { ...grant, purpose: "rotation", supersedes: "a".repeat(16) })).error.code, "bad_args");
   assert.equal(relay.index.getDeviceRow("admin", "link"), null);
-  const ok = await approve("right", { ...grant, from: "ignored", accountId: "ignored", fromBoxPub: key.boxPub });
+  assert.equal((await approve("extra", { ...grant, from: "other", accountId: "other", fromBoxPub: key.boxPub })).error.code, "bad_args");
+  const ok = await approve("right", grant);
   assert.equal(ok.ok, true, ok.code);
   const paired = await device.type("pair_result");
   assert.equal(paired.hasKeyHolder, true);

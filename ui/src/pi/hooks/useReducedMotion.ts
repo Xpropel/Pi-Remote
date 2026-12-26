@@ -21,6 +21,7 @@
  * in pi-theme.css, keyed on the <html data-pi-reduced-motion="on"> attribute that
  * PiSettingsHost mirrors from the same pref.
  */
+import { mediaQuery } from "../../platform/mediaQuery.ts"
 import { useSyncExternalStore } from "react"
 import { useAppReducedMotion } from "./usePiSettingsPrefs.ts"
 
@@ -29,48 +30,8 @@ export const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)"
 /** Normal-motion page transition duration (design §4.7) */
 export const PAGE_TRANSITION_MS = 240
 
-type MediaQueryListLike = {
-  matches: boolean
-  addEventListener?: (type: "change", listener: () => void) => void
-  removeEventListener?: (type: "change", listener: () => void) => void
-  addListener?: (listener: () => void) => void
-  removeListener?: (listener: () => void) => void
-}
-
-export type MatchMediaLike = (query: string) => MediaQueryListLike
-
-function defaultMatchMedia(): MatchMediaLike | null {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return null
-  return (query) => window.matchMedia(query)
-}
-
-/** Whether reduced motion is requested; false when matchMedia is unavailable */
-export function readReducedMotion(matchMedia: MatchMediaLike | null = defaultMatchMedia()): boolean {
-  if (!matchMedia) return false
-  try {
-    return matchMedia(REDUCED_MOTION_QUERY).matches === true
-  } catch {
-    return false
-  }
-}
-
-/** Subscribe to OS setting changes; returns unsubscribe function */
-export function subscribeReducedMotion(
-  onChange: () => void,
-  matchMedia: MatchMediaLike | null = defaultMatchMedia(),
-): () => void {
-  if (!matchMedia) return () => {}
-  const mql = matchMedia(REDUCED_MOTION_QUERY)
-  if (typeof mql.addEventListener === "function") {
-    mql.addEventListener("change", onChange)
-    return () => mql.removeEventListener?.("change", onChange)
-  }
-  if (typeof mql.addListener === "function") {
-    mql.addListener(onChange)
-    return () => mql.removeListener?.(onChange)
-  }
-  return () => {}
-}
+export type { MatchMediaLike } from "../../platform/mediaQuery.ts"
+export const { read: readReducedMotion, subscribe: subscribeReducedMotion } = mediaQuery(REDUCED_MOTION_QUERY)
 
 export interface PiMotion {
   /** Page transition duration; 0 = instant switch */
@@ -90,13 +51,11 @@ export function motionOf(reduced: boolean): PiMotion {
     : { pageTransitionMs: PAGE_TRANSITION_MS, sheetSlide: true, fadeOut: true, scrollBehavior: "smooth" }
 }
 
-const subscribe = (onChange: () => void) => subscribeReducedMotion(onChange)
-const getSnapshot = () => readReducedMotion()
 const getServerSnapshot = () => false
 
 /** Whether the OS requests reduced motion; re-renders on change */
 export function useReducedMotion(): boolean {
-  const system = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
+  const system = useSyncExternalStore(subscribeReducedMotion, readReducedMotion, getServerSnapshot)
   // OR with the in-app setting (see the file header): either source reduces motion app-wide.
   const inApp = useAppReducedMotion()
   return system || inApp

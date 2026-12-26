@@ -8,7 +8,7 @@ import {
   isInboxMutation, isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp, type QueryFrame,
 } from "./contract.generated.ts"
 
-type ReusableIntent = "schedules.create" | "pairings.create" | "pairings.cancel"
+type ReusableIntent = "schedules.create" | "pairings.create" | "pairings.cancel" | "pairings.approve"
 export type Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends ReusableIntent ? string : never) => Promise<MutationMap[O]["data"]>
 export type AuthorizeOperation = <T extends MutationFrame | QueryFrame<"viewers.list">>(frame: T) => Promise<T>
 type Connection = {
@@ -69,7 +69,7 @@ export class MutationClient {
     if (!link || link.socket.readyState !== 1) return Promise.reject(disconnected())
     if (this.pending.size >= MAX_WRITES) return Promise.reject(new RelayError("busy", t("Too many requests")))
     const id = "write-" + ++this.serial
-    const frame = { type: "mutation", id, op, params, idempotencyKey: (op === "schedules.create" || op === "pairings.create" || op === "pairings.cancel") && key ? key : randomBinding() }
+    const frame = { type: "mutation", id, op, params, idempotencyKey: (op === "schedules.create" || op === "pairings.create" || op === "pairings.cancel" || op === "pairings.approve") && key ? key : randomBinding() }
     if (!isMutationFrame(frame)) return Promise.reject(badRequest())
     // Capture the validated document before awaiting the admin signature.
     const intent = structuredClone(frame)

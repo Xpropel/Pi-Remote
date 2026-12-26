@@ -129,19 +129,20 @@ export const PiReply = memo(function PiReply({ text, streaming, keepOpening, scr
   // Short messages already had a rich opening before switching to the
   // long-reply renderer. Leave those blocks ready for native text selection.
   const [richThrough] = useState(keepOpening ? REPLY_SECTION_THRESHOLD : 0)
-  let rendered = 0
-  return sections.map((part, index) => {
-    const existing = rendered < richThrough
-    rendered += part.length
-    return (
-      <Section
-        key={index}
-        text={part}
-        scrollRoot={scrollRoot}
-        eager={existing || index >= sections.length - eager}
-        growing={streaming && index >= sections.length - eager}
-        live={streaming && index === sections.length - 1}
-      />
-    )
-  })
+  let opening = 0
+  let remaining = richThrough
+  while (remaining > 0 && opening < sections.length) {
+    remaining -= sections[opening].length
+    opening++
+  }
+  return sections.map((part, index) => (
+    <Section
+      key={index}
+      text={part}
+      scrollRoot={scrollRoot}
+      eager={index < opening || index >= sections.length - eager}
+      growing={streaming && index >= sections.length - eager}
+      live={streaming && index === sections.length - 1}
+    />
+  ))
 })

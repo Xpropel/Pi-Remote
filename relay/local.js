@@ -840,7 +840,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   };
 
   /**
-   * Shared pairing issuance helper for handlePair and viewer pair_approve: keeps anti-takeover checks
+   * Shared pairing issuance helper for handlePair and pairings.approve: keeps anti-takeover checks
    * and issuance identical across both paths. Never deletes the code or issues on failure.
    */
   const issueForPairEntry = ({ code, entry, cleaned, presentedToken, exceptWs, keys }) => {
@@ -934,7 +934,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     rooms.broadcastRoomList();
     return { ok: true, accountId, deviceId, deviceToken };
   };
-  // viewer pair_approve calls the same issuance helper via ctx
+  // pairings.approve calls the same issuance helper via ctx
   relayContext.issuePairEntry = issueForPairEntry;
 
   /** Drop any pending QR-link code bound to a socket so codes live and die with their requesting socket. */
@@ -980,7 +980,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const entry = code ? relayContext.pairCodes.get(code) : null;
     if (!entry || entry.pending || entry.expiresAt <= now) {
       notePairFailure(relayContext.pairFailures, source, now);
-      // C-1: pending QR-link codes require admin approval via pair_approve and
+      // C-1: pending QR-link codes require admin approval via pairings.approve and
       // must NEVER be redeemed OR deleted by an unauthenticated pair frame.
       if (entry && !entry.pending) relayContext.pairCodes.delete(code);
       log("pairing failed:", source, !entry ? "invalid code" : entry.pending ? "pending QR-link code cannot be redeemed via pair" : "code expired");
@@ -1013,7 +1013,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   /**
    * QR-link request: pre-auth frame on an unauthenticated socket (alongside pair). Generates a code
    * in the same table/TTL as pairings.create bound to this connection (deleted on close) and waits for
-   * mobile pair_approve. Failed requests keep the socket open so the device can retry (up to 5x).
+   * mobile pairings.approve. Failed requests keep the socket open so the device can retry (up to 5x).
    */
   const handlePairRequest = (socket, frame, source) => {
     const fail = (code, error, { close = false } = {}) => {
@@ -1070,9 +1070,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const expiresAt = now + ttlMs;
     // Account comes strictly from relay config, never client input.
     const accountId = normalizeAccount(config.accountId);
-    // Re-pairing attach passes its existing deviceToken; store in pending for verification during pair_approve.
+    // Re-pairing attach passes its existing deviceToken; store in pending for verification during pairings.approve.
     const presentedToken = typeof frame.deviceToken === "string" ? frame.deviceToken : "";
-    // viewer.js reads this object as entry.pending.ws -- the key name is part of the
+    // The approval handler reads this object as entry.pending.ws -- the key name is part of the
     // cross-module shape and must stay `ws` even though the local socket variable is named `socket`.
     const pending = { ws: socket, device: cleaned, deviceToken: presentedToken };
     if (keys) pending.keys = { signPub: keys.signPub, boxPub: keys.boxPub };
@@ -1094,11 +1094,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       }
     }, ttlMs + expireGraceMs);
     socket._state.pairExpireTimer.unref();
-    relayContext.pairCodes.set(code, { accountId, name: cleaned.name, expiresAt, pending });
+    relayContext.pairCodes.set(code, { accountId, name: cleaned.name, expiresAt, pending, pairRef: crypto.randomUUID() });
     const digits = keys ? pairCheckDigitsV2(code, keys.signPub, keys.boxPub) : pairCheckDigits(code);
     // Never log the pairing code itself; derived checkDigits are safe to log.
     log("device requested QR link code:", cleaned.name, cleaned.platform, "checkDigits", digits, "expires", new Date(expiresAt).toISOString());
-    send(socket, { type: "pair_request_result", proto: PROTOCOL.proto, ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
+    send(socket, { type: "pair_request_result", proto: PROTOCOL.proto, ok: true, code: formatPairCode(code), serverTime: now, expiresAt, checkDigits: digits }, config);
   };
 
   const discardMigration = (room, socket) => {

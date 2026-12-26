@@ -215,7 +215,7 @@ export class CommandChannel {
 
   /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
   command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
-    const id = this.nextId("c")
+    const id = this.nextId()
     const target = this.roomTarget?.(room)
     if (this.roomTarget && !target) return Promise.reject(coded("access_changed", t("Session access changed. Review the list and try again.")))
     if (protectsArguments(command)) {
@@ -242,7 +242,7 @@ export class CommandChannel {
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
     if (isMessage(command)) return Promise.reject(coded("bad_args", t("Request failed"), false))
-    const id = this.nextId("c")
+    const id = this.nextId()
     const accessRevision = this.deviceAccess?.(deviceId)
     const address = { deviceId, accessRevision }
     const frame = () => JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id,
@@ -254,17 +254,10 @@ export class CommandChannel {
     return this.start(id, command, address, frame, false, lostMessage, deadline)
   }
 
-  /** Non-command frame (relay acks directly without dedupe): send once, never resend */
-  raw(frame: Record<string, unknown>, lostMessage = t("No response received")): Promise<unknown> {
-    if (frame.type === "message" || frame.type === "command" || frame.type === "approval_gate_switch") return Promise.reject(coded("bad_args", t("Request failed"), false))
-    const id = this.nextId("r")
-    return this.start(id, String(frame.type || ""), {}, () => JSON.stringify({ ...frame, id }), false, lostMessage, null)
-  }
-
   /** Handle command_accepted; return whether it belonged to this channel */
   accepted(id: unknown, timeoutMs: unknown, reply: ReplyTarget = {}): boolean {
     const p = typeof id === "string" ? this.pending.get(id) : undefined
-    if (!p || p.parked || p.id.startsWith("r") || !targetMatches(p, reply)) return false
+    if (!p || p.parked || !targetMatches(p, reply)) return false
     const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs < 2 ** 31 - this.slackMs
       ? timeoutMs : 60000
     // A repeated acceptance confirms the same work, not a fresh timeout.
@@ -412,9 +405,9 @@ export class CommandChannel {
     for (const p of [...this.pending.values()]) this.fail(p, coded("closed", reason))
   }
 
-  private nextId(prefix: string): string {
+  private nextId(): string {
     this.seq += 1
-    return prefix + this.seq + "_" + Math.random().toString(36).slice(2, 8)
+    return "c" + this.seq + "_" + Math.random().toString(36).slice(2, 8)
   }
 
   private start(id: string, command: string, target: Address, encode: () => string, retry: boolean, lostMessage: string, deadlineAt: number | null): Promise<unknown> {

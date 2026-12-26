@@ -123,6 +123,11 @@ class ViewerQueries {
       if (write && isInboxMutation(frame.op)) {
         return respond(socket, frame, config, markInbox(socket, rooms, accountId, frame));
       }
+      // A signed-in viewer with the code can inspect one waiting
+      // computer. Approval is a separate, administrator-only mutation.
+      if (frame.op === "pairings.lookup") {
+        return respond(socket, frame, config, scope.deviceAdmin.links.lookup(scope, frame.params));
+      }
       // Registration always needs an administrator. No token or signed
       // proof is retained in the receipt or sent to a device.
       if ((write && isDeviceAdminMutation(frame.op)) || frame.op === "viewers.list") {

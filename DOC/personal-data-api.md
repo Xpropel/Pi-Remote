@@ -9,6 +9,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | Read the current roster, including devices and access revisions | `roster.get` |
 | Observe connected browsers, phones and tablets | `controllers.watch` |
 | Review browser and app identities, register one or revoke access | `viewers.list`, `viewers.register`, `viewers.revoke` |
+| Inspect and approve a computer’s QR link | `pairings.lookup`, `pairings.approve` |
 | Add a computer, cancel an unused code or revoke a registration | `pairings.create`, `pairings.cancel`, `devices.revoke` |
 | Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
 | Read an ordered page or one session | `sessions.list`, `sessions.get` |
@@ -117,7 +118,7 @@ Profile, model and MCP writes include the relevant `ifRevision`. Treat project o
 
 ## Computer registration
 
-The three registration mutations always require an administrator, even when `requireAdminForCommands` is off. Include exactly one proof as described in [viewer permissions](#viewer-permissions). Copy `ifAccountId` and `ifBoot` from the authenticated connection. The server rejects a different account or an earlier relay process. The examples use a placeholder proof. Supply a fresh request ID and a random `idempotencyKey` for each new operation. Replace the placeholder locally or use a signed request.
+Creating, cancelling and revoking a registration always require an administrator, even when `requireAdminForCommands` is off. Include exactly one proof as described in [viewer permissions](#viewer-permissions). Copy `ifAccountId` and `ifBoot` from the authenticated connection. The server rejects a different account or an earlier relay process. The examples use a placeholder proof. Supply a fresh request ID and a random `idempotencyKey` for each new operation. Replace the placeholder locally or use a signed request.
 
 ```json
 {"type":"mutation","id":"registration_1","op":"pairings.create","idempotencyKey":"request_1_c71b7867f1f44510","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","name":"Office"}}
@@ -140,6 +141,24 @@ A successful claim adds `pairRef` to the paired device in the roster. Match this
 ```
 
 The result identifies the registration, the number of device tokens revoked and the number of connections closed. Key-based registrations can have zero device tokens. Check the refreshed roster before taking any further action.
+
+### Computer-initiated pairing
+
+Run `node deploy/attach.cjs --link` on the computer. Keep its connection open. Open the same-computer link for a loopback address, or scan the QR code from a phone that can reach the private viewer address. The viewer clears the address fragment and signs in to the corresponding personal relay. Use the eight uppercase letters and digits from the code, without the display hyphen. Only the lookup needs the code. It carries no administrator credential.
+
+```json
+{"type":"query","id":"qr_1","op":"pairings.lookup","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","code":"K7Q4MX2P"}}
+```
+
+The result includes `pairRef`, `accountId`, `boot`, the computer's name and platform, `checkDigits`, `serverTime` and `expiresAt`. A keyed computer also supplies `keyFp` and `boxPub` together. Display the two digits including any leading zero. Compare them with the computer before approval. Derive the countdown from the server's time interval starting at the local request time. The computer receives `pair_claimed` once during review. It has no new access yet.
+
+Submit the returned reference only after confirmation. This operation always requires a current administrator proof, including when ordinary commands are unrestricted. A viewer with an established content key can include a sealed `contentKeyGrant` with `to`, `nonce` and `ct` for a keyed computer. The relay determines the sender from the authenticated connection.
+
+```json
+{"type":"mutation","id":"qr_2","op":"pairings.approve","idempotencyKey":"qr_request_2_a3013025","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","ifPairRef":"6ea61882-6d80-4664-9079-52a72132e2af"}}
+```
+
+The computer gets `pair_result` on its original socket. The viewer receives only an account, boot, reference, device ID and name. After a lost confirmation, retry the exact same parameters and idempotency key with a new request ID and fresh authorization. Reuse the original sealed envelope if there was one. This can return a receipt without issuing another credential. A new link requires another review, even if the computer reuses its code. Check the computer and the current roster if the relay has restarted or the registration has changed. To cancel a waiting request, select **Cancel request** in the computer’s link window or press Ctrl-C in that terminal. Closing a browser tab alone leaves the command running.
 
 ## Online devices and connection addresses
 
@@ -264,5 +283,7 @@ Run `npm run check:protocol` after generating changes with `npm run sync:protoco
 node --test test/data-contract.test.mjs test/data-api.test.mjs test/catalog-database.test.mjs test/catalog-import.test.mjs test/content-search.test.mjs
 node test/labs/relay-interface.mjs
 ```
+
+With a built `web/` and the Chromium used by the UI tests, run `node test/labs/personal-link.mjs`. It starts the local link window, approves a computer, checks that the saved key works and cancels another pending request. The test uses temporary profiles and only loopback connections.
 
 For live replies, signed operations, versioned reconnects, terminal input and encryption upgrades, see [the synchronization guide](../protocol/relay-sync.md).

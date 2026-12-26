@@ -28,11 +28,11 @@ function inputs(root) {
 // check within a verified release archive, not a signature for an untrusted
 // download. Derive all paths locally, never read paths supplied by the file.
 const receipt = root => path.join(root, "deploy", "web-build.json");
-function bundleInventory(root, snapshot = inputs(root)) {
+function bundleInventory(root, snapshot = inputs(root), selected = null) {
   const output = path.join(root, "web");
-  if (!webReady(output)) throw new Error("The packaged web app is incomplete.");
+  if (!webReady(output, selected)) throw new Error("The packaged web app is incomplete.");
   const assets = new Set(snapshot.names.filter(name => name.startsWith("public/")).map(name => name.slice(7)));
-  const names = tree(output);
+  const names = tree(output).filter(name => !selected || selected.has(name));
   const files = names.map(name => {
     if (name !== "index.html" && !assets.delete(name) &&
         !/^assets\/[\w][\w.+@-]*-[\w-]{6,}\.(?:css|js|woff2?|png|svg)$/.test(name)) {
@@ -44,7 +44,7 @@ function bundleInventory(root, snapshot = inputs(root)) {
   return { version: 1, source: snapshot.source, dependencies: snapshot.dependencies, id: hash(JSON.stringify(files)), files };
 }
 
-function packagedWeb(root, snapshot) {
+function packagedWeb(root, snapshot, upgrade) {
   const file = receipt(root);
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!info) return;
@@ -54,7 +54,11 @@ function packagedWeb(root, snapshot) {
     const shipped = JSON.parse(fs.readFileSync(file, "utf8"));
     if (shipped?.version !== 1 || shipped.source !== snapshot.source ||
         shipped.dependencies !== snapshot.dependencies) return null;
-    const verified = bundleInventory(root, snapshot);
+    // An archive unpacked over a working install can coexist with the
+    // previous tab's chunks and local files. Select from actual directory
+    // entries only. Every shipped name and digest must still match exactly.
+    const selected = upgrade ? new Set(shipped.files.map(([name]) => name)) : null;
+    const verified = bundleInventory(root, snapshot, selected);
     return require("node:util").isDeepStrictEqual(verified, shipped) ? verified : null;
   } catch { return null; }
 }
@@ -72,7 +76,7 @@ function inspectWeb(root) {
   }
   const intact = !!files && webReady(web) && corresponds(web, files);
   const saved = !!files && corresponds(path.join(release(root, current.id), "web"), files);
-  const bundled = !state.pending && !current ? packagedWeb(root, snapshot) : undefined;
+  const bundled = !state.pending && changed ? packagedWeb(root, snapshot, !!current) : undefined;
   return { state, snapshot, files, changed, intact, saved, bundled, ready: !state.pending && !changed && intact && saved };
 }
 
@@ -213,11 +217,13 @@ function prepareWeb(root, rebuild, run, write = () => {}) {
     return false;
   }
   if (!rebuild && bundled) {
-    const current = saveRelease(root, path.join(root, "web"), snapshot.source, snapshot.dependencies);
+    const current = saveRelease(root, path.join(root, "web"), snapshot.source, snapshot.dependencies,
+      bundled.files.map(([name]) => name));
     if (current.id !== bundled.id || inputs(root).source !== snapshot.source) {
       throw new Error("The packaged web files changed during setup. Check the archive and retry.");
     }
-    activate(root, state, { current }, write);
+    const previous = saved && state.current.id !== current.id ? state.current : state.previous;
+    activate(root, state, { current, previous }, write);
     write("Verified the bundled web app. No UI dependency installation or build was needed.");
     return false;
   }

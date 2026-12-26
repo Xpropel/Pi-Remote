@@ -450,14 +450,14 @@ test("CommandChannel: on relay restart (boot changed) replays read-only commands
   await read
 })
 
-test("CommandChannel: raw frames fail immediately on disconnect without retry; dispose fails all", async () => {
+test("CommandChannel: device writes fail immediately on disconnect and disposal rejects reads", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
   ch.attach(ws, plainRoom)
-  const raw = ch.raw({ type: "abort", room: "r" })
+  const write = ch.deviceCommand("pc", "harness_start", {}, 1000, "Not confirmed")
   const cmd = ch.command("r", "get_state", {})
   ch.disconnected()
-  await assert.rejects(raw, /Connection disconnected/)
+  await assert.rejects(write, { code: "result_unknown" })
   ch.dispose("bye")
   await assert.rejects(cmd, /bye/)
   assert.equal(ws.sent.length, 2)
@@ -3123,7 +3123,7 @@ test("CommandChannel uses the negotiated limit on complete UTF-8 frames includin
   ch.ack({id:ws.sent[0].id,ok:true})
   await p
   for (const bad of [
-    ch.raw({type:"other",text:"a".repeat(limit)}),
+    ch.command("r","set_session_name",{name:"a".repeat(limit)}),
     ch.command("r","prompt",{cid: "test-3097", message:"中".repeat(limit)}),
     ch.deviceCommand("dev","get_file",{path:"b".repeat(limit)},1000,"timeout"),
   ]) await assert.rejects(bad, e=>e.code==="payload_too_large" && e.retryable===false)

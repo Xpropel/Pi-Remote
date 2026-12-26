@@ -859,9 +859,6 @@ export const JA: Record<string, string> = {
   "A device is waiting for your confirmation": "確認待ちのデバイスがあります",
   "Unknown platform": "不明なプラットフォーム",
   "Expires later": "後に期限切れ",
-  "Verification words": "確認ワード",
-  "Compare the verification words shown on your computer screen: confirm only if they match on both sides. If they don't match, don't confirm.": "パソコンの画面に表示されている確認ワードと照合してください。両方が一致する場合のみ確認し、一致しない場合は確認しないでください。",
-  "After confirmation, this device will receive a device token and be added to your device list. It can then connect to your pi sessions. You can revoke it any time in “Devices & Pairing.”": "確認すると、このデバイスはデバイストークンを取得してデバイス一覧に追加され、あなたの pi セッションに接続できるようになります。「デバイスとペアリング」からいつでも取り消せます。",
   "Only link the device that you're currently showing the QR code on.": "QR コードを表示しているあなた自身のデバイスのみをリンクしてください。",
   "Linking…": "リンク中…",
   "Confirm link": "リンクを確認",
@@ -870,10 +867,8 @@ export const JA: Record<string, string> = {
   "” has received a device token and been added to your device list. The computer will save it automatically; it'll be ready to use when you return to your computer.": "」はデバイストークンを取得し、デバイス一覧に追加されました。パソコン側で自動的に保存され、パソコンに戻ればそのまま使えます。",
   "View device list": "デバイス一覧を表示",
   "This link has expired": "このリンクは有効期限切れです",
-  "The pairing code is valid for 10 minutes and expires afterward. On your computer, run attach --link again to display a new code, then scan it; once the new code appears, you can also enter it below.": "ペアリングコードは 10 分間有効で、期限を過ぎると無効になります。パソコンで attach --link を再実行して新しいコードを表示し、もう一度スキャンしてください。新しいコードが表示されたら、下に直接入力することもできます。",
   "This link is invalid": "このリンクは無効です",
   "It may have already been used, or the computer may have closed the display window. Display it again on your computer, then scan it or enter the code below.": "すでに使用されたか、パソコン側で表示ウィンドウが閉じられた可能性があります。パソコンで再表示してから、もう一度スキャンするか、下にコードを入力してください。",
-  "Run attach --link on your computer to display a QR code and an 8-digit pairing code. Scanning the QR code will automatically fill in the code; if you open this page manually, enter the 8-digit code below to do the same.": "パソコンで attach --link を実行すると、QR コードと 8 桁のペアリングコードが表示されます。スキャンするとコードが自動的に入力されます。このページを手動で開いた場合は、下にその 8 桁のコードを入力しても同じです。",
   "Pairing code": "ペアリングコード",
   "Continue": "続行",
   "Before opening the QR code link, sign in to this relay using the viewer token (the same one used to open Pi-Remote).": "QR コードでリンクする前に、viewer トークンでこの中継サーバーにログインしてください（普段 Pi-Remote を開くときに使うものと同じです）。",
@@ -4200,5 +4195,10 @@ export const JA: Record<string, string> = {
   "Search session titles": "セッション名で検索",
   "Search by title or author": "タイトルまたは依頼者で検索",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "アクセスを取り消すと、このビューアは切断されます。保存済みのメッセージと鍵は残ります。今後のメッセージを保護するには、コンテンツ鍵を更新して信頼できるデバイスだけに共有してください。",
-  "This registration changed. Review the viewer again before revoking access.": "登録情報が変更されました。アクセスを取り消す前に、ビューアをもう一度確認してください。"
+  "This registration changed. Review the viewer again before revoking access.": "登録情報が変更されました。アクセスを取り消す前に、ビューアをもう一度確認してください。",
+  "Verification digits": "確認用の数字",
+  "Confirm only if these two digits match the ones on your computer.": "この2桁の数字がコンピュータの表示と一致する場合のみ承認してください。",
+  "This computer will join your personal account. You can revoke its access in Settings under Device.": "このコンピュータは個人アカウントに追加されます。「設定」の「デバイス」でアクセスを取り消せます。",
+  "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "コンピュータで attach --link を再実行し、新しい QR コードを読み取るか、新しいペアリングコードを下に入力してください。",
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "コンピュータで attach --link を実行し、QR コードを読み取るか、8 文字の英数字を下に入力してください。"
 }

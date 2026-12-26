@@ -859,9 +859,6 @@ export const KO: Record<string, string> = {
   "A device is waiting for your confirmation": "확인을 기다리는 기기가 있어요",
   "Unknown platform": "알 수 없는 플랫폼",
   "Expires later": "후 만료",
-  "Verification words": "확인 단어",
-  "Compare the verification words shown on your computer screen: confirm only if they match on both sides. If they don't match, don't confirm.": "컴퓨터 화면에 표시된 확인 단어와 대조해 보세요: 양쪽이 일치할 때만 확인하고, 일치하지 않으면 확인하지 마세요.",
-  "After confirmation, this device will receive a device token and be added to your device list. It can then connect to your pi sessions. You can revoke it any time in “Devices & Pairing.”": "확인하면 이 기기가 기기 토큰을 받아 기기 목록에 추가되고, 이후 pi 세션에 연결할 수 있어요. 언제든 '기기 및 페어링'에서 해제할 수 있어요.",
   "Only link the device that you're currently showing the QR code on.": "지금 QR 코드를 표시하고 있는 본인의 기기만 연결하세요.",
   "Linking…": "연결 중…",
   "Confirm link": "연결 확인",
@@ -870,10 +867,8 @@ export const KO: Record<string, string> = {
   "” has received a device token and been added to your device list. The computer will save it automatically; it'll be ready to use when you return to your computer.": "'이(가) 기기 토큰을 받아 기기 목록에 추가됐어요. 컴퓨터에서 자동으로 저장하니, 컴퓨터로 돌아가면 바로 사용할 수 있어요.",
   "View device list": "기기 목록 보기",
   "This link has expired": "이 링크가 만료됐어요",
-  "The pairing code is valid for 10 minutes and expires afterward. On your computer, run attach --link again to display a new code, then scan it; once the new code appears, you can also enter it below.": "페어링 코드는 10분간 유효하고 만료되면 사용할 수 없어요. 컴퓨터에서 attach --link를 다시 실행해 새 코드를 표시한 뒤 다시 스캔하세요. 새 코드가 나오면 아래에 직접 입력할 수도 있어요.",
   "This link is invalid": "이 링크가 유효하지 않아요",
   "It may have already been used, or the computer may have closed the display window. Display it again on your computer, then scan it or enter the code below.": "이미 사용됐거나, 컴퓨터에서 표시 창을 닫았을 수 있어요. 컴퓨터에서 다시 표시한 뒤 다시 스캔하거나 아래에 코드를 입력하세요.",
-  "Run attach --link on your computer to display a QR code and an 8-digit pairing code. Scanning the QR code will automatically fill in the code; if you open this page manually, enter the 8-digit code below to do the same.": "컴퓨터에서 attach --link를 실행하면 QR 코드와 8자리 페어링 코드가 표시돼요. QR 코드를 스캔하면 코드가 자동으로 입력돼요. 이 페이지를 직접 열었다면 아래에 8자리 코드를 입력해도 똑같이 동작해요.",
   "Pairing code": "페어링 코드",
   "Continue": "계속",
   "Before opening the QR code link, sign in to this relay using the viewer token (the same one used to open Pi-Remote).": "QR 코드로 연결하기 전에, 먼저 viewer 토큰으로 이 릴레이에 로그인하세요 (평소에 Pi-Remote를 열 때 쓰는 것과 같아요).",
@@ -4200,5 +4195,10 @@ export const KO: Record<string, string> = {
   "Search session titles": "세션 제목 검색",
   "Search by title or author": "제목 또는 요청자로 검색",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "권한을 취소하면 이 뷰어의 연결이 끊깁니다. 이미 저장된 메시지와 키는 남습니다. 이후 메시지를 보호하려면 콘텐츠 키를 교체하고 신뢰하는 기기에만 공유하세요.",
-  "This registration changed. Review the viewer again before revoking access.": "등록 정보가 변경되었습니다. 액세스 권한을 취소하기 전에 뷰어를 다시 확인하세요."
+  "This registration changed. Review the viewer again before revoking access.": "등록 정보가 변경되었습니다. 액세스 권한을 취소하기 전에 뷰어를 다시 확인하세요.",
+  "Verification digits": "확인 숫자",
+  "Confirm only if these two digits match the ones on your computer.": "이 두 자리 숫자가 컴퓨터에 표시된 숫자와 일치할 때만 승인하세요.",
+  "This computer will join your personal account. You can revoke its access in Settings under Device.": "이 컴퓨터가 개인 계정에 추가됩니다. 설정의 기기 메뉴에서 액세스 권한을 취소할 수 있습니다.",
+  "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "컴퓨터에서 attach --link를 다시 실행하세요. 새 QR 코드를 스캔하거나 아래에 새 페어링 코드를 입력하세요.",
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "컴퓨터에서 attach --link를 실행하세요. QR 코드를 스캔하거나 아래에 8자리 영문자와 숫자를 입력하세요."
 }

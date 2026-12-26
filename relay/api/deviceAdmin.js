@@ -1,8 +1,9 @@
 "use strict";
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { PAIR_CODES_MAX, canonicalJson, newPairCode, formatPairCode } = require("../pairing");
 const { boundAccount } = require("../devices");
 const { limits } = require("../protocol.json");
+const { PendingLinks } = require("./pendingLinks");
 const { ViewerDirectory } = require("./viewers");
 const { ReadFailure } = require("./replies");
 
@@ -15,6 +16,7 @@ const MAX_RECEIPTS = 4096;
 class DeviceAdmin {
   constructor(context, expirePending) {
     this.context = context;
+    this.links = new PendingLinks(context, expirePending);
     this.viewers = new ViewerDirectory(context, (account, viewer) => this.withdraw(account, viewer));
     this.expirePending = expirePending;
     this.receipts = new Map();
@@ -28,13 +30,19 @@ class DeviceAdmin {
     const now = Date.now();
     const actor = socket._state.auth === "key" ? socket._state.viewerId : null;
     const key = JSON.stringify([accountId, actor, idempotencyKey]);
-    const intent = canonicalJson([op, params]);
+    // Matching a lost receipt never requires retaining the grant,
+    // public key material or administrator proof.
+    const intent = createHash("sha256").update(canonicalJson([op, params])).digest("hex");
     const prior = this.receipts.get(key);
     if (prior && prior.until > now) {
       if (intent !== prior.intent) throw new ReadFailure("idempotency_conflict");
       if (op === "viewers.register") {
         const row = scope.index.getViewerRow(accountId, params.viewerId);
         if (!row || this.viewers.registration(row) !== prior.data.registration) throw new ReadFailure("access_changed");
+      }
+      if (op === "pairings.approve") {
+        const row = scope.index.getDeviceRow(accountId, prior.data.deviceId);
+        if (!row || row.pairRef !== prior.data.pairRef) throw new ReadFailure("access_changed");
       }
       if (op !== "pairings.create") return prior.data;
       if (prior.data.expiresAt <= now) throw new ReadFailure("pair_expired");
@@ -52,6 +60,8 @@ class DeviceAdmin {
       data = { ...base, ...this.viewers.register(scope, params) };
     } else if (op === "viewers.revoke") {
       data = { ...base, ...this.viewers.revoke(scope, params) };
+    } else if (op === "pairings.approve") {
+      data = { ...base, ...this.links.approve(scope, socket, params, now) };
     } else if (op === "devices.revoke") {
       data = { ...base, ...this.revoke(scope, params, now) };
     } else {

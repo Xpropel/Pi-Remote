@@ -482,7 +482,7 @@ for (const first of ["pairing code", "tunnel"]) {
     try {
       await until(() => ws.sent.find(f => f.type === "pair_request"), "pair_request sent");
       if (first === "tunnel") publishTunnel();
-      ws.push({ type: "pair_request_result", proto: 5, ok: true, code: ws.sent.find(f => f.type === "pair_request").code, expiresAt: Date.now() + 600000, checkDigits: "42" });
+      ws.push({ type: "pair_request_result", proto: 5, ok: true, serverTime: Date.now(), code: ws.sent.find(f => f.type === "pair_request").code, expiresAt: Date.now() + 600000, checkDigits: "42" });
       assert.equal(showsLan(), first === "pairing code");
       assert.equal(showsTunnel(), first === "tunnel");
       if (first === "pairing code") publishTunnel();

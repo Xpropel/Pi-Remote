@@ -121,7 +121,6 @@ import { prepareInitialPrompt, expectedChoice, type SendContext, type PromptSele
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
 import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, hasCap, isCid, newCid, viewerHandshake, viewerLoginFailure, viewerAuthFrame, type ServerInfo } from "./protocol"
-import type { PairLookupInfo } from "./pairLink"
 import { setViewerIdentityTransport } from "./viewerIdentity"
 import { useViewerIdentityBinding } from "./useViewerIdentityBinding"
 import {
@@ -316,7 +315,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
    *  (ack_report or content_key_request): at most once per connection,
    *  mirroring the device bridge. */
   const ackSettledGenRef = useRef(0)
-  const pairLookupStashRef = useRef<{ code: string; info: PairLookupInfo } | null>(null)
   const roomKeyCacheRef = useRef(new RoomKeyCache())
   const archivesRef = useRef(new Map<string, ArchiveSession>())
   const [archiveTick, setArchiveTick] = useState(0)
@@ -817,7 +815,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
-    lookupPairLink,
     enableViewerIdentity,
     disableViewerIdentity,
     retryViewerIdentityAuth,
@@ -836,7 +833,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     actionsRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
-    pairLookupStashRef,
     channel,
     connectRef,
     ensureIdentityReady,
@@ -2730,10 +2726,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         channel.accepted(msg.id, msg.timeoutMs, msg)
         return
       }
-      if (type === "pair_lookup_result") {
-        settleAction(typeof msg.id === "string" ? msg.id : "", msg, null)
-        return
-      }
       if (type === "error") {
         const code = typeof msg.code === "string" ? msg.code : ""
         const message = localizeServerMessage(String(msg.message || msg.code || t("Something went wrong")))
@@ -3281,7 +3273,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       setRetryAt(null)
       cancelOffline()
       channel.dispose(t("Connection closed"))
-      rejectActions(new RelayError("closed", t("Connection closed")))
+      rejectActions()
       authedRef.current = false
       wsRef.current?.close()
       wsRef.current = null
@@ -3320,7 +3312,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     setInbox([])
     schedulesRef.current = EMPTY_SCHEDULES
     setSchedulesByRoom(EMPTY_SCHEDULES)
-    pairLookupStashRef.current = null
     setAdminToken("")
     tokenRef.current = ""
     authedRef.current = false
@@ -4620,10 +4611,9 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     return beginHarness("cwd", cwd, { cwd })
   }, [beginHarness, setLazySelection])
 
-  const { createPairCode, cancelPairCode, pairingTicket, pairingBusy, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
-    grant: viewerGrant, grantRef, devicesRef, mutate: dataClient.mutate,
-    loginId, loginSession, channel, setAdminToken, authedRef, serverRef,
-    pairLookupStashRef, identityCoreRef,
+  const { createPairCode, cancelPairCode, pairingTicket, pairingBusy, revokeDevice, lookupPairLink, approvePairLink } = useRelayDeviceAdmin({
+    grant: viewerGrant, devicesRef, mutate: dataClient.mutate, query: dataClient.query,
+    viewerCurrent, loginId, loginSession, setAdminToken, serverRef, identityCoreRef,
   })
 
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId) ?? null

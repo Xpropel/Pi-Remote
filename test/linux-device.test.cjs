@@ -758,6 +758,7 @@ set -eu
 echo ssh >> '${calls}'
 export HOME='${remoteHome}'
 cd "$HOME"
+if [ -n "\${DEVICE_PATH_FOR_TEST:-}" ]; then export PATH="$DEVICE_PATH_FOR_TEST"; fi
 case "\${SIMULATE:-}" in
   damaged) head -c 2000 | /bin/bash -c "$7" ;;
   incomplete) cat >/dev/null ;;
@@ -1197,4 +1198,116 @@ test("an active launcher, nested Pi profile or redirected identity blocks a kit 
   assert.equal(fs.readFileSync(path.join(profile, "key.json"), "utf8"), "local only");
   assert.equal(fs.readFileSync(path.join(nested, "notes"), "utf8"), "retain");
   assert.equal(fs.statSync(kit.target).ino, original);
+});
+
+test("device preflight, publication and doctor resolve a relative Pi profile from the same login directory", {
+  skip: process.platform !== "linux",
+}, t => {
+  const kit = releaseFixture(t);
+  const relative = "pi profiles/selected";
+  const selected = path.join(kit.remoteHome, relative);
+  for (const profile of [relative, "./" + relative]) {
+    const result = kit.push({ PI_CODING_AGENT_DIR: profile });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /\[ok\]   Extension synced/);
+    const settings = JSON.parse(fs.readFileSync(path.join(selected, "pi-remote.json"), "utf8"));
+    assert.equal(settings.rootDir, kit.target);
+    assert.equal(fs.existsSync(path.join(selected, "extensions/pi-remote-sync.ts")), true);
+    assert.equal(fs.existsSync(kit.file("pi profiles")), false);
+    assert.equal(fs.existsSync(path.join(kit.remoteHome, ".pi")), false);
+  }
+});
+
+test("updates never move a selected profile link, session history, identity or pause setting into another release", {
+  skip: process.platform !== "linux",
+}, t => {
+  const kit = releaseFixture(t);
+  const first = kit.push();
+  assert.equal(first.status, 0, first.stderr);
+  const profile = path.join(kit.remoteHome, ".pi/agent");
+  const config = path.join(profile, "pi-remote.json");
+  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config)), autoAttach: false }));
+  const original = fs.statSync(kit.target).ino;
+  const held = () => {
+    assert.equal(fs.statSync(kit.target).ino, original);
+    assert.equal(JSON.parse(fs.readFileSync(config)).autoAttach, false);
+    assert.equal(fs.existsSync(path.join(kit.store, "pending")), false);
+  };
+  const alias = kit.file("selected-profile");
+  fs.symlinkSync(profile, alias);
+  const external = path.join(kit.remoteHome, "custom-state");
+  fs.writeFileSync(kit.file(".env"), "PI_REMOTE_ATTACH_FILE=" + external + "\n");
+  const badProfile = kit.push({ PI_CODING_AGENT_DIR: alias });
+  assert.notEqual(badProfile.status, 0);
+  assert.match(badProfile.stderr, /outside the device kit/);
+  assert.equal(fs.readlinkSync(alias), profile);
+  held();
+
+  const sessions = kit.file("history");
+  fs.mkdirSync(sessions);
+  const chat = path.join(sessions, "chat.jsonl");
+  fs.writeFileSync(chat, '{"type":"synthetic"}\n');
+  fs.symlinkSync(sessions, path.join(profile, "sessions"));
+  for (const env of [{}, { PI_CODING_AGENT_SESSION_DIR: sessions }]) {
+    const result = kit.push(env);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /PI_CODING_AGENT_SESSION_DIR/);
+    assert.equal(fs.readFileSync(chat, "utf8"), '{"type":"synthetic"}\n');
+    held();
+  }
+  fs.unlinkSync(path.join(profile, "sessions"));
+  const previous = path.join(kit.store, "previous");
+  fs.mkdirSync(previous);
+  const linked = path.join(kit.remoteHome, "previous-link");
+  fs.symlinkSync(previous, linked);
+  const paused = path.join(previous, "state.control.json");
+  const pair = path.join(previous, "pair.json");
+  fs.writeFileSync(paused, '{"v":1,"mode":"paused","deviceId":"local","at":1}');
+  fs.writeFileSync(pair, "original identity");
+  for (const setting of [
+    "PI_REMOTE_ATTACH_FILE=" + path.join(previous, "state"),
+    "PI_REMOTE_DEVICE_KEY_FILE=" + path.join(linked, "pair.json"),
+  ]) {
+    fs.writeFileSync(kit.file(".env"), setting + "\n");
+    const result = kit.push();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /rotating release directory/);
+    assert.equal(JSON.parse(fs.readFileSync(paused)).mode, "paused");
+    assert.equal(fs.readFileSync(pair, "utf8"), "original identity");
+    held();
+  }
+});
+
+test("push and offline recovery find the user's newest nvm Node in a minimal SSH environment", {
+  skip: process.platform !== "linux",
+}, t => {
+  const kit = releaseFixture(t);
+  const tools = path.join(kit.root, "system tools");
+  fs.mkdirSync(tools);
+  for (const name of ["basename", "bash", "cat", "chmod", "cut", "dirname", "find", "flock", "head", "id", "ln",
+    "mkdir", "mktemp", "rm", "sha256sum", "sort", "tail", "tar"]) {
+    const source = ["/usr/bin", "/bin"].map(dir => path.join(dir, name)).find(file => fs.existsSync(file));
+    assert.ok(source, "test host is missing " + name);
+    fs.symlinkSync(source, path.join(tools, name));
+  }
+  const login = { DEVICE_PATH_FOR_TEST: tools };
+  const missing = kit.push(login);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stdout, /SSH PATH and nvm/);
+  assert.equal(fs.existsSync(kit.target), false);
+
+  const versions = path.join(kit.remoteHome, ".nvm", "versions", "node");
+  const older = path.join(versions, "v9.1.0/bin");
+  const current = path.join(versions, process.version, "bin");
+  fs.mkdirSync(older, { recursive: true });
+  fs.mkdirSync(current, { recursive: true });
+  fs.writeFileSync(path.join(older, "node"), "#!/bin/sh\nexit 9\n", { mode: 0o755 });
+  fs.symlinkSync(process.execPath, path.join(current, "node"));
+  fs.symlinkSync(path.join(kit.root, "bin/npm"), path.join(current, "npm"));
+  const result = kit.push(login);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /\[ok\]   Extension synced/);
+  fs.unlinkSync(path.join(current, "npm"));
+  const recovery = kit.run([...kit.args, "--recover"], login);
+  assert.equal(recovery.status, 0, recovery.stdout + recovery.stderr);
 });

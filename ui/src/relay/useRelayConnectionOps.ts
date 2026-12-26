@@ -7,15 +7,12 @@ import { watchRelaySocket } from "./heartbeat.ts"
 import type { RelayActions, SendRelayAction } from "./relayActions.ts"
 import type { CommandChannel } from "./commands.ts"
 import {
-  RelayError,
   devicePlatformOf,
   roomDeviceId,
   samePath,
   type Device,
   type RoomInfo,
 } from "./devices.ts"
-import { parsePairLookup, type PairLookupInfo } from "./pairLink.ts"
-import { pairLookupFrame } from "./protocol.ts"
 import type { Notice } from "./relayTypes.ts"
 import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
@@ -39,7 +36,6 @@ export interface UseRelayConnectionOpsArgs {
   actionsRef: MutableRefObject<RelayActions>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   keyAuthBlockedFpRef: MutableRefObject<string | null>
-  pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
   channel: CommandChannel
   connectRef: MutableRefObject<() => void>
   ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
@@ -64,7 +60,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     actionsRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
-    pairLookupStashRef,
     channel,
     connectRef,
     ensureIdentityReady,
@@ -78,7 +73,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [actionsRef],
   )
   const rejectActions = useCallback(
-    (error: Error) => actionsRef.current.reject(error),
+    () => actionsRef.current.reject(),
     [actionsRef],
   )
   const sendAction: SendRelayAction = useCallback(
@@ -121,7 +116,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       // Suspend in-flight commands: same relay process returns result via dedupeKey after reconnect without re-executing
       channel.disconnected()
       // An interrupted write has an unknown outcome.
-      rejectActions(new RelayError("offline", t("Connection disconnected")))
+      rejectActions()
       if (!tokenRef.current || keyAuthBlockedFpRef.current) {
         setStatus(t("Not connected"))
         setRetryAt(null)
@@ -183,23 +178,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [channel, devicesRef, expectedSessionFileRef, roomRef, roomsRef, setNotice, switchTicketRef],
   )
 
-  const pairLookupSeq = useRef(0)
-  const lookupPairLink = useCallback(
-    async (code: string): Promise<PairLookupInfo> => {
-      // The relay returns pair_lookup_result (or an id-bearing error), not
-      // a generic ack. Keep the same query cancellation path as sessions.
-      pairLookupStashRef.current = null
-      const seq = ++pairLookupSeq.current
-      const generation = genRef.current
-      const data = await sendAction(pairLookupFrame(code))
-      if (seq !== pairLookupSeq.current || generation !== genRef.current) throw new RelayError("closed", t("Connection closed"))
-      const info = parsePairLookup(data)
-      pairLookupStashRef.current = { code, info }
-      return info
-    },
-    [genRef, sendAction, pairLookupStashRef],
-  )
-
   const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
     try {
       const state = await viewerIdentityFacade.enable(registrationToken)
@@ -241,7 +219,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
-    lookupPairLink,
     enableViewerIdentity,
     disableViewerIdentity,
     retryViewerIdentityAuth,

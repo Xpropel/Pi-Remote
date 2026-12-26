@@ -10,6 +10,7 @@ api/lifecycle.js
 api/mcp.js
 api/models.js
 api/operations.js
+api/pendingLinks.js
 api/profile.js
 api/queries.js
 api/replies.js

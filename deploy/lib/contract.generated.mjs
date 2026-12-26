@@ -743,6 +743,24 @@ function authorized                                          (intent   ) {
 }
 const pairingScope = { ifAccountId: id, ifBoot: requestId }
 const viewerScope = { accountId: id, boot: requestId }
+const pairingReceipt = { ...viewerScope, pairRef }
+const pairingFingerprint = text(16, 16, /^[0-9a-f]{16}$/)
+const pendingComputer = {
+  ...pairingReceipt, name: text(1, 64), platform: text(1, 32, /^[a-z0-9_-]+$/),
+  expiresAt: version, serverTime: version, checkDigits: text(2, 2, /^[0-9]{2}$/),
+}
+export const pairingReview = named("PairingReview", oneOf(
+  object(pendingComputer),
+  object({ ...pendingComputer, keyFp: pairingFingerprint, boxPub: text(1, 256) }),
+))
+
+const pairingLookup = {
+  params: object({ ...pairingScope, code: text(8, 8, /^[2-9A-HJ-NP-Z]{8}$/) }),
+  data: pairingReview,
+}
+const pairingGrant = named("PairingGrant", object({
+  to: pairingFingerprint, nonce: text(16, 16), ct: text(24, 684),
+}))
 const registrationRef = { viewerId: sessionId, registration: token32 }
 const viewerCursor = named("ViewerCursor", text(34, 48, /^[0-9a-f]{32}\.[1-9][0-9]{0,9}$/))
 const registeredViewer = named("RegisteredViewer", object({
@@ -758,6 +776,7 @@ const viewerList = {
 }
 
 const operations = {
+  "pairings.lookup": pairingLookup,
   "viewers.list": viewerList,
   "controllers.watch": controllerWatch,
   ...scheduleQueries,
@@ -831,7 +850,6 @@ export function isUpdateFrame(input         )                       {
 // A read retry or a cancelled subscription can never execute a mutation.
 // A pairing code is a single-use secret. Only issue returns it. The
 // independent reference identifies an offer and later its registration.
-const pairingReceipt = { accountId: id, boot: requestId, pairRef }
 const viewerRegistration = object({
   ...pairingScope, viewerId: sessionId, name: optional(text(1, 64)), admin: optional(bool),
   signPub: text(1, 256), boxPub: text(1, 256), ifRegistration: optional(token32),
@@ -845,6 +863,10 @@ const deviceWrites = {
   "viewers.revoke": {
     params: object({ ...pairingScope, viewerId: sessionId, ifRegistration: token32 }),
     data: object({ ...viewerScope, ...registrationRef, closed: count, ackRotationRequired: literal(true) }),
+  },
+  "pairings.approve": {
+    params: object({ ...pairingScope, ifPairRef: pairRef, contentKeyGrant: optional(pairingGrant) }),
+    data: named("PairingApproval", object({ ...pairingReceipt, deviceId: sessionId, name: text(1, 64) })),
   },
   "pairings.create": {
     params: object({ ...pairingScope, name: optional(text(1, 64)), replacePairRef: optional(pairRef) }),

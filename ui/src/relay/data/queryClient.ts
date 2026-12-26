@@ -12,7 +12,7 @@ import { ComputerUsage } from "./computerUsage.ts"
 import { PreviewStream, type WatchPreview } from "./previewStream.ts"
 import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp, type QueryFrame } from "./contract.generated.ts"
 
-const READS = ["viewers.list", "sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
+const READS = ["pairings.lookup", "viewers.list", "sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
   "mcp.servers", "models.providers", "models.list", "models.discover", "schedules.list", "schedules.text"] as const satisfies readonly QueryOp[]
 export type ReadOp = typeof READS[number]
 export type Params<O extends ReadOp> = QueryMap[O]["params"]
@@ -187,7 +187,7 @@ export class QueryClient {
         if (this.active.get(frame.id) === job) job.readers.reject(Object.assign(error, { retryable: false }))
         return true
       }
-      if (job.op !== "models.discover" && retryable && error.retryAfterMs && error.retryAfterMs <= 2000 && job.attempts <= MAX_RETRIES) {
+      if (job.op !== "models.discover" && job.op !== "pairings.lookup" && retryable && error.retryAfterMs && error.retryAfterMs <= 2000 && job.attempts <= MAX_RETRIES) {
         this.active.delete(frame.id)
         job.id = undefined
         this.waiting.add(job)
@@ -196,6 +196,14 @@ export class QueryClient {
       return true
     }
     const data = frame.data
+    if (frame.op === "pairings.lookup") {
+      const input = job.params as Params<"pairings.lookup">
+      const review = frame.data
+      if (review.accountId !== input.ifAccountId || review.boot !== input.ifBoot || review.expiresAt <= review.serverTime) {
+        job.readers.reject(invalidData())
+        return true
+      }
+    }
     if (frame.op === "viewers.list") {
       const input = job.params as Params<"viewers.list">
       const page = frame.data

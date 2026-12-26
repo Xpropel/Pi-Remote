@@ -19,4 +19,22 @@ function revokeRegistration(relay, id, token, deviceId, ifPairRef) {
   return deviceAdmin(relay, id, "devices.revoke", token, { deviceId, ifPairRef });
 }
 
-module.exports = { issuePairing, revokeRegistration };
+function lookupLink(relay, id, code) {
+  return { type: "query", op: "pairings.lookup", id,
+    params: { ifAccountId: relay.cfg.accountId || "admin", ifBoot: relay.rooms.boot, code: code.replace("-", "") } };
+}
+
+function approveLink(relay, id, adminToken, review, contentKeyGrant) {
+  return deviceAdmin(relay, id, "pairings.approve", adminToken, {
+    ifPairRef: review.pairRef, ...(contentKeyGrant && { contentKeyGrant }),
+  });
+}
+
+async function reviewLink(relay, viewer, id, code) {
+  viewer.send(lookupLink(relay, id, code));
+  const result = await viewer.type("result", f => f.id === id);
+  if (!result.ok) throw new Error("Review failed: " + result.error?.code);
+  return result.data;
+}
+
+module.exports = { issuePairing, revokeRegistration, lookupLink, reviewLink, approveLink };

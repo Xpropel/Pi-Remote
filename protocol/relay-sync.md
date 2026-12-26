@@ -22,6 +22,8 @@ Computer pairing, cancellation and revocation use the [registration mutations](.
 
 [Viewer registrations](../DOC/personal-data-api.md#viewer-registrations) use a separate, administrator-only `viewers.list` query and `viewers.register` and `viewers.revoke` mutations. Directory pages and confirmations are valid only for the account and relay boot that issued them. Discard pending reads and confirmations when `viewer.access` changes.
 
+For a [computer-initiated link](../DOC/personal-data-api.md#computer-initiated-pairing), the pending local socket owns a single request. `pairings.lookup` takes the short code. `pairings.approve` takes the reviewed reference, including on an explicit retry. Replacing the pending request retires that reference. No administrator proof or wrapped grant belongs in the public receipt.
+
 ## 2. Reconnect Sync (`sync.v3`)
 
 Sync operates per **room**, anchored by `{rev, seq}`:

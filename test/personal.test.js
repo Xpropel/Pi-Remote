@@ -1009,6 +1009,75 @@ test("the device archive avoids UI downloads on first run, preserves read-only p
   assert.equal(fs.readFileSync(late, "utf8"), "secondary");
 });
 
+function overlayDeviceArchive(t) {
+  const group = bundledFixture(t);
+  const { root, web, setup, receipt, lib } = group;
+  setup();
+  const original = lib.inspectWeb(root).state.current;
+  const incoming = path.join(root, "incoming");
+  fs.cpSync(path.join(root, "ui"), path.join(incoming, "ui"), { recursive: true });
+  fs.writeFileSync(path.join(incoming, "ui/index.html"), "updated source");
+  const next = path.join(incoming, "web");
+  fs.mkdirSync(path.join(next, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(next, "index.html"), '<title>Pi-Remote</title><script src="/assets/entry-second123.js"></script>');
+  fs.writeFileSync(path.join(next, "assets/entry-second123.js"), "second entry");
+  fs.writeFileSync(path.join(next, "assets/worker-second123.js"), "new worker");
+  fs.writeFileSync(path.join(next, "favicon.svg"), "mark");
+  const shipped = lib.bundleInventory(incoming);
+  fs.writeFileSync(receipt, JSON.stringify(shipped));
+  fs.writeFileSync(path.join(web, "operator-note.txt"), "keep this");
+  // Extract over the existing directory, retaining old chunks and local files.
+  for (const name of ["ui", "web"]) {
+    fs.cpSync(path.join(incoming, name), path.join(root, name), { recursive: true });
+  }
+  return { ...group, original, shipped };
+}
+
+test("a verified device archive upgrades offline and retains the previous bundle without adopting local files", t => {
+  const { root, web, setup, commands, logs, original, shipped, lib } = overlayDeviceArchive(t);
+  const prior = commands.slice();
+  const credentials = fs.readFileSync(path.join(root, ".env"));
+  logs.length = 0;
+  setup(["--plan"]);
+  assert.match(logs.join("\n"), /verified bundled web app/);
+  assert.equal(lib.inspectWeb(root).state.current.id, original.id);
+  setup();
+  setup(["--check"]);
+  const active = lib.inspectWeb(root);
+  assert.equal(active.state.current.id, shipped.id);
+  assert.equal(active.state.previous.id, original.id);
+  assert.deepEqual(active.files, shipped.files);
+  assert.equal(fs.existsSync(path.join(root, "ui/node_modules")), false);
+  setup(["--rollback-web"]);
+  setup();
+  setup(["--check"]);
+  assert.equal(lib.inspectWeb(root).state.current.id, original.id);
+  setup(["--rollback-web"]);
+  assert.equal(lib.inspectWeb(root).state.current.id, shipped.id);
+  assert.equal(fs.readFileSync(path.join(web, "operator-note.txt"), "utf8"), "keep this");
+  assert.deepEqual(fs.readFileSync(path.join(root, ".env")), credentials);
+  assert.deepEqual(commands, prior, "no further npm invocation for installation, rollback or repair");
+});
+
+test("an overlaid device bundle must identify the whole entry and match every shipped chunk", t => {
+  const { root, web, setup, receipt, commands, shipped, original, lib } = overlayDeviceArchive(t);
+  const { hash } = require("../deploy/lib/web-releases.cjs");
+  for (const absent of ["index.html", "assets/entry-second123.js"]) {
+    const files = shipped.files.filter(([name]) => name !== absent);
+    fs.writeFileSync(receipt, JSON.stringify({ ...shipped, files, id: hash(JSON.stringify(files)) }));
+    assert.equal(lib.inspectWeb(root).bundled, null);
+  }
+  fs.writeFileSync(receipt, JSON.stringify(shipped));
+  fs.writeFileSync(path.join(web, "assets/worker-second123.js"), "bad worker");
+  assert.equal(lib.inspectWeb(root).bundled, null);
+  setup();
+  assert.equal(commands.filter(command => command === "run build").length, 1);
+  assert.equal(lib.inspectWeb(root).state.previous.id, original.id);
+  setup(["--rollback-web"]);
+  assert.equal(lib.inspectWeb(root).state.current.id, original.id);
+  assert.equal(fs.readFileSync(path.join(web, "operator-note.txt"), "utf8"), "keep this");
+});
+
 for (const problem of ["late chunk", "missing icon", "changed source", "changed lock", "altered manifest", "broken receipt"]) {
   test("device bundle mismatch builds from source without offering a damaged rollback: " + problem, t => {
     const { root, setup, web, late, receipt, commands, lib } = bundledFixture(t);

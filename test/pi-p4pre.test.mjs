@@ -635,3 +635,36 @@ test("one worker bounds pending highlights and ignores late results after cancel
   instances[1].answer(0)
   assert.deepEqual(await current, [[{ text: "new" }]])
 })
+
+test("render snapshots share the subscribed media query per window and unsubscribe independently", () => {
+  const initial = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const install = value => Object.defineProperty(globalThis, "window", { configurable: true, value })
+  try {
+    for (const legacy of [false, true]) {
+      const media = fakeMatchMedia(false, { legacy })
+      install({ matchMedia: media.matchMedia })
+      let first = 0, second = 0
+      const detach = subscribeReducedMotion(() => first++)
+      const other = subscribeReducedMotion(() => second++)
+      for (let i = 0; i < 100; i++) assert.equal(readReducedMotion(), false)
+      media.flip(true)
+      assert.equal(readReducedMotion(), true)
+      detach()
+      media.flip(false)
+      assert.deepEqual([first, second], [1, 2])
+      other()
+      assert.equal(media.state.listeners.size, 0)
+      media.flip(true)
+      assert.equal(readReducedMotion(), true, "an unsubscribed query still tracks later OS changes")
+      assert.deepEqual(media.state.queries, [REDUCED_MOTION_QUERY])
+    }
+    for (const matchMedia of [undefined, () => { throw new Error("unavailable") }]) {
+      install({ matchMedia })
+      assert.equal(readReducedMotion(), false)
+      subscribeReducedMotion(() => assert.fail("no WebView subscription"))()
+    }
+  } finally {
+    if (initial) Object.defineProperty(globalThis, "window", initial)
+    else delete globalThis.window
+  }
+})

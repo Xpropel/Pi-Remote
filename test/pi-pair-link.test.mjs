@@ -1,12 +1,9 @@
-// Pure-logic tests for QR device pairing links (qr-pairing) on the web client.
-// Covers pair_lookup / pair_approve frame builders, #pair= hash parsing & clearing,
-// code normalization, pair_lookup response sanitization, expiry checks, and
-// error-code -> landing page handling (relay/pairLink.ts + relay/protocol.ts).
-import { readFileSync } from "node:fs"
+// Personal QR linking, typed review, lifetime, error mapping and cancellation.
 import test from "node:test"
 import assert from "node:assert/strict"
 
-const { pairApproveFrame, pairLookupFrame } = await import("../ui/src/relay/protocol.ts")
+const { QueryClient } = await import("../ui/src/relay/data/queryClient.ts")
+const { isQueryFrame, isMutationFrame } = await import("../ui/src/relay/data/contract.generated.ts")
 const {
   isPairCodeShape,
   normalizePairCodeInput,
@@ -15,14 +12,28 @@ const {
   pairLinkError,
   pairLinkExpired,
   pairLinkRemainMs,
-  parsePairLookup,
+  localReview,
   takePairLinkFromLocation,
 } = await import("../ui/src/relay/pairLink.ts")
 const { ADMIN_TOKEN_COPY, RelayError } = await import("../ui/src/relay/devices.ts")
 
-test("frame builders: pair_lookup carries only code, pair_approve carries code and admin token", () => {
-  assert.deepEqual(pairLookupFrame("K7Q4MX2P"), { type: "pair_lookup", code: "K7Q4MX2P" })
-  assert.deepEqual(pairApproveFrame("K7Q4MX2P", "adm"), { type: "pair_approve", code: "K7Q4MX2P", adminToken: "adm" })
+const scope = { ifAccountId: "admin", ifBoot: "original" }
+const review = {
+  accountId: scope.ifAccountId, boot: scope.ifBoot, pairRef: crypto.randomUUID(), serverTime: 400,
+  name: "Laptop", platform: "linux", expiresAt: 12_400, checkDigits: "47",
+}
+const params = { ...scope, code: "K7Q4MX2P" }
+
+test("review accepts a code without credentials and approval names only the reviewed registration", () => {
+  const read = { type: "query", id: "q", op: "pairings.lookup", params }
+  const approve = { type: "mutation", op: "pairings.approve", id: "w", idempotencyKey: crypto.randomUUID(),
+    params: { ...scope, ifPairRef: review.pairRef }, adminToken: "test" }
+  assert.ok(isQueryFrame(read))
+  assert.equal(isQueryFrame({ ...read, adminToken: "test" }), false)
+  assert.equal(isQueryFrame({ ...read, params: { ...params, code: "bad" } }), false)
+  assert.ok(isMutationFrame(approve))
+  assert.equal(isMutationFrame({ ...approve, params }), false)
+  assert.equal(isMutationFrame({ ...approve, params: { ...approve.params, deviceId: "other" } }), false)
 })
 
 test("code normalization: case-insensitive, ignores hyphens and spaces; rejects wrong length or alphabet", () => {
@@ -77,19 +88,12 @@ test("takePairLinkFromLocation: clears hash and returns code on hit; leaves hash
   assert.deepEqual(calls, [])
 })
 
-test("parsePairLookup: requires complete metadata; defaults name/platform permissively", () => {
-  assert.deepEqual(parsePairLookup({ name: "Workstation", platform: "windows", expiresAt: 123456, checkDigits: "47" }), {
-    name: "Workstation",
-    platform: "windows",
-    expiresAt: 123456,
-    checkDigits: "47",
-  })
-  assert.deepEqual(parsePairLookup({ expiresAt: 5, checkDigits: " 09 " }), { name: "", platform: "", expiresAt: 5, checkDigits: "09" })
-  for (const bad of [{ checkDigits: "47" }, { expiresAt: 5, checkDigits: "x" }, { expiresAt: 5, checkDigits: "123" }, { expiresAt: 5 }, { expiresAt: "5", checkDigits: "47" }, null, "x"]) {
-    assert.throws(
-      () => parsePairLookup(bad),
-      (e) => e instanceof RelayError && e.code === "server_error",
-    )
+test("review lifetime is conservative across local and server clock differences", () => {
+  for (const started of [5, 1_999_000_000_000]) {
+    const local = localReview(review, started)
+    assert.equal(pairLinkRemainMs(local.expiresAt, started + 500), 11_500)
+    assert.equal(pairLinkExpired(local.expiresAt, started + 12_000), true)
+    assert.ok(Object.isFrozen(local))
   }
 })
 
@@ -108,7 +112,7 @@ test("error mapping: known codes map to explicit kinds, unknown codes fall back 
   assert.equal(admin.kind, "admin")
   assert.equal(admin.text, ADMIN_TOKEN_COPY.invalid)
   assert.equal(pairLinkError(new RelayError("device_mismatch", "x")).kind, "mismatch")
-  assert.equal(pairLinkError(new RelayError("unknown_type", "x")).kind, "unsupported")
+  assert.equal(pairLinkError(new RelayError("unknown_operation", "x")).kind, "unsupported")
   assert.equal(pairLinkError(new RelayError("offline", "x")).kind, "offline")
   assert.equal(pairLinkError(new RelayError("result_unknown", "x")).kind, "unknown-result")
   const timeout = pairLinkError(new RelayError("timeout", "x"))
@@ -117,10 +121,28 @@ test("error mapping: known codes map to explicit kinds, unknown codes fall back 
   assert.deepEqual(pairLinkError(new Error("boom")), { kind: "generic", text: "boom" })
 })
 
-test("pair links use dedicated action results outside the shared query cache", () => {
-  const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
-  const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(ops, /await sendAction\(pairLookupFrame\(code\)\)/)
-  assert.doesNotMatch(ops, /channel\.raw\(pairLookupFrame/)
-  assert.match(relay, /type === "pair_lookup_result"\) \{\s*settleAction\(typeof msg.id/)
+test("a pairing lookup rejects stale or incomplete results and cannot reappear after cancellation", async () => {
+  const client = new QueryClient()
+  const frames = []
+  const ws = { readyState: 1, send: wire => frames.push(JSON.parse(wire)) }
+  client.connect(ws, { acceptsFrame: () => true }, () => assert.fail("the review must not request administrator credentials"))
+  const reply = (request, data) => client.receive(ws, { type: "result", op: request.op, id: request.id, ok: true, data })
+  for (const change of [{ checkDigits: "4" }, { platform: "" }, { boot: "prior" }, { name: "" }, { accountId: "another" },
+    { serverTime: review.expiresAt }, { pairRef: "unbound" }, { boxPub: "alone" }, { deviceToken: "not allowed" }]) {
+    const read = client.query("pairings.lookup", params)
+    reply(frames.at(-1), { ...review, ...change })
+    await assert.rejects(read, { code: "invalid_response" })
+  }
+  const owner = new AbortController()
+  const first = client.query("pairings.lookup", params, { signal: owner.signal })
+  const previous = frames.at(-1)
+  owner.abort()
+  await assert.rejects(first, { name: "AbortError" })
+  const next = client.query("pairings.lookup", params)
+  reply(previous, { ...review, name: "Unrelated" })
+  assert.equal(client.size, 1)
+  reply(frames.at(-1), review)
+  assert.deepEqual(await next, review)
+  assert.equal(client.size, 0)
+  assert.ok(frames.every(f => f.type === "query" && f.op === "pairings.lookup" && !("adminToken" in f)))
 })

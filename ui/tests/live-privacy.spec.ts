@@ -98,9 +98,11 @@ async function connect(page: Page, surface: Surface, privacyMode: boolean) {
     event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "thinking_start" } })
     event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "thinking_delta", delta: "Private reasoning" } })
   }
-  const update = (revisionId: string, enc = 0) => {
+  const update = (revisionId: string, enc = 0, hostRevision = "0".repeat(16)) => {
     revision++
-    connection.send(JSON.stringify({ type: "update", op: "roster", data: { kind: "snapshot", ...roster(revisionId, enc) } }))
+    const next = roster(revisionId, enc)
+    next.rooms[0].hostRevision = hostRevision
+    connection.send(JSON.stringify({ type: "update", op: "roster", data: { kind: "snapshot", ...next } }))
   }
   const question = () => {
     revision++
@@ -314,4 +316,56 @@ test("an opt-in never reaches a background question, and switching servers clear
   await page.getByRole("button", { name: "Switch server", exact: true }).click()
   await expect(page.getByLabel("Viewer token", { exact: true })).toBeVisible()
   await expect.poll(async () => (await host.cards()).at(-1)?.phase).toBe("clear")
+})
+
+test("a new host for the same plaintext session needs a separate notification opt-in", async ({ page }) => {
+  const host = await begin(page, "android")
+  const control = await detailsControl(page)
+  await control.click()
+  await expect.poll(async () => (await host.cards()).at(-1)?.sensitive).toBe(true)
+  const before = (await host.cards()).length
+  host.update(historyGrant.accessRevision, 0, "e".repeat(16))
+  await expect(control).not.toBeChecked()
+  await expect.poll(async () => (await host.cards()).slice(before).some(card => card.phase === "clear")).toBe(true)
+  host.update(historyGrant.accessRevision)
+  await expect(control).toBeEnabled()
+  await expect(control).not.toBeChecked()
+  host.start()
+  await expect.poll(async () => (await host.cards()).at(-1)?.phase).toBe("thinking")
+  expect((await host.cards()).slice(before).some(card => card.sensitive || card.details || card.roomId)).toBe(false)
+})
+
+test("another login to the same server cannot inherit the previous notification opt-in", async ({ page }) => {
+  const host = await begin(page, "android")
+  const first = await detailsControl(page)
+  await first.click()
+  await expect.poll(async () => (await host.cards()).at(-1)?.sensitive).toBe(true)
+  await page.locator(".sm-back").click()
+  await page.getByRole("button", { name: "General", exact: true }).click()
+  await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  await expect.poll(async () => (await host.cards()).at(-1)?.phase).toBe("clear")
+  const before = (await host.cards()).length
+  await page.getByLabel("Viewer token", { exact: true }).fill("second-synthetic-viewer")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  // The freshly authenticated tab can restore the room directly, or
+  // first show the inbox while it checks the saved selection.
+  const chat = page.locator('[data-pi-topbar="phone-chat"]')
+  await expect(chat.or(host.row).first()).toBeVisible()
+  if (!await chat.isVisible()) await host.row.click()
+  await expect(chat).toBeVisible()
+  await expect(page.locator('[data-cw-id="pi-composer-input"]:visible').first()).toBeVisible()
+  host.start()
+  await expect.poll(async () => (await host.cards()).at(-1)?.phase).toBe("thinking")
+  await page.getByRole("button", { name: "Home", exact: true }).first().click()
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  // A second login in the same tab can reopen the previous General page.
+  const notifications = page.getByRole("button", { name: "Notifications", exact: true })
+  const back = page.locator(".sm-back")
+  await expect(notifications.or(back).first()).toBeVisible()
+  if (!await notifications.isVisible()) await back.click()
+  await notifications.click()
+  const second = page.getByRole("switch", { name: "Show details on the lock screen" })
+  await expect(second).toBeEnabled()
+  await expect(second).not.toBeChecked()
+  expect((await host.cards()).slice(before).some(card => card.sensitive || card.details || card.roomId)).toBe(false)
 })

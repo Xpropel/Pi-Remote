@@ -242,8 +242,7 @@ test("a prompt always has one receipt id and one validated payload, with or with
   }
   const count = sent.length
   await assert.rejects(channel.deviceCommand("pc", "prompt", valid, 500, "lost"), { code: "bad_args" })
-  await assert.rejects(channel.raw({ type: "message", room, text: marker }), { code: "bad_args" })
-  await assert.rejects(channel.raw({ type: "command", room, command: "prompt", args: valid }), { code: "bad_args" })
+  assert.equal("raw" in channel, false, "the command channel cannot send arbitrary frames")
   assert.equal(sent.length, count)
 })
 
@@ -430,5 +429,5 @@ test("a gate click and a tools write cannot cross an async authorization or a sw
   assert.equal(frame.adminToken, "synthetic-permission")
   actions.settle(frame.id, { type: "ack", room, id: frame.id, ok: true }, null)
   assert.equal((await accepted).ok, true)
-  await assert.rejects(channel.raw({ type: "approval_gate_switch", room }), { code: "bad_args" })
+  assert.equal("raw" in channel, false, "gate switches cannot skip authorization")
 })

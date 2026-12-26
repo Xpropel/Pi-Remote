@@ -101,6 +101,10 @@ export function useAndroidLiveUpdate(relay: Relay, enabled: boolean, privacy: bo
   const [permission, setPermission] = useState<DetailPermission | null>(null)
   const allowed = permission && permission.target === target && permission.authority === relay.viewerGrant ? permission : null
 
+  // Drop a revoked permission during this render. Coming back to the
+  // same room or account later must still require a fresh opt-in.
+  if (permission && !allowed) setPermission(null)
+
   // The selected device already owns a projection of its session list.
   // Avoid rebuilding an all-device title map for every streaming delta.
   const { rooms, roomId, listedSessions, selectedDeviceId } = relay
@@ -115,10 +119,6 @@ export function useAndroidLiveUpdate(relay: Relay, enabled: boolean, privacy: bo
     // even if there is no longer an authenticated connection.
     if (isNativeApp()) void androidLiveUpdateClear()
   }, [])
-
-  useLayoutEffect(() => {
-    if (permission && !allowed) setPermission(null)
-  }, [allowed, permission])
 
   useLayoutEffect(() => {
     if (!active || !authed) return

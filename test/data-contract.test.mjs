@@ -34,6 +34,10 @@ const directoryExample = {
   access: { publicUrl: "", lanUrls: [], viewerPort: 7002, serverName: "" },
 }
 const roundTrips = [
+  ["pairings.lookup", { ifBoot: "current", ifAccountId: "admin", code: "AAAA4322" }, {
+    boot: "current", accountId: "admin", pairRef: "6ea61882-6d80-4664-9079-52a72132e2af",
+    name: "Desk", platform: "linux", checkDigits: "03", serverTime: 1, expiresAt: 2,
+  }],
   ["viewers.list", { ifBoot: "current", ifAccountId: "admin" }, { boot: "current", accountId: "admin",
     revision: "d".repeat(32), total: 0, offset: 0, viewers: [], nextCursor: null }],
   ["controllers.watch", { ifAccountId: "admin" }, directoryExample],

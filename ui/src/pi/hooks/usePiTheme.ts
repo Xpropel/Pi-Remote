@@ -1,3 +1,4 @@
+import { mediaQuery } from "../../platform/mediaQuery.ts"
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
 import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf, resolvePiTheme, storedThemeOf, type PiThemePref } from "@/pi/model/prefs"
@@ -13,25 +14,7 @@ import { nativeSyncStatusBar } from "@/platform/android"
  * render with the legacy value on the first pass (matching first frame without flash) and write back to the new key via act.setPref.
  */
 
-const DARK_QUERY = "(prefers-color-scheme: dark)"
-
-function darkQuery(): MediaQueryList | null {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(DARK_QUERY) : null
-}
-
-function subscribeDark(onChange: () => void): () => void {
-  const mql = darkQuery()
-  if (!mql) return () => {}
-  if (typeof mql.addEventListener === "function") {
-    mql.addEventListener("change", onChange)
-    return () => mql.removeEventListener("change", onChange)
-  }
-  // Legacy Safari (< 14)
-  mql.addListener(onChange)
-  return () => mql.removeListener(onChange)
-}
-
-const readDark = () => darkQuery()?.matches === true
+const dark = mediaQuery("(prefers-color-scheme: dark)")
 
 function readStorage(key: string): string | null {
   try {
@@ -69,7 +52,7 @@ export function usePiTheme(pref: PiThemePref, act?: Pick<PiUiActions, "setPref">
   useEffect(() => {
     if (migrating && pref === "system") act?.setPref("theme", migrating)
   }, [migrating, pref, act])
-  const systemDark = useSyncExternalStore(subscribeDark, readDark, () => false)
+  const systemDark = useSyncExternalStore(dark.subscribe, dark.read, () => false)
   const effective = migrating ?? pref
   const theme = resolvePiTheme(effective, systemDark)
   useLayoutEffect(() => {

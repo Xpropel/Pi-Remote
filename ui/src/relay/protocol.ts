@@ -49,29 +49,6 @@ export function authFrame(token: string, clientMeta?: Record<string, string | un
 export const ADMIN_REQUIRED = "admin_required"
 
 /**
- * QR device-linking step 1 (qr-pairing §3.2): look up non-secret metadata for a pending device
- * (name / platform / expiresAt / checkDigits; checkDigits is computed by relay and displayed verbatim).
- * Read-only: missing / expired / non-pending codes return pair_invalid / pair_expired.
- */
-export function pairLookupFrame(code: string) {
-  return { type: "pair_lookup", code } as const
-}
-
-/**
- * QR device-linking step 2: consume the pairing code and issue a device token only after admin confirmation.
- * The administrator credential travels only on this confirmation frame.
- * contentKeyGrant (crypto Phase 2, design section 7): the ACK wrap {to, nonce, ct}
- * computed locally by the approving viewer; attached only when the approver
- * holds the ACK and the lookup reply carried the new device's boxPub/keyFp.
- * The relay passes it through without parsing or persisting it.
- */
-export function pairApproveFrame(code: string, adminToken: string, contentKeyGrant?: { to: string; nonce: string; ct: string }) {
-  const frame: Record<string, unknown> = { type: "pair_approve", code, adminToken }
-  if (contentKeyGrant) frame.contentKeyGrant = contentKeyGrant
-  return frame
-}
-
-/**
  * Viewer key auth, first move (crypto Phase 2, design 3.3): same hello shape
  * as the token auth frame, but the credential is viewerId + keyFp +
  * clientNonce; the relay answers with auth_challenge and the signature

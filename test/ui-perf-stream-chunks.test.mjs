@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
-import { stableChunksOf } from "../ui/src/components/pi/conversation/streamChunks.ts"
+import { closeOpenMarkdown, stableChunksOf } from "../ui/src/components/pi/conversation/streamChunks.ts"
 import { plainParagraph, plainTableRows, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
 import { splitStreamingMarkdown } from "../ui/src/components/ui/streaming-markdown-core.ts"
 
@@ -171,4 +171,39 @@ test("only the last fragment of a streaming plain table may be incomplete", () =
     assert.deepEqual(replySections(fenced), [fenced])
     assert.equal(plainTableRows(fenced, true), null)
   }
+})
+
+describe("streaming output with large blank runs", () => {
+  test("only the last eligible gap divides the reply, preserving CRLF offsets", () => {
+    const gap = "\r\n" + "  \r\n\t\r\n".repeat(4096)
+    const prefix = "First" + gap + "Second" + gap
+    assert.deepEqual(splitStreamingMarkdown(prefix + "Next"), { prefix, tail: "Next" })
+    assert.deepEqual(splitStreamingMarkdown(prefix), { prefix, tail: "" })
+    assert.deepEqual(splitStreamingMarkdown(gap + "Next"), { prefix: "", tail: gap + "Next" })
+    assert.deepEqual(splitStreamingMarkdown("a\r\n"), { prefix: "", tail: "a\r\n" })
+    assert.deepEqual(splitStreamingMarkdown("a\n \t"), { prefix: "a\n \t", tail: "" })
+  })
+
+  test("long runs inside quotes, lists or code do not split the active block", () => {
+    const prefix = "Summary\n\n"
+    const gap = "\n" + "   \n".repeat(8192)
+    for (const [left, right] of [
+      ["1. First", "2. Second"], ["- First", "    nested"], ["> First", "> Second"],
+      ["~~~txt\nA", "B\n~~~"], ["\x60\x60\x60ts\nA", "B"], ["- Item", "  ~~~js"],
+    ]) {
+      const tail = left + gap + right
+      assert.deepEqual(splitStreamingMarkdown(prefix + tail), { prefix, tail })
+    }
+  })
+
+  test("padding, an unfinished marker and a trailing escape keep their exact text boundaries", () => {
+    const padded = "Value" + " ".repeat(32000) + "end"
+    assert.equal(closeOpenMarkdown(padded + "**"), padded)
+    assert.equal(closeOpenMarkdown("**" + padded + " \t"), "**" + padded + "** \t")
+    assert.equal(closeOpenMarkdown(padded + "\\"), padded)
+    assert.equal(closeOpenMarkdown(padded + "\\\\"), padded + "\\")
+    assert.equal(closeOpenMarkdown(padded + "**~\x60"), padded)
+    assert.equal(closeOpenMarkdown(padded + "\n| A | B"), padded + "\n| A | B")
+    assert.equal(closeOpenMarkdown(padded + "\n\n| A | B"), padded + "\n\n| A | B\n| --- | --- |")
+  })
 })

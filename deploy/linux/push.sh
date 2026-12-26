@@ -204,10 +204,20 @@ find "$staging" -mindepth 1 -type d -exec chmod 755 {} +
 find "$staging" -type f -name '*.sh' -exec chmod 755 {} +
 find "$staging" -type f ! -name '*.sh' -exec chmod 644 {} +
 echo "OK staged $staging"
+# Non-interactive SSH and runuser may skip the device user's nvm setup.
+# Match device.sh without sourcing an interactive shell configuration.
+if ! command -v node >/dev/null; then
+  nvm_bin=$(
+    for bin in "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin "$HOME"/.nvm/versions/node/*/bin; do
+      [ ! -x "$bin/node" ] || printf '%s\n' "$bin"
+    done | sort -V | tail -n 1
+  )
+  if [ -n "$nvm_bin" ]; then export PATH="$nvm_bin:$PATH"; fi
+fi
 if ! node -e '
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 18)) process.exit(1);
-' >/dev/null 2>&1; then echo "FAIL invalid_device_kit"; exit 1; fi
+' >/dev/null 2>&1; then echo "FAIL no_node"; exit 1; fi
 
 # Recovery uses the just-verified installer and only Node built-ins.
 # It can run even if the npm registry is unavailable.
@@ -233,7 +243,7 @@ fi
 echo "OK device_checked"
 node "$publisher" install "$staging" "$dir"
 echo "DOCTOR_BEGIN"
-(cd "$dir" && node "$dir/deploy/linux/device.cjs" doctor) || true
+node "$dir/deploy/linux/device.cjs" doctor || true
 echo "DOCTOR_END"
 echo "OK done $want $dir"
 PUSH_BODY
@@ -305,6 +315,7 @@ while IFS= read -r line; do
     "FAIL checksum") red "  Transfer incomplete or damaged. No installer was run." ;;
     "FAIL busy") red "  Another device deployment is running. Let it finish before retrying." ;;
     "FAIL no_flock") red "  Install flock from util-linux on the Linux device." ;;
+    "FAIL no_node") red "  Node 22.18 or later is required. Check the device account's SSH PATH and nvm installation." ;;
     "FAIL no_npm") red "  Install npm on the device with Node 22.18 or later." ;;
     "FAIL npm_ci "*) red "  Dependency installation failed. Check registry access and free space on the device." ;;
     FAIL*) red "  $line" ;;

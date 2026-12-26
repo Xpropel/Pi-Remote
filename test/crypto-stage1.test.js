@@ -1,5 +1,5 @@
 "use strict";
-const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
+const { reviewLink, approveLink, issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 /**
  * Crypto foundation phase 1 · device identity (design A §3/§8 phase 1) end-to-end:
  *   key pairing (manual code pop + registration + token disabled / QR self-supplied code + SAS v2 + grant passthrough),
@@ -354,16 +354,15 @@ test("QR approval verifies a grant sender independently of approval authority an
 
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_lookup", id: "lk-q1", code: rr.code });
-  const look = await v.type("pair_lookup_result", (f) => f.id === "lk-q1");
+  const look = await reviewLink(relay, v, "lk-q1", rr.code);
   assert.equal(look.checkDigits, rr.checkDigits, "both sides show matching SAS v2 digits");
   assert.equal(look.keyFp, keyFingerprint(keys.signPub));
 
   const grant = { to: keyFingerprint(keys.signPub), nonce: Buffer.alloc(12, 7).toString("base64"), ct: Buffer.alloc(48, 9).toString("base64") };
-  v.send({ type: "pair_approve", id: "ap-q1", code: rr.code, adminToken: ADMIN_TOKEN, contentKeyGrant: grant });
-  assert.equal((await v.type("ack", f => f.id === "ap-q1")).code, "crypto_required");
-  v.send({ type: "pair_approve", id: "without-grant", code: rr.code, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === "without-grant");
+  v.send(approveLink(relay, "ap-q1", ADMIN_TOKEN, look, grant));
+  assert.equal((await v.type("result", f => f.id === "ap-q1")).error.code, "crypto_required");
+  v.send(approveLink(relay, "without-grant", ADMIN_TOKEN, look));
+  const ack = await v.type("result", (f) => f.id === "without-grant");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const pr = await c.type("pair_result");
   assert.equal(pr.ok, true);

@@ -199,7 +199,7 @@ function defaults(): Relay {
     pairingBusy: false,
     cancelPairCode: async () => true,
     // QR device link: fake relay has no pending link entries; return an empty shape so the gallery can render the landing skeleton
-    lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "" }),
+    lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "", accountId: "demo", boot: "demo", pairRef: "demo", serverTime: 0 }),
     approvePairLink: resolved,
     // Viewer identity (crypto Phase 2): the fake has no identity; enable and
     // roster calls resolve honestly-empty, export finds no ACK.

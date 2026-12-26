@@ -187,3 +187,105 @@ test("a real disconnect after issuance waits for an explicit retry and returns t
     expect(keys).toEqual([keys[0], keys[0]])
   } finally { await close() }
 })
+
+for (const keyed of [false, true]) {
+  test((keyed ? "desktop key" : "phone token") + " approves the reviewed QR request and checks a lost receipt without pairing twice", async ({ page }) => {
+    const { randomUUID, sign } = await import("node:crypto")
+    const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
+    const { register, restoreBackup } = await import("./keyedRoom")
+    const load = createRequire(import.meta.url)
+    const { genDeviceKeys, client } = load("../../test/helpers/key-room.cjs")
+    const { newPairCode } = load("../../relay/pairing.js")
+    const adminToken = randomUUID()
+    const host = await openDataRelay({ adminToken, requireAdminForCommands: false })
+    const { relay } = host
+    const device = client(relay.localPort)
+    const wire = { reviews: 0, legacy: false, leaked: false, approvals: [] as string[], keys: [] as string[], grants: [] as boolean[] }
+    try {
+      if (keyed) {
+        await register(page, relay, adminToken)
+        await restoreBackup(page)
+        await page.goto("about:blank")
+      } else {
+        await page.setViewportSize({ width: 320, height: 750 })
+      }
+      await device.opened
+      const code = newPairCode(new Map())
+      const { signPriv, signPub, boxPub } = genDeviceKeys()
+      const keys = { signPub, boxPub, pop: sign(null, Buffer.from(code), signPriv).toString("base64") }
+      device.send({ type: "pair_request", proto: 5, code, keys,
+        device: { id: "link-test", name: "Studio computer", platform: "linux" } })
+      const ticket = await device.type("pair_request_result")
+      expect(ticket.ok).toBe(true)
+      let drop = true
+      await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+        const server = client.connectToServer()
+        client.onMessage(raw => {
+          const f = JSON.parse(String(raw))
+          if (["pair_lookup", "pair_approve"].includes(f.type)) wire.legacy = true
+          if (f.op === "pairings.lookup") {
+            wire.reviews++
+            if (f.params.code !== code || f.adminToken || f.adminSig) wire.leaked = true
+          }
+          if (f.op === "pairings.approve") {
+            if (f.code || f.params.code || !f.params.ifPairRef) wire.leaked = true
+            wire.approvals.push(f.adminSig && !f.adminToken ? "signature" : f.adminToken === adminToken && !f.adminSig ? "token" : "invalid")
+            wire.keys.push(f.idempotencyKey)
+            wire.grants.push(!!f.params.contentKeyGrant)
+          }
+          server.send(raw)
+        })
+        server.onMessage(raw => {
+          const f = JSON.parse(String(raw))
+          if (f.type === "result" && f.op === "pairings.approve" && f.ok) {
+            if ("deviceToken" in f.data || "contentKeyGrant" in f.data || "code" in f.data) wire.leaked = true
+            if (drop) {
+              drop = false
+              client.send(JSON.stringify({ ...f, data: {} }))
+              return
+            }
+          }
+          client.send(raw)
+        })
+      })
+      await page.goto("http://127.0.0.1:" + relay.viewerPort + "/#pair=" + ticket.code)
+      await expect(page.getByRole("heading", { name: "Link a new device" })).toBeVisible()
+      if (!keyed) {
+        await page.getByLabel("Viewer token", { exact: true }).fill(relay.cfg.viewerToken)
+        await page.getByRole("button", { name: "Sign in", exact: true }).click()
+      }
+      await expect(page.getByText("Studio computer", { exact: true })).toBeVisible()
+      await expect(page.getByText(ticket.checkDigits.split("").join(" "), { exact: true })).toBeVisible()
+      expect(await page.evaluate(() => location.hash)).toBe("")
+      expect(wire.approvals).toHaveLength(0)
+      const confirm = page.getByRole("button", { name: "Confirm link", exact: true })
+      if (keyed) {
+        await expect(page.getByText("Using this viewer’s administrator access.")).toBeVisible()
+        await expect(page.getByLabel("Admin token", { exact: true })).toHaveCount(0)
+      } else {
+        await expect(confirm).toBeDisabled()
+        await page.getByLabel("Admin token", { exact: true }).fill(adminToken)
+        await page.getByRole("button", { name: "Use in this tab" }).click()
+      }
+      await confirm.click()
+      const paired = await device.type("pair_result")
+      expect(paired.ok).toBe(true)
+      expect(paired.keyRegistered).toBe(true)
+      expect(!!paired.contentKeyGrant).toBe(keyed)
+      await page.getByRole("button", { name: "Check previous request", exact: true }).click()
+      await expect(page.getByRole("status")).toHaveText("Linked")
+      expect(new Set(wire.keys).size).toBe(1)
+      expect(wire.approvals).toEqual(keyed ? ["signature", "signature"] : ["token", "token"])
+      expect(wire.grants).toEqual([keyed, keyed])
+      expect(wire.reviews).toBe(1)
+      expect(wire.legacy || wire.leaked).toBe(false)
+      expect(device.frames.filter((f: { type: string }) => f.type === "pair_result")).toHaveLength(1)
+      expect(await page.evaluate(secrets => [location.href, ...Object.values(localStorage), ...Object.values(sessionStorage)]
+        .some(value => secrets.some(secret => String(value).includes(secret))), [code, ticket.code, adminToken])).toBe(false)
+    } finally {
+      await page.close()
+      device.close()
+      await host.close()
+    }
+  })
+}

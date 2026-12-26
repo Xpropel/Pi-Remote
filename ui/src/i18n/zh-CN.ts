@@ -859,9 +859,6 @@ export const ZH_CN: Record<string, string> = {
   "A device is waiting for your confirmation": "有台设备在等你确认",
   "Unknown platform": "未知平台",
   "Expires later": "后过期",
-  "Verification words": "核对字",
-  "Compare the verification words shown on your computer screen: confirm only if they match on both sides. If they don't match, don't confirm.": "请和电脑屏幕上显示的核对字对一对：两边一致再确认，对不上就不要确认。",
-  "After confirmation, this device will receive a device token and be added to your device list. It can then connect to your pi sessions. You can revoke it any time in “Devices & Pairing.”": "确认后，这台设备会获得设备令牌，出现在你的设备名册里，之后可以连接你的 pi 会话。你随时可以在「设备与配对」里撤销它。",
   "Only link the device that you're currently showing the QR code on.": "只链接你自己正在出示二维码的这台设备。",
   "Linking…": "正在链接…",
   "Confirm link": "确认链接",
@@ -870,10 +867,8 @@ export const ZH_CN: Record<string, string> = {
   "” has received a device token and been added to your device list. The computer will save it automatically; it'll be ready to use when you return to your computer.": "」已获得设备令牌并加入设备名册。电脑端会自动完成保存，回到电脑前就能用了。",
   "View device list": "查看设备列表",
   "This link has expired": "这个链接已过期",
-  "The pairing code is valid for 10 minutes and expires afterward. On your computer, run attach --link again to display a new code, then scan it; once the new code appears, you can also enter it below.": "配对码 10 分钟内有效，过期就作废。回到电脑上重新运行 attach --link 出示新码再扫一次；新码出来后，也可以直接在下面输入。",
   "This link is invalid": "这个链接无效",
   "It may have already been used, or the computer may have closed the display window. Display it again on your computer, then scan it or enter the code below.": "它可能已经被用过，或者电脑端已经关掉了出示窗口。回电脑上重新出示后，再扫一次或在下面输码。",
-  "Run attach --link on your computer to display a QR code and an 8-digit pairing code. Scanning the QR code will automatically fill in the code; if you open this page manually, enter the 8-digit code below to do the same.": "在电脑上运行 attach --link，它会出示二维码和 8 位配对码。扫码会自动把码带进来；手动打开这一页时，在下面输那 8 位码，效果一样。",
   "Pairing code": "配对码",
   "Continue": "继续",
   "Before opening the QR code link, sign in to this relay using the viewer token (the same one used to open Pi-Remote).": "扫码链接前，先用 viewer 令牌登录这个中转站（和平时打开 Pi-Remote 用的是同一个）。",
@@ -4200,5 +4195,10 @@ export const ZH_CN: Record<string, string> = {
   "Search session titles": "搜索会话标题",
   "Search by title or author": "搜索会话标题或提交人",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "撤销会断开该查看端的连接。它仍会保留已保存的消息和密钥。要保护后续消息，请轮换内容密钥，只分发给受信任的设备。",
-  "This registration changed. Review the viewer again before revoking access.": "这条注册记录已更改。请重新核对查看端身份后再撤销访问权限。"
+  "This registration changed. Review the viewer again before revoking access.": "这条注册记录已更改。请重新核对查看端身份后再撤销访问权限。",
+  "Verification digits": "核对数字",
+  "Confirm only if these two digits match the ones on your computer.": "只有这两位数字与电脑上显示的一致时，才确认连接。",
+  "This computer will join your personal account. You can revoke its access in Settings under Device.": "这台电脑将加入你的个人账户。你可以在“设置 → 设备”中撤销它的访问权限。",
+  "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "在电脑上重新运行 attach --link，然后扫描新的二维码，或在下方输入新配对码。",
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "在电脑上运行 attach --link，扫描二维码，或在下方输入包含字母和数字的八位配对码。"
 }

@@ -859,9 +859,6 @@ export const ES: Record<string, string> = {
   "A device is waiting for your confirmation": "Un dispositivo espera tu confirmación",
   "Unknown platform": "Plataforma desconocida",
   "Expires later": "caduca después",
-  "Verification words": "Palabras de verificación",
-  "Compare the verification words shown on your computer screen: confirm only if they match on both sides. If they don't match, don't confirm.": "Compara las palabras de verificación con las que se muestran en la pantalla de tu equipo: confirma solo si coinciden en ambos lados. Si no coinciden, no confirmes.",
-  "After confirmation, this device will receive a device token and be added to your device list. It can then connect to your pi sessions. You can revoke it any time in “Devices & Pairing.”": "Tras la confirmación, este dispositivo recibirá un token de dispositivo y aparecerá en tu lista de dispositivos, y podrá conectarse a tus sesiones de pi. Puedes revocarlo en cualquier momento en «Dispositivos y emparejamiento».",
   "Only link the device that you're currently showing the QR code on.": "Vincula solo el dispositivo en el que estás mostrando el código QR.",
   "Linking…": "Vinculando…",
   "Confirm link": "Confirmar vinculación",
@@ -870,10 +867,8 @@ export const ES: Record<string, string> = {
   "” has received a device token and been added to your device list. The computer will save it automatically; it'll be ready to use when you return to your computer.": "» ya recibió un token de dispositivo y se añadió a tu lista de dispositivos. El equipo lo guardará automáticamente; estará listo para usar cuando vuelvas a tu equipo.",
   "View device list": "Ver lista de dispositivos",
   "This link has expired": "Este enlace ha caducado",
-  "The pairing code is valid for 10 minutes and expires afterward. On your computer, run attach --link again to display a new code, then scan it; once the new code appears, you can also enter it below.": "El código de emparejamiento es válido durante 10 minutos y caduca después. Vuelve a tu equipo y ejecuta de nuevo attach --link para mostrar un código nuevo y escanéalo; cuando aparezca el código nuevo, también puedes introducirlo abajo.",
   "This link is invalid": "Este enlace no es válido",
   "It may have already been used, or the computer may have closed the display window. Display it again on your computer, then scan it or enter the code below.": "Puede que ya se haya usado, o que el equipo haya cerrado la ventana de visualización. Muéstralo de nuevo en tu equipo y escanea otra vez o introduce el código abajo.",
-  "Run attach --link on your computer to display a QR code and an 8-digit pairing code. Scanning the QR code will automatically fill in the code; if you open this page manually, enter the 8-digit code below to do the same.": "Ejecuta attach --link en tu equipo; mostrará un código QR y un código de emparejamiento de 8 caracteres. Al escanear el QR, el código se introduce automáticamente; si abres esta página manualmente, introduce abajo el código de 8 caracteres y el resultado es el mismo.",
   "Pairing code": "Código de emparejamiento",
   "Continue": "Continuar",
   "Before opening the QR code link, sign in to this relay using the viewer token (the same one used to open Pi-Remote).": "Antes de abrir el enlace del QR, inicia sesión en este relay con el token de viewer (el mismo que usas normalmente para abrir Pi-Remote).",
@@ -4200,5 +4195,10 @@ export const ES: Record<string, string> = {
   "Search session titles": "Buscar títulos de sesión",
   "Search by title or author": "Buscar por título o autor",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "Se desconectará este visor. Conservará los mensajes y las claves que ya guardó. Para proteger los mensajes futuros, cambia la clave de contenido y compártela solo con dispositivos de confianza.",
-  "This registration changed. Review the viewer again before revoking access.": "Este registro ha cambiado. Vuelve a comprobar el visor antes de revocar el acceso."
+  "This registration changed. Review the viewer again before revoking access.": "Este registro ha cambiado. Vuelve a comprobar el visor antes de revocar el acceso.",
+  "Verification digits": "Dígitos de verificación",
+  "Confirm only if these two digits match the ones on your computer.": "Confirma solo si estos dos dígitos coinciden con los de tu ordenador.",
+  "This computer will join your personal account. You can revoke its access in Settings under Device.": "Este ordenador se vinculará a tu cuenta personal. Puedes revocar el acceso en Ajustes, en Dispositivo.",
+  "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "Vuelve a ejecutar attach --link en tu ordenador. Escanea el nuevo código QR o escribe el nuevo código de vinculación abajo.",
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "Ejecuta attach --link en tu ordenador. Escanea el código QR o escribe debajo los ocho caracteres del código."
 }

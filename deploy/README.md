@@ -121,11 +121,13 @@ uploads and takes the same directory lock as a relay update. Account files, conv
 configuration stay untouched.
 
 The default check uses `PI_REMOTE_VIEWER_PORT` from the remote environment or `/etc/pi-remote.env`,
-then `viewerPort` from `relay/config.json`, with 7002 as the default. For a reverse proxy or a server
+then `viewerPort` from `relay/config.json`, with 7002 as the default. An explicit environment port skips
+reading the service’s private settings. For a reverse proxy or a server
 that binds only to a specific interface, pass `--viewer-base https://viewer.example` or
 `-ViewerBase https://viewer.example` to verify from the deployment computer. Use a credential-free
 URL without a query string or fragment. Verification checks protocol 5 health and compares the
-actual bytes of the HTML, entry scripts, stylesheets, icon, test page and one lazy chunk with the build.
+actual bytes of the HTML, entry scripts, stylesheets, icon, test page, a lazy chunk and referenced
+web workers with the build.
 A response containing a fallback page or a stale script fails verification.
 
 Open `verify.html` on the deployed viewer to check the relay and static assets from a browser. These
@@ -147,15 +149,34 @@ These are separate operations. Run only the one that matches the state of the de
 A normal update also resolves an unfinished change first. If another operator replaced the directory,
 the recovery check stops and preserves both copies for inspection.
 
+If storage or permissions block recovery, keep `.web-pending/`. The viewer may still show the
+unconfirmed version. Restore write access and free space, then run `--recover` before redeploying.
+The installer leaves local permissions on the saved viewer unchanged.
+
+Keep the private `.pi-remote-web.json` file in the application directory. It records which viewer
+builds the installer can verify. A changed or damaged recorded build blocks rollback until you restore
+the original files or deploy a fresh build. Older sites without a record still receive the usual
+package and HTTP checks. When rotating a modified or unrecognized copy, the installer reports a
+private `web-saved-*` directory outside `web/`. Review it for any local files you want to keep.
+
 ### 4.1 Linux device kit
 
 Use the SSH alias for the regular Linux user who runs Pi. Set up `deploy/known_hosts` as described above. The remote computer needs Bash, GNU coreutils, tar, `flock`, Node 22.18 or later and npm. Use a separate installation directory for the kit. Keep project files, server data and full source checkouts elsewhere.
+
+If the SSH login path has no Node executable, the installer checks the device user’s nvm versions
+using the same selection as `device.sh`.
 
 1. Finish active work and stop the device launcher. Keep Pi closed while its extension changes.
 2. From your checkout, run `bash deploy/linux/push.sh --server private-device`. The default destination is `~/pi-remote` on the device. Select a different absolute directory with `--dir`. When connecting through a privileged account, pass `--user` with the regular device user’s name.
 3. Follow the instructions printed on success. Pair only a new device. On an upgraded device, run `deploy/linux/device.sh doctor` before reconnecting. The command checks the existing registration with the relay.
 
 The installer streams a checked archive and installation script in one SSH connection. It takes a device lock, unpacks a private candidate and uses the device’s configured npm registry. Dependencies install with lifecycle scripts disabled before the local configuration is copied. The device keeps its `.env`, paired identity and pause setting. External identity files stay in place. Check any unexpected links or overlapping paths on the device before retrying.
+
+Keep the Pi profile and session history outside both the kit and `<dir>.releases/`, including any
+links used to reach them. For a custom location, use absolute paths for `PI_CODING_AGENT_DIR` and
+`PI_CODING_AGENT_SESSION_DIR` in the device account. A relative profile path resolves from the SSH
+login directory during deployment. Use stable locations for external identity and launcher state files.
+A path under `<dir>.releases/previous` changes with each update.
 
 The private `<dir>.releases/previous` directory holds the prior kit, which can contain credentials. Clean older copies with redundant configuration can be removed automatically. Review retained `saved-*` and `failed-*` directories privately. An existing `.prev`, `.prev.1` or `.failed` from a different installer is left untouched.
 

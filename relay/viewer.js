@@ -16,7 +16,7 @@ const { RELAY_CAPS, hasCap, parseHello, rejectIncompatible, singleCredential, he
 const { PrefsStore, cleanPrefsSubset, PREFS_EDIT_RE } = require("./prefs");
 const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
-const { normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256 } = require("./pairing");
+const { requestSource, b64buf, authPayload, p256PubKey, verifyP256 } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf } = require("./acktrack");
 const { validPromptArgs } = require("./promptArgs");
@@ -1001,7 +1001,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           case "query":
           case "cancel": {
             queries ??= new ViewerQueries(socket, {
-              rooms, devices, config, index, store, controllers, adminProblem, deviceAdmin, usage: relayContext.usage,
+              rooms, devices, config, index, store, controllers, adminProblem, deviceAdmin, source, usage: relayContext.usage,
               host: relayContext.host, operations: relayContext.operations,
             });
             socket._dataQueries = queries;
@@ -1512,113 +1512,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               clearTimeout(waiter.timer);
               send(socket, errorFrame("dialog_gone", undefined, { id: origId, room: room.id }), config);
             }
-            break;
-          }
-          case "pair_lookup": {
-            // QR link confirmation lookup: returns non-secret metadata only for live pending pair_request codes.
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            if (pairSourceBlocked(relayContext.pairFailures, source, now)) {
-              send(socket, errorFrame("rate_limited", "Too many pairing attempts. Please try again in a minute.", { id: origId }), config);
-              return;
-            }
-            const code = normalizePairCode(frame.code);
-            const entry = code ? relayContext.pairCodes.get(code) : null;
-            const expired = !!entry && entry.expiresAt <= now;
-            if (!entry || !entry.pending || expired) {
-              notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(entry);
-              }
-              log("pair_lookup failed:", source, expired ? "code expired" : "invalid or non-pending code");
-              send(socket, errorFrame(expired ? "pair_expired" : "pair_invalid", undefined, { id: origId }), config);
-              return;
-            }
-            // Keyed requests use SAS v2 (binding signPub/boxPub) plus keyFp; legacy requests keep SAS v1.
-            const pendingKeys = entry.pending.keys || null;
-            const found = {
-              type: "pair_lookup_result",
-              name: entry.pending.device.name,
-              platform: entry.pending.device.platform,
-              expiresAt: entry.expiresAt,
-              checkDigits: pendingKeys ? pairCheckDigitsV2(code, pendingKeys.signPub, pendingKeys.boxPub) : pairCheckDigits(code),
-            };
-            if (pendingKeys) found.keyFp = keyFingerprint(pendingKeys.signPub);
-            // boxPub rides along so the approving web end can wrap the account content
-            // key to the pending device (contentKeyGrant on pair_approve, design 3.2);
-            // it is public key material and the SAS v2 check digits already bind it.
-            if (pendingKeys) found.boxPub = pendingKeys.boxPub;
-            if (origId) found.id = origId;
-            send(socket, found, config);
-            // Notify waiting device once that its code has been scanned/looked up.
-            if (!entry.pending.claimed && entry.pending.ws && entry.pending.ws.readyState === 1) {
-              entry.pending.claimed = true;
-              try { send(entry.pending.ws, { type: "pair_claimed" }, config); } catch {}
-            }
-            break;
-          }
-          case "pair_approve": {
-            // Admin-gated QR link approval: delegates issuance to issuePairEntry and replies to waiting socket.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            if (pairSourceBlocked(relayContext.pairFailures, source, now)) {
-              send(socket, ackFrame(origId, false, { error: "Too many pairing attempts. Please try again in a minute.", code: "rate_limited" }), config);
-              return;
-            }
-            const code = normalizePairCode(frame.code);
-            const entry = code ? relayContext.pairCodes.get(code) : null;
-            const expired = !!entry && entry.expiresAt <= now;
-            if (!entry || !entry.pending || expired) {
-              notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(entry);
-              }
-              log("pair_approve failed:", source, expired ? "code expired" : "invalid or non-pending code");
-              send(socket, ackFrame(origId, false, { code: expired ? "pair_expired" : "pair_invalid" }), config);
-              return;
-            }
-            const pendingWs = entry.pending.ws;
-            if (!pendingWs || pendingWs.readyState !== 1) {
-              // Waiting socket closed: drop code and ask approver to rerun attach --link
-              relayContext.pairCodes.delete(code);
-              log("pair_approve failed: waiting connection closed");
-              send(socket, ackFrame(origId, false, { error: "Device waiting connection closed. Run attach --link again on the device.", code: "offline" }), config);
-              return;
-            }
-            if (typeof relayContext.issuePairEntry !== "function") {
-              send(socket, ackFrame(origId, false, { error: "Relay is not ready internally", code: "server_error" }), config);
-              return;
-            }
-            const pairing = relayContext.contentKeys.pairing(socket, entry.accountId, entry.pending.keys, frame.contentKeyGrant);
-            if (pairing.code) {
-              send(socket, ackFrame(origId, false, { code: pairing.code }), config);
-              return;
-            }
-            const issuedPair = relayContext.issuePairEntry({ code, entry, cleaned: entry.pending.device, presentedToken: entry.pending.deviceToken, exceptWs: pendingWs, keys: entry.pending.keys || undefined });
-            if (!issuedPair.ok) {
-              // Notify waiting device of rejection immediately instead of letting it wait until expiry.
-              send(pendingWs, { type: "pair_result", ok: false, code: issuedPair.code, error: issuedPair.error }, config);
-              try { pendingWs.close(1000, "pair done"); } catch {}
-              relayContext.pairCodes.delete(code);
-              send(socket, ackFrame(origId, false, { error: issuedPair.error, code: issuedPair.code }), config);
-              return;
-            }
-            if (issuedPair.keyRegistered) {
-              const pairResult = {
-                type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId,
-                deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder,
-                ...pairing,
-              };
-              send(pendingWs, pairResult, config);
-            } else {
-              send(pendingWs, { type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, deviceToken: issuedPair.deviceToken }, config);
-            }
-            try { pendingWs.close(1000, "pair done"); } catch {}
-            log("QR link pairing approved:", issuedPair.accountId, issuedPair.deviceId);
-            send(socket, ackFrame(origId, true, { deviceId: issuedPair.deviceId, data: { deviceId: issuedPair.deviceId, name: entry.pending.device.name } }), config);
             break;
           }
           case "content_key_request":

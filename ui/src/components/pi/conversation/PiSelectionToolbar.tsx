@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, type RefObject } from "react"
+import { useEffect, useState, type RefObject } from "react"
 import { Check, Copy, Quote } from "@/components/kit/icons"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { piCopyText } from "./clipboard"
@@ -17,11 +17,18 @@ interface SelectionAnchor {
   left: number
 }
 
-function currentSelection(root: HTMLElement | null) {
+function selectionRange(root: HTMLElement | null) {
   const selection = root?.ownerDocument.getSelection()
   if (!root?.isConnected || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null
   const range = selection.getRangeAt(0)
   if (!root.contains(range.commonAncestorContainer)) return null
+  return { range, selection }
+}
+
+function currentSelection(root: HTMLElement | null) {
+  const current = selectionRange(root)
+  if (!current) return null
+  const { range, selection } = current
   const text = selection.toString().trim()
   return text.length >= 2 ? { range, text } : null
 }
@@ -38,14 +45,14 @@ function position(range: Range): SelectionAnchor | null {
  * Desktop floating selection toolbar (`Selection Toolbar`).
  * Appears smoothly above text highlighted inside the transcript with "Quote & follow up" & "Copy".
  */
-export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: PiSelectionToolbarProps) {
+export function PiSelectionToolbar(props: PiSelectionToolbarProps) {
+  return props.disabled ? null : <SelectionActions {...props} />
+}
+
+function SelectionActions({ containerRef, onQuote }: PiSelectionToolbarProps) {
   const [anchor, setAnchor] = useState<SelectionAnchor | null>(null)
 
   useEffect(() => {
-    if (disabled || typeof window === "undefined") {
-      setAnchor(null)
-      return
-    }
     let frame = 0
     const update = () => {
       const current = currentSelection(containerRef.current)
@@ -76,7 +83,7 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
       document.removeEventListener("keyup", onKeyUp)
       window.removeEventListener("scroll", hide, true)
     }
-  }, [containerRef, disabled])
+  }, [containerRef])
 
   useEffect(() => {
     if (!anchor) return
@@ -84,21 +91,24 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
       const current = currentSelection(containerRef.current)
       if (current?.range !== anchor.range) setAnchor(current ? position(current.range) : null)
     }
+    // Removing a selected node can collapse its Range silently. Observe
+    // only while the toolbar is visible. A streaming append needs no
+    // string conversion or layout measurement if the range is still live.
+    const root = containerRef.current
+    const observer = new MutationObserver(() => {
+      if (!selectionRange(containerRef.current)) setAnchor(null)
+    })
+    if (root) observer.observe(root, { childList: true, subtree: true, characterData: true })
     document.addEventListener("selectionchange", changed)
     const timer = anchor.copied ? window.setTimeout(() => setAnchor(old => old === anchor ? null : old), 550) : undefined
     return () => {
+      observer.disconnect()
       document.removeEventListener("selectionchange", changed)
       window.clearTimeout(timer)
     }
   }, [anchor, containerRef])
 
-  // Removing a selected node can collapse the native Range without
-  // dispatching selectionchange. Recheck while the actions are visible.
-  useLayoutEffect(() => {
-    if (anchor && !currentSelection(containerRef.current)) setAnchor(null)
-  })
-
-  if (!anchor || disabled) return null
+  if (!anchor) return null
   const copied = anchor.copied
   // A final answer, new snapshot or another selection can replace this
   // range before click. Re-read it here instead of keeping the old text.

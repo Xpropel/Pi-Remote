@@ -10,6 +10,7 @@ const path = require("node:path");
 const os = require("node:os");
 const dgram = require("node:dgram");
 const http = require("node:http");
+const { randomUUID } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { redactDiagnosticText } = require("./diagnostic-text.cjs");
 const localQr = require("./local-qr.cjs");
@@ -629,8 +630,9 @@ function printLinkOffer(state, { out, terminalWidth }) {
     out("Open this link on the same computer to approve the device.");
     out("  " + state.url);
     out("Device pairing code: " + state.codeFormatted);
-    if (state.checkDigits) out("Check the verification digits before approval. " + state.checkDigits);
-    out("The code is private and single-use. To connect a phone, enable LAN access first.");
+    if (state.checkDigits) out("Verification digits: " + state.checkDigits + " (compare before approving)");
+    out(`The code is single-use and expires in about ${formatRemain(state.expiresAt - Date.now())}. Please do not share screenshots.`);
+    out("To use a phone, enable private LAN access first.");
     return;
   }
   const qr = loadQrLib();
@@ -664,15 +666,17 @@ function printLinkOffer(state, { out, terminalWidth }) {
 
 /** `/state` polling payload for the link window: display fields only; tokens never enter this channel. */
 function linkWindowStateJson(state) {
+  const live = state.phase === "waiting" || state.phase === "processing";
   return {
     phase: state.phase,
+    windowRequest: state.windowRequest,
     deviceName: state.deviceName,
     platformLabel: state.platformLabel,
-    codeFormatted: state.codeFormatted || "",
-    checkDigits: state.checkDigits || "",
+    codeFormatted: live ? state.codeFormatted || "" : "",
+    checkDigits: live ? state.checkDigits || "" : "",
     localOnly: !!state.localOnly,
-    qrSvg: state.qrSvg || "",
-    url: state.url || "",
+    qrSvg: live && !state.localOnly ? state.qrSvg || "" : "",
+    url: live ? state.url || "" : "",
     expiresAt: state.expiresAt || 0,
     ttlMs: state.ttlMs || 0,
     serverNow: Date.now(),
@@ -799,6 +803,21 @@ function renderLinkPage(state) {
   .okwrap .auto b{ font-family:var(--mono); color:var(--t3); font-weight:600; }
   .statepane{ display:none; }
   .statepane.on{ display:block; }
+  [hidden]{display:none!important}
+  .qr-hint a { display:block; padding:12px; border-radius:10px; background:#f4f4f5; color:#17181b; font-weight:600; text-decoration:none; }
+  .digit-check { text-align:center; margin-top:18px; padding:14px; background:var(--hover); border-radius:12px; font-size:13px; line-height:1.5; color:var(--t2); }
+  .digit-check .digits { display:block; color:var(--t1); font:600 34px/44px var(--mono); letter-spacing:.2em; padding-left:.2em; }
+  #cancel { margin-top:16px; color:var(--t2); border:1px solid var(--line); background:transparent; cursor:pointer; width:100%; }
+  #linkstatus { margin-top:12px; color:var(--t2); font-size:13px; line-height:1.5; }
+  #linkstatus:empty { display:none; }
+  @media(max-width:420px) {
+    .stage { padding:12px 8px; }
+    .win { width:100%; max-width:100%; }
+    .wbody { padding:14px; }
+    .qrcard { max-width:100%; }
+    .coderow .code { font-size:20px; }
+    .cdrow { flex-wrap:wrap; }
+  }
 </style>
 </head>
 <body>
@@ -809,7 +828,7 @@ function renderLinkPage(state) {
         <h1>Link this device</h1>
         <div class="sub" id="linkintro">Approve this device in a signed-in browser.</div>
       </div>
-      <button class="xbtn" title="Close" aria-label="Close" onclick="doneClose()">
+      <button class="xbtn" id="closeLink" title="Close" aria-label="Close" onclick="doneClose()">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       </button>
     </div>
@@ -819,9 +838,8 @@ function renderLinkPage(state) {
       </div>
       <div class="dn">
         <div class="n">${deviceName}</div>
-        <div class="m">${platform} · pi is running on this device</div>
+        <div class="m">${platform}</div>
       </div>
-      <span class="ondot" title="Online"></span><span class="st">Online</span>
     </div>
     <div class="wbody">
 
@@ -844,42 +862,29 @@ function renderLinkPage(state) {
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="9" height="9" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M11 5V3.6A1.6 1.6 0 0 0 9.4 2H3.6A1.6 1.6 0 0 0 2 3.6v5.8A1.6 1.6 0 0 0 3.6 11H5" stroke="currentColor" stroke-width="1.3"/></svg>
           </button>
         </div>
-        <div class="cdrow" id="digitsrow" style="display:none">
-          <span class="ct">Check digits <b class="digits"></b></span>
-          <span class="ct" style="color:var(--t5)">Verify these match on your phone before confirming</span>
+        <div class="digit-check" id="digitsrow" hidden>
+          Verification digits <b class="digits"></b>Compare these digits before confirming.
         </div>
         <div class="cdrow">
           <span class="ct cdtext">Expires in <b>--:--</b></span>
           <div class="track"><i class="cdbar"></i></div>
           <span class="ct" style="color:var(--t5)">Auto-expires</span>
         </div>
-        <div class="foot">The QR code and device code share the same single-use link code and expire immediately once linked. Do not share screenshots.</div>
+        <div class="foot">Keep this single-use code private. Do not share screenshots.</div>
       </div>
 
       <div class="statepane is-processing" data-pane="2">
-        <div class="qrcard">
-          <div class="qrbox"></div>
-          <div class="veil show">
-            <div class="spin"></div>
-            <div class="vt">Scanned, completing link...</div>
-            <div class="vs">Confirm linking this device on your phone</div>
-          </div>
+        <div class="qr-hint" role="status"><b>Waiting for approval</b></div>
+        <div class="digit-check">
+          Verification digits <b class="digits"></b>
+          Confirm only if these digits match the ones on the approval page.
         </div>
-        <div class="qr-hint">Link page opened on mobile -- <b>please confirm on your phone</b></div>
-        <div class="divider"></div>
-        <div class="codelab"><span class="lb">Device code</span><span class="alt">Claimed by your phone</span></div>
-        <div class="coderow">
-          <div class="code paircode" style="color:var(--t4)">····<span class="dash">-</span>····</div>
-          <button class="copybtn" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="9" height="9" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M11 5V3.6A1.6 1.6 0 0 0 9.4 2H3.6A1.6 1.6 0 0 0 2 3.6v5.8A1.6 1.6 0 0 0 3.6 11H5" stroke="currentColor" stroke-width="1.3"/></svg>
-          </button>
-        </div>
+        <div class="qr-hint" id="reopen" hidden><a id="reopenapprove" target="_blank" rel="noopener noreferrer">Reopen approval on this computer</a></div>
         <div class="cdrow">
           <span class="ct cdtext">Expires in <b>--:--</b></span>
           <div class="track"><i class="cdbar"></i></div>
-          <span class="ct" style="color:var(--t5)">Waiting for phone</span>
         </div>
-        <div class="foot">If you did not scan this code, close this window (or press Ctrl-C in the terminal) to invalidate it immediately.</div>
+        <div class="foot">If you did not open this link, cancel the request here or press Ctrl-C in the terminal.</div>
       </div>
 
       <div class="statepane" data-pane="3">
@@ -888,7 +893,7 @@ function renderLinkPage(state) {
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M4.5 12.5l5 5L19.5 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </div>
           <h2>Device linked</h2>
-          <p>This device is now linked to your account.<br>You can view and control its pi sessions from your phone.</p>
+          <p>Your device is registered. Restart Pi to load its new credentials.</p>
           <div class="auto">This window will close in <b id="autoclose">5</b>s</div>
         </div>
         <div class="actions">
@@ -925,6 +930,8 @@ function renderLinkPage(state) {
         <div class="foot">Generating a new code invalidates the old one. If the button does not respond, attach has exited -- re-run it from your terminal.</div>
       </div>
 
+      <button class="btn" id="cancel" hidden onclick="cancelLink()">Cancel request</button>
+      <div role="status" id="linkstatus"></div>
     </div>
   </section>
 </div>
@@ -976,13 +983,20 @@ function renderLinkPage(state) {
     el('localhint').hidden = !local;
     el('localhint').style.display = local ? '' : 'none';
     el('linkintro').textContent = local ? 'Only this computer can open this link.' : 'Approve this device in a signed-in browser.';
-    el('localapprove').removeAttribute('href');
-    if (local && s.url) {
-      try {
-        var target = new URL(s.url);
-        if (target.protocol === 'http:' && target.hostname === '127.0.0.1') el('localapprove').href = target.href;
-      } catch {}
-    }
+    var live = s.phase === 'waiting' || s.phase === 'processing';
+    el('cancel').hidden = !live;
+    el('closeLink').hidden = live;
+    el('reopen').hidden = !local;
+    ['localapprove', 'reopenapprove'].forEach(function(id){
+      el(id).removeAttribute('href');
+      if (local && live && s.url) {
+        try {
+          var target = new URL(s.url);
+          if ((target.protocol === 'http:' || target.protocol === 'https:') && !target.username && !target.password)
+            el(id).href = target.href;
+        } catch {}
+      }
+    });
     all('.qrcard').forEach(function(c){ c.style.display = local && s.phase === 'waiting' ? 'none' : ''; });
     all('.qrbox').forEach(function(b){
       if (!s.qrSvg) { b.textContent = ''; b.removeAttribute('data-svg'); return; }
@@ -992,9 +1006,9 @@ function renderLinkPage(state) {
       var html = s.codeFormatted.replace('-', '<span class="dash">-</span>');
       all('.paircode').forEach(function(c){ c.innerHTML = html; });
     }
-    var dr = el('digitsrow');
-    if (dr) dr.style.display = s.checkDigits ? '' : 'none';
-    if (s.checkDigits) all('.digits').forEach(function(d){ d.textContent = s.checkDigits; });
+    else all('.paircode').forEach(function(c){ c.textContent = '—'; });
+    el('digitsrow').hidden = !s.checkDigits;
+    all('.digits').forEach(function(d){ d.textContent = s.checkDigits || ''; });
     el('veilConn').style.display = s.phase === 'connecting' ? 'flex' : 'none';
     if (s.phase !== phase){
       phase = s.phase;
@@ -1006,15 +1020,68 @@ function renderLinkPage(state) {
     }
     tickCountdown();
   }
-  function regen(){ try { fetch('/regen', { method: 'POST' }); } catch (e) {} }
-  function doneClose(){ try { window.close(); } catch (e) {} }
+  var stopped = false;
+  var posting = false;
+  var reading = false;
+  function stopUpdates(message){
+    stopped = true;
+    clearInterval(clockTimer);
+    clearInterval(readTimer);
+    stopCloseCountdown();
+    setPane(0);
+    el('cancel').hidden = true;
+    el('closeLink').hidden = false;
+    el('linkstatus').textContent = message;
+    el('linkintro').textContent = 'Check the terminal for the current status.';
+    all('.paircode,.digits,.qrbox').forEach(function(c){ c.textContent = ''; c.removeAttribute('data-svg'); });
+    all('a').forEach(function(a){ a.removeAttribute('href'); });
+    S = {};
+  }
+  async function updateLink(action){
+    if (stopped || posting || !S.windowRequest) return;
+    posting = true;
+    try {
+      var result = await fetch('/' + action, {method:'POST', headers:{'X-Pi-Link':S.windowRequest}});
+      if (!result.ok) throw new Error();
+      if (action === 'cancel') stopUpdates('Request canceled. Check your device list if approval was already sent.');
+      else {
+        stopCloseCountdown();
+        el('linkstatus').textContent = '';
+        phase = '';
+      }
+    } catch {
+      el('linkstatus').textContent = 'Could not confirm the change. Check the terminal before trying again.';
+    } finally {
+      posting = false;
+    }
+  }
+  function regen(){ updateLink('regen'); }
+  function cancelLink(){ updateLink('cancel'); }
+  function doneClose(){
+    try { window.close(); } catch {}
+    if (phase === 'done') stopUpdates('Device linked. You can close this tab.');
+  }
   function copyCode(){
     var t = (S.codeFormatted || '').replace(/-/g, '');
     if (t && navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).catch(function(){});
   }
-  setInterval(tickCountdown, 250);
-  setInterval(function(){
-    fetch('/state').then(function(r){ return r.json(); }).then(applyState).catch(function(){});
+  var failedReads = 0;
+  var clockTimer = setInterval(tickCountdown, 500);
+  var readTimer = setInterval(async function(){
+    if (stopped || reading || posting) return;
+    reading = true;
+    try {
+      var r = await fetch('/state');
+      if (!r.ok) throw new Error();
+      var next = await r.json();
+      failedReads = 0;
+      if (!posting && !stopped) applyState(next);
+    } catch {
+      if (!stopped && !posting && phase !== 'done' && ++failedReads >= 2)
+        stopUpdates('The link window disconnected. Check the terminal before starting a new request.');
+    } finally {
+      reading = false;
+    }
   }, 900);
   applyState(S);
 </script>
@@ -1022,20 +1089,39 @@ function renderLinkPage(state) {
 </html>`;
 }
 
-/** Local link window server: binds strictly to 127.0.0.1 random port (GET /, GET /state, POST /regen). */
+/** Bind the window to loopback. A stale tab cannot act on a new request. */
 function startLinkWindowServer(state, options = {}) {
   const onRegen = typeof options.onRegen === "function" ? options.onRegen : () => {};
   const server = http.createServer((request, response) => {
     try {
-      const u = new URL(String(request.url || "/"), "http://127.0.0.1");
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("Referrer-Policy", "no-referrer");
+      response.setHeader("Content-Security-Policy", "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+      const host = "127.0.0.1:" + request.socket.localPort;
+      const origin = "http://" + host;
+      const u = new URL(String(request.url || "/"), origin);
+      if (request.headers.host !== host || u.origin !== origin ||
+          (request.headers.origin && request.headers.origin !== origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
       if (request.method === "GET" && u.pathname === "/state") {
-        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         response.end(JSON.stringify(linkWindowStateJson(state)));
         return;
       }
-      if (request.method === "POST" && u.pathname === "/regen") {
-        onRegen();
-        response.writeHead(204, { "Cache-Control": "no-store" });
+      if (request.method === "POST" && (u.pathname === "/regen" || u.pathname === "/cancel")) {
+        const cancel = u.pathname === "/cancel";
+        if (!state.windowRequest || request.headers["x-pi-link"] !== state.windowRequest) {
+          response.writeHead(403);
+        } else if (cancel ? !["waiting", "processing"].includes(state.phase) : !["done", "expired"].includes(state.phase)) {
+          response.writeHead(409);
+        } else {
+          response.writeHead(204);
+          if (cancel) options.onCancel?.();
+          else onRegen();
+        }
         response.end();
         return;
       }
@@ -1119,8 +1205,11 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
     // Key-bearing request (Phase 1): pop must bind a concrete code, so the client supplies frame.code
     // and signs it; relay adopts the code and upgrades check digits to SAS v2.
     const selfCode = deviceKeys ? newDevicePairCode() : "";
+    let sentAt;
     const onOpen = () => {
+      if (done) return;
       try {
+        sentAt = Date.now();
         const frame = { type: "pair_request", proto: PROTOCOL.proto, device };
         if (deviceToken) frame.deviceToken = String(deviceToken);
         if (deviceKeys) {
@@ -1139,8 +1228,9 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       } catch {
         return;
       }
-      if (!frame || typeof frame.type !== "string") return;
+      if (done || !frame || typeof frame.type !== "string") return;
       if (frame.type === "pair_request_result") {
+        if (expiryTimer) return;
         // Error shape: {ok:false, code:<errorCode>, error} -- do not parse error code as a pairing code.
         if (frame.ok === false) {
           finish({ ok: false, code: typeof frame.code === "string" && frame.code ? frame.code : "pair_invalid", error: frame.error || "Relay rejected the link request" });
@@ -1151,13 +1241,20 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
           return;
         }
         clearTimeout(hardTimer);
-        const code = String(frame.code || "").toUpperCase().replace(/[\s-]+/g, "");
-        const expiresAt = Number(frame.expiresAt) || 0;
-        if (!code || (selfCode && selfCode !== code) || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
-          finish({ ok: false, code: "pair_invalid", error: "Relay returned an incomplete link code" });
+        const code = typeof frame.code === "string" ? frame.code.toUpperCase().replace(/[\s-]+/g, "") : "";
+        const ttl = frame.expiresAt - frame.serverTime;
+        if (!sentAt || !/^[2-9A-HJ-NP-Z]{8}$/.test(code) || (selfCode && selfCode !== code) ||
+            !Number.isSafeInteger(frame.serverTime) || frame.serverTime <= 0 ||
+            !Number.isSafeInteger(frame.expiresAt) || ttl <= 0 || ttl > 0x7fffffff ||
+            typeof frame.checkDigits !== "string" || !/^[0-9]{2}$/.test(frame.checkDigits)) {
+          finish({ ok: false, code: "pair_invalid", error: "Relay returned incomplete link details" });
           return;
         }
-        const info = { code, expiresAt, checkDigits: frame.checkDigits == null ? "" : String(frame.checkDigits) };
+        // Treat the duration, not the remote timestamp, as the deadline.
+        // Count the round trip against it so network delay cannot extend it.
+        const expiresAt = sentAt + ttl;
+        if (expiresAt <= Date.now()) return finish(expiredResult());
+        const info = { code, expiresAt, checkDigits: frame.checkDigits };
         try {
           if (onCode) onCode(info);
         } catch {}
@@ -1165,6 +1262,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
         return;
       }
       if (frame.type === "pair_claimed") {
+        if (!expiryTimer) return;
         try {
           if (onClaimed) onClaimed();
         } catch {}
@@ -1175,6 +1273,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
         return;
       }
       if (frame.type === "pair_result") {
+        if (!expiryTimer && frame.ok) return finish({ ok: false, code: "pair_invalid", error: "Missing link review" });
         const r = pairResultFromMsg(frame, !!deviceKeys, deviceId);
         if (r && r.ok) finish(r);
         else if ((frame.code || "") === "pair_expired") finish(expiredResult());
@@ -1276,12 +1375,6 @@ async function linkMain(args, envPath, options = {}) {
       };
     });
 
-  let win = null;
-  if (options.linkWindow !== false) {
-    win = await startLinkWindowServer(state, { onRegen: () => pokeRegen("regen") });
-    if (win && options.openBrowser !== false) openBrowserDefault(win.url, platform, options.spawnImpl || spawn);
-  }
-
   let aborted = false;
   let abortAttempt = null;
   const signalSource = options.signalSource || process;
@@ -1290,6 +1383,12 @@ async function linkMain(args, envPath, options = {}) {
     if (abortAttempt) abortAttempt();
     pokeRegen("abort");
   };
+  let win = null;
+  if (options.linkWindow !== false) {
+    win = await startLinkWindowServer(state, { onRegen: () => pokeRegen("regen"), onCancel: onSignal });
+    if (win && options.openBrowser !== false) openBrowserDefault(win.url, platform, options.spawnImpl || spawn);
+  }
+
   const bindSignals = options.bindSignals !== false;
   if (bindSignals) {
     signalSource.on("SIGINT", onSignal);
@@ -1344,7 +1443,7 @@ async function linkMain(args, envPath, options = {}) {
         const next = keeper.origin() + "#pair=" + state.code;
         if (next === state.url) return;
         state.url = next;
-        state.localOnly = !!keeper.lanInfo?.().hint && isLocalRelayHost(relayHostOf(next));
+        state.localOnly = isLocalRelayHost(relayHostOf(next));
         out("The access address changed. Use the updated link for the same device code.");
         printLinkOffer(state, { out, terminalWidth });
       });
@@ -1358,6 +1457,7 @@ async function linkMain(args, envPath, options = {}) {
   let exitCode = 1;
   try {
     for (;;) {
+      state.windowRequest = randomUUID();
       state.phase = "connecting";
       state.code = "";
       state.codeFormatted = "";
@@ -1390,7 +1490,7 @@ async function linkMain(args, envPath, options = {}) {
           state.issuedAt = Date.now();
           state.ttlMs = Math.max(0, info.expiresAt - state.issuedAt);
           state.url = (keeper ? keeper.origin() : viewer) + "#pair=" + info.code;
-          state.localOnly = !!keeper?.lanInfo?.().hint && isLocalRelayHost(relayHostOf(state.url));
+          state.localOnly = isLocalRelayHost(relayHostOf(state.url));
           printLinkOffer(state, { out, terminalWidth });
         },
       });
@@ -1759,7 +1859,7 @@ function createLocalKeeper(options = {}) {
   let relayOwned = false;
   let foreignOwner = false;
   let relayExitInfo = null;
-  const ownerId = require("node:crypto").randomUUID();
+  const ownerId = randomUUID();
   let outputTail = [];
   let restartTimer = null;
   let restartDelay = RELAY_RESTART_MIN_MS;

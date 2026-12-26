@@ -588,7 +588,9 @@ function StreamingMarkdown({ text }: { text: string }) {
   const split = useMemo(() => splitStreamingMarkdown(text), [text])
   const chunks = useMemo(() => stableChunksOf(split.prefix), [split.prefix])
   const tail = useMemo(() => {
-    const nodes = parseStreamingTail(split.tail)
+    // Only open code needs a special frame here. All other Markdown goes
+    // through the normal renderer once, even for short per-token updates.
+    const nodes = /\x60{3}|~{3}/.test(split.tail) ? parseStreamingTail(split.tail) : []
     const last = [...nodes].reverse().find((n) => n.kind !== "space")
     if (last?.kind === "open-code" && split.tail.endsWith(last.raw)) {
       const head = split.tail.slice(0, split.tail.length - last.raw.length)

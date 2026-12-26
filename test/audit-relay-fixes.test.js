@@ -1,5 +1,5 @@
 "use strict";
-const { issuePairing } = require("./helpers/device-admin.cjs");
+const { reviewLink, approveLink, issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Comprehensive regression tests for verified relay security & reliability fixes:
  * C-1, H-1, H-2, H-3, H-5, H-6, H-8, M-1, M-2, M-3, M-4, M-5, M-6, M-7, M-8, L-1..L-4.
@@ -291,12 +291,11 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   // Legitimate pending QR code must NOT have been deleted by the failed attack
   const { v } = await tokenViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_lookup", id: "lk-after-attack", code: reqRes.code });
-  const look = await v.type("pair_lookup_result", (f) => f.id === "lk-after-attack");
+  const look = await reviewLink(relay, v, "lk-after-attack", reqRes.code);
   assert.equal(look.name, "legit-mac");
 
-  v.send({ type: "pair_approve", id: "ap-after-attack", code: reqRes.code, adminToken: ADMIN_TOKEN });
-  const approveAck = await v.type("ack", (f) => f.id === "ap-after-attack");
+  v.send(approveLink(relay, "ap-after-attack", ADMIN_TOKEN, look));
+  const approveAck = await v.type("result", (f) => f.id === "ap-after-attack");
   assert.equal(approveAck.ok, true);
   const legitPaired = await waiting.type("pair_result");
   assert.equal(legitPaired.ok, true);

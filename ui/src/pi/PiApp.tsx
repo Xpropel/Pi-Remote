@@ -390,6 +390,7 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
       <>
         {tunnelBadge}
         <PairLinkLanding
+          key={relay.settingsSession.id}
           relay={relay}
           initialCode={pairEntry.code}
           onExit={() => setPairEntry(null)}

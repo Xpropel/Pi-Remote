@@ -19,8 +19,8 @@ import {
   memoryIdentityStore,
   viewerIdentity,
 } from "../ui/src/relay/viewerIdentity.ts"
-import { authFrame, contentKeyGrantFrame, pairApproveFrame, viewerAuthFrame, viewerLoginFailure } from "../ui/src/relay/protocol.ts"
-import { parsePairLookup } from "../ui/src/relay/pairLink.ts"
+import { authFrame, contentKeyGrantFrame, viewerAuthFrame, viewerLoginFailure } from "../ui/src/relay/protocol.ts"
+import { pairingReview, isMutationFrame } from "../ui/src/relay/data/contract.generated.ts"
 
 const subtle = globalThis.crypto.subtle
 const ACCOUNT = "admin"
@@ -615,20 +615,24 @@ test("contentKeyGrantFrame: flat canonical shape the relay cleaner accepts", () 
   assert.deepEqual(frame, { type: "content_key_grant", to: "aaaaaaaaaaaaaaaa", nonce: "bm9uY2U=", ct: "Y2lwaGVy" })
 })
 
-test("pairApproveFrame: grant is attached only when provided", () => {
-  const plain = pairApproveFrame("CODE1234", "admin-secret")
-  assert.deepEqual(plain, { type: "pair_approve", code: "CODE1234", adminToken: "admin-secret" })
-  const grant = { to: "aaaaaaaaaaaaaaaa", nonce: "bm9uY2U=", ct: "Y2lwaGVy" }
-  const withGrant = pairApproveFrame("CODE1234", "admin-secret", grant)
-  assert.deepEqual(withGrant.contentKeyGrant, grant)
+test("a typed pairing approval accepts one sealed grant and can never carry the short code", () => {
+  const params = { ifBoot: "current", ifAccountId: ACCOUNT, ifPairRef: crypto.randomUUID() }
+  const approval = { type: "mutation", id: "approve-1", op: "pairings.approve", params, idempotencyKey: crypto.randomUUID() }
+  assert.ok(isMutationFrame(approval))
+  const grant = { to: "a".repeat(16), nonce: crypto.randomBytes(12).toString("base64"), ct: crypto.randomBytes(48).toString("base64") }
+  assert.ok(isMutationFrame({ ...approval, params: { ...params, contentKeyGrant: grant } }))
+  assert.ok(!isMutationFrame({ ...approval, params: { ...params, code: "K7Q4MX2P" } }))
+  assert.ok(!isMutationFrame({ ...approval, params: { ...params, contentKeyGrant: { ...grant, accountId: "another" } } }))
 })
 
-test("parsePairLookup: keyed pairing fields surface only when present", () => {
-  const base = { name: "mac", platform: "darwin", expiresAt: 123, checkDigits: "42" }
-  assert.deepEqual(parsePairLookup(base), { name: "mac", platform: "darwin", expiresAt: 123, checkDigits: "42" })
-  const keyed = parsePairLookup({ ...base, keyFp: "aaaaaaaaaaaaaaaa", boxPub: "cHVi" })
-  assert.equal(keyed.keyFp, "aaaaaaaaaaaaaaaa")
-  assert.equal(keyed.boxPub, "cHVi")
+test("keyed pairing fields must arrive together inside the reviewed scope", () => {
+  const base = { name: "mac", platform: "macos", expiresAt: 123, serverTime: 1, checkDigits: "42",
+    pairRef: crypto.randomUUID(), accountId: ACCOUNT, boot: "current" }
+  const keyed = { keyFp: "aaaaaaaaaaaaaaaa", boxPub: "cHVi" }
+  assert.ok(pairingReview.is(base))
+  assert.ok(pairingReview.is({ ...base, ...keyed }))
+  assert.ok(!pairingReview.is({ ...base, keyFp: keyed.keyFp }))
+  assert.ok(!pairingReview.is({ ...base, boxPub: keyed.boxPub }))
 })
 
 test("a registry outage or a key rejection cannot discard the stored viewer token", () => {

@@ -2267,7 +2267,7 @@ test("--link key mode: pair_request supplies code + keys/pop, checkDigits comes 
       if (frame.type === "pair_request") {
         // Relay adopts device-generated code and returns display format + SAS checkDigits.
         const disp = frame.code.slice(0, 4) + "-" + frame.code.slice(4);
-        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_request_result", proto: 5, ok: true, code: disp, expiresAt: Date.now() + 60000, checkDigits: "07" })));
+        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_request_result", proto: 5, ok: true, serverTime: Date.now(), code: disp, expiresAt: Date.now() + 60000, checkDigits: "07" })));
         setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-link", keyRegistered: true })));
       }
     }
