@@ -141,7 +141,7 @@ Device-level command allowlist (phase 1): `switch_session` / `new_session` / `fo
 **Error code enum** (added to contract for frontend branching):
 `no_device` (device never registered) / `device_offline` (registered but disconnected) / `device_no_active_session` / `session_not_found` (`sessionId` absent from manifest) / `manifest_stale` (dropped due to older `updatedAt`, log only).
 
-**`session_list` pagination/truncation**: when session count > `maxSessionsListed` (default 200, ordered by `updatedAt` descending), set `truncated:true` and let the frontend show `"Showing only the 200 most recent"`; device-side `full` frames truncate the same way (push newest first).
+**Session library paging.** Older viewers read the newest `maxSessionsListed` rows by default. With `session.pages` they can request a continuation. `session.changes` refreshes a previously read window. See the [personal data API](personal-data-api.md) for cursor invalidation, byte limits and complete upload rules.
 
 ## 6. Three Session States and UI Flow (Replaces "Offline Replay")
 

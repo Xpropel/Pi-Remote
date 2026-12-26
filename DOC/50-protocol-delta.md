@@ -102,7 +102,7 @@
 | Incremental | Carries only changed rows (active switch / rename / throttled turn end / deletion tombstones) |
 | `active` | `true` for the current local active session, `false` otherwise (previous active cleared on full sync) |
 | Monotonic `updatedAt` | Each row carries the local clock; relay drops **older** upserts (prevents stale reconnect frames from overwriting newer state) and logs `manifest_stale` |
-| Truncation | When `sessions` exceeds `maxManifestBatch` (default 200, ordered by local `updatedAt` descending), truncate and set top-level `truncated:true`; full sync may split across frames (`part:i/n`), simplified for now to "send the 200 most recent" |
+| Truncation | The original extension reports the newest 200 sessions and keeps the active entry. With `session.batch` the bridge can send more upserts. Only a complete verified attach scan may infer removals. See the [personal data API](personal-data-api.md). |
 | Deletion | IDs in `removed[]` write tombstone rows (`deleted:true`); rows are never physically deleted |
 
 **Persistence**: `data/accounts/<accountId>/sessions/<deviceId>.jsonl`, one session upsert per line (later lines override earlier ones), tombstones preserved.
@@ -139,7 +139,7 @@
 ```
 
 - `online` = whether the session is currently an active room (`room.online`); can be `true` only inside a window.
-- Tombstone rows are **not returned**; sorted by `updatedAt` descending; truncated beyond `maxSessionsListed` (default 200) with `truncated:true`.
+- Exclude tombstones and pending removals before taking the first page. The original `truncated` field remains. Negotiated `session.pages` readers can follow `nextCursor` to reach older records.
 - This is a **new reply pattern** (relay answers directly with `id`, no local hop). Frontend matches by `id` with a 10s timeout.
 
 ## 4. Command Channel Extensions
@@ -229,8 +229,8 @@ New: harness_start{cwd} ──▶ New sessionId room comes online (correlated by
 | `localHost` / `viewerHost` | `127.0.0.1` / `0.0.0.0` | relay (7001 listens on loopback by default; public exposure requires explicit config) |
 | `roomIdleEvictMs` / `storeIdleEvictMs` | 6h / 30min | relay (aligns offline room body retention with list visibility) |
 | `sessionOnlineWatchMs` (frontend watch window) | 60000 | frontend |
-| `maxSessionsListed` | 200 | relay (`session_list` truncation) |
-| `maxManifestBatch` | 200 | extension (manifest truncation) |
+| `maxSessionsListed` | 200 | Upper bound per reply, also subject to byte limits |
+| `maxManifestBatch` | 200 | Rows per extension frame |
 | `manifestThrottleMs` (turn-end throttle) | 60000 | extension |
 | `resendSnapshotWaitMs` | 3000 | relay |
 | `retentionDays` (legacy `rooms` cleanup) | 30 | relay (affects legacy transcript files only) |

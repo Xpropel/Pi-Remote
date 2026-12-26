@@ -209,7 +209,9 @@ Machine-readable definitions for capabilities, error codes, and limits are regis
 
 #### Directory and preview
 
-The device publishes `session_manifest`. Only a complete `full` device scan with `scope="device"` and an absolute `root` can infer removals under that root. Incomplete or paged scans carry `truncated=true`. The device retains its previous list if it cannot queue a change. The optional device field `libraryRev` tells clients to refresh file paths and names. It is local to a device connection and has no meaning across independent hosts.
+The [personal data API](personal-data-api.md) defines `room.delta`, `session.pages`, `session.changes`, `session.batch`, `session.preview-status` and `usage.cancel`. Negotiate each capability before sending the corresponding frames.
+
+The device publishes `session_manifest`. Only a complete device scan with `scope="device"` can infer removals within the observed root and folder depths. Independent truncated pages only upsert records. A complete `session.batch` transfer is applied as one verified scan after the last part. Missing, duplicated or inconsistent parts cannot authorize removal.
 
 With `session.resync` on the local connection, an index read or write error triggers `session_resync{deviceId,resyncId}`. The same source scans its current metadata and echoes the 32-character lowercase hexadecimal `resyncId` on the last full report. A failed page invalidates the current request. The relay retries after 2 seconds and doubles the interval to at most 60 seconds. A successful matching report or disconnection ends the retry. Older sources refresh on normal reconnection. No prompt, file operation or deletion command is replayed.
 

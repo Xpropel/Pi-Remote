@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { once, on } from "node:events"
+import { randomUUID } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -28,7 +29,7 @@ export async function openDataRelay(options = {}, server = "../../relay/server.j
       localHost: "127.0.0.1", viewerHost: "127.0.0.1",
       localPort: 0, viewerPort: 0, quiet: true, exitOnListenError: false,
       dataDir: join(dir, "rooms"), accountsDir: join(dir, "accounts"),
-      localToken: "local-test", viewerToken: "viewer-test", perMessageDeflate: false,
+      localToken: randomUUID(), viewerToken: randomUUID(), perMessageDeflate: false,
       persistTranscripts: false, ...options,
     })
   } catch (error) {
@@ -67,7 +68,7 @@ export async function openDataRelay(options = {}, server = "../../relay/server.j
       send({ type: "get_sessions", deviceId: "pc", ...input, id })
       return next(msg => msg.id === id)
     }
-    send({ type: "auth", role, token: role + "-test", proto: 4, caps })
+    send({ type: "auth", role, token: role === "viewer" ? relay.cfg.viewerToken : relay.cfg.localToken, proto: 4, caps })
     const auth = await next(msg => msg.type === "auth_result")
     assert.equal(auth.ok, true)
     return { auth, send, next, query, socket }

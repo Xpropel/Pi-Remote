@@ -151,7 +151,7 @@ Carries `accountId/deviceId/deviceName/platform` (all from `.env`; defaults defi
 
 | Trigger | Payload |
 |---|---|
-| Connect and bind session | `full:true` full snapshot (`SessionManager.list` + active flag), truncated beyond 200 entries |
+| Connect and bind session | `full:true` snapshot from Pi with the active flag. A negotiated bridge sends additional [manifest pages](personal-data-api.md) beyond the first 200 entries |
 | `session_start` (`new`/`resume`/`fork`/`reload`) | Incremental: new session `active:true`, previous active cleared to `false` |
 | `set_session_name` / `fork` / `clone` completes | Incremental: affected row |
 | `delete_session` succeeds | `removed:[sessionId]` |

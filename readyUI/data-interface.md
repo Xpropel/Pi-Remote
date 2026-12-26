@@ -5,7 +5,7 @@
 >
 > Data pipeline: `local pi (official CLI) -> pi-remote-sync extension -> relay(7001) -> relay(7002) -> your UI`
 >
-> **Current version v3.1** (2026-10-08): merges devices / connection windows / session manifests on top of v3 (incremental design in `DOC/50-protocol-delta.md`). Read the v3.1 subsection in §0 first. Existing frames retain v3 semantics except where noted in that subsection and body text.
+> **Protocol v4**, compatible with v3. The device and session frame examples below include legacy shapes. Follow the [personal data API](../DOC/personal-data-api.md) when implementing negotiated pages, roster deltas, preview watches or cancellation. The [private team API](../DOC/team-api.md) runs on a separate service.
 > Reference implementations: `ui/src/relay/sync.ts` (snapshot/event alignment rules), `ui/src/relay/commands.ts` (command timeouts and retries).
 
 ---
@@ -230,7 +230,9 @@ All envelopes consumed by the UI are JSON text frames (see §3):
 | `room_state` / `room_list` / `room_offline` | Room metadata (busy/idle, online, room add/remove) | §4 |
 | `usage_state` | Live terminal footer data (cumulative tokens/cost/cache/context, split by kind and model) | §4.7.1 |
 | `command_accepted` / `ack` | Command acceptance receipt (with authoritative timeout) and return value (model switch, thinking level, regenerate, settings...) | §4.9 / §4.11 |
-| `session_list` | Response to `get_sessions`: a device's session manifest (readable even while window is disconnected; matched by `id`, 10s timeout) | §4.2.1 |
+| `session_list` | Device session index, available even if attach is offline | `4.2.1 |
+| `room_delta` | Negotiated roster patch with a required base revision | `4.2 |
+| `session_preview_status` / `session_archive` | On-demand file preview progress, failure or contents | [Personal data API](../DOC/personal-data-api.md) |
 
 Local->relay frames `device_register` and `session_manifest`, relay->local `resend_snapshot`, and unimplemented `device_detach` are not UI envelopes; see §4.12.
 
@@ -368,7 +370,7 @@ Follow the exact wire shape for each case rather than normalizing them into one:
 - `devices[]` is the full roster (incl. currently disconnected devices). Here `online` means **connection window running**, distinct from room `online`. Unregistered rooms map to a synthetic unregistered-device entry (`{id:"unregistered-device", online:false}`; note: current relay uses the sentinel string `"Unregistered device"`).
 - `devices[].latencyMs` (v4 additive field): smoothed device<->relay latency in integer ms, derived from relay keepalive `ping`/`pong` RTT on the device window socket (EMA, new sample weight 0.3, every 30s). **Numeric only when online with at least one pong received**; `null` when offline or before first sample — render as dash, never `0ms`. Same source and shape in `auth_result.devices` and `room_list.devices`; absent on older relays (treat as unavailable).
 - `room_list` without `devices` (old relay): use `rooms` only.
-- Broadcast cadence unchanged: room-set changes, device online/offline, viewer count changes. Active `list_rooms` returns the same frame.
+- `list_rooms` always requests a full roster. With `room.delta` an unsolicited `room_delta` can replace individual devices, rooms or inbox entries. Validate `baseRev` against the last `rosterRev` before applying the changes.
 
 ### 4.2.1 `get_sessions` / `session_list` (viewer query; readable while disconnected)
 
@@ -384,9 +386,9 @@ Follow the exact wire shape for each case rather than normalizing them into one:
   "truncated": false }
 ```
 
-- New response pattern: relay **answers directly** with `id` and **never touches local**. Match by `id`, **10s** timeout.
-- `online` = whether the session is currently an active room (`room.online`); can be `true` only while the window is connected.
-- Tombstone rows omitted. Sorted descending by `updatedAt`. Truncated at `maxSessionsListed` (default 200, §11) with `truncated:true`.
+- The relay reads its index directly. Match the authenticated socket, request ID, reply type and target device. The web client bounds the wait for a query reply.
+- `online` is true for a matching live room. A registered device can still have live Pi rooms after its attach window closes.
+- Tombstones and pending removals are excluded before sorting by `updatedAt` descending and ID ascending. Legacy viewers receive one capped response. With `session.pages`, follow `nextCursor` until null. Conditional versions can omit `sessions` for `unchanged:true` or `changes`. See [the response variants](../DOC/personal-data-api.md).
 - Rows include `deleted` (`false` for live rows); deleted IDs never appear in `sessions`.
 - The device-level `command` allowlist also lists a same-named `get_sessions` (§4.11.1). Doc 50 omitted args/response for `{type:"command", command:"get_sessions"}`, so this spec neither invents those fields nor assigns precedence between the two.
 
@@ -859,7 +861,7 @@ Existing `epoch` / `instance` and §4.11.6 rotation rules are unchanged. Additio
 | Incremental | Changed rows only (active switch / rename / throttled turn end / deletion tombstone). Turn-end pushes throttle at `manifestThrottleMs` (default 60000, §11) |
 | `active` | `true` for the locally active session, `false` otherwise (full snapshots clear old active flags) |
 | Monotonic `updatedAt` | Each entry carries local clock; relay drops **older** upserts (prevents stale reconnect frames from overwriting newer state). Logged only (`manifest_stale`, never user-facing) |
-| Truncation | When `sessions` exceeds `maxManifestBatch` (default 200, descending by local `updatedAt`), truncates and sets top-level `truncated:true`. Full manifests may split into multiple frames (`part:i/n`). Current release may send only the latest 200 without splitting |
+| Truncation | The original extension reports the newest 200 sessions and keeps the active entry. With `session.batch` the bridge can send more upserts. Only a complete verified attach scan may infer removals. See the [personal data API](../DOC/personal-data-api.md). |
 | Deletion | IDs in `removed[]` write tombstone rows (`deleted:true`) rather than physically deleting lines |
 
 **Persistence**: `data/accounts/<accountId>/sessions/<deviceId>.jsonl`, one upsert per line (later rows overwrite earlier rows), tombstones retained.

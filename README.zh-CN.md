@@ -236,7 +236,9 @@ Pi 在电脑上保留自己的会话文件。中继默认只在内存中缓存�
 
 #### 预览、隐藏和删除会话
 
-选中尚未加载的会话即可查看预览，无需启动 Pi。新版本按需读取当前选中的会话。历史较长时，预览显示最近的消息和省略条数，原始 Pi 文件仍保留完整内容和分支。
+选好设备后，可以在桌面侧栏、手机会话列表或搜索结果底部点「加载更早的会话」。计数显示该设备已加载的条数和总数。当前会话和搜索词都会保留。如果仍然只能看到最近一部分记录，请一起更新中继、电脑端启动器、扩展和网页或手机应用。旧版客户端仍有原来的条数限制。
+
+选中尚未加载的会话即可查看预览，无需启动 Pi。新版本按需读取当前选中的会话。历史较长时，预览显示最近的消息和省略条数，原始 Pi 文件仍保留完整内容和分支。读取失败时，可以点「重试预览」重新读取文件，不会发送消息。设备离线时请先让电脑重新连接。
 
 | 操作 | 影响范围 | 找回方式 |
 | --- | --- | --- |
@@ -400,6 +402,9 @@ npm run check:types        # 检查 extension/src 类型
 npm run check:js           # 检查 relay/deploy/scripts 的静态语法与引用
 npm run check:tests        # 校验全部测试文件已纳入清单
 npm --prefix ui run test:queue  # 用 Playwright Chromium 复测正式网页离线队列
+npm --prefix ui run test:team   # 私人团队浏览器流程
+node test/labs/relay-interface.mjs  # 在本机用合成会话对比传输量
+node test/labs/session-window.mjs   # 对比 6,301 条会话的分页刷新与增量刷新
 npm run test:i18n          # 校验 6 国语言翻译完整性
 npm test                   # 运行单元与协议测试（不依赖 pi 或模型）
 cd ui && npx tsc -b && npm run build
@@ -423,6 +428,8 @@ cd ui && npx tsc -b && npm run build
 
 ## 更多文档
 
+- [个人数据接口、版本兼容和验证说明](DOC/personal-data-api.md)
+- [团队数据接口和数据库升级说明](DOC/team-api.md)
 - 部署与排障：[deploy/README.md](deploy/README.md)
 - Docker Compose 部署：[deploy/docker/README.md](deploy/docker/README.md)
 - 个人中继服务端配置模板：[relay/config.example.json](relay/config.example.json)

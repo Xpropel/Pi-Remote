@@ -236,7 +236,9 @@ If you need a separate disk copy of the messages, set `persistTranscripts` to `t
 
 #### Preview, hide or delete a session
 
-Select an unloaded session to read a preview without starting Pi. Updated clients request the selected preview on demand. Large histories show recent messages and the number omitted. The original Pi file keeps the full conversation and its branches.
+Choose a device and select **Load older sessions** at the end of the sidebar, phone list or search results. The counter shows how much of that device's library has loaded. Your current selection and search stay open. If you still see a limited list, update the relay, computer launcher, extension and web or mobile client together. Older clients retain their original limit.
+
+Select an unloaded session to read a preview without starting Pi. Updated clients request the selected preview on demand. Large histories show recent messages and the number omitted. The original Pi file keeps the full conversation and its branches. If a read fails, choose **Retry preview** to read the file again without sending a message. Reconnect an offline computer first.
 
 | Action | What happens | How to reverse it |
 | --- | --- | --- |
@@ -400,7 +402,10 @@ npm run check:types        # typecheck extension/src
 npm run check:js           # static syntax & reference guard for relay/deploy/scripts
 npm run check:tests        # verify all test files are registered
 npm run test:i18n          # verify 6-language i18n parity
-npm --prefix ui run test:queue  # production browser tests with Playwright Chromium
+npm --prefix ui run test:queue  # connections, queues, mobile views and session paging in Chromium
+npm --prefix ui run test:team   # private team browser workflows
+node test/labs/relay-interface.mjs  # local payload comparison with synthetic sessions
+node test/labs/session-window.mjs   # paged and incremental refresh of a 6,301-session library
 npm test                   # run full unit & protocol test suite
 cd ui && npx tsc -b && npm run build
 ```
@@ -423,6 +428,8 @@ If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues
 
 ## Documentation
 
+- [Personal data API, compatibility and verification](DOC/personal-data-api.md)
+- [Team data API and database upgrade notes](DOC/team-api.md)
 - Deployment & troubleshooting: [deploy/README.md](deploy/README.md)
 - Docker Compose deployment: [deploy/docker/README.md](deploy/docker/README.md)
 - Server-only relay config template: [relay/config.example.json](relay/config.example.json)

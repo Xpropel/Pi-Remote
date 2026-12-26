@@ -55,7 +55,8 @@ devices: Map<deviceId, {
   startInFlight: boolean       // serial lock for harness_start
 }>
 rooms: existing structure extended with { accountId, deviceId } (defaults to "Unregistered device"/null)
-viewerQueries: Map<reqId, {ws, timer}>  // 10s timeout for get_sessions
+rosters: RosterPublisher  // per-viewer bases, shared within a pruned broadcast group
+sessionChanges: SessionChanges  // bounded ID and version history for conditional reads
 ```
 
 `activeRoomId` maintenance: set on `room_register` (when the room is online); cleared on `room_offline` (if it points to that room); unaffected by device disconnect (rooms are independent).
@@ -99,10 +100,10 @@ data/accounts/<accountId>/sessions/<deviceId>.jsonl   Session rows (kind=session
 
 ### 3.4 Read Path (`get_sessions`)
 
-1. If `getDeviceRow` returns `null` -> `error{code:no_device}`.
-2. `listSessions(limit=maxSessionsListed)` -> attach `online = rooms.get(id)?.online === true` to each row.
-3. Reply with `session_list` (echoing `id` verbatim); `truncated` = total count > `limit`.
-4. Queries **do not require the device to be online** (they read the index file); device online state only affects the `online` field.
+1. Resolve the authenticated account and read the registered device. Return `no_device` on absence and `server_error` on a read failure.
+2. Reuse the device's ordered index until a write or eviction. Filter deleted rows and pending removals before paging. Derive `online` from a live room owned by this device and account.
+3. Match each `session_list` to its original `id` and `deviceId`. A registered device can be offline. With `session.pages` the client can request older pages, revalidate a revision, and optionally request `session.changes` for the entire loaded window.
+4. See the [personal data API](personal-data-api.md) for the full wire contract, invalidation rules and recovery tests.
 
 ## 4. Frame Handling Design (local channel in `local.js`, viewer channel in `viewer.js`)
 
@@ -125,13 +126,13 @@ data/accounts/<accountId>/sessions/<deviceId>.jsonl   Session rows (kind=session
 
 - Accept frames only from that device's **window connection or active room connection** (`ws._deviceId === deviceId` or a room of that device has `local === ws`); otherwise drop and log.
 - Route through `index.applyManifest` (§3.3); disk write failures must not disrupt session forwarding (`try/catch` + log).
-- Do **not** proactively broadcast after success (manifest updates show up on the next `get_sessions`/`room_list`; avoids manifest storm amplification).
+- The relay coalesces roster broadcasts. Metadata changes advance the device library revision. A negotiated `room.delta` viewer receives changed rows only when the patch is smaller than a snapshot.
 
 ### 4.3 `get_sessions` (viewer channel)
 
-- New request type: `{type:"get_sessions", id, deviceId}` -> register 10s timeout in `viewerQueries` -> synchronously read index -> reply with `session_list` (completed in-process, no local round-trip).
+- The relay reads `{type:"get_sessions", id, deviceId}` from the index synchronously. `relay/sessionPages.js` returns one result or a correlated error without waiting for a device.
 - Missing `deviceId` -> `error{code:no_device}`.
-- Rate limit: falls under the existing viewer rate limit (20/s), adding `get_sessions` to the exempt list because it is a low-frequency user-initiated query.
+- The viewer token bucket still applies. A throttled negotiated read may include `retryAfterMs`.
 
 ### 4.4 Device-Level `command` Addressing
 
@@ -173,7 +174,7 @@ When msg.deviceId is absent -> existing room-based addressing unchanged
 |---|---|---|
 | `persistTranscripts` | `false` | `PI_REMOTE_PERSIST_TRANSCRIPTS` |
 | `accountsDir` | `data/accounts` | Fixed |
-| `maxSessionsListed` | `200` | Fixed |
+| `maxSessionsListed` | `200` | Per reply, subject to the negotiated limit and available wire bytes |
 | `harnessStartTimeoutMs` | `10000` | Fixed |
 | `resendSnapshotWaitMs` | `3000` | Fixed |
 | `deviceWhitelist` | `switch_session/new_session/fork/clone/get_state/get_sessions/harness_start` | Fixed (constant in code) |
