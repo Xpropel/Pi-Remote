@@ -88,6 +88,8 @@ export interface PiCommandPaletteProps extends PiOverlayControl {
 
 interface RowProps {
   id?: string
+  session?: boolean
+  keyPeek?: boolean
   variant: CVariant
   icon: ReactNode
   label: ReactNode
@@ -101,7 +103,7 @@ interface RowProps {
   onClick?: () => void
 }
 
-function Row({ id, variant, icon, label, subtitle, trailing, active, disabled, onPointerMove, onClick }: RowProps) {
+function Row({ id, session, keyPeek, variant, icon, label, subtitle, trailing, active, disabled, onPointerMove, onClick }: RowProps) {
   const phone = variant === "phone"
   const interactive = onClick != null
   return (
@@ -111,6 +113,8 @@ function Row({ id, variant, icon, label, subtitle, trailing, active, disabled, o
       aria-selected={active || undefined}
       aria-disabled={disabled || undefined}
       data-active={active ? "" : undefined}
+      data-pi-palette-session={session ? "" : undefined}
+      data-key-peek={keyPeek && active ? "" : undefined}
       className={cn(
         "flex min-w-0 shrink-0 items-center select-none",
         phone
@@ -318,13 +322,18 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   ]
   const nav = useListNav(rows.map((r) => !r.disabled))
   const activeRow = rows[nav.active]
+  const [keyPeek, setKeyPeek] = useState(false)
   const run = (index: number) => {
     const row = rows[index]
     if (!row || row.disabled) return
     onRun?.(row.run)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229 || nav.onKeyDown(event)) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (nav.onKeyDown(event)) {
+      setKeyPeek(true)
+      return
+    }
     if (event.key === "Enter" && !event.nativeEvent.isComposing) {
       event.preventDefault()
       run(nav.active)
@@ -332,11 +341,13 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   }
   const rowEvents = (index: number) => ({
     onPointerMove: () => {
+      if (keyPeek) setKeyPeek(false)
       if (index !== nav.active) nav.setActive(index)
     },
     onClick: () => run(index),
   })
   const field = useSearchInput(query, next => {
+    setKeyPeek(false)
     setQuery(next)
     onQueryChange?.(next)
     nav.setActive(0)
@@ -354,6 +365,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       autoComplete="off"
       spellCheck={false}
       {...field}
+      onBlur={() => setKeyPeek(false)}
       onKeyDown={onKeyDown}
       className={cn(
         // Fill search row height (phone 44, desktop 48) for >= 44px hit target (§4.4)
@@ -397,6 +409,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
                 variant={variant}
                 icon={<PiRowMarker kind={s.marker} />}
                 label={s.title}
+                session keyPeek={keyPeek}
                 active={i === nav.active}
                 subtitle={phone ? s.group : undefined}
                 trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{s.group}</span>}
@@ -418,6 +431,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
                 variant={variant}
                 icon={<PiRowMarker kind="idle" />}
                 label={hit.title}
+                session keyPeek={keyPeek}
                 active={i === nav.active}
                 subtitle={hit.snippet || undefined}
                 trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{tpl`${hit.group} · ${hit.matchCount} matches`}</span>}

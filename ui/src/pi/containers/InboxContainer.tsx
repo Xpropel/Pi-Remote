@@ -3,6 +3,7 @@ import { Button, GhostIconButton } from "@/components/kit"
 import { CircleAlert, CircleCheck, CircleQuestionMark, Inbox, X } from "@/components/kit/icons"
 import { PiCenteredState } from "@/components/pi/shared"
 import type { InboxEntry } from "@/relay/inbox"
+import { usePiPrivacy } from "../headless/privacyContext.ts"
 import { useNow } from "@/pi/hooks/useNow"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
 import type { PiContainerProps } from "./types"
@@ -24,6 +25,7 @@ const ICONS: Record<InboxEntry["kind"], ReactNode> = {
 
 export function InboxContainer(props: PiContainerProps) {
   const { relay, act } = props
+  const privacy = usePiPrivacy()
   const [answering, setAnswering] = useState<string | null>(null)
   const now = useNow(30_000)
   const entries = relay.inbox
@@ -90,13 +92,17 @@ export function InboxContainer(props: PiContainerProps) {
                             onClick={() => openEntry(row)}
                           >
                             <span className="flex size-5 shrink-0 items-center justify-center">{ICONS[section.kind]}</span>
-                            <span className="flex min-w-0 flex-1 flex-col">
+                            <span data-pi-private-lines="" className="flex min-w-0 flex-1 flex-col">
                               <span className="truncate text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text)">{row.title}</span>
                               <span className="truncate text-(length:--cw-text-sm) leading-4 text-(--cw-pi-text-secondary)">{row.detail}</span>
                             </span>
                             <span className="shrink-0 pl-2 text-(length:--cw-text-sm) text-(--cw-pi-text-secondary) tabular-nums">{row.timeLabel}</span>
                           </button>
-                          {row.confirm ? (
+                          {row.confirm && privacy ? (
+                            <span className="max-w-44 text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">
+                              {t("Open the session to review this request.")}
+                            </span>
+                          ) : row.confirm ? (
                             <span className="flex shrink-0 items-center gap-1.5 pl-1">
                               <Button variant="outline" size="md" className="font-normal" disabled={busy} onClick={() => answerConfirm(row, "deny")}>
                                 {row.confirm.denyLabel}

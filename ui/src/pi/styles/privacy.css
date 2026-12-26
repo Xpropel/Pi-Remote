@@ -6,6 +6,10 @@
  * Selectors cover both desktop and shared mobile shells (including mobile chat topbar title); add new title selectors below.
  */
 
+[data-pi-privacy="on"] .sb-search-result-text,
+[data-pi-privacy="on"] .pm-search-row-summary,
+[data-pi-privacy="on"] [data-pi-private-lines],
+[data-pi-privacy="on"] [data-pi-palette-session] > span:not(:first-child),
 [data-pi-privacy="on"] .sb-row-title,
 [data-pi-privacy="on"] .sb-bubble-title,
 [data-pi-privacy="on"] .sb-bubble-line,
@@ -22,6 +26,10 @@
 }
 
 /* hover / keyboard focus / focus-within: briefly reveal without shifting layout or modifying data. */
+[data-pi-privacy="on"] :is(.pm-inbox-open, .pm-search-row):is(:hover, :focus) :is(.pm-search-row-title, .pm-search-row-summary),
+[data-pi-privacy="on"] button:is(:hover, :focus) [data-pi-private-lines],
+[data-pi-privacy="on"] .sb-search-result:is(:hover, [data-key-peek]) .sb-search-result-text,
+[data-pi-privacy="on"] [data-pi-palette-session]:is(:hover, [data-key-peek]) > span:not(:first-child),
 [data-pi-privacy="on"] .sb-row-title:hover,
 [data-pi-privacy="on"] .sb-rowwrap:hover .sb-row-title,
 [data-pi-privacy="on"] .sb-row:focus-within .sb-row-title,
@@ -42,6 +50,10 @@
 
 /* Reduced motion: skip transition while keeping blurred / revealed states. */
 @media (prefers-reduced-motion: reduce) {
+  [data-pi-privacy="on"] .sb-search-result-text,
+  [data-pi-privacy="on"] .pm-search-row-summary,
+  [data-pi-privacy="on"] [data-pi-private-lines],
+  [data-pi-privacy="on"] [data-pi-palette-session] > span:not(:first-child),
   [data-pi-privacy="on"] .sb-row-title,
   [data-pi-privacy="on"] .sb-bubble-title,
   [data-pi-privacy="on"] .sb-bubble-line,

@@ -295,7 +295,7 @@ public class LiveUpdateService extends Service {
         if (Build.VERSION.SDK_INT >= 36) {
             try {
                 lastHasPromotable = notif.hasPromotableCharacteristics();
-                Log.i(TAG, "direct phase=" + p + " chip=" + chip
+                Log.i(TAG, "direct phase=" + p
                     + " hasPromotable=" + lastHasPromotable
                     + " canPostPromoted=" + canPostPromoted(context));
             } catch (Throwable ignored) {
@@ -501,10 +501,7 @@ public class LiveUpdateService extends Service {
         if (Build.VERSION.SDK_INT >= 36) {
             try {
                 lastHasPromotable = notification.hasPromotableCharacteristics();
-                Log.i(TAG, "phase=" + phase + " chip=" + currentChipText()
-                    + " title=" + (sessionTitle != null ? sessionTitle : titleBase)
-                    + " model=" + (modelId != null ? modelId : "-")
-                    + " tasks=" + taskCompleted + "/" + taskTotal
+                Log.i(TAG, "phase=" + phase
                     + " hasPromotable=" + lastHasPromotable
                     + " canPostPromoted=" + canPostPromoted(this));
             } catch (Throwable t) {

@@ -4159,5 +4159,12 @@ export const KO: Record<string, string> = {
   "No preferences would change.": "변경할 설정이 없습니다.",
   "Preferences changed during review. Open the file again.": "검토 중에 설정이 변경되었습니다. 파일을 다시 여세요.",
   "Apply settings": "설정 적용",
-  "Data export started.": "데이터 내보내기를 시작했습니다."
+  "Data export started.": "데이터 내보내기를 시작했습니다.",
+  "Show details on the lock screen": "잠금 화면에 세부 정보 표시",
+  "By default, live updates show task status and progress only.": "실시간 알림에는 기본적으로 작업 상태와 진행률만 표시됩니다.",
+  "Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.": "주변 사람이 세션 제목, 모델, 추론 내용, 답변, 작업, 명령 및 질문을 볼 수 있습니다. 세션을 전환하거나 연결이 끊어지면 자동으로 꺼집니다.",
+  "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "세부 정보를 켜려면 확인된 비암호화 세션을 여세요. 암호화된 세션에서는 상태와 진행률만 표시됩니다.",
+  "Privacy mode hides lock screen details.": "개인정보 보호 모드에서는 잠금 화면 세부 정보가 숨겨집니다.",
+  "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "이 기기에서 세션 제목과 요약을 흐리게 표시하고 알림 세부 정보를 숨깁니다. 마우스를 올리거나 포커스하면 제목이 보입니다. 열린 대화는 계속 표시됩니다.",
+  "Open the session to review this request.": "세션을 열어 이 요청을 검토하세요."
 }

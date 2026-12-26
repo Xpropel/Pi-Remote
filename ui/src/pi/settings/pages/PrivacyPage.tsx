@@ -47,7 +47,7 @@ export function PrivacyPage() {
       >
         <SettingsRow
           title={t("Privacy mode")}
-          tooltip={t("Redaction is local only and doesn't modify device data; it only blurs session titles and summaries in the local interface (hover or focus to temporarily reveal them) and is not synced to other devices")}
+          tooltip={t("Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.")}
         >
           <SettingsSwitch
             label={t("Privacy mode")}

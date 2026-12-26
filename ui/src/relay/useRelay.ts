@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { accessUpdate, adminAccess, authorizeWrites, managementAccess, viewerManagementFrame } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
-import { matchingSchedules, scheduleTarget } from "./data/scheduleScope.ts"
-import { scheduleUpdate, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
+import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
 import { QueryClient } from "./data/queryClient.ts"
 import { historyRevision, replacedRoomIds, retiredHistory } from "./data/sessionAccess.ts"
@@ -90,7 +89,7 @@ import {
   type RoomTurnTracker,
 } from "@/relay/attention"
 import { inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
-import type { ScheduleEntry } from "@/relay/schedule"
+import { EMPTY_SCHEDULES, updateScheduleMap, type ScheduleEntry } from "@/relay/schedule"
 import type { PiSettingsPrefs } from "@/pi/model/settingsView"
 import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
 import {
@@ -426,8 +425,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const [remoteControllers, setRemoteControllers] = useState<RemoteControllersState>(EMPTY_CONTROLLERS_STATE)
   /** Local copy of schedules (design D §3): bucketed by room -- room_list entries replace snapshots,
    *  A scoped schedules update replaces the previews for one room. */
-  const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>({})
-  const schedulesRef = useRef<Record<string, ScheduleEntry[]>>({})
+  const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>(EMPTY_SCHEDULES)
+  const schedulesRef = useRef<Record<string, ScheduleEntry[]>>(EMPTY_SCHEDULES)
   const roomTurnTrackerRef = useRef<RoomTurnTracker>(emptyRoomTurnTracker())
   /** Tracker commit: skip state update when reference is unchanged (no edge), keeping high-frequency streams quiet. */
   const commitRoomTurnTracker = (next: RoomTurnTracker) => {
@@ -2124,8 +2123,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       }
       commitRoomTurnTracker(tracker)
       if (!applySchedulesSnapshot(rawRooms)) {
-        schedulesRef.current = {}
-        setSchedulesByRoom({})
+        schedulesRef.current = EMPTY_SCHEDULES
+        setSchedulesByRoom(EMPTY_SCHEDULES)
       }
       return { list, previous, openCapped, nextDevices, withdrawn }
     }
@@ -2255,6 +2254,11 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     }
     const syncRoster = new RosterSync(dataClient.query, applyRosterUpdate, () => {
       if (currentConnection()) ws.close()
+    }, ({ roomId, deviceId, schedules }) => {
+      if (!currentConnection() || commandTarget(roomId)?.deviceId !== deviceId) return
+      const next = updateScheduleMap(schedulesRef.current, roomId, schedules)
+      schedulesRef.current = next
+      setSchedulesByRoom(next)
     })
     function discardPreviews(removed: SessionRemoved) {
       preview.forget(removed.deviceId, removed.ids)
@@ -2872,16 +2876,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         setRooms(next)
         return
       }
-      if (type === "update" && msg.op === "schedules") {
-        if (!scheduleUpdate.is(msg.data)) return
-        const { roomId, schedules } = msg.data
-        const target = commandTarget(roomId)
-        if (!target || !matchingSchedules(scheduleTarget(roomId, target), msg.data)) return
-        const next = { ...schedulesRef.current, [roomId]: schedules }
-        schedulesRef.current = next
-        setSchedulesByRoom(next)
-        return
-      }
       if (type === "room_offline") {
         const offlineId = String(msg.room || "")
         const offlineRoom = roomsRef.current.find(room => room.id === offlineId)
@@ -3064,8 +3058,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       setTurnEnd(null)
       inboxRef.current = []
       setInbox([])
-      schedulesRef.current = {}
-      setSchedulesByRoom({})
+      schedulesRef.current = EMPTY_SCHEDULES
+      setSchedulesByRoom(EMPTY_SCHEDULES)
       ws.close()
     }
     bindDisconnect(ws, gen, () => {
@@ -3364,8 +3358,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     setServer(SIGNED_OUT_SERVER)
     inboxRef.current = []
     setInbox([])
-    schedulesRef.current = {}
-    setSchedulesByRoom({})
+    schedulesRef.current = EMPTY_SCHEDULES
+    setSchedulesByRoom(EMPTY_SCHEDULES)
     adminTokenRef.current = ""
     pairLookupStashRef.current = null
     setAdminToken("")

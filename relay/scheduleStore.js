@@ -10,6 +10,48 @@ const {
   pastRetention, awaitingReceipt, decodeTable, persistOf, wireOf,
 } = require("./scheduleRecord");
 
+// Roster projection and idle eviction both examine many rooms in a row.
+// Index only on demand and keep references to the existing records. State
+// transitions mutate those records in place, so live receipt and retention
+// decisions are still made at read time. A replacement or rollback must
+// drop both projections together, including when the table size is unchanged.
+const EMPTY = Object.freeze([]);
+class ScheduleBucket extends Map {
+  #index;
+
+  set(id, entry) {
+    this.#index = undefined;
+    return super.set(id, entry);
+  }
+  delete(id) {
+    this.#index = undefined;
+    return super.delete(id);
+  }
+  clear() {
+    this.#index = undefined;
+    super.clear();
+  }
+  #project() {
+    if (this.#index) return this.#index;
+    const rooms = new Map();
+    const intents = new Map();
+    for (const entry of this.values()) {
+      const rows = rooms.get(entry.roomId);
+      if (rows) rows.push(entry);
+      else rooms.set(entry.roomId, [entry]);
+      if (entry.creationKey) intents.set(entry.creationKey, entry);
+    }
+    this.#index = { rooms, intents };
+    return this.#index;
+  }
+  room(id) {
+    return this.size ? this.#project().rooms.get(id) ?? EMPTY : EMPTY;
+  }
+  intent(key) {
+    return this.size ? this.#project().intents.get(key) : undefined;
+  }
+}
+
 class ScheduleStore {
   /** accountsDir matches InboxStore/PrefsStore: data/accounts/<safeKey(accountId)>/schedules.json. */
   constructor(accountsDir, opts = {}) {
@@ -32,7 +74,7 @@ class ScheduleStore {
   _load(accountId, preload) {
     let bucket = this._accounts.get(accountId);
     if (bucket) return bucket;
-    bucket = new Map();
+    bucket = new ScheduleBucket();
     const raw = preload ?? readMetadata(this._file(accountId), value => Array.isArray(value.entries) &&
       (!value.accountId || value.accountId === accountId), this._pendingReads.has(accountId));
     const decoded = raw && decodeTable(accountId, raw, this._file(accountId));
@@ -329,11 +371,9 @@ class ScheduleStore {
   // Losing the reservation can create two records with one key, making
   // the entire table ambiguous and unreadable on the next restart.
   findCreation(accountId, key, now) {
-    for (const entry of this._load(accountId).values()) {
-      if (entry.creationKey !== key || pastRetention(entry, now)) continue;
-      return entry.retireReason === "access_changed" ? { withdrawn: true } : entry;
-    }
-    return null;
+    const entry = this._load(accountId).intent(key);
+    if (!entry || pastRetention(entry, now)) return null;
+    return entry.retireReason === "access_changed" ? { withdrawn: true } : entry;
   }
 
   get(accountId, id) {
@@ -415,15 +455,16 @@ class ScheduleStore {
 
   /** Outbound room schedule list: all armed plus retained retired/failed entries (section 3.7), sorted by createdAt. */
   listRoom(accountId, roomId, now = this._now(), deviceId) {
-    const bucket = this._load(accountId);
+    const rows = this._load(accountId).room(roomId);
+    if (!rows.length) return [];
     const out = [];
-    for (const entry of bucket.values()) {
+    for (const entry of rows) {
       if (deviceId && entry.deviceId && entry.deviceId !== deviceId) continue;
-      if (entry.roomId !== roomId || entry.retireReason === "access_changed" || entry.retireReason === "replaced") continue;
+      if (entry.retireReason === "access_changed" || entry.retireReason === "replaced") continue;
       if (pastRetention(entry, now)) continue;
       out.push(wireOf(entry));
     }
-    out.sort((left, right) => left.createdAt - right.createdAt);
+    if (out.length > 1) out.sort((left, right) => left.createdAt - right.createdAt);
     return out;
   }
 
@@ -441,18 +482,17 @@ class ScheduleStore {
 
   armedCount(accountId, roomId = null, includeHeld = false) {
     let armed = 0;
-    for (const entry of this._load(accountId).values()) {
-      if (entry.state !== "armed" && !(includeHeld && entry.state === "held")) continue;
-      if (roomId && entry.roomId !== roomId) continue;
-      armed += 1;
+    const bucket = this._load(accountId);
+    for (const entry of roomId ? bucket.room(roomId) : bucket.values()) {
+      if (entry.state === "armed" || (includeHeld && entry.state === "held")) armed += 1;
     }
     return armed;
   }
 
   keepsRoom(room, now = this._now()) {
-    for (const accountId of this._knownAccounts()) {
-      for (const entry of this._accounts.get(accountId).values()) {
-        if (entry.roomId !== room.id || pastRetention(entry, now)) continue;
+    for (const bucket of this._accounts.values()) {
+      for (const entry of bucket.room(room.id)) {
+        if (pastRetention(entry, now)) continue;
         if (entry.state === "armed" || entry.state === "held" || (awaitingReceipt(entry) && matchesTarget(entry, room))) return true;
       }
     }
@@ -461,7 +501,13 @@ class ScheduleStore {
 
   /** All armed entries for a room across accounts (used when retiring on session end). */
   armedOfRoom(roomId) {
-    return this.armedEntries().filter((entry) => entry.roomId === roomId);
+    const armed = [];
+    for (const bucket of this._accounts.values()) {
+      for (const entry of bucket.room(roomId)) {
+        if (entry.state === "armed" && entry.retireReason !== "access_changed") armed.push(entry);
+      }
+    }
+    return armed;
   }
 }
 

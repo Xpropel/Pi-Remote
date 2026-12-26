@@ -80,10 +80,10 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
     })),
   ]
   // Reset highlight to first item when query changes (tracked by query, no effect needed)
-  const [activeState, setActiveState] = useState({ query, index: 0 })
+  const [activeState, setActiveState] = useState({ query, index: 0, peek: false })
   const active = activeState.query === query ? activeState.index : 0
-  const setActive = (next: number | ((index: number) => number)) =>
-    setActiveState({ query, index: typeof next === "function" ? next(active) : next })
+  const setActive = (next: number | ((index: number) => number), peek = false) =>
+    setActiveState({ query, index: typeof next === "function" ? next(active) : next, peek })
   const activeId = options[Math.min(active, options.length - 1)]?.id
   const listRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
@@ -96,10 +96,11 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
     role: "option" as const,
     "aria-selected": id === activeId,
     "data-active": id === activeId ? "" : undefined,
+    "data-key-peek": id === activeId && activeState.query === query && activeState.peek ? "" : undefined,
     tabIndex: -1,
     onMouseMove: () => {
       const index = options.findIndex((option) => option.id === id)
-      if (index >= 0 && index !== active) setActive(index)
+      if (index >= 0 && (index !== active || activeState.peek)) setActive(index)
     },
     onClick: run,
   })
@@ -130,13 +131,14 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             aria-controls={options.length > 0 ? "sb-search-list" : undefined}
             aria-activedescendant={activeId}
             aria-autocomplete="list"
+            onBlur={() => { if (activeState.peek) setActive(active) }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 if (options.length === 0) return
                 event.preventDefault()
                 const step = event.key === "ArrowDown" ? 1 : -1
-                setActive((index) => (Math.min(index, options.length - 1) + step + options.length) % options.length)
+                setActive((index) => (Math.min(index, options.length - 1) + step + options.length) % options.length, true)
                 return
               }
               if (event.key === "Enter") {

@@ -183,7 +183,7 @@ test("settings privacy toggle writes local pref on desktop & mobile without touc
   ]) {
     assert.match(page, /prefs\.privacyMode/, `${label} privacy switch must read local pref`)
     assert.match(page, /act\.setPref\("privacyMode"/, `${label} privacy switch must write local pref`)
-    assert.match(page, /(?:doesn't|does not) modify device data/, `${label} privacy switch must explain local-only redaction`)
+    assert.match(page, /Blurs session titles and summaries on this device/, `${label} privacy switch must explain local-only redaction`)
     assert.doesNotMatch(page, /status="reserved"/, `${label} privacy switch must not stay reserved`)
     assert.doesNotMatch(page, /writer\.save\("privacyMode"/, `${label} privacy mode must not go through settings_set`)
   }

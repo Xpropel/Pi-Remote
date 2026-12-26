@@ -244,7 +244,7 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
   // Privacy mode writes prefs.privacyMode locally (never settings_set).
   assert.match(privacyPage, /<MobileSwitchRow[\s\S]*?title=\{t\("Privacy mode"\)\}[\s\S]*?checked=\{prefs\.privacyMode\}/)
   assert.match(privacyPage, /act\.setPref\("privacyMode"/)
-  assert.match(privacyPage, /Redacts display on this device only; does not modify device data/)
+  assert.match(privacyPage, /Blurs session titles and summaries on this device and hides notification details/)
   assert.doesNotMatch(privacyPage, /status="reserved"/)
   assert.doesNotMatch(privacyPage, /writer\.save\("privacyMode"/, "privacy mode must not go through settings_set")
   // Local writes across pages.

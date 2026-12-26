@@ -53,11 +53,11 @@ test("Appearance: light/dark, 5 accent dots, font size, density, motion, and UI 
 })
 
 test("Data & Privacy: privacyMode is local-writable, no read-only bridge rows left, export uses real command", () => {
-  assert.match(PRIVACY, /title=\{t\("Privacy mode"\)\}[\s\S]*?Redaction is local only and doesn't modify device data/)
+  assert.match(PRIVACY, /title=\{t\("Privacy mode"\)\}[\s\S]*?Blurs session titles and summaries on this device/)
   assert.match(PRIVACY, /label=\{t\("Privacy mode"\)\}/)
   assert.match(PRIVACY, /checked=\{prefs\.privacyMode\}/)
   assert.match(PRIVACY, /act\.setPref\("privacyMode"/)
-  assert.match(PRIVACY, /Redaction is local only and doesn't modify device data/)
+  assert.match(PRIVACY, /hides notification details[\s\S]*Open conversations remain visible/)
   assert.doesNotMatch(PRIVACY, /status="reserved"/)
   assert.doesNotMatch(PRIVACY, /writer\.save\("privacyMode"/, "privacyMode must not go through settings_set write bridge")
   assert.equal((PRIVACY.match(/status="bridge"/g) ?? []).length, 0, "PrivacyPage has no remaining read-only bridge rows")

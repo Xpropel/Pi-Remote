@@ -4159,5 +4159,12 @@ export const FR: Record<string, string> = {
   "No preferences would change.": "Aucune préférence ne serait modifiée.",
   "Preferences changed during review. Open the file again.": "Les préférences ont changé pendant la vérification. Rouvrez le fichier.",
   "Apply settings": "Appliquer les réglages",
-  "Data export started.": "L’exportation des données a commencé."
+  "Data export started.": "L’exportation des données a commencé.",
+  "Show details on the lock screen": "Afficher les détails sur l’écran verrouillé",
+  "By default, live updates show task status and progress only.": "Par défaut, les activités en direct affichent uniquement l’état et la progression de la tâche.",
+  "Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.": "Les personnes à proximité pourraient lire le titre de la session, le modèle, le raisonnement, les réponses, les tâches, les commandes et les questions. Les détails sont masqués si vous changez de session ou perdez la connexion.",
+  "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "Ouvrez une session vérifiée et non chiffrée pour activer les détails. Pour les sessions chiffrées, seuls l’état et la progression sont visibles.",
+  "Privacy mode hides lock screen details.": "Le mode privé masque les détails sur l’écran verrouillé.",
+  "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "Floute les titres et les résumés des sessions sur cet appareil et masque le détail des notifications. Survolez un titre ou sélectionnez-le au clavier pour le lire. Les conversations ouvertes restent visibles.",
+  "Open the session to review this request.": "Ouvrez la session pour examiner cette demande."
 }

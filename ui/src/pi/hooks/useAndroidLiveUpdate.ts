@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react"
+import { createContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { liveDetailTarget, liveStatusOnly } from "../model/livePrivacy.ts"
 import { attentionRoomTitle } from "@/relay/attention"
 import { contextReadout } from "@/relay/contextUsage"
 import { isNativeApp } from "@/relay/relayEndpoint"
 import { isLiveThinking, type Transcript } from "@/relay/transcript"
 import type { Relay } from "@/relay/useRelay"
 import {
-  LIVE_UPDATE_PREF_EVENT,
+  watchLiveUpdates,
   androidLiveUpdateClear,
   androidLiveUpdatePush,
   androidLiveUpdateRequestPermission,
@@ -20,7 +21,7 @@ function isActiveWorkPhase(phase: string): boolean {
   return phase === "working" || phase === "thinking" || phase === "running"
 }
 
-function inspectLiveTranscript(transcript: Transcript | undefined): {
+function inspectLiveTranscript(transcript: Transcript | undefined, details: boolean): {
   liveThinkingActive: boolean
   liveThinkingText: string
   liveOutputText: string
@@ -40,11 +41,11 @@ function inspectLiveTranscript(transcript: Transcript | undefined): {
     for (let j = blocks.length - 1; j >= 0; j -= 1) {
       const b = blocks[j]
       if (b.kind === "thinking" && b.text.trim()) {
-        if (!liveThinkingText) liveThinkingText = b.text
+        if (details) liveThinkingText = b.text
         if (isLiveThinking(blocks, j, item.live)) liveThinkingActive = true
         break
       }
-      if (b.kind === "text" && b.text.trim() && !liveOutputText) {
+      if (details && b.kind === "text" && !liveOutputText && b.text.trim()) {
         liveOutputText = b.text
       }
     }
@@ -52,6 +53,18 @@ function inspectLiveTranscript(transcript: Transcript | undefined): {
   }
   return { liveThinkingActive: false, liveThinkingText: "", liveOutputText: "" }
 }
+
+interface LiveDetailControl {
+  available: boolean
+  enabled: boolean
+  change: (enabled: boolean) => void
+}
+
+export const LiveDetailContext = createContext<LiveDetailControl>({
+  available: false, enabled: false, change: () => {},
+})
+
+type DetailPermission = { target: string; authority: Relay["viewerGrant"]; current: () => boolean }
 
 /**
  * Syncs the most recent active conversation state to Android 16+ Live Updates
@@ -66,7 +79,7 @@ function inspectLiveTranscript(transcript: Transcript | undefined): {
  *   - Worked   (model finished replying cleanly)
  *   - Failed   (turn ended with error)
  */
-export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
+export function useAndroidLiveUpdate(relay: Relay, enabled: boolean, privacy: boolean): LiveDetailControl {
   const [prefEnabled, setPrefEnabled] = useState(() => (isNativeApp() ? readAndroidLiveUpdateEnabled() : false))
   const seededRef = useRef(false)
   const lastTurnKeyRef = useRef<string>("")
@@ -79,25 +92,48 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
 
   useEffect(() => {
     if (!isNativeApp()) return
-    const sync = () => setPrefEnabled(readAndroidLiveUpdateEnabled())
-    window.addEventListener(LIVE_UPDATE_PREF_EVENT, sync)
-    window.addEventListener("storage", sync)
-    return () => {
-      window.removeEventListener(LIVE_UPDATE_PREF_EVENT, sync)
-      window.removeEventListener("storage", sync)
-    }
+    return watchLiveUpdates(setPrefEnabled)
   }, [])
 
-  useEffect(() => {
+  const active = isNativeApp() && enabled && prefEnabled
+  const authed = relay.authed
+  const target = active && !privacy ? liveDetailTarget(relay) : null
+  const [permission, setPermission] = useState<DetailPermission | null>(null)
+  const allowed = permission && permission.target === target && permission.authority === relay.viewerGrant ? permission : null
+
+  // The selected device already owns a projection of its session list.
+  // Avoid rebuilding an all-device title map for every streaming delta.
+  const { rooms, roomId, listedSessions, selectedDeviceId } = relay
+  const sessionTitle = useMemo(() => {
+    if (!allowed) return ""
+    const room = rooms.find(r => r.id === roomId && r.deviceId === selectedDeviceId && !r.previewOnly)
+    return listedSessions.find(row => row.id === roomId)?.title || attentionRoomTitle(room ?? null)
+  }, [allowed, rooms, roomId, selectedDeviceId, listedSessions])
+
+  useLayoutEffect(() => {
+    // Treat a WebView restart as a fresh tab. Clear any prior OS card
+    // even if there is no longer an authenticated connection.
+    if (isNativeApp()) void androidLiveUpdateClear()
+  }, [])
+
+  useLayoutEffect(() => {
+    if (permission && !allowed) setPermission(null)
+  }, [allowed, permission])
+
+  useLayoutEffect(() => {
+    if (!active || !authed) return
     return () => {
+      // Includes a terminal card still waiting for native auto-dismiss,
+      // and an earlier detail refresh that has not yet left this tab.
       if (throttleTimerRef.current !== null) {
         window.clearTimeout(throttleTimerRef.current)
         throttleTimerRef.current = null
       }
+      lastSignatureRef.current = ""
+      lastCoreKeyRef.current = ""
+      void androidLiveUpdateClear()
     }
-  }, [])
-
-  const active = isNativeApp() && enabled && prefEnabled
+  }, [active, authed, allowed])
 
   useEffect(() => {
     if (!active || permAskedRef.current) return
@@ -113,24 +149,9 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
       }
     }
 
-    if (!active) {
-      clearThrottle()
-      if (lastSignatureRef.current && lastSignatureRef.current !== "idle") {
-        lastSignatureRef.current = "idle"
-        lastCoreKeyRef.current = "idle"
-        void androidLiveUpdateClear()
-      }
-      return
-    }
-    if (!relay.authed) {
-      clearThrottle()
+    if (!active || !authed) {
       seededRef.current = false
       activeStartRef.current = null
-      if (lastSignatureRef.current && lastSignatureRef.current !== "idle") {
-        lastSignatureRef.current = "idle"
-        lastCoreKeyRef.current = "idle"
-        void androidLiveUpdateClear()
-      }
       return
     }
 
@@ -152,40 +173,19 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
     const activeTools = relay.activeToolCalls ?? []
     const latestActiveTool = activeTools.length ? activeTools[activeTools.length - 1] : null
     const runningToolName = runningTerminal?.toolName || latestActiveTool?.name || ""
-    const runningToolCommand = runningTerminal?.command || latestActiveTool?.command || ""
+    const details = !!allowed?.current()
+    const runningToolCommand = details ? runningTerminal?.command || latestActiveTool?.command || "" : ""
+    const { liveThinkingActive, liveThinkingText, liveOutputText } = inspectLiveTranscript(relay.transcript, details)
+    const modelProvider = details ? relay.modelMeta?.provider || "" : ""
+    const modelId = details ? relay.modelMeta?.modelId || relay.model || "" : ""
+    const ctxReadout = details ? contextReadout(relay.usage) : null
+    const contextPercent = ctxReadout?.state === "ok" ? ctxReadout.percent : null
 
-    const { liveThinkingActive, liveThinkingText, liveOutputText } = inspectLiveTranscript(relay.transcript)
-
-    // Build roomId -> conversation title lookup matching the exact top-bar session name
-    const sessionTitlesByRoom: Record<string, string> = {}
-    const listedSessions = relay.sessionDirectory.sessions
-    for (const s of listedSessions) {
-      if (s.id && s.title) sessionTitlesByRoom[s.id] = s.title
-    }
-    for (const r of relay.rooms) {
-      if (r.id && !sessionTitlesByRoom[r.id]) {
-        const t = attentionRoomTitle(r)
-        if (t) sessionTitlesByRoom[r.id] = t
-      }
-    }
-    const currentRoomObj = relay.roomId ? relay.rooms.find((r) => r.id === relay.roomId) ?? null : null
-    const sessionTitle =
-      (relay.roomId && sessionTitlesByRoom[relay.roomId]) ||
-      (currentRoomObj ? attentionRoomTitle(currentRoomObj) : "") ||
-      ""
-
-    const modelProvider = relay.modelMeta?.provider || ""
-    const modelId = relay.modelMeta?.modelId || relay.model || ""
-    const ctxReadout = contextReadout(relay.usage)
-    const contextPercent = ctxReadout.state === "ok" ? ctxReadout.percent : null
-
-    const { payload, turnKey } = deriveLiveUpdatePayload({
-      authed: relay.authed,
+    const { payload: card, turnKey } = deriveLiveUpdatePayload({
+      authed,
       roomId: relay.roomId,
       busy: relay.busy,
       activity: relay.activity,
-      sessionTitle,
-      sessionTitlesByRoom,
       modelProvider,
       modelId,
       contextPercent,
@@ -206,20 +206,24 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
       lastAnnouncedTurnKey: lastTurnKeyRef.current,
     })
 
-    if (turnKey) {
-      lastTurnKeyRef.current = turnKey
-    }
+    if (turnKey) lastTurnKeyRef.current = turnKey
+
+    // Background work never inherits permission from the foreground
+    // conversation, even when it takes priority to request user input.
+    const expose = details && card.roomId === relay.roomId ? allowed : null
+    if (expose) card.sessionTitle = sessionTitle || undefined
+    const payload = expose ? card : liveStatusOnly(card)
 
     // Track continuous start timestamp across Working/Thinking/Running transitions
     if (isActiveWorkPhase(payload.phase)) {
-      const rid = payload.roomId || relay.roomId || "active"
+      const rid = card.roomId || relay.roomId || "active"
       if (!activeStartRef.current || activeStartRef.current.roomId !== rid) {
         activeStartRef.current = { roomId: rid, at: Date.now() }
       }
       payload.startedAt = activeStartRef.current.at
     } else if (payload.phase === "done" || payload.phase === "error") {
       const started = activeStartRef.current
-      if (started) {
+      if (started && started.roomId === card.roomId) {
         payload.startedAt = started.at
       }
       activeStartRef.current = null
@@ -238,7 +242,7 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
         : `${payload.phase}|${payload.chip ?? ""}|${payload.sessionTitle ?? ""}|${payload.modelProvider ?? ""}|${payload.modelId ?? ""}|${payload.contextPercent ?? ""}|${payload.activeTask ?? ""}|${taskKey}|${payload.progress ?? ""}|${payload.roomId ?? ""}|${turnKey ?? ""}`
 
     const fullSig = `${coreKey}|${payload.liveActivityText ?? ""}|${payload.detail ?? ""}`
-    if (fullSig === prevSig) return
+    if (fullSig === prevSig) return clearThrottle()
 
     // Do not clear a briefly-displayed "Worked"/"Failed" card immediately when relay settles to idle;
     // LiveUpdateService auto-dismisses it smoothly after ~8.5s.
@@ -252,16 +256,11 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
 
     const deliver = () => {
       clearThrottle()
+      if (expose && !expose.current()) return
       lastSignatureRef.current = fullSig
       lastCoreKeyRef.current = coreKey
       lastPushAtRef.current = Date.now()
-      void (async () => {
-        if (!permAskedRef.current) {
-          permAskedRef.current = true
-          await androidLiveUpdateRequestPermission()
-        }
-        await androidLiveUpdatePush(payload)
-      })()
+      void androidLiveUpdatePush(payload, expose?.current)
     }
 
     // Push phase transitions, tool switches, and task-node updates immediately;
@@ -276,15 +275,15 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
     }
   }, [
     active,
-    relay.authed,
+    authed,
+    allowed,
+    sessionTitle,
     relay.roomId,
     relay.busy,
     relay.activity,
     relay.model,
     relay.modelMeta,
     relay.usage,
-    relay.devices,
-    relay.sessionsByDevice,
     relay.terminalItems,
     relay.activeToolCalls,
     relay.taskProgress,
@@ -297,4 +296,14 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
     relay.turnEnd,
     relay.roomTurnEnds,
   ])
+
+  return {
+    available: !!target,
+    enabled: !!allowed,
+    change(show) {
+      if (!show || !target) return setPermission(null)
+      const current = relay.captureTransfer()
+      if (current()) setPermission({ target, authority: relay.viewerGrant, current })
+    },
+  }
 }

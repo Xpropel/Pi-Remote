@@ -4159,5 +4159,12 @@ export const ZH_CN: Record<string, string> = {
   "No preferences would change.": "没有需要修改的偏好设置。",
   "Preferences changed during review. Open the file again.": "核对期间偏好设置已变更，请重新打开文件。",
   "Apply settings": "应用设置",
-  "Data export started.": "已开始导出数据。"
+  "Data export started.": "已开始导出数据。",
+  "Show details on the lock screen": "在锁屏上显示详情",
+  "By default, live updates show task status and progress only.": "实时通知默认只显示任务状态和进度。",
+  "Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.": "附近的人可能看到会话标题、模型、思考内容、回复、任务、命令和问题。切换会话或断开连接后自动关闭。",
+  "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "请打开已验证的非加密会话以启用详情。加密会话仅显示状态和进度。",
+  "Privacy mode hides lock screen details.": "隐私模式下不显示锁屏详情。",
+  "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "仅在本设备上模糊会话标题和摘要，隐藏通知详情。悬停或聚焦可查看标题，已打开的对话仍然可见。",
+  "Open the session to review this request.": "请打开会话查看并处理该请求。"
 }

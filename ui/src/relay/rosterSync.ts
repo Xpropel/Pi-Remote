@@ -1,6 +1,7 @@
 /** One roster per authenticated connection. Keep wire rows intact before
  * local hides, message decryption, attention tracking or optimistic edits. */
-import { isRosterData, isUpdateFrame, type RosterData, type RosterUpdate } from "./data/contract.generated.ts"
+import { isRosterData, isUpdateFrame, type RosterData, type RosterUpdate, type ScheduleUpdate } from "./data/contract.generated.ts"
+import { matchingSchedules } from "./data/scheduleScope.ts"
 import type { Query } from "./data/queryClient.ts"
 import type { WithdrawHistory } from "./data/sessionAccess.ts"
 
@@ -67,6 +68,7 @@ export class RosterSync {
   private readonly query: Query
   private readonly apply: (roster: RosterData) => void
   private readonly stalled: () => void
+  private readonly onSchedules?: (data: ScheduleUpdate) => void
   private accountId = ""
   private base?: RosterData
   private request?: AbortController
@@ -75,10 +77,11 @@ export class RosterSync {
   private latest = 0
   private readonly denied = new Map<string, string | undefined>()
 
-  constructor(query: Query, apply: (roster: RosterData) => void, stalled: () => void) {
+  constructor(query: Query, apply: (roster: RosterData) => void, stalled: () => void, onSchedules?: (data: ScheduleUpdate) => void) {
     this.query = query
     this.apply = apply
     this.stalled = stalled
+    this.onSchedules = onSchedules
   }
 
   seed(roster: RosterData, accountId: string) {
@@ -95,7 +98,12 @@ export class RosterSync {
           frame.rosterRev > this.base.rosterRev) this.refresh()
       return false
     }
-    if (frame.type !== "update" || frame.op !== "roster") return false
+    if (frame.type !== "update") return false
+    if (frame.op === "schedules") {
+      if (isUpdateFrame(frame) && frame.op === "schedules") this.patchSchedules(frame.data)
+      return true
+    }
+    if (frame.op !== "roster") return false
     if (!isUpdateFrame(frame) || frame.op !== "roster") {
       this.refresh()
       return true
@@ -106,6 +114,27 @@ export class RosterSync {
     const next = applyRosterUpdate(this.base, update)
     if (!next || !this.commit(next)) this.refresh()
     return true
+  }
+
+  /** Keep the room projection used for local withdrawals and future
+   * deltas in step with the dedicated update. A schedule change does
+   * not advance the roster revision or refresh unrelated room state. */
+  private patchSchedules(data: ScheduleUpdate) {
+    const base = this.base
+    if (!base || this.denied.has(data.deviceId)) return
+    const index = base.rooms.findIndex(room => room.id === data.roomId)
+    if (index < 0) return
+    const row = base.rooms[index]
+    const accessRevision = base.devices.find(device => device.id === row.deviceId)?.accessRevision ?? null
+    const clearedAt = "clearedAt" in row ? row.clearedAt : 0
+    if (typeof clearedAt !== "number" || !matchingSchedules({
+      ifAccountId: this.accountId, roomId: row.id, deviceId: row.deviceId, accessRevision, clearedAt,
+    }, data)) return
+    const rooms = base.rooms.slice()
+    const updated = { ...row, schedules: data.schedules }
+    rooms[index] = updated
+    this.base = { ...base, rooms }
+    this.onSchedules?.(data)
   }
 
   /**

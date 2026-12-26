@@ -38,7 +38,7 @@ import {
 import { piPlatformOf } from "@/pi/model/shortcuts"
 import { focusKindOf } from "@/pi/hooks/usePiShortcuts"
 import { useCompletionNotice, useWaitingNotice } from "@/pi/hooks/useCompletionNotice"
-import { useAndroidLiveUpdate } from "@/pi/hooks/useAndroidLiveUpdate"
+import { LiveDetailContext, useAndroidLiveUpdate } from "@/pi/hooks/useAndroidLiveUpdate"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { toggleSidebarOrDrawer } from "@/pi/hooks/useSidebarDrawer"
 import { sidebarSessionKeyOf } from "@/pi/sidebar/model.ts"
@@ -493,7 +493,7 @@ export function PiSettingsHost({
     onlyWhenAway: gate.onlyWhenAway,
   })
   useCompletionNotice(relay, { gate, enabled: notifications })
-  useAndroidLiveUpdate(relay, notifications)
+  const liveDetails = useAndroidLiveUpdate(relay, notifications, gate.privacy)
   // Waiting notices: newly appearing waiting entries -> in-app notice + sound (still gated by toggles / only-when-away / always);
   // build baseline only after connecting and receiving roster/ledger so items already pending at load do not fire.
   useWaitingNotice(relay, {
@@ -567,7 +567,9 @@ export function PiSettingsHost({
   return (
     <PiPrivacyProvider value={gate.privacy}>
       <PiSendKeyProvider value={prefs.sendKey}>
-        <PiSettingsShortcutsProvider value={shortcuts}>{children}</PiSettingsShortcutsProvider>
+        <LiveDetailContext.Provider value={liveDetails}>
+          <PiSettingsShortcutsProvider value={shortcuts}>{children}</PiSettingsShortcutsProvider>
+        </LiveDetailContext.Provider>
       </PiSendKeyProvider>
     </PiPrivacyProvider>
   )

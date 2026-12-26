@@ -5,7 +5,7 @@
  * Android 16+ / ColorOS 16+ native apps provide Fluid Cloud / Live Updates controls and preview;
  * iOS 16.1+ native apps provide Dynamic Island / Live Activities controls, live preview, and system settings link.
  */
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from "react"
 import { isAndroidNative, isIosNative } from "@/relay/relayEndpoint"
 import { nativeRequestNotificationPermission } from "@/platform/android"
 import { PiLiveIslandPreview } from "@/components/pi/shell"
@@ -16,10 +16,14 @@ import {
   androidLiveUpdateRequestBatteryOptimization,
   androidLiveUpdateRequestPermission,
   androidLiveUpdateRunDemo,
+  getLiveCapsuleSnapshot,
   readAndroidLiveUpdateEnabled,
+  subscribeLiveCapsule,
+  watchLiveUpdates,
   writeAndroidLiveUpdateEnabled,
   type LiveUpdateStatus,
 } from "@/platform/liveActivity"
+import { LiveDetailContext } from "../../../hooks/useAndroidLiveUpdate.ts"
 import { useSettings } from "../../SettingsContext.tsx"
 import {
   MobileActionBar,
@@ -41,10 +45,13 @@ const CONDITION_OPTIONS = [
 
 export function NotificationsPage() {
   const { prefs, act } = useSettings()
+  const details = useContext(LiveDetailContext)
   const android = isAndroidNative()
   const ios = isIosNative()
   const nativeMobile = android || ios
   const [liveEnabled, setLiveEnabled] = useState(() => (nativeMobile ? readAndroidLiveUpdateEnabled() : false))
+  const showPreview = useSyncExternalStore(subscribeLiveCapsule, () => getLiveCapsuleSnapshot().phase !== "idle", () => false)
+  useEffect(() => nativeMobile ? watchLiveUpdates(setLiveEnabled) : undefined, [nativeMobile])
   const [liveStatus, setLiveStatus] = useState<LiveUpdateStatus | null>(null)
   const [demoRunning, setDemoRunning] = useState(false)
 
@@ -68,13 +75,13 @@ export function NotificationsPage() {
   }, [nativeMobile, refreshLiveStatus])
 
   const toggleLiveUpdate = (checked: boolean) => {
-    setLiveEnabled(checked)
-    writeAndroidLiveUpdateEnabled(checked)
+    const saved = writeAndroidLiveUpdateEnabled(checked)
+    if (!saved) act.notify(t("Unable to save settings. Please allow browser storage."), "warn")
     if (!checked) {
       void androidLiveUpdateClear()
       return
     }
-    void androidLiveUpdateRequestPermission().then(() => refreshLiveStatus())
+    if (saved) void androidLiveUpdateRequestPermission().then(() => refreshLiveStatus())
   }
 
   const handleOpenLiveSettings = () => {
@@ -181,10 +188,10 @@ export function NotificationsPage() {
     <MobilePageBody page="notifications">
       {nativeMobile ? (
         <MobileGroup label={ios ? t("Dynamic Island / Live Activities") : t("Fluid Cloud / Live Updates")}>
-          <PiLiveIslandPreview platform={ios ? "ios" : "android"} />
+          {showPreview && <PiLiveIslandPreview platform={ios ? "ios" : "android"} />}
           <MobileRow
             title={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
-            tooltip={t("Shows Working / Thinking / Running / Asking in the capsule, task progress, live thinking, or model questions in the card, and Worked when finished")}
+            description={t("By default, live updates show task status and progress only.")}
           >
             <MobileSwitch
               label={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
@@ -192,6 +199,23 @@ export function NotificationsPage() {
               onChange={toggleLiveUpdate}
             />
           </MobileRow>
+          {liveEnabled && (
+            <MobileRow
+              title={t("Show details on the lock screen")}
+              description={prefs.privacyMode
+                ? t("Privacy mode hides lock screen details.")
+                : details.available
+                  ? t("Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.")
+                  : t("Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.")}
+            >
+              <MobileSwitch
+                label={t("Show details on the lock screen")}
+                checked={details.enabled}
+                disabled={!details.available || prefs.privacyMode}
+                onChange={details.change}
+              />
+            </MobileRow>
+          )}
           <MobileRow title={t("System permission")}>
             <MobileStatusLine tone={liveReady ? "online" : "offline"}>{liveStatusText}</MobileStatusLine>
           </MobileRow>

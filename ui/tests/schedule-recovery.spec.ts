@@ -140,3 +140,91 @@ for (const phone of [false, true]) test((phone ? "phone" : "desktop") + " holds 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("an unrelated roster change cannot bring a dismissed recovery prompt back", async ({ page }) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-restored-changes-"))
+  try {
+    const app = await restore(root)
+    try {
+      await register(app)
+      let advance: () => void = () => { throw new Error("Viewer has no baseline") }
+      let repairs = 0
+      let block = false
+      await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+        const server = client.connectToServer()
+        let revision = 0
+        client.onMessage(raw => {
+          const msg = JSON.parse(String(raw))
+          if (block && msg.op === "roster.get") { repairs++; return }
+          server.send(raw)
+        })
+        server.onMessage(raw => {
+          const msg = JSON.parse(String(raw))
+          if (msg.type === "auth_result" && msg.ok) revision = msg.rosterRev
+          if (msg.type === "update" && msg.op === "roster") revision = msg.data.rosterRev
+          if (msg.type === "result" && msg.op === "roster.get" && msg.ok) revision = msg.data.rosterRev
+          if (!block) client.send(raw)
+        })
+        advance = () => {
+          expect(revision).toBeGreaterThan(0)
+          block = true
+          // Deliver a delta for another device, with no changes to the current
+          // room. A subsequent gap gives the test a barrier before any full
+          // repair can hide a regression in the cached projection.
+          client.send(JSON.stringify({ type: "update", op: "roster", data: { kind: "changes",
+            baseRev: revision, rosterRev: revision + 1, devices: { upsert: [
+              { id: "second", accountId: "admin", online: false, name: "Workstation 2" },
+            ], removed: [] } } }))
+          client.send(JSON.stringify({ type: "pong", rosterRev: revision + 2 }))
+        }
+      })
+      const { held } = await review(page, "http://127.0.0.1:" + app.relay.viewerPort, app.relay.cfg.viewerToken, false)
+      const second = held.filter({ hasText: "Dismiss this message" })
+      await second.getByRole("button", { name: /Dismiss restored message/ }).click()
+      const canceled = page.locator('[data-slot="pi-schedule-row"][data-state="retired"]:visible').filter({ hasText: "Dismiss this message" })
+      await expect(canceled).toHaveCount(1)
+      advance()
+      await expect.poll(() => repairs).toBe(1)
+      await expect(held).toHaveCount(1)
+      await expect(canceled).toHaveCount(1)
+    } finally { await app.close() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test("a delayed full message cannot reappear after real project access is withdrawn", async ({ page }) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-restored-withdraw-"))
+  try {
+    const app = await restore(root)
+    try {
+      await register(app)
+      const heldReplies: (() => void)[] = []
+      let defer = false
+      await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+        const server = client.connectToServer()
+        server.onMessage(raw => {
+          const frame = JSON.parse(String(raw))
+          if (defer && frame.op === "schedules.text" && frame.ok) {
+            heldReplies.push(() => client.send(raw))
+          } else client.send(raw)
+        })
+      })
+      const { held, form } = await review(page, "http://127.0.0.1:" + app.relay.viewerPort, app.relay.cfg.viewerToken, true)
+      const row = held.filter({ hasText: "Confirm this prior message" })
+      await row.getByRole("button", { name: /Collapse scheduled message/ }).click()
+      await expect(form).toHaveCount(0)
+      defer = true
+      await row.getByRole("button", { name: /View scheduled message/ }).click()
+      await expect.poll(() => heldReplies.length).toBe(1)
+      const computer = await app.connect([], "local")
+      computer.send({ type: "device_register", device: {
+        id: deviceId, name: "Workstation", platform: "linux", sessionAccess: "projects", projects: ["/another"],
+      } })
+      expect((await computer.next(msg => msg.type === "room_list" || msg.type === "error")).type).toBe("room_list")
+      await expect(held).toHaveCount(0)
+      heldReplies[0]()
+      await expect(page.getByLabel("Scheduled message content")).toHaveCount(0)
+      await expect(page.getByText("Confirm this prior message", { exact: false })).toHaveCount(0)
+      expect(app.relay.schedule.store.listRoom("admin", roomId)).toEqual([])
+    } finally { await app.close() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

@@ -1298,3 +1298,38 @@ test("background schedule reads only reveal the requested body while its target 
   assert.equal(await schedules.text(item.id), null)
   assert.equal(client.size, 0)
 })
+
+test("an unrelated withdrawal or roster delta must not resurrect an earlier schedule list", async () => {
+  const { client, query } = transport()
+  const { item } = scheduleTransport()
+  const login = roster(1)
+  login.devices.push({ ...device, id: "second" })
+  login.rooms[0].schedules = [item]
+  const updates = [], rosters = []
+  const sync = new RosterSync(query, snapshot => rosters.push(snapshot), assert.fail, snapshot => updates.push(snapshot))
+  sync.seed(login, owner.accountId)
+  const data = { accountId: owner.accountId, deviceId: device.id, roomId: "chat", clearedAt: 0, accessRevision, schedules: [] }
+  const push = patch => sync.receive({ type: "update", op: "schedules", data: { ...data, ...patch } })
+  for (const patch of [
+    { deviceId: "second" }, { roomId: "unknown" }, { clearedAt: 1 }, { accessRevision: null },
+    { accountId: "someone" }, { schedules: [{ ...item, roomId: "other" }] }, { schedules: [{ ...item, text: "body" }] },
+  ]) push(patch)
+  assert.deepEqual(updates, [])
+  push({})
+  assert.deepEqual(updates, [data], "fast update is applied only to its room")
+  assert.deepEqual(rosters, [])
+  sync.withdraw("second", accessRevision)
+  assert.deepEqual(rosters.at(-1).rooms[0].schedules, [], "local device withdrawal reuses the latest schedule state")
+  assert.deepEqual(login.rooms[0].schedules, [item], "never mutate the caller's login snapshot")
+  const current = { ...item, state: "retired", retireReason: "canceled" }
+  push({ schedules: [current] })
+  sync.receive({ type: "update", op: "roster", data: { kind: "changes", baseRev: 1, rosterRev: 2, cleanupPending: true } })
+  assert.deepEqual(rosters.at(-1).rooms[0].schedules, [current])
+  sync.withdraw(device.id, accessRevision)
+  assert.equal(rosters.at(-1).rooms.length, 0)
+  push({ schedules: [item] })
+  assert.equal(updates.length, 2, "a denied device cannot send schedule previews")
+  sync.dispose()
+  client.disconnect()
+  await flush()
+})

@@ -38,7 +38,7 @@ export function PrivacyPage() {
       <MobileGroup label={t("Privacy")}>
         <MobileSwitchRow
           title={t("Privacy mode")}
-          tooltip={t("Redacts display on this device only; does not modify device data. Only blurs session titles and summaries in the local interface, and does not sync to other devices.")}
+          tooltip={t("Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.")}
           checked={prefs.privacyMode}
           onChange={(checked) => act.setPref("privacyMode", checked)}
         />

@@ -19,6 +19,7 @@ import {
   saveServerProfile,
   writeActiveRelayUrl,
 } from "../ui/src/relay/relayEndpoint.ts";
+import { liveDetailTarget, liveStatusOnly } from "../ui/src/pi/model/livePrivacy.ts";
 import { fetchRelayHealthVersion } from "../ui/src/pi/settings/pages/aboutData.ts";
 import { resolveAndroidBackAction } from "../ui/src/platform/android.ts";
 import {
@@ -245,6 +246,66 @@ test("Capacitor Android config, manifest, MainActivity, and PWA assets meet secu
     const buf = fs.readFileSync(path.join(ROOT, rel));
     assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `${rel} must be a valid PNG`);
   }
+});
+
+test("live updates default to fixed status and numbers even when every rich field contains private data", () => {
+  const secret = "Private content";
+  const phases = {
+    working: "Working", thinking: "Thinking", running: "Running", asking: "Asking",
+    waiting: "Confirm", done: "Worked", error: "Failed",
+  };
+  for (const [phase, chip] of Object.entries(phases)) {
+    const card = liveStatusOnly({
+      phase, chip: secret, title: secret, detail: secret, roomId: secret, sessionTitle: secret,
+      modelProvider: secret, modelId: secret, activeTask: secret, liveActivityText: secret,
+      taskLines: [secret], unknown: secret, contextPercent: 12,
+      progress: 75, taskCompleted: 3, taskTotal: 4, startedAt: 8000,
+    });
+    assert.equal(card.phase, phase);
+    assert.equal(card.chip, chip);
+    assert.equal(card.taskCompleted, 3);
+    assert.equal(card.taskTotal, 4);
+    assert.equal(card.progress, 75);
+    assert.equal(card.startedAt, 8000);
+    assert.ok(card.detail.length);
+    assert.equal(JSON.stringify(card).includes(secret), false);
+    assert.ok(!("contextPercent" in card));
+  }
+  assert.deepEqual(liveStatusOnly({ phase: secret }), { phase: "idle" });
+  assert.deepEqual(liveStatusOnly({ phase: "idle", roomId: secret }), { phase: "idle" });
+  assert.deepEqual(liveStatusOnly({ phase: "thinking", progress: 101, taskCompleted: 1000, taskTotal: 1, startedAt: -1 }),
+    liveStatusOnly({ phase: "thinking" }));
+  assert.equal(readAndroidLiveUpdateEnabled(null), false);
+  assert.equal(readAndroidLiveUpdateEnabled({ getItem() { throw Error("blocked"); } }), false);
+  assert.equal(readAndroidLiveUpdateEnabled({ getItem: () => "not a preference" }), false);
+  assert.equal(writeAndroidLiveUpdateEnabled(false, { getItem: () => "1", setItem() {} }), false);
+});
+
+test("native details require a verified current plaintext computer and room. A change retires the previous target", () => {
+  const revision = "a".repeat(32);
+  const device = { id: "pc", accountId: "person", sessionAccess: "all", accessRevision: revision, auth: "token", requiresSealedContent: false };
+  const room = { id: "chat", accountId: "person", deviceId: "pc", accessRevision: revision, enc: false, online: true };
+  const view = {
+    authed: true, online: true, selectedDevice: device, selectedDeviceId: device.id, roomId: room.id,
+    rooms: [room], sidebarOwner: { accountId: "person" },
+  };
+  const target = liveDetailTarget(view);
+  assert.ok(target);
+  for (const patch of [{ authed: false }, { online: false }, { roomCryptoStatus: "ready" }, { lazySession: {} },
+    { selectedDeviceId: "other" }, { sidebarOwner: { accountId: "other" } }]) {
+    assert.equal(liveDetailTarget({ ...view, ...patch }), null);
+  }
+  for (const change of [{ auth: "key" }, { requiresSealedContent: true }, { requiresSealedContent: undefined },
+    { accessRevision: undefined }, { accountId: "other" }]) {
+    assert.equal(liveDetailTarget({ ...view, selectedDevice: { ...device, ...change } }), null);
+  }
+  for (const change of [{ online: false }, { enc: true }, { enc: undefined }, { previewOnly: true },
+    { requiresSealedContent: true }, { firstMessageEnc: {} }, { accessRevision: "b".repeat(32) },
+    { deviceId: "other" }, { accountId: "other" }, { accountId: undefined }]) {
+    assert.equal(liveDetailTarget({ ...view, rooms: [{ ...room, ...change }] }), null);
+  }
+  assert.notEqual(liveDetailTarget({ ...view, rooms: [{ ...room, hostRevision: "1".repeat(16) }] }), target);
+  assert.notEqual(liveDetailTarget({ ...view, rooms: [{ ...room, clearedAt: 10 }] }), target);
 });
 
 test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3-node task cards, live thinking context, and API 36 native service", () => {
@@ -655,6 +716,8 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(serviceJava, /"Worked"/);
   assert.match(serviceJava, /#8B5CF6/);
   assert.match(serviceJava, /EXTRA_SESSION_TITLE/);
+  const logCalls = serviceJava.match(/Log\.[vdiew]\([^;]+;/g) ?? [];
+  assert.doesNotMatch(logCalls.join("\n"), /sessionTitle|titleBase|modelId|taskCompleted|taskTotal|detailText|taskLines|liveActivityText|currentChipText/);
   assert.match(serviceJava, /EXTRA_MODEL_ID/);
   assert.match(serviceJava, /EXTRA_CONTEXT_PERCENT/);
   assert.match(serviceJava, /EXTRA_ACTIVE_TASK/);

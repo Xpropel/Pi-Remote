@@ -101,7 +101,6 @@ export const MOBILE_SETTINGS_COPY = {
   appearanceFootnote: t("Changes apply to the entire interface immediately."),
   interactionFootnote: t("Takes effect immediately after switching; only affects mobile."),
   shortcutsFootnote: t("The following key bindings are available when using an external keyboard; click any row to change its binding."),
-  notificationsFootnote: t("Currently supports in-app alerts only; no notifications are sent when you leave the page."),
   reservedFootnote: t("Items marked “Design placeholder” are visual placeholders and are not yet available."),
 } as const
 

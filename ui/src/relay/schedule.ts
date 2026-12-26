@@ -45,6 +45,18 @@ export function parseScheduleEntries(raw: unknown): ScheduleEntry[] {
   return Array.isArray(raw) ? raw.filter(scheduleItem.is) : []
 }
 
+export const EMPTY_SCHEDULES: Record<string, ScheduleEntry[]> = Object.freeze(Object.create(null))
+
+/** Keep the map sparse. The roster can contain thousands of inactive
+ * rooms. Only rooms with visible timers need a client-side bucket. */
+export function updateScheduleMap(map: Record<string, ScheduleEntry[]>, id: string, items: ScheduleEntry[]) {
+  if (!items.length && !Object.hasOwn(map, id)) return map
+  const next: Record<string, ScheduleEntry[]> = Object.assign(Object.create(null), map)
+  if (items.length) next[id] = items
+  else delete next[id]
+  return next
+}
+
 export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, ScheduleEntry[]>; seen: boolean } {
   const map: Record<string, ScheduleEntry[]> = Object.create(null)
   let seen = false
@@ -54,10 +66,12 @@ export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, Sch
     const r = raw as Record<string, unknown>
     if (typeof r.id !== "string" || !Array.isArray(r.schedules)) continue
     seen = true
-    map[r.id] = parseScheduleEntries(r.schedules).filter(item =>
+    if (!r.schedules.length) continue
+    const rows = parseScheduleEntries(r.schedules).filter(item =>
       item.roomId === r.id && item.deviceId === r.deviceId && item.accountId === r.accountId)
+    if (rows.length) map[r.id] = rows
   }
-  return { map, seen }
+  return { map: Object.keys(map).length ? map : EMPTY_SCHEDULES, seen }
 }
 
 /** Parse cid of a scheduled delivery: sch_<id>_<fireNo>; returns null if not from a schedule. */

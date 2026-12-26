@@ -3,7 +3,7 @@
 // and status line copy (once / interval / terminal states).
 import test from "node:test"
 import assert from "node:assert/strict"
-import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
+import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, updateScheduleMap, EMPTY_SCHEDULES, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
 
 const NOW = new Date(2026, 9, 29, 14, 0, 0).getTime() // local 2026-10-29 14:00
 
@@ -65,10 +65,26 @@ test("roster snapshot: rooms with schedules enter map; batch without schedules r
   const { map, seen } = scheduleMapOfRooms(rooms)
   assert.equal(seen, true)
   assert.equal(map["room-a"].length, 1)
-  assert.deepEqual(map["room-b"], [])
+  assert.equal("room-b" in map, false)
   assert.equal("room-c" in map, false)
   assert.equal(scheduleMapOfRooms([{ id: "room-c" }]).seen, false)
   assert.equal(scheduleMapOfRooms(null).seen, false)
+})
+
+test("large idle rosters share an empty projection and special room ids act as ordinary keys", () => {
+  const rooms = Array.from({ length: 10000 }, (_, n) => ({ id: "room-" + n, schedules: [] }))
+  const { seen, map } = scheduleMapOfRooms(rooms)
+  assert.ok(seen)
+  assert.equal(map, EMPTY_SCHEDULES)
+  assert.equal(updateScheduleMap(map, "missing", []), map)
+  for (const roomId of ["constructor", "__proto__", "toString"]) {
+    const list = [entry({ roomId })]
+    const added = updateScheduleMap(map, roomId, list)
+    assert.equal(added[roomId], list)
+    assert.equal(map[roomId], undefined)
+    assert.equal(updateScheduleMap(added, roomId, [])[roomId], undefined)
+    assert.equal(Object.getPrototypeOf(added), null)
+  }
 })
 
 test("cid label: sch_<id>_<fireNo> parses to 'Scheduled · run N'; normal cids return null", () => {

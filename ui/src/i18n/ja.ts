@@ -4159,5 +4159,12 @@ export const JA: Record<string, string> = {
   "No preferences would change.": "変更される設定はありません。",
   "Preferences changed during review. Open the file again.": "確認中に設定が変わりました。ファイルをもう一度開いてください。",
   "Apply settings": "設定を適用",
-  "Data export started.": "データのエクスポートを開始しました。"
+  "Data export started.": "データのエクスポートを開始しました。",
+  "Show details on the lock screen": "ロック画面に詳細を表示",
+  "By default, live updates show task status and progress only.": "ライブ通知には通常、タスクの状態と進捗のみが表示されます。",
+  "Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.": "周囲の人にセッション名、モデル、思考内容、返信、タスク、コマンド、質問が見える場合があります。セッションの切り替えや切断で自動的にオフになります。",
+  "Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.": "詳細を有効にするには、確認済みの暗号化されていないセッションを開いてください。暗号化されたセッションでは状態と進捗のみを表示します。",
+  "Privacy mode hides lock screen details.": "プライバシーモードではロック画面の詳細を非表示にします。",
+  "Blurs session titles and summaries on this device and hides notification details. Hover or focus to reveal a title. Open conversations remain visible.": "このデバイスでセッション名と概要をぼかし、通知の詳細を隠します。タイトルはポインターを合わせるかフォーカスすると表示されます。開いている会話は引き続き表示されます。",
+  "Open the session to review this request.": "セッションを開いてリクエストを確認してください。"
 }

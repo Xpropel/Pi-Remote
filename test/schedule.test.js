@@ -1187,3 +1187,38 @@ test("a withdrawn intent stays reserved through a new grant and cannot make the 
   assert.deepEqual(restarted.store.listRoom(ACCT, input.roomId).map(row => row.id), [fresh.entry.id]);
   assert.equal(restarted.engine.textOf(ACCT, first.entry.id), null);
 });
+
+test("indexed room projections follow moves, rollbacks, live receipts and purge without retaining stale previews", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("first");
+  w.addRoom("second");
+  const affected = createEvery(w, "first", 60000, { creationKey: "intent-a" });
+  const survivor = createEvery(w, "second", 60000, { creationKey: "intent-b" });
+  const rows = (id = "first") => w.store.listRoom(ACCT, id, w.now(), "dev-1");
+  const intent = key => w.store.findCreation(ACCT, key, w.now());
+  assert.deepEqual(rows().map(r => r.id), [affected.id]);
+  assert.equal(intent("intent-a"), affected);
+  assert.equal(w.store.keepsRoom(room), true);
+  const persist = t.mock.method(w.store, "_persist", () => false);
+  assert.equal(w.engine.create(ACCT, { ...affected, roomId: "second", creationKey: "refused" }).code, "server_error");
+  persist.mock.restore();
+  assert.equal(intent("refused"), null);
+  assert.deepEqual(rows("second").map(r => r.id), [survivor.id]);
+  assert.equal(w.engine.cancel(ACCT, affected.id), affected);
+  assert.equal(rows()[0].retireReason, "canceled");
+  assert.equal(w.store.keepsRoom(room), false);
+  const active = createEvery(w, "first", 60000, { creationKey: "intent-c" });
+  assert.deepEqual(w.store.armedOfRoom("first"), [active]);
+  assert.equal(w.store.armedCount(ACCT, "first"), 1);
+  assert.equal(w.store.purgeSessions(ACCT, item => item.roomId === "first"), 2);
+  assert.deepEqual(rows(), []);
+  assert.equal(intent("intent-c"), null);
+  assert.equal(intent("intent-a"), null);
+  assert.equal(intent("intent-b"), survivor);
+  assert.equal(w.store.keepsRoom(room), false);
+  assert.deepEqual(w.store.armedOfRoom("first"), []);
+  const replacement = createEvery(w, "first", 60000, { creationKey: "intent-a" });
+  assert.equal(intent("intent-a"), replacement);
+  assert.deepEqual(rows().map(r => r.id), [replacement.id]);
+});

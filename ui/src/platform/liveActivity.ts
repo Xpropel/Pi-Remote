@@ -165,27 +165,45 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
-/** Enabled by default on Android native so Fluid Cloud works immediately once permission is granted. */
-export function readAndroidLiveUpdateEnabled(storage: StorageLike | null = defaultStorage()): boolean {
-  if (!storage) return true
+// The default is a status-only card. Suppress live updates when storage
+// is unavailable. A failed "off" write must still stop this WebView.
+let mutedLocally = false
+
+export function readAndroidLiveUpdateEnabled(storage?: StorageLike | null): boolean {
+  if (storage === undefined && mutedLocally) return false
+  const target = storage === undefined ? defaultStorage() : storage
+  if (!target) return false
   try {
-    const raw = storage.getItem(LIVE_UPDATE_ENABLED_KEY)
-    if (raw === null) return true
-    return raw !== "0" && raw !== "false"
-  } catch {
-    return true
-  }
+    const raw = target.getItem(LIVE_UPDATE_ENABLED_KEY)
+    return raw === null || raw === "1" || raw === "true"
+  } catch { return false }
 }
 
-export function writeAndroidLiveUpdateEnabled(enabled: boolean, storage: StorageLike | null = defaultStorage()): void {
-  if (!storage) return
+export function writeAndroidLiveUpdateEnabled(enabled: boolean, storage?: StorageLike | null): boolean {
+  const target = storage === undefined ? defaultStorage() : storage
+  const value = enabled ? "1" : "0"
+  let saved = false
   try {
-    storage.setItem(LIVE_UPDATE_ENABLED_KEY, enabled ? "1" : "0")
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event(LIVE_UPDATE_PREF_EVENT))
-    }
-  } catch {
-    /* ignore restricted storage */
+    target?.setItem(LIVE_UPDATE_ENABLED_KEY, value)
+    saved = target?.getItem(LIVE_UPDATE_ENABLED_KEY) === value
+  } catch { /* caller reports the unavailable preference store */ }
+  if (storage === undefined) {
+    if (!enabled || saved) mutedLocally = !saved
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(LIVE_UPDATE_PREF_EVENT))
+  }
+  return saved
+}
+
+export function watchLiveUpdates(change: (enabled: boolean) => void) {
+  const sync = () => change(readAndroidLiveUpdateEnabled())
+  const changed = (event: StorageEvent) => {
+    if (event.key === LIVE_UPDATE_ENABLED_KEY || event.key === null) sync()
+  }
+  window.addEventListener(LIVE_UPDATE_PREF_EVENT, sync)
+  window.addEventListener("storage", changed)
+  return () => {
+    window.removeEventListener(LIVE_UPDATE_PREF_EVENT, sync)
+    window.removeEventListener("storage", changed)
   }
 }
 
@@ -1208,10 +1226,16 @@ export async function androidLiveUpdateRequestBatteryOptimization(): Promise<{ o
   }
 }
 
-export async function androidLiveUpdatePush(payload: LiveUpdatePayload): Promise<boolean> {
+// Loading Capacitor can finish after sign-out, revocation or a newer
+// status. Old data must never be sent after the replacement or clear.
+let liveRevision = 0
+
+export async function androidLiveUpdatePush(payload: LiveUpdatePayload, current?: () => boolean): Promise<boolean> {
+  if (current && !current()) return false
+  const revision = ++liveRevision
   publishLiveCapsule(payload)
   const plugin = await getPlugin()
-  if (!plugin) return false
+  if (!plugin || revision !== liveRevision || (current && !current())) return false
   try {
     if (payload.phase === "idle") {
       await plugin.clear()
@@ -1236,7 +1260,8 @@ export async function androidLiveUpdatePush(payload: LiveUpdatePayload): Promise
       ...(typeof payload.taskCompleted === "number" ? { taskCompleted: payload.taskCompleted } : {}),
       ...(typeof payload.taskTotal === "number" ? { taskTotal: payload.taskTotal } : {}),
       ...(payload.startedAt ? { startedAt: payload.startedAt } : {}),
-      ...(payload.roomId ? { roomId: payload.roomId } : {}),
+      // ActivityKit attributes cannot change after creation. Keep room
+      // identifiers inside the app. Both platforms open the app itself.
     })
     return Boolean(res?.ok)
   } catch {
@@ -1245,6 +1270,7 @@ export async function androidLiveUpdatePush(payload: LiveUpdatePayload): Promise
 }
 
 export async function androidLiveUpdateClear(): Promise<void> {
+  ++liveRevision
   clearLiveCapsule()
   const plugin = await getPlugin()
   if (!plugin) return

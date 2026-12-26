@@ -1,4 +1,5 @@
 import { IconClose } from "./icons"
+import { usePiPrivacy } from "../headless/privacyContext.ts"
 import { MobileTopBar } from "./MobileTopBar"
 import type { PiSidebarStyle, PiSidebarTheme } from "../sidebar/types.ts"
 import { t, tpl } from "../../i18n/index.ts"
@@ -39,6 +40,7 @@ export function MobileInboxPage({
   groups: MobileInboxGroup[]
   onBack: () => void
 }) {
+  const privacy = usePiPrivacy()
   const total = groups.reduce((count, group) => count + group.rows.length, 0)
   return (
     <div
@@ -81,7 +83,9 @@ export function MobileInboxPage({
                           </button>
                         ) : null}
                       </div>
-                      {row.confirm ? (
+                      {row.confirm && privacy ? (
+                        <div className="pm-inbox-actions">{t("Open the session to review this request.")}</div>
+                      ) : row.confirm ? (
                         <div className="pm-inbox-actions">
                           <button type="button" className="pm-inbox-btn" disabled={row.confirm.busy} onClick={row.confirm.onDeny}>
                             {row.confirm.denyLabel}
