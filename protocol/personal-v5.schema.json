@@ -4,6 +4,207 @@
   "description": "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for computer operations. Only the server assigns account scope.",
   "oneOf": [
     {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "query"
+            },
+            "op": {
+              "const": "viewers.list"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 64
+                },
+                "cursor": {
+                  "$ref": "#/$defs/ViewerCursor"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot"
+              ],
+              "additionalProperties": false
+            },
+            "adminToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "query"
+            },
+            "op": {
+              "const": "viewers.list"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 64
+                },
+                "cursor": {
+                  "$ref": "#/$defs/ViewerCursor"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot"
+              ],
+              "additionalProperties": false
+            },
+            "adminSig": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "adminBy": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "adminTs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "adminNonce": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "params",
+            "adminSig",
+            "adminBy",
+            "adminTs",
+            "adminNonce"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.list"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": true
+            },
+            "data": {
+              "$ref": "#/$defs/ViewerPage"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.list"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/QueryError"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "cancel"
+        },
+        "op": {
+          "const": "viewers.list"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "type",
+        "op",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    {
       "type": "object",
       "properties": {
         "type": {
@@ -1881,6 +2082,484 @@
         "id"
       ],
       "additionalProperties": false
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "mutation"
+            },
+            "op": {
+              "const": "viewers.register"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "idempotencyKey": {
+              "$ref": "#/$defs/IdempotencyKey"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "admin": {
+                  "type": "boolean"
+                },
+                "signPub": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "boxPub": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "ifRegistration": {
+                  "$ref": "#/$defs/Token32"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot",
+                "viewerId",
+                "signPub",
+                "boxPub"
+              ],
+              "additionalProperties": false
+            },
+            "adminToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "idempotencyKey",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "mutation"
+            },
+            "op": {
+              "const": "viewers.register"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "idempotencyKey": {
+              "$ref": "#/$defs/IdempotencyKey"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "admin": {
+                  "type": "boolean"
+                },
+                "signPub": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "boxPub": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "ifRegistration": {
+                  "$ref": "#/$defs/Token32"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot",
+                "viewerId",
+                "signPub",
+                "boxPub"
+              ],
+              "additionalProperties": false
+            },
+            "adminSig": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "adminBy": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "adminTs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "adminNonce": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "idempotencyKey",
+            "params",
+            "adminSig",
+            "adminBy",
+            "adminTs",
+            "adminNonce"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.register"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": true
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "accountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "boot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "registration": {
+                  "$ref": "#/$defs/Token32"
+                },
+                "keyFp": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "admin": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "accountId",
+                "boot",
+                "viewerId",
+                "registration",
+                "keyFp",
+                "admin"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.register"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/QueryError"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "mutation"
+            },
+            "op": {
+              "const": "viewers.revoke"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "idempotencyKey": {
+              "$ref": "#/$defs/IdempotencyKey"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "ifRegistration": {
+                  "$ref": "#/$defs/Token32"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot",
+                "viewerId",
+                "ifRegistration"
+              ],
+              "additionalProperties": false
+            },
+            "adminToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "idempotencyKey",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "mutation"
+            },
+            "op": {
+              "const": "viewers.revoke"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "idempotencyKey": {
+              "$ref": "#/$defs/IdempotencyKey"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "ifAccountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "ifBoot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "ifRegistration": {
+                  "$ref": "#/$defs/Token32"
+                }
+              },
+              "required": [
+                "ifAccountId",
+                "ifBoot",
+                "viewerId",
+                "ifRegistration"
+              ],
+              "additionalProperties": false
+            },
+            "adminSig": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "adminBy": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "adminTs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "adminNonce": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "idempotencyKey",
+            "params",
+            "adminSig",
+            "adminBy",
+            "adminTs",
+            "adminNonce"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.revoke"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": true
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "accountId": {
+                  "$ref": "#/$defs/Identity"
+                },
+                "boot": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "viewerId": {
+                  "$ref": "#/$defs/SessionId"
+                },
+                "registration": {
+                  "$ref": "#/$defs/Token32"
+                },
+                "closed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "ackRotationRequired": {
+                  "const": true
+                }
+              },
+              "required": [
+                "accountId",
+                "boot",
+                "viewerId",
+                "registration",
+                "closed",
+                "ackRotationRequired"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "result"
+            },
+            "op": {
+              "const": "viewers.revoke"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/QueryError"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "id",
+            "ok",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     {
       "anyOf": [
@@ -10830,6 +11509,154 @@
         }
       ]
     },
+    "SignedAdmin": {
+      "type": "object",
+      "properties": {
+        "adminSig": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "adminBy": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "adminTs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "adminNonce": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "adminSig",
+        "adminBy",
+        "adminTs",
+        "adminNonce"
+      ],
+      "additionalProperties": false
+    },
+    "ViewerCursor": {
+      "type": "string",
+      "minLength": 34,
+      "maxLength": 48,
+      "pattern": "^[0-9a-f]{32}\\.[1-9][0-9]{0,9}$"
+    },
+    "RegisteredViewer": {
+      "type": "object",
+      "properties": {
+        "viewerId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "registration": {
+          "$ref": "#/$defs/Token32"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "keyFp": {
+          "anyOf": [
+            {
+              "const": null
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          ]
+        },
+        "admin": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "revokedAt": {
+          "anyOf": [
+            {
+              "const": null
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "online": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "viewerId",
+        "registration",
+        "name",
+        "keyFp",
+        "admin",
+        "createdAt",
+        "revokedAt",
+        "online"
+      ],
+      "additionalProperties": false
+    },
+    "ViewerPage": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/Identity"
+        },
+        "boot": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "revision": {
+          "$ref": "#/$defs/Token32"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "const": null
+            },
+            {
+              "$ref": "#/$defs/ViewerCursor"
+            }
+          ]
+        },
+        "viewers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RegisteredViewer"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "accountId",
+        "boot",
+        "revision",
+        "total",
+        "offset",
+        "nextCursor",
+        "viewers"
+      ],
+      "additionalProperties": false
+    },
     "QueryError": {
       "type": "object",
       "properties": {
@@ -10988,36 +11815,6 @@
       "minLength": 16,
       "maxLength": 64,
       "pattern": "^[a-zA-Z0-9_-]+$"
-    },
-    "SignedAdmin": {
-      "type": "object",
-      "properties": {
-        "adminSig": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 1024
-        },
-        "adminBy": {
-          "$ref": "#/$defs/SessionId"
-        },
-        "adminTs": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "adminNonce": {
-          "type": "string",
-          "minLength": 8,
-          "maxLength": 128
-        }
-      },
-      "required": [
-        "adminSig",
-        "adminBy",
-        "adminTs",
-        "adminNonce"
-      ],
-      "additionalProperties": false
     },
     "Observation": {
       "type": "object",

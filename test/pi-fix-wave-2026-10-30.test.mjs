@@ -199,10 +199,10 @@ test("F7: both selects render optgroup headers", () => {
 test("A3-F2: viewer management is unavailable until the current identity reconnects", () => {
   const relay = read("ui/src/relay/useRelay.ts")
   assert.match(relay, /Key login was rejected by the relay service\. Unable to read the viewer roster/)
-  assert.match(relay, /return requestViewerRoster\(pending, id/)
-  assert.match(relay, /closeViewerRequests\(pending\)/)
+  assert.match(relay, /await dataClient\.query\("viewers\.list", \{ \.\.\.viewerScope\(\)/)
+  assert.match(relay, /dataClient\.retireViewerReads\(\)/)
   assert.match(relay, /viewerGrant\.mode !== "offline"/)
-  assert.match(read("ui/src/relay/relaySocketHelpers.ts"), /Browser is offline\. Unable to read the viewer roster/)
+  assert.match(relay, /if \(!viewerCurrent\(\)\) throw new RelayError\("offline"/)
 })
 
 test("A3-F3: waiting-for-ACK copy is honest and the devices section re-reads on identity changes", () => {

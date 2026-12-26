@@ -117,7 +117,7 @@ Paged collections return `items` with at most 40 rows and `page` containing null
 
 Project lists sort by device and name. Threads sort by descending update time and ID. Member lists sort by descending creation time and ID. Task and audit pages sort by descending sequence. Changes can move or remove rows between requests. If a page empties, return to the prior page or restart at the beginning. Keep the selected conversation and its draft independent of the visible list page.
 
-A nonempty `q` up to 120 UTF-16 units filters projects, threads, administrative members, grants, project members and activity. Search trims the query, normalizes it to NFC and compares literal substrings. Letter case is ignored for ASCII and for terms containing accented or other cased Unicode letters. Accents remain significant. A percent sign is literal. Avoid sending secrets in search queries.
+A nonempty `q` up to 120 UTF-16 units filters projects, threads, task lists, administrative members, grants, project members and activity. Search trims the query, normalizes it to NFC and compares literal substrings. Letter case is ignored for ASCII and for terms containing accented or other cased Unicode letters. Accents remain significant. A percent sign is literal. Avoid sending secrets in search queries.
 
 Administrators can search `GET admin/audit` by action identifier, actor, target name or related member name. A 32-digit hexadecimal `q` finds exact request and target IDs, ignoring letter case. Omit `labels` for an ID lookup.
 
@@ -195,7 +195,11 @@ A member may have 100 active tasks across projects. The prompt must contain a no
 | `tasks/{taskId}` | Current state, revision, timestamps and optional cause for the author or an eligible pending reviewer |
 | `tasks/{taskId}/prompt?revision=<taskRevision>` | The retained full prompt at that revision, if still authorized |
 
-The summary’s `total` equals the length of `pending` plus `reviews` and `history`. Task pages have their own `total`. Load only the selected section’s previews. A list item carries the prompt’s UTF-8 byte count and a preview up to 512 bytes. Before approving **or rejecting** a larger request, fetch and display the complete prompt. Verify its project, thread, revision, preview and byte count. Include its returned `reviewId` in the decision. The marker binds the full read to this reviewer, authority revision, task and task revision. A human still needs to review the text.
+Each task list accepts an optional `q` for session titles. In `reviews` it also matches the requester's name. The service excludes prompt text and rejection reasons from the search. Only `active` and `history` accept `state`, with one value from that section's row above. For example, `GET projects/{projectId}/tasks/history?state=missed&q=Release` finds missed requests in sessions whose titles contain “Release”.
+
+Filters apply before pagination. A task page's `total` counts all matches in that section. Repeat both filters with each cursor and restart at the first page after a filter change. The summary keeps its unfiltered counts. Its `total` equals the length of `pending` plus `reviews` and `history`.
+
+Load only the selected section’s previews. A list item carries the prompt’s UTF-8 byte count and a preview up to 512 bytes. Before approving **or rejecting** a larger request, fetch and display the complete prompt. Verify its project, thread, revision, preview and byte count. Include its returned `reviewId` in the decision. The marker binds the full read to this reviewer, authority revision, task and task revision. A human still needs to review the text.
 
 Keep an open review attached to its task ID even if new requests push it off the current page. On task changes, hide old previews and full text while checking the individual task’s status. Keep an unchanged task at its previous reading position. Drop the full prompt if it disappears, changes state or is no longer authorized. Re-fetch the body only on a deliberate new read.
 

@@ -1,11 +1,8 @@
 /**
  * Settings > Devices: viewer identity + authorized viewers, pure logic layer.
  *
- * Everything here is presentation shaping and user-facing copy: no React, no
- * DOM, no storage, no network. Inputs are `unknown` on purpose -- the identity
- * core (ui/src/relay/viewerIdentity.ts) and the relay roster reply are owned
- * by other modules, and this layer must degrade honestly instead of crashing
- * or inventing fields when their shapes drift.
+ * Identity storage is shaped locally. Directory rows reach this layer
+ * only after the generated viewer page codec and scope checks succeed.
  *
  * Copy rules that come straight from the design (do not soften them):
  * - Enabling identity must carry the unrecoverable-history warning verbatim
@@ -24,11 +21,12 @@
  *   the waiting-for-ACK state: an unregistered viewer has no roster row,
  *   so no ACK can ever be delivered to it.
  */
+import type { RegisteredViewer } from "../../../relay/data/contract.generated.ts"
 import { lastOnlineTextOf } from "./devicesLogic.ts"
 import { t, tpl } from "../../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
-/* User-facing copy (product language: Chinese).                       */
+/* User-facing copy.                                                  */
 /* ------------------------------------------------------------------ */
 
 /** Plain-language explanation shown before the user enables viewer identity. */
@@ -49,7 +47,7 @@ export const IDENTITY_WAITING_ACK_TEXT =
 
 /** Honest notice attached to the viewer revoke confirmation. */
 export const VIEWER_REVOKE_ACK_NOTICE =
-  t("Note: revoking only prevents this viewer from signing in again. It does not invalidate any copies of the content key it has already received—it can still decrypt room keys wrapped before revocation. To truly remove it, you must also rotate the account content key (ACK rotation). To be clear, this page will not pretend that revocation is the same as cryptographic removal.")
+  t("Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.")
 
 /** Phase-3 note: identity plus body encryption, with the tier-b caveats. */
 export const IDENTITY_PHASE_NOTE =
@@ -72,8 +70,8 @@ export function registrationErrorTextOf(view: IdentityStateView): string {
   return tpl`The last registration attempt failed (${view.lastError}).`
 }
 
-/** Roster unavailable note (old relay or identity core not wired up yet). */
-export const VIEWERS_UNSUPPORTED_TEXT = t("The current connection did not provide a viewer roster (legacy relay service, or identity core not yet connected); this page will not pretend to list one.")
+/** Identity management needs browser storage and Web Crypto. */
+export const VIEWERS_UNSUPPORTED_TEXT = t("Viewer identity needs WebCrypto and browser storage. Use HTTPS or open the relay locally, and allow site storage.")
 
 /** Roster is admin-only: denial for regular viewers is expected, not a load failure. */
 export const VIEWERS_ADMIN_ONLY_TEXT = t("Only admins can view the list of authorized viewers.")
@@ -82,10 +80,9 @@ export const VIEWERS_ADMIN_ONLY_TEXT = t("Only admins can view the list of autho
 export const IDENTITY_INSECURE_CONTEXT_NOTE =
   t("You are accessing this page over an insecure context (HTTP), so the browser has disabled the WebCrypto key API. Switch to HTTPS or localhost before enabling viewer identity.")
 
-/** Relay denial carries only a text message on the roster channel with no guaranteed error code, so accept either form. */
+/** Local credential checks and v5 results carry the same error code. */
 export function viewerRosterAdminOnlyOf(error: unknown): boolean {
-  if (error && typeof error === "object" && (error as { code?: unknown }).code === "admin_required") return true
-  return error instanceof Error && /admin(?:istrator)?(?: token)? required/i.test(error.message)
+  return !!error && typeof error === "object" && (error as { code?: unknown }).code === "admin_required"
 }
 
 /* ------------------------------------------------------------------ */
@@ -195,61 +192,25 @@ export function formatFingerprintText(fp: string | null | undefined): string {
 /* Authorized viewers roster shaping                                   */
 /* ------------------------------------------------------------------ */
 
-export interface AuthorizedViewerRow {
-  viewerId: string
-  name: string
-  keyFp: string | null
-  admin: boolean
-  createdAt: number | null
-  revoked: boolean
-  revokedAt: number | null
+export type AuthorizedViewerRow = RegisteredViewer & { revoked: boolean }
+
+/** Keep the relay's page order and the reference used for confirmation. */
+export function authorizedViewerRowOf(row: RegisteredViewer): AuthorizedViewerRow {
+  return { ...row, name: row.name.trim() || row.viewerId, revoked: row.revokedAt !== null }
 }
 
-/**
- * Shape one roster row from the relay `viewer_list` reply. Rows without a
- * usable viewerId are dropped (null) instead of rendered as ghosts.
- */
-export function authorizedViewerRowOf(raw: unknown): AuthorizedViewerRow | null {
-  const row = recordOf(raw)
-  if (!row) return null
-  const viewerId = stringOf(row.viewerId ?? row.id)
-  if (!viewerId) return null
-  const revokedAt = timeOf(row.revokedAt)
-  return {
-    viewerId,
-    name: stringOf(row.name) ?? viewerId,
-    keyFp: stringOf(row.keyFp ?? row.signFp),
-    admin: row.admin === true,
-    createdAt: timeOf(row.createdAt),
-    revoked: revokedAt !== null || row.revoked === true,
-    revokedAt,
-  }
-}
-
-/** Shape a whole `viewer_list` reply; accepts an array or a wrapping object. */
-export function authorizedViewerRowsOf(raw: unknown): AuthorizedViewerRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : Array.isArray(recordOf(raw)?.viewers)
-      ? (recordOf(raw)?.viewers as unknown[])
-      : Array.isArray(recordOf(recordOf(raw)?.data)?.viewers)
-        ? (recordOf(recordOf(raw)?.data)?.viewers as unknown[])
-        : []
-  const rows: AuthorizedViewerRow[] = []
-  for (const item of list) {
-    const row = authorizedViewerRowOf(item)
-    if (row) rows.push(row)
-  }
-  // Live viewers first (newest first), revoked ones sink to the bottom.
-  return rows.sort((a, b) => Number(a.revoked) - Number(b.revoked) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
+export function authorizedViewerRowsOf(viewers: readonly RegisteredViewer[]) {
+  return viewers.map(authorizedViewerRowOf)
 }
 
 /** Roster row status: revoked / admin / plain member, plus registration time. */
 export function viewerStatusTextOf(row: AuthorizedViewerRow, now: number): string {
   const parts: string[] = []
   if (row.revoked) parts.push(t("Revoked"))
-  else if (row.admin) parts.push(t("Manageable"))
-  else parts.push(t("Authorized"))
+  else {
+    parts.push(row.admin ? t("Administrator") : t("Authorized"))
+    if (row.online) parts.push(t("Online"))
+  }
   const created = row.createdAt ? lastOnlineTextOf(row.createdAt, now) : ""
   if (created) parts.push(tpl`Registered ${created}`)
   return parts.join(" · ")

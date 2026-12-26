@@ -1690,3 +1690,107 @@ test("restart reconciliation scans active work and interrupts only dispatched re
     assert.deepEqual(rows(), result);
   } finally { db.close(); }
 });
+
+test("task filters match permitted titles and review authors across pages and bind the cursor to both filters", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk", true);
+  const path = projectPath(p) + "/tasks/";
+  const chosen = await start(f.owner, p, "Été 手册 100%_");
+  const other = await start(f.owner, p, "Other");
+  const member = await f.member("Élise");
+  const second = await f.member("Sam");
+  await f.owner.edit(member.member.id, { [p.id]: 3 });
+  await f.owner.edit(second.member.id, { [p.id]: 35 });
+  const author = await f.login(member.key);
+  const reviewer = await f.login(second.key);
+  const read = (who, section, params = {}, status = 200) =>
+    who.call(path + section + "?" + new URLSearchParams(params), undefined, status);
+  const jobs = [];
+  for (let i = 0; i < 45; i++) jobs.unshift((await submit(author, chosen, "Private prompt " + i)).id);
+  await submit(author, other, "手册");
+  const extra = await submit(reviewer, chosen, "Extra");
+  await submit(f.owner, chosen, "Owner");
+
+  await read(author, "reviews", { q: "Sam" }, 403);
+  for (const [area, state] of [["active", "failed"], ["history", "queued"], ["reviews", "approval"]]) {
+    await read(f.owner, area, { state }, 400);
+  }
+  await read(author, "active", { q: " " }, 400);
+  await read(author, "active", { q: "x".repeat(121) }, 400);
+  assert.equal((await read(f.owner, "reviews", { q: "private prompt" })).total, 0);
+  assert.equal((await read(author, "active", { q: "Élise" })).total, 0);
+  const byName = await read(f.owner, "reviews", { q: " e\u0301LISE " });
+  assert.equal(byName.total, 46);
+  assert(byName.items.every(row => row.memberId === member.member.id));
+  const byTitle = await read(f.owner, "reviews", { q: "%_" });
+  assert.equal(byTitle.total, 46);
+  assert.equal(byTitle.items[0].id, extra.id);
+  assert(byTitle.items.every(row => !row.own && row.threadId === chosen.id));
+  await read(f.owner, "reviews", { q: "%_", before: byName.page.next }, 400);
+  await read(reviewer, "reviews", { q: "%_", before: byTitle.page.next }, 400);
+
+  const active = { q: "e\u0301TE\u0301 手册", state: "approval" };
+  const first = await read(author, "active", active);
+  assert.equal(first.total, 45);
+  const before = first.page.next;
+  const tail = await read(author, "active", { ...active, before });
+  assert.deepEqual(ids(first.items).concat(ids(tail.items)), jobs);
+  assert.deepEqual(await read(author, "active", { ...active, after: tail.page.previous }), first);
+  for (const query of [{ q: active.q }, { ...active, state: "queued" }, { state: "approval" }]) {
+    await read(author, "active", { ...query, before }, 400);
+  }
+
+  await f.owner.decide(jobs[0], { action: "approve" });
+  for (const id of jobs.slice(1)) await f.owner.decide(id, { action: "reject", rejectionReason: "Needs changes" });
+  assert.equal((await read(author, "active", active)).total, 0);
+  assert.equal((await read(author, "active", { ...active, state: "queued" })).total, 1);
+  const history = { q: "手册", state: "rejected" };
+  const rejected = await read(author, "history", history);
+  assert.equal(rejected.total, 44);
+  assert.equal((await read(author, "history", { q: "needs changes" })).total, 0);
+  assert.equal((await read(reviewer, "history", history)).total, 0);
+  await read(author, "history", { ...history, before }, 400);
+  await author.decide(rejected.items.at(-1).id, { action: "dismiss", taskRevision: 2 });
+  const rest = await read(author, "history", { ...history, before: rejected.page.next });
+  assert.equal(rest.total, 43);
+  assert.deepEqual(ids(rest.items), jobs.slice(41));
+  await f.owner.edit(member.member.id, { [p.id]: 1 });
+  await read(author, "history", history, 401);
+  const fresh = await f.login(member.key);
+  assert.equal((await read(fresh, "history", history)).total, 0);
+  await read(fresh, "history", { ...history, before: rejected.page.next }, 400);
+});
+
+test("filtered history reads and counts use the current project and membership revisions after ANALYZE", t => {
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    // A replacement retains old history. Only the latest 45 requests belong
+    // to the current grant, even if thousands of earlier jobs share its state.
+    db.write(() => {
+      db.run("UPDATE projects SET revision=2 WHERE id=?", setup.projectId);
+      db.run(`WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<2045)
+        INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,due)
+        SELECT printf('%032x',i),printf('%032x',i),'sample',?,1,?,CASE WHEN i>2000 THEN 2 ELSE 1 END,
+          ?,'Request',1700000000000+i,'missed',1700000000000+i FROM rows`,
+      owner.id, setup.projectId, setup.thread(1));
+    });
+    db.db.exec("ANALYZE");
+    const pages = t.mock.method(db, "all"), counts = t.mock.method(db, "one");
+    for (const query of [{ state: "missed" }, { state: "missed", q: "session" }]) {
+      const result = store.taskPage(owner, setup.projectId, "history", query);
+      assert.equal(result.total, 45);
+      assert.equal(result.items.length, 40);
+      assert(result.items.every(item => item.seq > 2000));
+    }
+    const reads = [...pages.mock.calls, ...counts.mock.calls].filter(call => call.arguments[0].includes("FROM jobs j"));
+    assert.equal(reads.length, 4);
+    for (const call of reads) {
+      const [sql, ...args] = call.arguments;
+      const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+      assert(plan.some(row => row.detail.includes("history_page")));
+    }
+  } finally { db.close(); }
+});

@@ -22,7 +22,7 @@ type PairingTicket = {
 
 export function useRelayDeviceAdmin({
   grant, grantRef, devicesRef, mutate,
-  loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
+  loginId, loginSession, channel, setAdminToken, authedRef, serverRef,
   pairLookupStashRef, identityCoreRef,
 }: {
   grant: Grant
@@ -35,7 +35,6 @@ export function useRelayDeviceAdmin({
   setAdminToken: (next: string) => void
   authedRef: MutableRefObject<boolean>
   serverRef: MutableRefObject<ServerInfo>
-  adminTokenRef: MutableRefObject<string>
   pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
 }) {
@@ -43,12 +42,12 @@ export function useRelayDeviceAdmin({
     if (!authedRef.current || loginSession.id !== loginId) throw new RelayError("offline", t("Connection closed"))
     try { return await channel.raw(frame, lost) }
     catch (error) {
-      if (errorCode(error) === "admin_required" && loginSession.id === loginId && frame.adminToken === adminTokenRef.current) {
+      if (errorCode(error) === "admin_required" && loginSession.id === loginId && frame.adminToken === loginSession.admin) {
         setAdminToken("")
       }
       throw error
     }
-  }, [loginId, loginSession, channel, setAdminToken, authedRef, adminTokenRef])
+  }, [loginId, loginSession, channel, setAdminToken, authedRef])
 
   // Keep only the intent and public receipt across dialog closes. The
   // actual code belongs to the visible dialog and is never stored on disk.

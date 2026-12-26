@@ -15,11 +15,11 @@ import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
 let emptyRoomTurnTracker, roomTurnEndsOf, trackRoomEventEdge, trackRoomListEdges
-let mergeDeviceSessions, parseRooms, roomActivityAt, viewerListRefusal
+let mergeDeviceSessions, parseRooms, roomActivityAt, RelayError
 let emptyTranscript, reduceTranscript, sessionStatusLineOf, viewerRosterAdminOnlyOf
 try {
   ;({ emptyRoomTurnTracker, roomTurnEndsOf, trackRoomEventEdge, trackRoomListEdges } = await import("../ui/src/relay/attention.ts"))
-  ;({ mergeDeviceSessions, parseRooms, roomActivityAt, viewerListRefusal } = await import("../ui/src/relay/devices.ts"))
+  ;({ mergeDeviceSessions, parseRooms, roomActivityAt, RelayError } = await import("../ui/src/relay/devices.ts"))
   ;({ emptyTranscript, reduceTranscript } = await import("../ui/src/relay/transcript.ts"))
   ;({ sessionStatusLineOf } = await import("../ui/src/pi/model/sidebarSource.ts"))
   ;({ viewerRosterAdminOnlyOf } = await import("../ui/src/pi/settings/pages/identityLogic.ts"))
@@ -369,10 +369,10 @@ test("roster refusal (relay): regular viewer receives ok:false with code admin_r
   t.after(() => relay.close())
   const v = await viewer(relay)
   t.after(() => v.close())
-  v.send({ type: "list_viewers", id: "vl_r2" })
-  const ack = await v.type("ack", (f) => f.id === "vl_r2")
+  v.send({ type: "query", op: "viewers.list", id: "vl_r2", params: { ifAccountId: "admin", ifBoot: relay.rooms.boot } })
+  const ack = await v.type("result", (f) => f.id === "vl_r2")
   assert.equal(ack.ok, false)
-  assert.equal(ack.code, "admin_required")
+  assert.equal(ack.error.code, "admin_required")
 })
 
 /* ---------------- Web data layer ---------------- */
@@ -470,11 +470,11 @@ test("pi version (web): parses trimmed bounded piVersion from roster entries and
 })
 
 test("roster refusal (web): preserves error code as RelayError so settings checks admin_required first", () => {
-  const coded = viewerListRefusal("Admin credentials required", "admin_required")
+  const coded = new RelayError("admin_required", "Admin credentials required")
   assert.equal(coded.code, "admin_required")
   assert.equal(coded.message, "Admin credentials required")
   assert.equal(viewerRosterAdminOnlyOf(coded), true, "matches error code regardless of message text")
-  const plain = viewerListRefusal("Connection disconnected")
+  const plain = new Error("Connection disconnected")
   assert.equal("code" in plain, false)
   assert.equal(viewerRosterAdminOnlyOf(plain), false)
 })

@@ -497,8 +497,7 @@ describe("Item 10: adminSig client-side replay protection", () => {
       store: viewerIdentityMod.memoryIdentityStore(),
     })
     await core.enable({
-      sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "fp", admin: true }),
-      requestViewerList: async () => [],
+      registerViewer: async (frame) => ({ viewerId: frame.viewerId, keyFp: await viewerIdentityMod.keyFingerprintOfSpki(viewerIdentityMod.base64ToBytes(frame.signPub)), accountId: "admin", admin: true }),
     })
     const f1 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })
     const f2 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })

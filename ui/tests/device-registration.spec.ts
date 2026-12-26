@@ -31,7 +31,7 @@ for (const phone of [false, true]) {
         if (f.op === "pairings.create") offers.push({ key: f.idempotencyKey, replacing: f.params.replacePairRef })
         if (f.op === "pairings.cancel") cancellations.push(f.idempotencyKey)
         if (f.op === "devices.revoke") revocations.push(f.params.ifPairRef)
-        const managing = f.type === "list_viewers" || (f.type === "mutation" &&
+        const managing = f.op === "viewers.list" || (f.type === "mutation" &&
           ["pairings.create", "pairings.cancel", "devices.revoke"].includes(f.op))
         if (f.type === "pair_create" || f.type === "device_revoke" || (f.adminToken && !managing)) unexpected.push(f.type)
         relay.send(raw)
@@ -115,7 +115,7 @@ for (const phone of [false, true]) {
 }
 
 test("losing a delegated administrator role retires its open code only", async ({ page }) => {
-  const { register } = await import("./keyedRoom")
+  const { changeViewer, register } = await import("./keyedRoom")
   const { randomUUID } = await import("node:crypto")
   const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
   const adminToken = randomUUID()
@@ -134,10 +134,7 @@ test("losing a delegated administrator role retires its open code only", async (
     await generate.click()
     await expect(code).toBeVisible()
     const issued = (await code.getAttribute("aria-label"))!
-    const { signPub, boxPub } = host.relay.index.getViewerRow("admin", viewerId)
-    const id = randomUUID()
-    controller.send({ type: "viewer_register", id, viewerId, signPub, boxPub, admin: false, adminToken })
-    expect((await controller.next((f: { id?: string }) => f.id === id)).ok).toBe(true)
+    await changeViewer(host.relay, controller, viewerId, false)
     await expect.poll(() => access.at(-1)).toBe(false)
     await expect(code).toHaveCount(0)
     await expect(generate).toBeDisabled()

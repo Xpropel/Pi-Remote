@@ -4,7 +4,7 @@ const { createHmac } = require("node:crypto");
 const { Projects } = require("./projects");
 const { check, exact, text, requestId, opaqueId, permits, digest, matches } = require("./access");
 
-const { page } = require("./pages");
+const { page, search } = require("./pages");
 const { recordUsage } = require("./usage");
 const { hasTeamCredential, historyStates, limits, prompt, reply, retrySource } = require("./protocol/models.mjs");
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
@@ -165,9 +165,9 @@ class TeamStore extends Projects {
     };
   }
 
-  taskCount({ where, args }) {
+  taskCount({ where, args }, index = "") {
     // Deleting a thread marks every job 'deleted' in the same transaction.
-    return this.db.one(`SELECT count(*) AS n FROM jobs j WHERE ${where}`, ...args).n;
+    return this.db.one(`SELECT count(*) AS n FROM jobs j${index} WHERE ${where}`, ...args).n;
   }
 
   // Status-only projection. The composer never needs the queued text.
@@ -185,15 +185,31 @@ class TeamStore extends Projects {
     check(["active", "reviews", "history"].includes(section));
     const project = this.project(actor, projectId, section === "reviews" ? "approve" : "view");
     const filter = this.taskFilter(actor, project, section);
+    const target = [projectId, project.revision, section];
+    let index = "";
+    if (query.state) {
+      // State alone can make SQLite scan this member's matching jobs in
+      // every project. Keep both the page and its count in the current grant.
+      check(section !== "reviews");
+      index = section === "active" ? " INDEXED BY active_page" : " INDEXED BY history_page";
+      filter.where += " AND j.state=?";
+      filter.args.push(query.state);
+      target.push(query.state);
+    }
+    // Search only metadata already visible in this section. Keep prompts
+    // and private rejection reasons out of both filtering and counting.
+    const match = search(query, section === "reviews" ? ["m.name", "t.title"] : ["t.title"]);
+    const args = query.q ? [...filter.args, ...match.args] : filter.args;
+    const source = `FROM jobs j${index} JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
+      WHERE t.deleted IS NULL AND ${filter.where}${match.sql}`;
     const result = page(this.db, actor, query, {
-      kind: "tasks", target: [projectId, project.revision, section], args: filter.args,
+      kind: "tasks", target, args, source,
       fields: `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
         substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,length(CAST(j.prompt AS BLOB)) AS promptBytes,
         m.name AS author,t.title,j.rejection_reason`,
-      source: `FROM jobs j JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
-        WHERE t.deleted IS NULL AND ${filter.where}`,
     });
-    const total = !query.before && !query.after && !result.page.next ? result.items.length : this.taskCount(filter);
+    const total = !query.before && !query.after && !result.page.next ? result.items.length
+      : query.q ? this.db.one("SELECT count(*) AS n " + source, ...args).n : this.taskCount(filter, index);
     return {
       ...result, projectId, total,
       items: result.items.map(({ rejection_reason, ...row }) => ({

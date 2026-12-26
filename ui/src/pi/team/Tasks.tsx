@@ -6,9 +6,10 @@ import {
   type TaskSummary, type TeamClient, type TeamProblem,
 } from "./api"
 import { Problem } from "./controls"
+import { taskMatches } from "./contract"
 import { sharedInput } from "./sharedInput"
 import type { Result } from "./generated/contract"
-import { activeStates, hasTeamCredential, historyStates, limits } from "./generated/models"
+import { activeStates, hasTeamCredential, historyStates, limits, searchKey } from "./generated/models"
 import { draftLimitMessage, taskIssues, taskNames } from "./labels"
 import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
@@ -50,18 +51,26 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
   const [focus, inspect] = useState<{ item: Pending; explain: boolean }>()
   const [status, filter] = useState<Pending["state"] | "">("")
   const hide = useRef<HTMLButtonElement>(null)
+  // A complete section can be filtered immediately. For paged sections
+  // the service applies both filters before choosing the 40 visible rows.
+  const paged = total > limits.page || !!pager.position
+  const query = paged ? { ...pager.query, ...(status ? { state: status } : {}) } : {}
   const { data, error, generation } = useTeamData(client, focus ? undefined :
-    client.resource(section, { projectId: project.id }, pager.query), channel.tasks, { onData: pager.received })
+    client.resource(section, { projectId: project.id }, query), channel.tasks, { onData: pager.received })
   // A new task can shift every row while the reader has the complete
   // request open. Restore the invoking control on the refreshed page.
   const { frame: list, remember } = useListReturn(JSON.stringify([pager.query, status]), !focus && !!data)
-  const lastPage = useRef(pager.position)
+  const lastPage = useRef({ position: pager.position, filter: pager.filter, status })
   useLayoutEffect(() => {
     list.current?.scrollTo(0, 0)
-    if (lastPage.current !== pager.position) list.current?.focus({ preventScroll: true })
-    lastPage.current = pager.position
+    const last = lastPage.current
+    // A filter change also resets the cursor. Keep the input focused then.
+    if (last.position !== pager.position && last.filter === pager.filter && last.status === status) {
+      list.current?.focus({ preventScroll: true })
+    }
+    lastPage.current = { position: pager.position, filter: pager.filter, status }
     if (focus) hide.current?.focus({ preventScroll: true })
-  }, [pager.position, focus, status, list])
+  }, [pager.position, pager.filter, focus, status, list])
   // A replacement can leave the review count unchanged. Hide the text
   // while disconnected or revalidating. Keep its height so unrelated
   // activity does not move a reader through a long request.
@@ -77,13 +86,12 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
     for (const body of list.current.querySelectorAll(".pt-task > p")) observer.observe(body)
     return () => observer.disconnect()
   }, [list, section, data, focus])
-  // The server pages whole sections. Do not fetch other pages or imply
-  // the counts below cover the entire project.
   const states = section === "active" ? activeStates : historyStates
   const items = data?.items ?? []
-  const visible = status ? items.filter(item => item.state === status) : items
-  const filterable = section !== "reviews" && data && (status || data.page.next || data.page.previous ||
-    items.some(item => item.state !== items[0].state))
+  const term = searchKey(pager.filter)
+  const found = !paged && term ? items.filter(item => taskMatches(item, term, section === "reviews")) : items
+  const visible = !paged && status ? found.filter(item => item.state === status) : found
+  const filterable = section !== "reviews" && (status || paged || items.some(item => item.state !== items[0].state))
   const title = section === "active" ? t("My active tasks") : section === "reviews" ? t("Review requests") : t("Task history")
   // Workspace callbacks change as other resources arrive. Rows only need
   // the latest handlers on a click, not a new render of every task preview.
@@ -107,7 +115,7 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
     <section className="pt-stack pt-scroll pt-task-list" data-task-section={section} ref={list} aria-label={title}
       tabIndex={0} aria-busy={!focus && !error && generation !== channel.tasks}>
       <div className="pt-row pt-task-head">
-        <h3>{title} · {data?.total ?? total}</h3>
+        <h3>{title} · {total}</h3>
         {focus ? <button ref={hide} className="pt-link" type="button" onClick={close}>{t("Hide full request")}</button>
           : pager.controls(data?.page)}
       </div>
@@ -117,21 +125,25 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
         <>
           {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
           {!data && !error && <p role="status">{t("Loading…")}</p>}
+          {(total > 1 || pager.filter) && pager.search(section === "reviews" ? t("Search by title or author") : t("Search session titles"))}
           {filterable && (
             <div className="pt-stack compact pt-task-filter">
               <label>
-                <span>{t("Status on this page")}</span>
-                <select value={status} onChange={event => filter(event.currentTarget.value as Pending["state"] | "")}>
-                  <option value="">{t("All")} · {items.length}</option>
+                <span>{t("Status")}</span>
+                <select value={status} onChange={event => {
+                  pager.first()
+                  filter(event.currentTarget.value as Pending["state"] | "")
+                }}>
+                  <option value="">{t("All")}{!paged && " · " + found.length}</option>
                   {states.map(state => (
-                    <option key={state} value={state}>{taskNames[state]} · {items.filter(item => item.state === state).length}</option>
+                    <option key={state} value={state}>{taskNames[state]}{!paged && " · " + found.filter(item => item.state === state).length}</option>
                   ))}
                 </select>
               </label>
-              {status && <small role="status">{visible.length
-                ? t("Showing {0} of {1} tasks", [visible.length, items.length]) : t("No matching results")}</small>}
             </div>
           )}
+          {(status || pager.filter) && data && <small role="status">{!visible.length ? t("No matching results")
+            : paged ? t("{0} results", [data.total]) : t("Showing {0} of {1} tasks", [visible.length, total])}</small>}
           {visible.map(item => (
             <TaskCard key={item.id + item.revision} item={item} client={client} project={cardProject}
               current={channel.connected && !error && generation === channel.tasks} {...actions} />

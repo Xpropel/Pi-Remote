@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from "react"
+import { clearHighlightCache } from "@/components/pi/conversation/highlightCache"
 import { usePiFrame, usePiStatic } from "@/components/pi/shared"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { hasHubDeepLink, readDeviceHubPicked, shouldAutoOpenDeviceHub } from "@/pi/model/deviceHub"
@@ -22,6 +23,7 @@ import type { PiAppProps, PiVariant } from "./types"
 export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTheme }) {
   const { variant, theme, ...app } = props
   const { relay, ui, act } = app
+  useLayoutEffect(() => clearHighlightCache, [relay.viewerGrant, relay.draftKey, relay.historyEpoch])
   const historyEpoch = useRef(relay.historyEpoch)
   useLayoutEffect(() => {
     if (historyEpoch.current === relay.historyEpoch) return

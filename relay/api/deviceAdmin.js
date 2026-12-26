@@ -3,6 +3,7 @@ const { randomUUID } = require("node:crypto");
 const { PAIR_CODES_MAX, canonicalJson, newPairCode, formatPairCode } = require("../pairing");
 const { boundAccount } = require("../devices");
 const { limits } = require("../protocol.json");
+const { ViewerDirectory } = require("./viewers");
 const { ReadFailure } = require("./replies");
 
 // Registration is deliberately process-local. Changing the relay boot id
@@ -14,6 +15,7 @@ const MAX_RECEIPTS = 4096;
 class DeviceAdmin {
   constructor(context, expirePending) {
     this.context = context;
+    this.viewers = new ViewerDirectory(context, (account, viewer) => this.withdraw(account, viewer));
     this.expirePending = expirePending;
     this.receipts = new Map();
   }
@@ -30,6 +32,10 @@ class DeviceAdmin {
     const prior = this.receipts.get(key);
     if (prior && prior.until > now) {
       if (intent !== prior.intent) throw new ReadFailure("idempotency_conflict");
+      if (op === "viewers.register") {
+        const row = scope.index.getViewerRow(accountId, params.viewerId);
+        if (!row || this.viewers.registration(row) !== prior.data.registration) throw new ReadFailure("access_changed");
+      }
       if (op !== "pairings.create") return prior.data;
       if (prior.data.expiresAt <= now) throw new ReadFailure("pair_expired");
       const code = this.find(accountId, prior.data.pairRef);
@@ -42,7 +48,11 @@ class DeviceAdmin {
     }
     const base = { accountId, boot: rooms.boot };
     let data;
-    if (op === "devices.revoke") {
+    if (op === "viewers.register") {
+      data = { ...base, ...this.viewers.register(scope, params) };
+    } else if (op === "viewers.revoke") {
+      data = { ...base, ...this.viewers.revoke(scope, params) };
+    } else if (op === "devices.revoke") {
       data = { ...base, ...this.revoke(scope, params, now) };
     } else {
       const codes = this.context.pairCodes;

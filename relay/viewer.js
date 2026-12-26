@@ -16,12 +16,12 @@ const { RELAY_CAPS, hasCap, parseHello, rejectIncompatible, singleCredential, he
 const { PrefsStore, cleanPrefsSubset, PREFS_EDIT_RE } = require("./prefs");
 const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
-const { normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
+const { normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256 } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf } = require("./acktrack");
 const { validPromptArgs } = require("./promptArgs");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
-const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
+const { UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { ViewerQueries } = require("./api/queries");
 const { DeviceAdmin } = require("./api/deviceAdmin");
 const { roomSwitch } = require("./api/sessionFiles");
@@ -1619,155 +1619,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             try { pendingWs.close(1000, "pair done"); } catch {}
             log("QR link pairing approved:", issuedPair.accountId, issuedPair.deviceId);
             send(socket, ackFrame(origId, true, { deviceId: issuedPair.deviceId, data: { deviceId: issuedPair.deviceId, name: entry.pending.device.name } }), config);
-            break;
-          }
-          case "viewer_register": {
-            // Viewer identity registration (crypto Phase 2, design §3.2 / §7): first
-            // registration is an admin operation on the dual-track gate. Keys may ride
-            // at the frame top level or nested under `keys`. The roster row written
-            // here is the only authority for key auth and grant stamping afterwards.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
-            if (!viewerId || !safeId(viewerId)) {
-              send(socket, ackFrame(origId, false, { error: "Invalid viewerId", code: "bad_args" }), config);
-              return;
-            }
-            if (frame.admin !== undefined && typeof frame.admin !== "boolean") {
-              send(socket, ackFrame(origId, false, { error: "Expected a boolean admin flag", code: "bad_args" }), config);
-              return;
-            }
-            const pubs = cleanViewerPubKeys(frame.keys && typeof frame.keys === "object" ? frame.keys : frame);
-            if (!pubs) {
-              send(socket, ackFrame(origId, false, { error: "Invalid public key: both signPub and boxPub must be P-256 spki public keys (base64)", code: "bad_args" }), config);
-              return;
-            }
-            const existingViewer = viewerRowSafe(viewerId);
-            if (existingViewer === undefined) return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
-            if (existingViewer && !existingViewer.revokedAt && (existingViewer.signPub !== pubs.signPub || existingViewer.boxPub !== pubs.boxPub)) {
-              // Re-keying an active viewerId in place would silently swap identities;
-              // the only path is revoke-then-register with fresh keys.
-              send(socket, ackFrame(origId, false, { error: "This viewerId already has a different public key registered; revoke the old registration before registering a new key", code: "device_mismatch" }), config);
-              return;
-            }
-            if (existingViewer && existingViewer.revokedAt && existingViewer.signPub === pubs.signPub) {
-              // A revoked signing key stays dead even if the same viewerId returns.
-              send(socket, ackFrame(origId, false, { error: "This signing public key has been revoked. Generate a new key and register again.", code: "device_revoked" }), config);
-              return;
-            }
-            const row = { viewerId, signPub: pubs.signPub, boxPub: pubs.boxPub };
-            const name = typeof frame.name === "string" ? frame.name.trim().slice(0, MAX_DEVICE_NAME) : "";
-            if (name) row.name = name;
-            if (typeof frame.admin === "boolean") row.admin = frame.admin;
-            else if (!existingViewer || existingViewer.revokedAt) row.admin = false;
-            // Re-registration after a revoke (necessarily with new keys, per the check
-            // above) clears the revocation.
-            if (existingViewer && existingViewer.revokedAt) row.revokedAt = null;
-            let saved;
-            try {
-              const result = index.upsertViewer(viewerAccount(), row);
-              if (!result?.ok || result.stale || !result.row) throw new Error("Viewer change was not saved");
-              saved = result.row;
-            } catch (registerError) {
-              log("viewer registration failed:", viewerId, registerError.message);
-              send(socket, ackFrame(origId, false, { error: "Registration failed: unable to write roster file", code: "server_error" }), config);
-              return;
-            }
-            const viewerAdmin = saved.admin === true;
-            log("registered viewer identity key:", viewerId, "keyFp", keyFingerprint(pubs.signPub), viewerAdmin ? "(admin)" : "");
-            send(socket, ackFrame(origId, true, { data: { viewerId, keyFp: keyFingerprint(pubs.signPub), admin: viewerAdmin } }), config);
-            // Reflect only the changed identity's own role after a durable
-            // save. Each privileged operation still checks the live roster.
-            if (existingViewer && !existingViewer.revokedAt && (existingViewer.admin === true) !== viewerAdmin) {
-              const accountId = viewerAccount();
-              if (!viewerAdmin) deviceAdmin.withdraw(accountId, viewerId);
-              const change = { type: "update", op: "viewer.access", data: { accountId, viewerId, viewerAdmin } };
-              for (const peer of rooms.viewers) {
-                const identity = peer._state;
-                if (identity?.auth === "key" && identity.viewerId === viewerId && identity.accountId === accountId) {
-                  send(peer, change, config);
-                }
-              }
-            }
-            break;
-          }
-          case "list_viewers": {
-            // Viewer roster listing (crypto Phase 2, design §7): admin-gated. Rows
-            // expose no key material beyond the fingerprint, plus live online state.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const online = new Set();
-            let rows;
-            try {
-              rows = index.listViewers(viewerAccount());
-              for (const endpoint of relayContext.contentKeys.online(viewerAccount())) {
-                if (endpoint.kind === "viewer") online.add(endpoint.id);
-              }
-            } catch {
-              return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
-            }
-            const viewerListFrame = {
-              type: "viewer_list",
-              viewers: rows.map((viewerRow) => ({
-                viewerId: viewerRow.viewerId,
-                name: typeof viewerRow.name === "string" ? viewerRow.name : "",
-                keyFp: viewerRow.signPub ? keyFingerprint(viewerRow.signPub) : null,
-                admin: viewerRow.admin === true,
-                createdAt: Number(viewerRow.createdAt) || 0,
-                revokedAt: viewerRow.revokedAt || null,
-                online: online.has(viewerRow.viewerId),
-              })),
-            };
-            if (origId) viewerListFrame.id = origId;
-            send(socket, viewerListFrame, config);
-            break;
-          }
-          case "viewer_revoke": {
-            // Revoke a viewer identity (crypto Phase 2, design §3.5): admin-gated.
-            // Writes revokedAt and drops that viewer's live connections. The ack must
-            // carry the rotation hint: revocation closes the access layer only — the
-            // revoked viewer still holds its ACK copy, so cryptographic removal
-            // requires rotating the ACK and re-distributing it to the kept ends.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
-            if (!viewerId) {
-              send(socket, ackFrame(origId, false, { error: "Missing viewerId", code: "bad_args" }), config);
-              return;
-            }
-            const registration = viewerRowSafe(viewerId);
-            if (registration === undefined) return send(socket, ackFrame(origId, false, { code: "server_error" }), config);
-            if (!registration) {
-              send(socket, ackFrame(origId, false, { error: "Viewer not found", code: "not_found", viewerId }), config);
-              return;
-            }
-            try {
-              index.upsertViewer(viewerAccount(), { viewerId, revokedAt: Date.now() });
-            } catch (revokeError) {
-              log("failed to revoke viewer:", viewerId, revokeError.message);
-              send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write roster file", code: "server_error", viewerId }), config);
-              return;
-            }
-            deviceAdmin.withdraw(viewerAccount(), viewerId);
-            relayContext.contentKeys.revoke("viewer", viewerAccount(), viewerId);
-            let closed = 0;
-            for (const viewerConnection of [...rooms.viewers]) {
-              const state = viewerConnection._state;
-              if (!state || state.viewerId !== viewerId) continue;
-              send(viewerConnection, errorFrame("device_revoked"), config);
-              try { viewerConnection.close(4003, "viewer revoked"); } catch {}
-              closed++;
-            }
-            log("revoked viewer:", viewerId, "connectionsClosed", closed);
-            send(socket, ackFrame(origId, true, {
-              viewerId,
-              data: {
-                viewerId,
-                closed,
-                ackRotationRequired: true,
-                hint: "Revocation only cuts off access: this viewer still holds a copy of the account content key (ACK) and has not been cryptographically removed. To remove it completely, you must rotate the ACK: have any online key-holding client generate a new ACK and redistribute it to the remaining clients, excluding the revoked viewer.",
-              },
-            }), config);
             break;
           }
           case "content_key_request":

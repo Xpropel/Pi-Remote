@@ -1,3 +1,4 @@
+import { resolve } from "node:path"
 import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { test, expect, type Page } from "@playwright/test"
 
@@ -12,7 +13,12 @@ const reply = [
   "```txt\nnot-clickable.csv\n```",
 ].join("\n\n")
 
-async function personal(page: Page, native: boolean, content: string | Record<string, unknown>[] = reply) {
+async function personal(
+  page: Page,
+  native: boolean,
+  content: string | Record<string, unknown>[] = reply,
+  options: { url?: string; file?: string } = {},
+) {
   const reads: string[] = []
   await page.addInitScript(native => {
     if (native) {
@@ -47,15 +53,15 @@ async function personal(page: Page, native: boolean, content: string | Record<st
         })
         reads.push(args.path)
         send({ type: "ack", id, ok: true, data: {
-          name: args.path.split("/").pop(), data: "Title\nVerified content\nLast line", mimeType: "text/plain",
-          encoding: "utf8", truncated: false, size: 32,
+          name: args.path.split("/").pop(), data: options.file ?? "Title\nVerified content\nLast line", mimeType: "text/plain",
+          encoding: "utf8", truncated: false, size: options.file?.length ?? 32,
         } })
       } else if (type === "command") {
         send({ type: "ack", id, ok: true, data: { settings: {}, available: [] } })
       } else if (type === "ping") send({ type: "pong" })
     })
   })
-  await page.goto("/")
+  await page.goto(options.url ?? "/")
   await page.getByLabel("Viewer token", { exact: true }).fill("local-test")
   await page.getByRole("button", { name: "Connect", exact: true }).click()
   await page.locator('[data-pi-row-key="review"]').first().click()
@@ -336,3 +342,136 @@ for (const layout of ["desktop", "Android"] as const) {
     }
   })
 }
+
+test("the deployed script policy highlights a Python example on demand without moving or replacing selected code", async ({ page }) => {
+  const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
+  const relay = await openDataRelay({ webRoot: resolve("../web") })
+  const origin = "http://127.0.0.1:" + relay.relay.viewerPort
+  try {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin })
+    const starts: string[] = [], closed: string[] = [], errors: string[] = []
+    page.on("worker", worker => {
+      starts.push(worker.url())
+      worker.on("close", () => closed.push(worker.url()))
+    })
+    page.on("console", message => {
+      if (message.type() === "error" && /Content Security Policy|wasm-eval/i.test(message.text())) errors.push("blocked")
+    })
+    const lines = Array.from({ length: 21 }, (_, i) => "value_" + i + " = '<span data-display-only>" + i + "</span>'")
+    const sample = ["\x60\x60\x60python", ...lines, "\x60\x60\x60"].join("\n")
+    const earlier = Array.from({ length: 48 }, (_, n) => ({
+      role: n % 2 ? "user" : "assistant", timestamp: Date.now() - 50_000 + n * 1000,
+      content: n === 0 ? sample : "Review " + n + " " + "Details and follow-up. ".repeat(5),
+    }))
+    await personal(page, false, earlier, { url: origin + "/" })
+    const code = page.locator('[data-pi-part="code-block"] code')
+    await expect(code).toHaveCount(1)
+    expect(starts).toHaveLength(0)
+    const before = await code.evaluate(async el => {
+      await document.fonts.ready
+      const selection = getSelection()!
+      const range = document.createRange()
+      range.setStart(el.firstChild!, 0)
+      range.setEnd(el.firstChild!, "value_0".length)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      el.scrollIntoView({ block: "center" })
+      await new Promise(requestAnimationFrame)
+      return { top: el.getBoundingClientRect().top, height: el.getBoundingClientRect().height, text: el.textContent }
+    })
+    await expect.poll(() => starts.length).toBe(1)
+    expect(new URL(starts[0]).origin).toBe(origin)
+    await expect(code.locator("span")).toHaveCount(0)
+    await page.keyboard.press("Control+c")
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("value_0")
+    await page.evaluate(() => getSelection()?.removeAllRanges())
+    await expect(code).toHaveAttribute("data-highlight", "shiki")
+    expect(await code.evaluate(el => ({
+      top: el.getBoundingClientRect().top, height: el.getBoundingClientRect().height, text: el.textContent,
+    }))).toEqual(before)
+    await expect(page.locator("[data-display-only]")).toHaveCount(0)
+    await page.getByRole("button", { name: "Copy code" }).click()
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(lines.join("\n"))
+    expect(errors).toEqual([])
+    const visible = (value: boolean) => page.evaluate(shown => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: !shown })
+      document.dispatchEvent(new Event("visibilitychange"))
+    }, value)
+    await visible(false)
+    await expect.poll(() => closed.length).toBe(1)
+    expect(await code.textContent()).toBe(before.text)
+    await visible(true)
+    await expect(code).toHaveAttribute("data-highlight", "shiki")
+    expect(starts).toHaveLength(2)
+  } finally {
+    await relay.close()
+  }
+})
+
+test("an unavailable module worker and a minified code block leave the original example selectable", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => {
+    Reflect.set(window, "workerAttempts", 0)
+    window.Worker = new Proxy(window.Worker, {
+      construct() {
+        Reflect.set(window, "workerAttempts", Reflect.get(window, "workerAttempts") + 1)
+        throw new DOMException("Module workers are unavailable", "NotSupportedError")
+      },
+    })
+  })
+  const python = "print('Example from the computer')"
+  const long = "const x = 42; ".repeat(2110)
+  await personal(page, false, [python, python + "\nprint(2)", long].map((text, i) => ({
+    role: "assistant", timestamp: Date.now() + i, content: "\x60\x60\x60" + (i === 2 ? "js" : "python") + "\n" + text + "\n\x60\x60\x60",
+  })))
+  const code = page.locator('[data-pi-part="code-block"] code')
+  await expect(code).toHaveCount(3)
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "workerAttempts"))).toBe(1)
+  await expect(code.locator("span")).toHaveCount(0)
+  expect(await code.first().textContent()).toBe(python)
+  expect(await code.last().evaluate(node => {
+    const selection = getSelection()!
+    selection.selectAllChildren(node)
+    return selection.toString()
+  })).toBe(long)
+})
+
+test("a grammar finishing while a file line is selected keeps its text and scroll position", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  await page.addInitScript(() => {
+    const post = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function (...args) {
+      this.addEventListener("message", () => Reflect.set(window, "highlightDone", true), { once: true })
+      Reflect.set(window, "releaseHighlight", () => {
+        Reflect.deleteProperty(window, "releaseHighlight")
+        Reflect.apply(post, this, args)
+      })
+    }
+  })
+  const lines = Array.from({ length: 160 }, (_, index) => "subtotal_" + index + " = " + index + " + 1")
+  await personal(page, false, "See \x60example.py:68\x60 for details.", { file: lines.join("\n") })
+  await page.locator('[data-pi-citation-pill][title="example.py:68"]').click()
+  const panel = page.locator('[data-pi-part="code-view"]')
+  const row = panel.locator('[data-pi-line="68"]')
+  await expect(row).toBeInViewport()
+  await expect(row).toHaveAttribute("data-highlighted", "true")
+  await page.waitForFunction(() => !!Reflect.get(window, "releaseHighlight"))
+  const y = await row.evaluate(node => {
+    getSelection()!.selectAllChildren(node.lastElementChild!)
+    Reflect.get(window, "releaseHighlight")()
+    return node.getBoundingClientRect().top
+  })
+  await page.waitForFunction(() => Reflect.get(window, "highlightDone"))
+  await row.evaluate(async () => {
+    await new Promise(requestAnimationFrame)
+    await new Promise(requestAnimationFrame)
+  })
+  await page.keyboard.press("Control+c")
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(lines[67])
+  await page.evaluate(() => getSelection()?.removeAllRanges())
+  await expect(panel).toHaveAttribute("data-highlight", "shiki")
+  expect((await row.boundingBox())!.y).toBe(y)
+  await expect(row.locator(":scope > span").last()).toHaveText(lines[67])
+})

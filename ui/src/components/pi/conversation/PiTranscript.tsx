@@ -24,6 +24,7 @@ import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { usePiStickToBottom } from "@/pi/hooks/usePiStickToBottom"
 import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, showEarlierText, showNewerText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
 import { FileRefOriginContext, PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
+import { DeferredCodeHighlight } from "./PiCodeBlock"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
 import { LiveReplyBody } from "./LiveReplyBody"
@@ -492,33 +493,35 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
             {turn.user && <Question item={turn.user} imageHeight={phone ? 120 : 160} onOpenImage={openImage} />}
             {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
             {attempts.length > 0 && <RetriedAttempts attempts={attempts} retrying={isRunningTurn} renderItem={renderAttemptItem} />}
-            <TurnTextContext.Provider value={hasTurnText}>
-              {turn.rest.map((item) => {
-                let sub: ReactNode = null
-                if (!subagentsPlaced && item.kind === "assistant") {
-                  subagentsPlaced = true
-                  sub = <SubagentRows subagents={subagents ?? []} now={now} />
-                }
-                return (
-                  <ItemView
-                    key={item.key}
-                    item={item}
-                    scope={src.sessionKey}
-                    beforeAppend={beforeAppend}
-                    variant={variant}
-                    density={density}
-                    open={open}
-                    fold={fold}
-                    foldLong={foldLong}
-                    subagentSlot={sub}
-                    replyMeta={!isRunningTurn && item === lastAssistant ? replyMeta(item, now) : null}
-                    thinkingSince={isRunningTurn && item === lastAssistant ? thinkingSince : undefined}
-                    showRetry={ti === retryTurn}
-                    onOpenImage={openImage}
-                  />
-                )
-              })}
-            </TurnTextContext.Provider>
+            <DeferredCodeHighlight.Provider value={!!onShowEarlier && ti < turns.length - 8}>
+              <TurnTextContext.Provider value={hasTurnText}>
+                {turn.rest.map((item) => {
+                  let sub: ReactNode = null
+                  if (!subagentsPlaced && item.kind === "assistant") {
+                    subagentsPlaced = true
+                    sub = <SubagentRows subagents={subagents ?? []} now={now} />
+                  }
+                  return (
+                    <ItemView
+                      key={item.key}
+                      item={item}
+                      scope={src.sessionKey}
+                      beforeAppend={beforeAppend}
+                      variant={variant}
+                      density={density}
+                      open={open}
+                      fold={fold}
+                      foldLong={foldLong}
+                      subagentSlot={sub}
+                      replyMeta={!isRunningTurn && item === lastAssistant ? replyMeta(item, now) : null}
+                      thinkingSince={isRunningTurn && item === lastAssistant ? thinkingSince : undefined}
+                      showRetry={ti === retryTurn}
+                      onOpenImage={openImage}
+                    />
+                  )
+                })}
+              </TurnTextContext.Provider>
+            </DeferredCodeHighlight.Provider>
             {!subagentsPlaced && <SubagentRows subagents={subagents ?? []} now={now} />}
           </div>
         )

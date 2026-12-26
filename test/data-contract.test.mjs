@@ -34,6 +34,8 @@ const directoryExample = {
   access: { publicUrl: "", lanUrls: [], viewerPort: 7002, serverName: "" },
 }
 const roundTrips = [
+  ["viewers.list", { ifBoot: "current", ifAccountId: "admin" }, { boot: "current", accountId: "admin",
+    revision: "d".repeat(32), total: 0, offset: 0, viewers: [], nextCursor: null }],
   ["controllers.watch", { ifAccountId: "admin" }, directoryExample],
   ["schedules.list", scheduleScope, { deviceId, accountId: "admin", accessRevision, roomId: row.id,
     clearedAt: 0, schedules: [scheduled] }],

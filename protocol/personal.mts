@@ -779,7 +779,40 @@ export function isMcpData(op: unknown, data: unknown): data is McpData {
   return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op as McpOp].data.is(data)
 }
 
+const signedAdminFields = {
+  adminSig: text(1, 1024), adminBy: sessionId, adminTs: version, adminNonce: text(8, 128),
+}
+export const signedAdmin = named("SignedAdmin", object(signedAdminFields))
+type AdminGrant =
+  | { adminToken?: string; adminSig?: never }
+  | ({ adminToken?: never } & Value<typeof signedAdmin>)
+// Administrative reads are subject to the same identity check as
+// registration writes. No other query can carry management credentials.
+function authorized<T extends Record<string, Codec<unknown>>>(intent: T) {
+  return oneOf(
+    object({ ...intent, adminToken: optional(text(1, 4096)) }),
+    object({ ...intent, ...signedAdminFields }),
+  )
+}
+const pairingScope = { ifAccountId: id, ifBoot: requestId }
+const viewerScope = { accountId: id, boot: requestId }
+const registrationRef = { viewerId: sessionId, registration: token32 }
+const viewerCursor = named("ViewerCursor", text(34, 48, /^[0-9a-f]{32}\.[1-9][0-9]{0,9}$/))
+const registeredViewer = named("RegisteredViewer", object({
+  ...registrationRef, name: text(0, 64), keyFp: nullable(text(1, 64)), admin: bool,
+  createdAt: count, revokedAt: nullable(version), online: bool,
+}))
+const viewerList = {
+  params: object({ ...pairingScope, limit: optional(integer(1, 64)), cursor: optional(viewerCursor) }),
+  data: named("ViewerPage", object({
+    ...viewerScope, revision: token32, total: count, offset: count, nextCursor: nullable(viewerCursor),
+    viewers: list(registeredViewer, 64),
+  })),
+}
+export type ViewerPage = Value<typeof viewerList.data>
+export type RegisteredViewer = Value<typeof registeredViewer>
 const operations = {
+  "viewers.list": viewerList,
   "controllers.watch": controllerWatch,
   ...scheduleQueries,
   "mcp.servers": mcpServers,
@@ -804,7 +837,7 @@ export type QueryMap = {
   [K in QueryOp]: { params: Value<(typeof operations)[K]["params"]>; data: Value<(typeof operations)[K]["data"]> }
 }
 export type QueryFrame<O extends QueryOp = QueryOp> = O extends QueryOp ?
-  { type: "query"; id: string; op: O; params: QueryMap[O]["params"] } : never
+  { type: "query"; id: string; op: O; params: QueryMap[O]["params"] } & (O extends "viewers.list" ? AdminGrant : unknown) : never
 export type ResultFrame<O extends QueryOp = QueryOp> = O extends QueryOp ?
   { type: "result"; id: string; op: O } & ({ ok: true; data: QueryMap[O]["data"] } | { ok: false; error: QueryError }) : never
 export type CancelFrame<O extends QueryOp = QueryOp> = { type: "cancel"; id: string; op: O }
@@ -833,7 +866,8 @@ function frames(op: QueryOp) {
   const target = { op: literal(op), id: requestId }
   const endpoint = operations[op]
   return {
-    query: object({ type: literal("query"), ...target, params: endpoint.params }),
+    query: op === "viewers.list" ? authorized({ type: literal("query"), ...target, params: endpoint.params })
+      : object({ type: literal("query"), ...target, params: endpoint.params }),
     result: oneOf(
       object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
       object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),
@@ -873,9 +907,21 @@ export function isUpdateFrame(input: unknown): input is UpdateFrame {
 // A read retry or a cancelled subscription can never execute a mutation.
 // A pairing code is a single-use secret. Only issue returns it. The
 // independent reference identifies an offer and later its registration.
-const pairingScope = { ifAccountId: id, ifBoot: requestId }
 const pairingReceipt = { accountId: id, boot: requestId, pairRef }
+const viewerRegistration = object({
+  ...pairingScope, viewerId: sessionId, name: optional(text(1, 64)), admin: optional(bool),
+  signPub: text(1, 256), boxPub: text(1, 256), ifRegistration: optional(token32),
+})
+export type ViewerRegistration = Value<typeof viewerRegistration>
 const deviceWrites = {
+  "viewers.register": {
+    params: viewerRegistration,
+    data: object({ ...viewerScope, ...registrationRef, keyFp: text(1, 64), admin: bool }),
+  },
+  "viewers.revoke": {
+    params: object({ ...pairingScope, viewerId: sessionId, ifRegistration: token32 }),
+    data: object({ ...viewerScope, ...registrationRef, closed: count, ackRotationRequired: literal(true) }),
+  },
   "pairings.create": {
     params: object({ ...pairingScope, name: optional(text(1, 64)), replacePairRef: optional(pairRef) }),
     data: named("PairingOffer", object({ ...pairingReceipt, expiresAt: version, serverTime: version,
@@ -904,13 +950,6 @@ const mutations = {
   "sessions.delete": sessionDelete,
 }
 const idempotencyKey = named("IdempotencyKey", text(16, 64, /^[a-zA-Z0-9_-]+$/))
-const signedAdminFields = {
-  adminSig: text(1, 1024), adminBy: sessionId, adminTs: version, adminNonce: text(8, 128),
-}
-export const signedAdmin = named("SignedAdmin", object(signedAdminFields))
-type AdminGrant =
-  | { adminToken?: string; adminSig?: never }
-  | ({ adminToken?: never } & Value<typeof signedAdmin>)
 export type MutationOp = keyof typeof mutations
 export type MutationMap = {
   [K in MutationOp]: { params: Value<(typeof mutations)[K]["params"]>; data: Value<(typeof mutations)[K]["data"]> }
@@ -930,10 +969,7 @@ function mutationFrames(op: MutationOp) {
   const endpoint = mutations[op]
   const intent = { type: literal("mutation"), ...target, idempotencyKey, params: endpoint.params }
   return {
-    request: isInboxMutation(op) ? object(intent) : oneOf(
-      object({ ...intent, adminToken: optional(text(1, 4096)) }),
-      object({ ...intent, ...signedAdminFields }),
-    ),
+    request: isInboxMutation(op) ? object(intent) : authorized(intent),
     result: oneOf(
       object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
       object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),

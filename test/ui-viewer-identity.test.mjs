@@ -34,8 +34,7 @@ function testPlatform(store) {
 }
 
 const adminTransport = {
-  sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "unused", admin: true }),
-  requestViewerList: async () => [],
+  registerViewer: async (frame) => ({ viewerId: frame.viewerId, keyFp: shaFp(base64ToBytes(frame.signPub)), accountId: "admin", admin: true }),
 }
 
 async function registeredCore(store) {
@@ -107,11 +106,11 @@ test("auth payload assembly is byte-identical to the documented concatenation", 
 test("adminSig payload: canonical JSON (recursive key sort, no whitespace) under the pinned domain", () => {
   // The id field rides along in the frame but is NOT part of the payload: it
   // is a transport correlation handle the transports stamp on after signing.
-  const frame = { type: "viewer_revoke", id: "r-123", viewerId: "vw-b", adminSig: "x", adminToken: "y", extra: { z: 1, a: [3, { b: 2, a: 1 }] } }
-  const expectedJson = '{"extra":{"a":[3,{"a":1,"b":2}],"z":1},"viewerId":"vw-b"}'
+  const frame = { type: "mutation", op: "viewers.revoke", id: "r-123", params: { viewerId: "vw-b" }, adminSig: "x", adminToken: "y", extra: { z: 1, a: [3, { b: 2, a: 1 }] } }
+  const expectedJson = '{"extra":{"a":[3,{"a":1,"b":2}],"z":1},"op":"viewers.revoke","params":{"viewerId":"vw-b"}}'
   const expected = Buffer.concat([
     Buffer.from("pi-remote-admin-v1", "utf8"),
-    Buffer.from("viewer_revoke", "utf8"),
+    Buffer.from("mutation", "utf8"),
     Buffer.from(expectedJson, "utf8"),
   ])
   assert.deepEqual(Buffer.from(adminSignPayload(frame)), expected)
@@ -140,17 +139,16 @@ test("enable: keys are generated once, non-extractable, and registered via the t
   const core = await createViewerIdentityCore(testPlatform(store))
   let seenFrame = null
   await core.enable({
-    sendAdminCommand: async (frame) => {
+    registerViewer: async (frame) => {
       seenFrame = frame
-      return { viewerId: frame.viewerId, keyFp: "fp", admin: true }
+      return { viewerId: frame.viewerId, keyFp: shaFp(base64ToBytes(frame.signPub)), accountId: "admin", admin: true }
     },
-    requestViewerList: async () => [],
   })
   const state = core.snapshot()
   assert.equal(state.hasIdentity, true)
   assert.equal(state.registered, true)
   assert.equal(state.admin, true)
-  assert.equal(seenFrame.type, "viewer_register")
+  assert.deepEqual(Object.keys(seenFrame).sort(), ["admin", "boxPub", "signPub", "viewerId"])
   assert.equal(seenFrame.viewerId, state.viewerId)
   // Public keys on the wire are P-256 spki (91 bytes), fingerprint matches.
   const signPub = base64ToBytes(seenFrame.signPub)
@@ -208,10 +206,9 @@ test("enable refused: a rejected registration stays unregistered and keeps the f
   const core = await createViewerIdentityCore(testPlatform(store))
   const refused = Object.assign(new Error("Admin verification required"), { code: "admin_required" })
   const refusingTransport = {
-    sendAdminCommand: async () => {
+    registerViewer: async () => {
       throw refused
     },
-    requestViewerList: async () => [],
   }
   await assert.rejects(core.enable(refusingTransport), (error) => error === refused)
   const stuck = core.snapshot()
@@ -365,7 +362,7 @@ test("backup bookkeeping: markBackedUp survives reload and resets when the ACK c
 
 test("signAdminFrame signs only for a registered admin identity and the signature verifies", async () => {
   const core = await registeredCore()
-  const frame = await core.signAdminFrame({ type: "list_viewers" })
+  const frame = await core.signAdminFrame({ type: "query", op: "viewers.list", params: { ifAccountId: ACCOUNT, ifBoot: "current" } })
   // The signer is named by adminBy, with replay-protection adminTs + adminNonce
   // stamped before signing so all three sit inside the signed payload; viewerId
   // is never stamped by the signer.
@@ -380,32 +377,31 @@ test("signAdminFrame signs only for a registered admin identity and the signatur
   assert.equal(
     crypto.verify(
       "sha256",
-      Buffer.from(adminSignPayload({ type: "list_viewers", adminBy: core.snapshot().viewerId, adminTs: frame.adminTs, adminNonce: frame.adminNonce })),
+      Buffer.from(adminSignPayload({ type: "query", op: "viewers.list", params: { ifAccountId: ACCOUNT, ifBoot: "current" }, adminBy: core.snapshot().viewerId, adminTs: frame.adminTs, adminNonce: frame.adminNonce })),
       { key: verifyKey, dsaEncoding: "ieee-p1363" },
       Buffer.from(frame.adminSig, "base64"),
     ),
     true,
   )
   // Two consecutive admin frames receive distinct nonces and signatures.
-  const second = await core.signAdminFrame({ type: "list_viewers" })
+  const second = await core.signAdminFrame({ type: "query", op: "viewers.list", params: { ifAccountId: ACCOUNT, ifBoot: "current" } })
   assert.notEqual(second.adminNonce, frame.adminNonce)
   assert.notEqual(second.adminSig, frame.adminSig)
   // Non-admin identity: frame passes through unsigned (adminToken track).
   const plain = await createViewerIdentityCore(testPlatform())
   await plain.enable({
-    sendAdminCommand: async (f) => ({ viewerId: f.viewerId, keyFp: "fp", admin: false }),
-    requestViewerList: async () => [],
+    registerViewer: async (f) => ({ viewerId: f.viewerId, keyFp: shaFp(base64ToBytes(f.signPub)), accountId: ACCOUNT, admin: false }),
   })
-  const unsigned = await plain.signAdminFrame({ type: "list_viewers" })
+  const unsigned = await plain.signAdminFrame({ type: "query", op: "viewers.list", params: { ifAccountId: ACCOUNT, ifBoot: "current" } })
   assert.equal(unsigned.adminSig, undefined)
 })
 
 test("signAdminFrame: signature still verifies after the transport stamps an id (regression)", async () => {
   const core = await registeredCore()
-  const signed = await core.signAdminFrame({ type: "list_viewers" })
+  const signed = await core.signAdminFrame({ type: "query", op: "viewers.list", params: { ifAccountId: ACCOUNT, ifBoot: "current" } })
   assert.ok(signed.adminSig)
   assert.equal(signed.id, undefined, "the core signs before any transport id exists")
-  // Simulate the transports: channel.raw / requestViewerList add the request
+  // Simulate a transport that adds the request
   // id to the frame AFTER signing. The relay recomputes the payload over the
   // frame as received, so verification must survive the added id.
   const onTheWire = { ...signed, id: "vl_simulated-transport" }
@@ -423,7 +419,7 @@ test("signAdminFrame: signature still verifies after the transport stamps an id 
   }
   const payload = Buffer.concat([
     Buffer.from("pi-remote-admin-v1", "utf8"),
-    Buffer.from("list_viewers", "utf8"),
+    Buffer.from("query", "utf8"),
     Buffer.from(canon(rest), "utf8"),
   ])
   const verifyKey = crypto.createPublicKey({ key: Buffer.from(base64ToBytes(core.registrationInfo().signPub)), format: "der", type: "spki" })
@@ -435,7 +431,7 @@ test("signAdminFrame: signature still verifies after the transport stamps an id 
   // Only the id is outside the signature: changing a signed field breaks it.
   const tampered = Buffer.concat([
     Buffer.from("pi-remote-admin-v1", "utf8"),
-    Buffer.from("list_viewers", "utf8"),
+    Buffer.from("query", "utf8"),
     Buffer.from(canon({ ...rest, adminBy: "vw-attacker" }), "utf8"),
   ])
   assert.equal(
@@ -447,17 +443,12 @@ test("signAdminFrame: signature still verifies after the transport stamps an id 
 test("revokeViewer: adminSig track names the signer in adminBy and keeps viewerId as the target", async () => {
   const core = await registeredCore()
   const ownId = core.snapshot().viewerId
-  let sent = null
-  const transport = {
-    sendAdminCommand: async (frame) => {
-      sent = frame
-      return { closed: 1, ackRotationRequired: true, hint: "rotate" }
-    },
-    requestViewerList: async () => [],
-  }
-  await core.revokeViewer(transport, "vw-other")
-  assert.equal(sent.type, "viewer_revoke")
-  assert.equal(sent.viewerId, "vw-other", "viewerId stays the revocation target")
+  const sent = await core.signAdminFrame({
+    type: "mutation", op: "viewers.revoke", idempotencyKey: "test-write",
+    params: { ifAccountId: ACCOUNT, ifBoot: "current", ifRegistration: "0".repeat(32), viewerId: "vw-other" },
+  })
+  assert.equal(sent.type, "mutation")
+  assert.equal(sent.params.viewerId, "vw-other", "viewerId stays the revocation target")
   assert.equal(sent.adminBy, ownId, "adminBy names the signer")
   assert.equal(typeof sent.adminTs, "number")
   assert.ok(Number.isFinite(sent.adminTs) && sent.adminTs > 0)
@@ -468,8 +459,8 @@ test("revokeViewer: adminSig track names the signer in adminBy and keeps viewerI
   // test: adminBy / adminNonce / adminTs are part of the signed canonical JSON (keys sorted).
   const payload = Buffer.concat([
     Buffer.from("pi-remote-admin-v1", "utf8"),
-    Buffer.from("viewer_revoke", "utf8"),
-    Buffer.from(`{"adminBy":"${ownId}","adminNonce":"${sent.adminNonce}","adminTs":${sent.adminTs},"viewerId":"vw-other"}`, "utf8"),
+    Buffer.from("mutation", "utf8"),
+    Buffer.from(`{"adminBy":"${ownId}","adminNonce":"${sent.adminNonce}","adminTs":${sent.adminTs},"idempotencyKey":"test-write","op":"viewers.revoke","params":{"ifAccountId":"admin","ifBoot":"current","ifRegistration":"${"0".repeat(32)}","viewerId":"vw-other"}}`, "utf8"),
   ])
   const verifyKey = crypto.createPublicKey({ key: Buffer.from(base64ToBytes(core.registrationInfo().signPub)), format: "der", type: "spki" })
   assert.equal(
@@ -483,21 +474,17 @@ test("revokeViewer: adminSig track names the signer in adminBy and keeps viewerI
 test("revokeViewer: a non-admin identity sends the frame unsigned (adminToken track)", async () => {
   const plain = await createViewerIdentityCore(testPlatform())
   await plain.enable({
-    sendAdminCommand: async (f) => ({ viewerId: f.viewerId, keyFp: "fp", admin: false }),
-    requestViewerList: async () => [],
+    registerViewer: async (f) => ({ viewerId: f.viewerId, keyFp: shaFp(base64ToBytes(f.signPub)), accountId: ACCOUNT, admin: false }),
   })
-  let sent = null
-  await plain.revokeViewer(
-    {
-      sendAdminCommand: async (frame) => {
-        sent = frame
-        return {}
-      },
-      requestViewerList: async () => [],
-    },
-    "vw-other",
-  )
-  assert.equal(sent.viewerId, "vw-other")
+  const { authorizeWrites } = await import("../ui/src/relay/adminAccess.ts")
+  const grant = { auth: "key", viewerId: plain.snapshot().viewerId, accountId: ACCOUNT, viewerAdmin: false }
+  const authorize = authorizeWrites(grant, () => true, () => plain, () => "temporary")
+  const sent = await authorize({
+    type: "mutation", op: "viewers.revoke", idempotencyKey: "test-write",
+    params: { viewerId: "vw-other", ifAccountId: ACCOUNT, ifBoot: "current", ifRegistration: "0".repeat(32) },
+  })
+  assert.equal(sent.params.viewerId, "vw-other")
+  assert.equal(sent.adminToken, "temporary")
   assert.equal(sent.adminSig, undefined)
   assert.equal(sent.adminBy, undefined)
 })

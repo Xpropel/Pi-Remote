@@ -566,3 +566,72 @@ test("highlight cache wiring: PiCodeBlock / PiFilePane use cached hook; original
   // Cache only successful results: null branch must not be written (only if (lines))
   assert.match(cache, /if \(lines\) cacheHighlight\(code, lang, lines\)/)
 })
+
+test("language, extension and mime names do not inherit object properties", async () => {
+  const { fileLangLabelOf, highlightLabelOf } = await import("../ui/src/pi/model/highlight.ts")
+  for (const lang of ["constructor", "__proto__", "prototype"]) {
+    assert.deepEqual(highlightRouteOf(lang), { via: "shiki", lang })
+    assert.equal(highlightLabelOf(lang), null)
+    assert.equal(highlightLangOfPath("/work/" + lang), "text")
+    assert.equal(fileLangLabelOf(lang, "demo.py"), "Python")
+    assert.equal(await highlightToLines("plain", lang), null)
+  }
+})
+
+test("expensive generated sources skip highlighting before starting a worker", async () => {
+  const { canHighlightSource } = await import("../ui/src/pi/model/highlight.ts")
+  assert.equal(canHighlightSource("hello\n完整", "python"), true)
+  for (const source of ["x".repeat(2049), "row\n".repeat(600), ("a".repeat(100) + "\n").repeat(340)]) {
+    assert.equal(canHighlightSource(source, "js"), false)
+    assert.equal(await highlightToLines(source, "python"), null)
+  }
+})
+
+test("a previous account's late tokenization cannot refill the cache", async () => {
+  clearHighlightCache()
+  let done
+  const result = highlightLinesFor("old", "python", () => new Promise(resolve => { done = resolve }))
+  clearHighlightCache()
+  done([[{ text: "old" }]])
+  assert.equal(await result, null)
+  assert.deepEqual(highlightCacheStats(), { entries: 0, chars: 0 })
+})
+
+test("one worker bounds pending highlights and ignores late results after cancellation", async t => {
+  const { workerHighlight, stopHighlighting } = await import("../ui/src/components/pi/conversation/highlightQueue.ts")
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "Worker")
+  const instances = []
+  class MockWorker {
+    requests = []
+    constructor() { instances.push(this) }
+    postMessage(request) { this.requests.push(request) }
+    terminate() { this.stopped = true }
+    answer(index) {
+      const { id, code } = this.requests[index]
+      this.onmessage({ data: { id, lines: [[{ text: code }]] } })
+    }
+  }
+  t.after(() => {
+    stopHighlighting()
+    if (saved) Object.defineProperty(globalThis, "Worker", saved)
+    else delete globalThis.Worker
+  })
+  Object.defineProperty(globalThis, "Worker", { value: MockWorker, configurable: true })
+  assert.equal(await workerHighlight("x".repeat(4096), "python"), null)
+  assert.equal(instances.length, 0)
+  const batch = Array.from({ length: 8 }, (_, i) => workerHighlight("x = " + i, "python"))
+  assert.equal(await workerHighlight("overflow", "python"), null)
+  assert.equal(instances.length, 1)
+  const old = instances[0]
+  assert.equal(old.requests.length, 1)
+  old.answer(0)
+  assert.deepEqual(await batch.shift(), [[{ text: "x = 0" }]])
+  assert.equal(old.requests.length, 2)
+  stopHighlighting()
+  assert.equal(old.stopped, true)
+  assert.deepEqual(await Promise.all(batch), Array(7).fill(null))
+  const current = workerHighlight("new", "go")
+  old.answer(1)
+  instances[1].answer(0)
+  assert.deepEqual(await current, [[{ text: "new" }]])
+})

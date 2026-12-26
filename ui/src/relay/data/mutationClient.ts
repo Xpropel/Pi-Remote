@@ -5,16 +5,16 @@ import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { payloadLimitMessage, type CommandChannel, type SocketLike } from "../commands.ts"
 import { RelayError } from "../devices.ts"
 import {
-  isInboxMutation, isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp,
+  isInboxMutation, isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp, type QueryFrame,
 } from "./contract.generated.ts"
 
 type ReusableIntent = "schedules.create" | "pairings.create" | "pairings.cancel"
 export type Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends ReusableIntent ? string : never) => Promise<MutationMap[O]["data"]>
-export type AuthorizeMutation = (frame: MutationFrame) => Promise<MutationFrame>
+export type AuthorizeOperation = <T extends MutationFrame | QueryFrame<"viewers.list">>(frame: T) => Promise<T>
 type Connection = {
   socket: SocketLike
   channel: Pick<CommandChannel, "acceptsFrame">
-  authorize?: AuthorizeMutation
+  authorize?: AuthorizeOperation
   withdraw?: WithdrawHistory
 }
 type Pending = {
@@ -57,7 +57,14 @@ export class MutationClient {
     }
   }
 
-  readonly mutate: Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends ReusableIntent ? string : never) => {
+  readonly mutate: Mutate = (op, params, current, key) => this.submit(op, params, current, key)
+
+  // A first registration can have a one-use proof. It must never become a
+  // tab credential, a request-sharing key, or authority for another write.
+  readonly registerViewer = (params: MutationMap["viewers.register"]["params"], current: () => boolean, proof?: string) =>
+    this.submit("viewers.register", params, current, undefined, proof)
+
+  private submit<O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: string, proof?: string) {
     const link = this.connection
     if (!link || link.socket.readyState !== 1) return Promise.reject(disconnected())
     if (this.pending.size >= MAX_WRITES) return Promise.reject(new RelayError("busy", t("Too many requests")))
@@ -73,14 +80,15 @@ export class MutationClient {
       }, op === "profile.update" || op === "models.update" || op === "mcp.update" ? PROFILE_WRITE_MS : SESSION_WRITE_MS)
       const scope = "accessRevision" in params ? { deviceId: params.deviceId, accessRevision: params.accessRevision } : undefined
       this.pending.set(id, { op, scope, sent: false, timer, resolve: data => resolve(data as MutationMap[O]["data"]), reject })
-      void this.send(link, intent, current).catch(error => this.take(id)?.reject(error))
+      void this.send(link, intent, current, proof).catch(error => this.take(id)?.reject(error))
     })
   }
 
-  private async send(link: Connection, intent: MutationFrame, current?: () => boolean) {
+  private async send(link: Connection, intent: MutationFrame, current?: () => boolean, proof?: string) {
     const { id } = intent
     // Inbox receipts are account-local and never carry host credentials.
-    const authorized = link.authorize && !isInboxMutation(intent.op) ? await link.authorize(intent) : intent
+    const authorized = proof && intent.op === "viewers.register" ? { ...intent, adminToken: proof }
+      : link.authorize && !isInboxMutation(intent.op) ? await link.authorize(intent) : intent
     const write = this.pending.get(id)
     if (!write || this.connection !== link) return
     if (current && !current()) throw new RelayError("session_switched", t("The selected computer changed. Review the target before continuing."))

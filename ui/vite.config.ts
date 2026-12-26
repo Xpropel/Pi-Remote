@@ -95,12 +95,16 @@ function personalEntryHint(): Plugin {
 }
 
 export default defineConfig({
+  worker: { format: "es" },
   plugins: [...(gallery ? [] : [piI18n(), personalEntryHint()]), react(), tailwindcss(), ...(gallery ? [inlineEntryForFile("gallery.html")] : [])],
   // Use relative paths for gallery output so it opens from file:// (CLI --base still takes precedence)
   ...(gallery ? { base: "./" } : {}),
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
+      ...(gallery ? {
+        "./highlightQueue.ts": path.resolve(import.meta.dirname, "./src/components/pi/conversation/highlightQueue.gallery.ts"),
+      } : {}),
     },
   },
   build: {

@@ -12,7 +12,8 @@
  *  - Concurrent requests for the same key share one Promise to avoid double-highlighting on remount;
  *  - Zero React / DOM dependencies so node --test loads it directly (injectable loader).
  */
-import { highlightToLines, type HighlightLine } from "../../../pi/model/highlight.ts"
+import type { HighlightLine } from "../../../pi/model/highlight.ts"
+import { stopHighlighting, workerHighlight } from "./highlightQueue.ts"
 
 /** Max cached blocks (counted by lang + code) */
 export const HIGHLIGHT_CACHE_MAX_ENTRIES = 32
@@ -83,8 +84,13 @@ export function cacheHighlight(code: string, lang: string, lines: HighlightLine[
   evictOverflow()
 }
 
-/** Clear cache (for tests; unused in production) */
+let generation = 0
+
+/** Drop plaintext and outstanding work when its owner or visibility changes. */
 export function clearHighlightCache(): void {
+  generation++
+  stopHighlighting()
+  inflight.clear()
   cache.clear()
   entries.length = 0
   totalChars = 0
@@ -102,7 +108,7 @@ const inflight = new Map<string, Map<string, Promise<HighlightLine[] | null>>>()
  * Fetch highlighted result: check cache first, then call loader (default shiki), deduplicating concurrent same-key requests.
  * Does not cache loader failures or null results (so future mounts can retry); never throws.
  */
-export function highlightLinesFor(code: string, lang: string, load: HighlightLoader = highlightToLines): Promise<HighlightLine[] | null> {
+export function highlightLinesFor(code: string, lang: string, load: HighlightLoader = workerHighlight): Promise<HighlightLine[] | null> {
   const hit = cachedHighlight(code, lang)
   if (hit !== undefined) return Promise.resolve(hit)
   let bucket = inflight.get(lang)
@@ -112,9 +118,11 @@ export function highlightLinesFor(code: string, lang: string, load: HighlightLoa
   }
   const running = bucket.get(code)
   if (running) return running
+  const owner = generation
   const task = (async () => {
     try {
       const lines = await load(code, lang)
+      if (owner !== generation) return null
       if (lines) cacheHighlight(code, lang, lines)
       return lines
     } catch {

@@ -65,3 +65,9 @@
   overflow-wrap: anywhere;
 }
 .profile-access.is-composer .profile-access-row > button { min-height: 44px; }
+
+[data-settings-identity-panel="revoke"],
+[data-sm-identity-panel="revoke"] {
+  overflow-wrap: anywhere;
+  scroll-margin-block: 16px;
+}

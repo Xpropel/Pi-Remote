@@ -2,7 +2,7 @@
 // as well as the request and result types consumed by the web application.
 import { array, bool, choice, integer, literal, model, nullable, object, optional, string, union, type Infer, type Schema } from "./schema.mts"
 import {
-  BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
+  BASE, VERSION, activeStates, historyStates, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
   fileName, granted, id, impact, invitation, invitationReceipt, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, memberEdit, receipt, rejectionReason, revision, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
   hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
@@ -11,9 +11,10 @@ import {
 
 const noQuery = object({})
 const boundaries = { before: optional(cursor), after: optional(cursor) }
-const pageQuery = object(boundaries)
 const directoryFields = { ...boundaries, q: optional(string({ min: 1, max: 120 })) }
 const directoryQuery = object(directoryFields)
+const activeQuery = object({ ...directoryFields, state: optional(choice(...activeStates)) })
+const historyQuery = object({ ...directoryFields, state: optional(choice(...historyStates)) })
 const projectQuery = object({ ...directoryFields, reviews: optional(literal("pending")) })
 const deviceQuery = object({ ...directoryFields, enrolled: optional(literal("true")) })
 const grantQuery = object({ ...directoryFields, access: optional(literal("granted")) })
@@ -90,9 +91,9 @@ export const operations = {
   usage: read("projects/{projectId}/usage", "member", usageReport, object({
     scope: optional(usageScope), days: optional(choice("7", "30")),
   })),
-  active: read("projects/{projectId}/tasks/active", "member", tasks, pageQuery),
-  reviews: read("projects/{projectId}/tasks/reviews", "member", tasks, pageQuery),
-  history: read("projects/{projectId}/tasks/history", "member", tasks, pageQuery),
+  active: read("projects/{projectId}/tasks/active", "member", tasks, activeQuery),
+  reviews: read("projects/{projectId}/tasks/reviews", "member", tasks, directoryQuery),
+  history: read("projects/{projectId}/tasks/history", "member", tasks, historyQuery),
   task: read("tasks/{taskId}", "member", object({
     id, state: taskState, revision, threadId: id, projectId: id, created: timestamp,
     dispatched: nullable(timestamp), due: nullable(timestamp), updated: nullable(timestamp), issue: taskIssue,

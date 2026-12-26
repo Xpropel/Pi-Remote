@@ -49,18 +49,6 @@ export function authFrame(token: string, clientMeta?: Record<string, string | un
 export const ADMIN_REQUIRED = "admin_required"
 
 /**
- * Attach the stored admin token to a management frame that carries no
- * adminSig (crypto Phase 2): a viewer that cannot sign (not registered, or
- * not an admin viewer) falls back to the token track. The adminToken field
- * is excluded from the adminSig canonical form, so attaching it after
- * signing never invalidates a signature; a frame that already carries a
- * signature is returned untouched so a stray token can never shadow it.
- */
-export function frameWithAdminToken<T extends Record<string, unknown>>(frame: T, adminToken: string): T {
-  return typeof frame.adminSig === "string" && frame.adminSig ? frame : { ...frame, adminToken }
-}
-
-/**
  * QR device-linking step 1 (qr-pairing §3.2): look up non-secret metadata for a pending device
  * (name / platform / expiresAt / checkDigits; checkDigits is computed by relay and displayed verbatim).
  * Read-only: missing / expired / non-pending codes return pair_invalid / pair_expired.

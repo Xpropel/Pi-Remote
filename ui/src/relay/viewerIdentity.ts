@@ -8,7 +8,7 @@
  *   IndexedDB via structured clone. Private key bytes never exist outside
  *   the platform key store: nothing here exports them, and nothing is ever
  *   written to localStorage.
- * - Registration of the public keys with the relay (viewer_register frame,
+ * - Registration of the public keys with the relay (viewers.register mutation,
  *   authorized by the admin channel; the socket itself is owned by useRelay,
  *   which installs a transport into this module).
  * - Challenge-response auth material: beginKeyAuth() mints the client nonce
@@ -375,24 +375,11 @@ export function browserIdentityPlatform(): IdentityPlatform | null {
 /* Transport (installed by useRelay, which owns the socket)            */
 /* ------------------------------------------------------------------ */
 
-/**
- * The socket side of identity operations. useRelay installs an
- * implementation whose closures read the live channel and admin token;
- * this module never touches a WebSocket itself.
- *
- * sendAdminCommand sends one management frame and resolves with the ack
- * payload (`data` of the ack frame), rejecting with a coded error on a
- * failure ack or timeout. The implementation attaches the current
- * adminToken when the frame carries no adminSig; the token field is
- * excluded from the adminSig canonical form, so attaching it after
- * signing is safe.
- *
- * requestViewerList sends a list_viewers frame and resolves with the
- * viewer_list reply frame (its `id` echo routes the reply).
- */
+/** The active login provides registration. Administrator reads and
+ * revocations use the typed relay client without accessing private keys. */
 export interface ViewerIdentityTransport {
-  sendAdminCommand(frame: Record<string, unknown>, registrationToken?: string): Promise<unknown>
-  requestViewerList(frame: Record<string, unknown>): Promise<unknown>
+  registerViewer(params: { viewerId: string; signPub: string; boxPub: string; admin: boolean },
+    registrationToken?: string): Promise<{ viewerId: string; keyFp: string; admin: boolean; accountId: string }>
 }
 
 let installedTransport: ViewerIdentityTransport | null = null
@@ -628,8 +615,7 @@ export class ViewerIdentityCore {
     await this.ensureKeys()
     const info = this.registrationInfo()
     if (!info) throw new Error(t("Failed to generate identity key"))
-    const frame: Record<string, unknown> = {
-      type: "viewer_register",
+    const frame = {
       viewerId: info.viewerId,
       signPub: info.signPub,
       boxPub: info.boxPub,
@@ -641,7 +627,11 @@ export class ViewerIdentityCore {
     // show the reason instead of presenting the keys as registered.
     let data: Record<string, unknown> | null
     try {
-      data = (await transport.sendAdminCommand(frame, registrationToken)) as Record<string, unknown> | null
+      data = await transport.registerViewer(frame, registrationToken)
+      if (data.viewerId !== info.viewerId || data.keyFp !== info.keyFp || !data.accountId ||
+          this.identity?.viewerId !== info.viewerId || this.identity.keyFp !== info.keyFp) {
+        throw new Error(t("Incomplete server response. Please try again."))
+      }
     } catch (error) {
       this.lastError = errorCodeOf(error)
       throw error
@@ -758,7 +748,7 @@ export class ViewerIdentityCore {
    * frame is returned unchanged and the caller falls back to adminToken.
    * The signer is named by the frame's adminBy field: the relay reads the
    * signer from adminBy (falling back to the connection's bound viewerId)
-   * and never treats viewerId as the signer, because on viewer_revoke the
+   * and never treats viewerId as the signer, because on viewers.revoke the
    * viewerId field names the revocation target. adminBy is stamped BEFORE
    * signing, so it sits inside the signed canonical payload exactly as
    * the relay recomputes it.
@@ -1096,34 +1086,6 @@ export class ViewerIdentityCore {
       ack?.fill(0)
     }
   }
-
-  /* ---------------- roster (via transport) ---------------- */
-
-  /** Fetch the authorized-viewer roster; resolves with the viewers array. */
-  async listViewers(transport: ViewerIdentityTransport): Promise<unknown> {
-    const frame = await this.signAdminFrame<Record<string, unknown>>({ type: "list_viewers" })
-    const reply = await transport.requestViewerList(frame)
-    if (Array.isArray(reply)) return reply
-    if (reply && typeof reply === "object" && Array.isArray((reply as { viewers?: unknown }).viewers)) {
-      return (reply as { viewers: unknown }).viewers
-    }
-    return reply
-  }
-
-  /**
-   * Revoke one viewer through the admin channel; resolves with the ack
-   * data ({closed, ackRotationRequired, hint} per the relay contract).
-   * The adminSig track works for any target: signAdminFrame names the
-   * signer in adminBy, while the frame's viewerId stays the TARGET. When
-   * this identity cannot sign (not registered / not admin), the frame
-   * goes out unsigned and the transport attaches the adminToken instead.
-   */
-  async revokeViewer(transport: ViewerIdentityTransport, targetViewerId: string): Promise<unknown> {
-    const frame = await this.signAdminFrame<Record<string, unknown>>({ type: "viewer_revoke", viewerId: targetViewerId })
-    const data = await transport.sendAdminCommand(frame)
-    if (this.identity && targetViewerId === this.identity.viewerId) await this.markSelfRevoked()
-    return data
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1205,18 +1167,6 @@ export const viewerIdentity = {
   async markBackedUp(at: number, fp?: string): Promise<void> {
     const core = await getDefaultViewerIdentityCore()
     if (core) await core.markBackedUp(core.accountId(), at, fp)
-  },
-  /** Authorized-viewer roster (raw reply rows) via the admin channel. */
-  async listViewers(): Promise<unknown> {
-    const transport = requireTransport()
-    const core = await requireCore()
-    return core.listViewers(transport)
-  },
-  /** Revoke one viewer by id via the admin channel; resolves with ack data. */
-  async revokeViewer(viewerId: string): Promise<unknown> {
-    const transport = requireTransport()
-    const core = await requireCore()
-    return core.revokeViewer(transport, viewerId)
   },
 }
 

@@ -728,7 +728,37 @@ export function isMcpData(op         , data         )                  {
   return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op         ].data.is(data)
 }
 
+const signedAdminFields = {
+  adminSig: text(1, 1024), adminBy: sessionId, adminTs: version, adminNonce: text(8, 128),
+}
+export const signedAdmin = named("SignedAdmin", object(signedAdminFields))
+
+// Administrative reads are subject to the same identity check as
+// registration writes. No other query can carry management credentials.
+function authorized                                          (intent   ) {
+  return oneOf(
+    object({ ...intent, adminToken: optional(text(1, 4096)) }),
+    object({ ...intent, ...signedAdminFields }),
+  )
+}
+const pairingScope = { ifAccountId: id, ifBoot: requestId }
+const viewerScope = { accountId: id, boot: requestId }
+const registrationRef = { viewerId: sessionId, registration: token32 }
+const viewerCursor = named("ViewerCursor", text(34, 48, /^[0-9a-f]{32}\.[1-9][0-9]{0,9}$/))
+const registeredViewer = named("RegisteredViewer", object({
+  ...registrationRef, name: text(0, 64), keyFp: nullable(text(1, 64)), admin: bool,
+  createdAt: count, revokedAt: nullable(version), online: bool,
+}))
+const viewerList = {
+  params: object({ ...pairingScope, limit: optional(integer(1, 64)), cursor: optional(viewerCursor) }),
+  data: named("ViewerPage", object({
+    ...viewerScope, revision: token32, total: count, offset: count, nextCursor: nullable(viewerCursor),
+    viewers: list(registeredViewer, 64),
+  })),
+}
+
 const operations = {
+  "viewers.list": viewerList,
   "controllers.watch": controllerWatch,
   ...scheduleQueries,
   "mcp.servers": mcpServers,
@@ -760,7 +790,8 @@ function frames(op         ) {
   const target = { op: literal(op), id: requestId }
   const endpoint = operations[op]
   return {
-    query: object({ type: literal("query"), ...target, params: endpoint.params }),
+    query: op === "viewers.list" ? authorized({ type: literal("query"), ...target, params: endpoint.params })
+      : object({ type: literal("query"), ...target, params: endpoint.params }),
     result: oneOf(
       object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
       object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),
@@ -800,9 +831,21 @@ export function isUpdateFrame(input         )                       {
 // A read retry or a cancelled subscription can never execute a mutation.
 // A pairing code is a single-use secret. Only issue returns it. The
 // independent reference identifies an offer and later its registration.
-const pairingScope = { ifAccountId: id, ifBoot: requestId }
 const pairingReceipt = { accountId: id, boot: requestId, pairRef }
+const viewerRegistration = object({
+  ...pairingScope, viewerId: sessionId, name: optional(text(1, 64)), admin: optional(bool),
+  signPub: text(1, 256), boxPub: text(1, 256), ifRegistration: optional(token32),
+})
+
 const deviceWrites = {
+  "viewers.register": {
+    params: viewerRegistration,
+    data: object({ ...viewerScope, ...registrationRef, keyFp: text(1, 64), admin: bool }),
+  },
+  "viewers.revoke": {
+    params: object({ ...pairingScope, viewerId: sessionId, ifRegistration: token32 }),
+    data: object({ ...viewerScope, ...registrationRef, closed: count, ackRotationRequired: literal(true) }),
+  },
   "pairings.create": {
     params: object({ ...pairingScope, name: optional(text(1, 64)), replacePairRef: optional(pairRef) }),
     data: named("PairingOffer", object({ ...pairingReceipt, expiresAt: version, serverTime: version,
@@ -831,10 +874,6 @@ const mutations = {
   "sessions.delete": sessionDelete,
 }
 const idempotencyKey = named("IdempotencyKey", text(16, 64, /^[a-zA-Z0-9_-]+$/))
-const signedAdminFields = {
-  adminSig: text(1, 1024), adminBy: sessionId, adminTs: version, adminNonce: text(8, 128),
-}
-export const signedAdmin = named("SignedAdmin", object(signedAdminFields))
 
 export function isMutationOp(op         )                   {
   return typeof op === "string" && Object.hasOwn(mutations, op)
@@ -846,10 +885,7 @@ function mutationFrames(op            ) {
   const endpoint = mutations[op]
   const intent = { type: literal("mutation"), ...target, idempotencyKey, params: endpoint.params }
   return {
-    request: isInboxMutation(op) ? object(intent) : oneOf(
-      object({ ...intent, adminToken: optional(text(1, 4096)) }),
-      object({ ...intent, ...signedAdminFields }),
-    ),
+    request: isInboxMutation(op) ? object(intent) : authorized(intent),
     result: oneOf(
       object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
       object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),

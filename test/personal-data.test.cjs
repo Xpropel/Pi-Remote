@@ -55,7 +55,7 @@ test("an offline personal copy restores viewer and computer identities, sharing,
   try {
     const peer = await app.connect();
     assert.equal(peer.auth.transcriptPersistence, true);
-    const admin = { send: peer.send, type: (type, match) => peer.next(m => m.type === type && match(m)) };
+    const admin = { frames: [peer.auth], send: peer.send, type: (type, match) => peer.next(m => m.type === type && match(m)) };
     await pairDeviceWithKeys(app.relay, admin, deviceId, deviceKeys);
     assert.ok((await registerViewer(admin, { keys: viewerKeys, viewerId, id: "viewer1", admin: true })).ok);
     index.upsertDevice("admin", { id: deviceId, sessionAccess: "projects", platform: "linux", projects: ["/work"] });

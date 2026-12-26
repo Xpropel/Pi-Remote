@@ -20,6 +20,8 @@ publishing a roster change. See [inbox receipts](../DOC/personal-data-api.md#inb
 
 Computer pairing, cancellation and revocation use the [registration mutations](../DOC/personal-data-api.md#computer-registration). A roster's `pairRef` identifies one registration, independently of the computer ID. Invalidate a pending confirmation if either changes or the administrator loses access.
 
+[Viewer registrations](../DOC/personal-data-api.md#viewer-registrations) use a separate, administrator-only `viewers.list` query and `viewers.register` and `viewers.revoke` mutations. Directory pages and confirmations are valid only for the account and relay boot that issued them. Discard pending reads and confirmations when `viewer.access` changes.
+
 ## 2. Reconnect Sync (`sync.v3`)
 
 Sync operates per **room**, anchored by `{rev, seq}`:

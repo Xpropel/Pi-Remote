@@ -8,6 +8,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | --- | --- |
 | Read the current roster, including devices and access revisions | `roster.get` |
 | Observe connected browsers, phones and tablets | `controllers.watch` |
+| Review browser and app identities, register one or revoke access | `viewers.list`, `viewers.register`, `viewers.revoke` |
 | Add a computer, cancel an unused code or revoke a registration | `pairings.create`, `pairings.cancel`, `devices.revoke` |
 | Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
 | Read an ordered page or one session | `sessions.list`, `sessions.get` |
@@ -62,6 +63,28 @@ A successful key login supplies `viewerId` and a boolean `viewerAdmin` for that 
 Send exactly one form of administrator proof when required. Token authorization uses `adminToken`. A signed request uses `adminSig`, `adminBy`, `adminTs` in milliseconds and a fresh `adminNonce` of 8 to 128 characters. Use the signed-in viewer ID for `adminBy`. It may differ from the target of a revocation. A relay accepts timestamps within five minutes of its clock and remembers accepted nonces in memory while they are valid. Keep the operation's idempotency key across a safe retry and generate a fresh signature.
 
 When another administrator changes a registered viewer's role, only its authenticated connections receive an `update` with `op:"viewer.access"` and `data:{accountId,viewerId,viewerAdmin}`. Apply it only for the current endpoint, account and viewer ID. Invalidate admin-only views on demotion. The relay checks each operation against the current registration even when the page has not yet processed this update.
+
+### Viewer registrations
+
+All three operations require an administrator, including on relays that allow ordinary commands without an administrator credential. Copy `ifAccountId` and `ifBoot` from the current sign-in. The examples use placeholder credentials and references.
+
+```json
+{"type":"query","id":"read_viewers","op":"viewers.list","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","limit":40}}
+```
+
+Read `data.viewers` from the result. Each entry includes the viewer ID, name, key fingerprint, administrator flag, creation and revocation times, current presence and a `registration` reference. The list excludes public keys. Active identities precede revoked identities, with newer registrations first in each group. Presence can change between reads. Request 1–64 entries at a time, with a default of 40. Use `nextCursor` until it is null. A `stale_cursor` error means the roster changed. Discard the old page and start from the beginning. Clear previous rows, pending requests and confirmations whenever administrator access changes.
+
+```json
+{"type":"mutation","id":"add_viewer","op":"viewers.register","idempotencyKey":"viewer_01_697bb8ffa544","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","viewerId":"tablet","name":"Tablet","signPub":"SIGNING_PUBLIC_KEY_BASE64","boxPub":"BOX_PUBLIC_KEY_BASE64","admin":false}}
+```
+
+Supply the two P-256 public keys as base64 SPKI. Keep the private keys on the viewer. Check the returned `viewerId`, `accountId`, `boot` and `keyFp` before saving a successful enrollment. To change an existing name or role, include `ifRegistration` from the reviewed row and both original public keys. A different signing identity can use a retired label only after revocation. It inherits neither the prior role nor the name.
+
+```json
+{"type":"mutation","id":"retire_viewer","op":"viewers.revoke","idempotencyKey":"viewer_02_b57c910ca233","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","viewerId":"tablet","ifRegistration":"e63468b038ce468395247a5d7e09be59"}}
+```
+
+An `access_changed` failure requires a fresh review. Never apply an old confirmation to the current occupant of a label. For a lost response, reuse the original intent and idempotency key on the same relay boot with fresh authorization. Recheck the directory before starting another operation. Successful revocation disconnects the matching viewer and returns `closed` and `ackRotationRequired:true`. A viewer can retain downloaded data and local key copies. Rotate the content key and distribute it to the remaining trusted viewers and computers to protect future content.
 
 ## Paging, search and live changes
 

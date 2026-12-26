@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { openKeyedRoom } from "./keyedRoom"
+import { changeViewer, openKeyedRoom } from "./keyedRoom"
 
 import { expect, test, type Page } from "@playwright/test"
 import { computer } from "./profileComputer"
@@ -200,8 +200,10 @@ test("protected exports need explicit text selection and stop after access chang
     }
     const first = await request()
     const { viewerId } = viewer
-    const { signPub, boxPub } = relay.index.getViewerRow("admin", viewerId)
-    control.send({ type: "viewer_register", viewerId, signPub, boxPub, id: "role", adminToken: relay.cfg.adminToken, admin: false })
+    await changeViewer(relay, {
+      auth: control.frames.find((f: { type: string }) => f.type === "auth_result"),
+      send: control.send, next: control.wait,
+    }, viewerId, false)
     await expect.poll(() => viewer.access.at(-1)).toBe(false)
     first("Do not download after role change")
     await expect(review).toHaveCount(0)

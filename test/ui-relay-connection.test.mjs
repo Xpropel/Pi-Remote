@@ -7,7 +7,8 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { emptySync, eventStep, snapshotStep } from "../ui/src/relay/sync.ts"
-import { frameWithAdminToken } from "../ui/src/relay/protocol.ts"
+import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
+import { accessUpdate, managementAccess, authorizeWrites } from "../ui/src/relay/adminAccess.ts"
 import { emptyRoomTurnTracker, roomTurnEndsOf, seedRoomTurnEnds } from "../ui/src/relay/attention.ts"
 import {
   SESSION_ARCHIVE_MAX_ENTRIES,
@@ -42,39 +43,42 @@ test("delta path unchanged: append/ignore/resync-since/resync-full semantics pre
   assert.equal(eventStep({ room: "r", rev: "A", seq: 4 }, 5, "A").action, "apply")
 })
 
-test("admin dual channel: attaches adminToken to unsigned frame, leaves signed frame untouched", () => {
-  const unsigned = { type: "list_viewers" }
-  const attached = frameWithAdminToken(unsigned, "tok-1")
-  assert.equal(attached.adminToken, "tok-1")
-  assert.equal(attached.type, "list_viewers")
-  assert.equal("adminToken" in unsigned, false, "original frame not mutated")
-
-  const signed = { type: "list_viewers", adminSig: "c2ln", adminBy: "vw-1" }
-  const untouched = frameWithAdminToken(signed, "tok-1")
-  assert.equal(untouched, signed, "signed frame returned verbatim without adminToken")
-  assert.equal("adminToken" in untouched, false)
-
-  const emptySig = frameWithAdminToken({ type: "list_viewers", adminSig: "" }, "tok-1")
-  assert.equal(emptySig.adminToken, "tok-1", "empty signature treated as unsigned")
-})
+const viewerParams = { ifAccountId: "A", ifBoot: "current" }
+const viewerPolicy = { auth: "token", accountId: "A", requireAdminForCommands: false }
+function directory(authorize = authorizeWrites(viewerPolicy, () => true, () => null, () => "temporary")) {
+  const sent = []
+  const ws = { readyState: 1, send(wire) { sent.push(JSON.parse(wire)) } }
+  const client = new QueryClient()
+  client.connect(ws, { acceptsFrame: () => true }, authorize)
+  const read = (params = {}) => client.query("viewers.list", { ...viewerParams, ...params })
+  const reply = (result, request = sent.at(-1)) =>
+    client.receive(ws, { type: "result", id: request.id, op: "viewers.list", ...result })
+  return { client, sent, read, reply }
+}
 
 test("viewer roster requires a current signed authority or one explicitly supplied credential", async () => {
-  const { accessUpdate, managementAccess, viewerManagementFrame, authorizeWrites } = await import("../ui/src/relay/adminAccess.ts")
   const active = { auth: "key", viewerId: "mine", accountId: "A", viewerAdmin: true, requireAdminForCommands: false }
   const identity = { registered: true, viewerId: "mine", accountId: "A", admin: true }
-  const bound = { type: "list_viewers", adminBy: "mine", adminSig: "test", adminTs: 12345, adminNonce: "generated" }
-  const direct = { type: "list_viewers" }
+  const direct = { type: "query", op: "viewers.list", params: viewerParams }
+  const bound = { ...direct, adminBy: "mine", adminSig: "test", adminTs: 12345, adminNonce: "generated" }
+  const signed = frame => {
+    const signer = { snapshot: () => identity, signAdminFrame: async () => frame }
+    return authorizeWrites(active, () => true, () => signer, () => "temporary")
+  }
   assert.equal(managementAccess(active, identity, ""), "signature")
-  assert.equal(viewerManagementFrame(active, identity, "temporary", bound), bound)
+  assert.equal(await signed(bound)(direct), bound)
   for (const frame of [direct, { ...bound, adminToken: "unused" }, { ...bound, adminBy: "other" },
     { ...bound, adminNonce: undefined }, { ...bound, adminTs: undefined }, { ...bound, adminSig: "" }]) {
-    assert.throws(() => viewerManagementFrame(active, identity, "temporary", frame), { code: "admin_required" })
+    await assert.rejects(signed(frame)(direct), { code: "admin_required" })
   }
-  const token = { auth: "token", accountId: "A", requireAdminForCommands: false }
+  const token = viewerPolicy
+  const byToken = value => authorizeWrites(token, () => true, () => null, () => value)
   assert.equal(managementAccess(token, undefined, ""), "required")
-  assert.throws(() => viewerManagementFrame(token, undefined, "", direct), { code: "admin_required" })
-  assert.throws(() => viewerManagementFrame(token, identity, "temporary", bound), { code: "admin_required" })
-  assert.deepEqual(viewerManagementFrame(token, undefined, "temporary", direct), { ...direct, adminToken: "temporary" })
+  await assert.rejects(byToken("")(direct), { code: "admin_required" })
+  await assert.rejects(byToken("temporary")(bound), { code: "admin_required" })
+  await assert.rejects(byToken("temporary")({ ...direct, op: "roster.get" }), { code: "bad_args" })
+  assert.deepEqual(await byToken(" temporary ")(direct), { ...direct, adminToken: "temporary" })
+  assert.equal("adminToken" in direct, false)
 
   const change = patch => ({ type: "update", op: "viewer.access", data: { viewerId: "mine", accountId: "A", viewerAdmin: false, ...patch } })
   for (const patch of [{ accountId: "B" }, { viewerId: "other" }, { viewerAdmin: null }, { extra: true }]) {
@@ -95,30 +99,44 @@ test("viewer roster requires a current signed authority or one explicitly suppli
   await assert.rejects(submit({ type: "mutation" }), { code: "closed" })
 })
 
-test("rejected roster read fails immediately: ack/error dispatch calls failViewerListWaiter", () => {
-  const relay = relaySource()
-  // The helper itself: drops the waiter, clears its timer, rejects with the reason.
-  const helperAt = relay.indexOf("const failViewerListWaiter")
-  assert.ok(helperAt > 0, "failViewerListWaiter must exist")
-  const helper = relay.slice(helperAt, relay.indexOf("}", relay.indexOf("waiter.reject", helperAt)) + 1)
-  assert.match(helper, /viewerListWaitersRef\.current\.delete\(id\)/, "deletes waiter first")
-  assert.match(helper, /clearTimeout\(waiter\.timer\)/, "clears timeout timer")
-  assert.match(helper, /waiter\.reject\(viewerListRefusal\(reason, code\)\)/, "rejects with real reason and error code")
+test("viewer reads share a wire request, preserve refusal codes and retire on grant changes", async () => {
+  const { client, sent, read, reply } = directory()
+  const first = read(), same = read()
+  await Promise.resolve()
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0], { type: "query", op: "viewers.list", id: sent[0].id, params: viewerParams, adminToken: "temporary" })
+  const rejection = { ok: false, error: { code: "admin_required", message: "No access", retryable: false } }
+  reply(rejection)
+  await Promise.all([first, same].map(reader => assert.rejects(reader, { code: "admin_required" })))
+  assert.equal(client.size, 0)
+  const old = Array.from({ length: 8 }, (_, i) => read({ limit: i + 1 }))
+  await Promise.resolve()
+  assert.equal(sent.length, 5, "only four reads active")
+  const late = sent.at(-1)
+  client.retireViewerReads()
+  await Promise.all(old.map(reader => assert.rejects(reader, { code: "closed" })))
+  assert.equal(client.size, 0)
+  assert.equal(sent.length, 5, "queued requests were never authorized")
+  const fresh = read()
+  await Promise.resolve()
+  reply(rejection, late)
+  assert.equal(client.size, 1)
+  const data = { accountId: "A", boot: "current", revision: "a".repeat(32), viewers: [], offset: 0, total: 0, nextCursor: null }
+  reply({ ok: true, data })
+  assert.deepEqual(await fresh, data)
+})
 
-  // The ack branch: a failed ack the command channel does not claim (the
-  // roster request bypasses the channel) fails the waiter with the ack text.
-  const ackAt = relay.indexOf('if (type === "ack") {')
-  assert.ok(ackAt > 0, "ack dispatch must exist")
-  const ackBranch = relay.slice(ackAt, relay.indexOf('if (type === "command_accepted")', ackAt))
-  assert.match(ackBranch, /failViewerListWaiter\(ackId,/, "ack dispatch fails matching waiter immediately")
-  assert.match(ackBranch, /failViewerListWaiter\(ackId,[^\n]*, msg\.code\)/, "passes ack code (admin_required) to waiter")
-  assert.match(ackBranch, /msg\.ok === false/, "only failed ack rejects (success arrives via viewer_list)")
-
-  // The error branch: an id-bearing error frame fails the waiter the same way.
-  const errAt = relay.indexOf('if (type === "error") {')
-  assert.ok(errAt > 0, "error dispatch must exist")
-  const errBranch = relay.slice(errAt, relay.indexOf('if (type === "usage_state")', errAt))
-  assert.match(errBranch, /failViewerListWaiter\(qid, message, code\)/, "error dispatch fails waiter with code")
+test("a pending viewer signature cannot send after its grant is withdrawn", async () => {
+  let finish
+  const { client, sent, read } = directory(request => new Promise(resolve => {
+    finish = () => resolve({ ...request, adminToken: "temporary" })
+  }))
+  const pending = read()
+  client.retireViewerReads()
+  finish()
+  await assert.rejects(pending, { code: "closed" })
+  assert.equal(client.size, 0)
+  assert.deepEqual(sent, [])
 })
 
 test("reconnect backoff: not reset on ws.onopen, reset only on auth_result.ok", () => {
@@ -508,38 +526,35 @@ test("a different login target cannot inherit previously verified fallback addre
   assert.match(source, /rememberLocalRelay\(activeWsUrl, safeStore\)/)
 })
 
-test("identity roster timers are tracked before auth, released on logout and reject malformed server lists", async t => {
-  const { closeViewerRequests, handleViewerListFrame, requestViewerRoster } = await import("../ui/src/relay/relaySocketHelpers.ts")
+test("directory rejects wrong or invalid pages, times out and releases on disconnect", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] })
-  const previous = globalThis.window
-  globalThis.window = { setTimeout, clearTimeout }
-  t.after(() => {
-    if (previous === undefined) delete globalThis.window
-    else globalThis.window = previous
-  })
-  const waiters = new Map()
-  let ready = false, attempts = 0
-  const trySend = () => { attempts++; return ready }
-  const waiting = requestViewerRoster(waiters, "waiting", trySend)
-  const sent = requestViewerRoster(waiters, "sent", () => true)
-  closeViewerRequests(waiters, true)
-  await assert.rejects(sent, { code: "closed" })
-  assert.equal(waiters.size, 1, "the auth wait survives the identity reconnect")
-  ready = true
-  t.mock.timers.tick(250)
-  handleViewerListFrame({ id: "waiting", viewers: [{ id: "one" }] }, waiters)
-  assert.deepEqual(await waiting, [{ id: "one" }])
-  ready = false
-  const stale = requestViewerRoster(waiters, "cancel", trySend)
-  closeViewerRequests(waiters)
-  await assert.rejects(stale, { code: "closed" })
-  t.mock.timers.tick(20_000)
-  assert.equal(attempts, 3, "logout cleared the queued auth poll")
-  const invalid = requestViewerRoster(waiters, "invalid", () => true)
-  handleViewerListFrame({ id: "invalid", viewers: "bad" }, waiters)
-  await assert.rejects(invalid, { code: "invalid_response" })
-  const expired = requestViewerRoster(waiters, "expired", () => true)
+  const { client, read, reply, sent } = directory()
+  const revision = "a".repeat(32)
+  const row = { viewerId: "id", registration: "b".repeat(32), name: "", keyFp: "abc", admin: false, createdAt: 1, revokedAt: null, online: false }
+  const data = { accountId: "A", boot: "current", revision, viewers: [row], offset: 1, total: 3, nextCursor: revision + ".2" }
+  const params = { cursor: revision + ".1", limit: 2 }
+  for (const change of [{ accountId: "B" }, { boot: "old" }, { offset: 0 }, { viewers: [] }, { total: 1 },
+    { viewers: [row, row], nextCursor: null }, { nextCursor: null }, { nextCursor: revision + ".3" },
+    { revision: "b".repeat(32), nextCursor: "b".repeat(32) + ".2" }, { viewers: "invalid" }]) {
+    const pending = read(params)
+    await Promise.resolve()
+    reply({ ok: true, data: { ...data, ...change } })
+    await assert.rejects(pending, { code: "invalid_response" })
+  }
+  const valid = read(params)
+  await Promise.resolve()
+  reply({ ok: true, data })
+  assert.deepEqual(await valid, data)
+  const expired = read()
+  await Promise.resolve()
   t.mock.timers.tick(10_000)
   await assert.rejects(expired, { code: "timeout" })
-  assert.equal(waiters.size, 0)
+  assert.equal(client.size, 0)
+  const stale = read()
+  const before = sent.length
+  client.disconnect()
+  await assert.rejects(stale, { code: "offline" })
+  await assert.rejects(read(), { code: "offline" })
+  assert.equal(sent.length, before)
+  assert.equal(client.size, 0)
 })

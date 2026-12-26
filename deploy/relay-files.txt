@@ -16,6 +16,7 @@ api/replies.js
 api/schedules.js
 api/sessionFiles.js
 api/settings.js
+api/viewers.js
 canonicalJson.js
 catalog.js
 catalogDatabase.js

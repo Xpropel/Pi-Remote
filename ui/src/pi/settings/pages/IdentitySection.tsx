@@ -11,7 +11,7 @@
  *   offered in the ready state: re-register repairs a drifted roster entry
  *   in place, and forget goes through the same confirmation panel whose
  *   warning states that an unbacked-up ACK copy is lost with the identity.
- * - "Authorized viewers": the account roster from the relay's viewer_list,
+ * - "Authorized viewers": the account roster from the relay's viewers.list,
  *   with a revoke action whose confirmation states plainly that revocation
  *   removes access only -- the ACK copy stays valid until an ACK rotation.
  *
@@ -22,7 +22,8 @@
  * persisted, or sent anywhere.
  */
 import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
-import { useRef, useState } from "react"
+import { errorCode } from "@/relay/devices"
+import { Fragment, useRef, useState } from "react"
 import { useNow } from "@/pi/hooks/useNow"
 import { KeyRound, MonitorSmartphone, ShieldCheck } from "lucide-react"
 import { useSettings } from "../SettingsContext"
@@ -52,11 +53,10 @@ import {
   IDENTITY_UNRECOVERABLE_WARNING,
   IDENTITY_WAITING_ACK_TEXT,
   VIEWERS_UNSUPPORTED_TEXT,
-  VIEWER_REVOKE_ACK_NOTICE,
   viewerRosterAdminOnlyOf,
 } from "./identityLogic"
 import { useViewerRegistry } from "./useViewerRegistry"
-import { ViewerKeyAlert, ViewerRegistryAccess } from "./ViewerRegistry"
+import { ViewerKeyAlert, ViewerRegistryAccess, ViewerRegistryPages, ViewerRevocation } from "./ViewerRegistry"
 import { identityActions } from "./identityApi"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { t, tpl } from "../../../i18n/index.ts"
@@ -91,7 +91,8 @@ export function IdentitySection() {
   const bridge = identitySignal.available ? identityActions(p.relay) : null
   const view = identityStateViewOf({ ...identitySignal, webCryptoSupported: !!globalThis.crypto?.subtle })
   const phase = bridge ? view.phase : "unavailable"
-  const { roster, refreshRoster, revokeTarget, setRevokeTarget, isCurrent } = useViewerRegistry(p.relay)
+  const revokeButton = useRef<HTMLButtonElement | null>(null)
+  const { roster, refreshRoster, previousCursor, revokeTarget, setRevokeTarget, isCurrent } = useViewerRegistry(p.relay)
   const [panel, setPanel] = useState<PanelKind>("none")
   const [justEnabled, setJustEnabled] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -233,7 +234,7 @@ export function IdentitySection() {
     if (!bridge?.revokeViewer || !revokeTarget || busy || !isCurrent()) return
     setBusy("revoke")
     try {
-      await bridge.revokeViewer(revokeTarget.viewerId)
+      await bridge.revokeViewer(revokeTarget.viewerId, revokeTarget.registration)
       if (!isCurrent()) return
       setRevokeTarget(null)
       await refreshRoster()
@@ -241,7 +242,12 @@ export function IdentitySection() {
       act.notify(tpl`Sign-in access revoked for viewer “${revokeTarget.name}”`)
     } catch (error) {
       if (!isCurrent()) return
-      act.notify(tpl`Revocation failed: ${errorTextOf(error)}`, "bad")
+      setRevokeTarget(null)
+      await refreshRoster()
+      if (!isCurrent()) return
+      act.notify(errorCode(error) === "access_changed"
+        ? t("This registration changed. Review the viewer again before revoking access.")
+        : tpl`Revocation failed: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
     }
@@ -512,6 +518,7 @@ export function IdentitySection() {
           </div>
         ) : null}
         <ViewerRegistryAccess key={p.relay.viewerGrant.owner} relay={p.relay} phone={false} phase={roster.phase} refresh={refreshRoster} />
+        <ViewerRegistryPages phone={false} roster={roster} previousCursor={previousCursor} refresh={refreshRoster} busy={busy !== null} />
         {roster.phase === "error" ? (
           <div className="settings-row">
             <span className="settings-identity-error">{t("Failed to read viewer registry:")}{roster.text}</span>
@@ -526,53 +533,50 @@ export function IdentitySection() {
           ? roster.rows.map((row) => {
               const self = view ? isSelfViewerRow(row, view) : false
               return (
-                <div className="settings-device-row" key={row.viewerId} data-settings-viewer={row.viewerId}>
-                  <span className="settings-device-icon" aria-hidden="true">
-                    {row.admin ? <KeyRound size={19} strokeWidth={1.7} /> : <MonitorSmartphone size={19} strokeWidth={1.7} />}
-                  </span>
-                  <span className="settings-device-meta">
-                    <span className="settings-device-name">
-                      {row.name}
-                      {self ? <span className="settings-device-default">{t("Current browser")}</span> : null}
+                <Fragment key={row.viewerId}>
+                  <div className="settings-device-row" data-settings-viewer={row.viewerId}>
+                    <span className="settings-device-icon" aria-hidden="true">
+                      {row.admin ? <KeyRound size={19} strokeWidth={1.7} /> : <MonitorSmartphone size={19} strokeWidth={1.7} />}
                     </span>
-                    <span className="settings-device-status">
-                      <span>{viewerStatusTextOf(row, now)}</span>
-                      <span className="settings-device-sep">·</span>
-                      <span className="settings-identity-fp">{formatFingerprintText(row.keyFp)}</span>
+                    <span className="settings-device-meta">
+                      <span className="settings-device-name">
+                        {row.name}
+                        {self ? <span className="settings-device-default">{t("Current browser")}</span> : null}
+                      </span>
+                      <span className="settings-device-status">
+                        <span>{viewerStatusTextOf(row, now)}</span>
+                        <span className="settings-device-sep">·</span>
+                        <span className="settings-identity-fp">{formatFingerprintText(row.keyFp)}</span>
+                      </span>
                     </span>
-                  </span>
-                  <span className="settings-device-actions">
-                    {!row.revoked && !self ? (
-                      <button
-                        type="button"
-                        className="settings-device-action is-danger"
-                        disabled={busy !== null || !bridge?.revokeViewer}
-                        title={bridge?.revokeViewer ? undefined : t("The current connection does not support revoking viewers")}
-                        onClick={() => setRevokeTarget(row)}
-                      >{t("Revoke")}</button>
-                    ) : null}
-                  </span>
-                </div>
+                    <span className="settings-device-actions">
+                      {!row.revoked && !self ? (
+                        <button
+                          type="button"
+                          className="settings-device-action is-danger"
+                          disabled={busy !== null || roster.refreshing || !row.registration || !bridge?.revokeViewer}
+                          title={bridge?.revokeViewer ? undefined : t("The current connection does not support revoking viewers")}
+                          aria-expanded={revokeTarget === row}
+                          onClick={event => {
+                            revokeButton.current = event.currentTarget
+                            setRevokeTarget(revokeTarget === row ? null : row)
+                          }}
+                        >{t("Revoke")}</button>
+                      ) : null}
+                    </span>
+                  </div>
+                  {revokeTarget === row && (
+                    <ViewerRevocation phone={false} row={row} busy={busy}
+                      cancel={() => {
+                        setRevokeTarget(null)
+                        revokeButton.current?.focus()
+                      }}
+                      confirm={() => void runRevoke()} />
+                  )}
+                </Fragment>
               )
             })
           : null}
-        {revokeTarget ? (
-          <div className="settings-identity-panel" data-settings-identity-panel="revoke">
-            <p>{t("Revoke viewer “")}{revokeTarget.name}{t("”? It will no longer be able to log in to this account.")}</p>
-            <p className="settings-identity-warning">{VIEWER_REVOKE_ACK_NOTICE}</p>
-            <div className="settings-identity-actions">
-              <button type="button" className="settings-device-action" onClick={() => setRevokeTarget(null)}>{t("Cancel")}</button>
-              <button
-                type="button"
-                className="settings-device-action is-danger"
-                disabled={busy !== null}
-                onClick={() => void runRevoke()}
-              >
-                {busy === "revoke" ? t("Revoking…") : t("Confirm revocation")}
-              </button>
-            </div>
-          </div>
-        ) : null}
       </SettingsGroup>
     </>
   )

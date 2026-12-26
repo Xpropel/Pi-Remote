@@ -423,12 +423,14 @@ test("mobile identity section: passphrase backup export/import and viewer roster
   assert.match(section, /downloadTextFile/)
   assert.match(section, /type="file"/)
   assert.match(section, /useViewerRegistry\(p\.relay\)/)
-  assert.match(read("ui/src/pi/settings/pages/useViewerRegistry.ts"), /authorizedViewerRowsOf\(raw\)/)
+  assert.match(read("ui/src/pi/settings/pages/useViewerRegistry.ts"), /authorizedViewerRowsOf\(page\.viewers\)/)
   assert.match(section, /isSelfViewerRow/)
   assert.match(section, /Current browser/)
   assert.match(section, /data-sm-viewer=\{row\.viewerId\}/)
-  assert.match(section, /await bridge\.revokeViewer\(revokeTarget\.viewerId\)/)
-  for (const panel of ["enable", "forget", "export", "import", "revoke"]) {
+  assert.match(section, /await bridge\.revokeViewer\(revokeTarget\.viewerId, revokeTarget\.registration\)/)
+  assert.match(section, /<ViewerRevocation/)
+  assert.match(read("ui/src/pi/settings/pages/ViewerRegistry.tsx"), /data-sm-identity-panel=/)
+  for (const panel of ["enable", "forget", "export", "import"]) {
     assert.ok(section.includes(`data-sm-identity-panel="${panel}"`), `identity section missing panel ${panel}`)
   }
   for (const cls of [".sm-identity-block", ".sm-identity-fp", ".sm-identity-panel", ".sm-identity-input", ".sm-identity-check"]) {

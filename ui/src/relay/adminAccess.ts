@@ -48,19 +48,9 @@ function unsigned(frame: Record<string, unknown>) {
     "adminTs" in frame || "adminToken" in frame)
 }
 
-/** A viewer-list read or revocation is signed before it reaches the
- * transport. Never substitute a token for a missing or stale signature. */
-export function viewerManagementFrame(server: ServerInfo, identity: Identity | undefined, token: string,
-  frame: Record<string, unknown>): Record<string, unknown> {
-  const mode = managementAccess(server, identity, token)
-  if (mode === "signature" && signedFor(frame, server.viewerId)) return frame
-  if (mode === "token" && unsigned(frame)) return { ...frame, adminToken: token.trim() }
-  throw new RelayError("admin_required", t("Admin token required"))
-}
-
 /** Choose exactly one authority for each privileged operation. A stale
  * signature, rejected secret, lost login or owner change cannot fall
- * through to a different credential. Reads never pass this boundary. */
+ * through to a different credential. Only a viewer directory read can carry a management proof. */
 export function authorizeWrites(
   policy: ServerInfo | (() => ServerInfo), current: () => boolean, getSigner: () => Signer | null, getToken: () => string,
 ): Authorize {
@@ -70,7 +60,10 @@ export function authorizeWrites(
     const signer = getSigner()
     const identity = signer?.snapshot()
     const token = getToken()
-    const policyFor = frame.type === "mutation" && isDeviceAdminMutation(frame.op) ? managementAccess : adminAccess
+    const management = frame.type === "query" && frame.op === "viewers.list" ||
+      frame.type === "mutation" && isDeviceAdminMutation(frame.op)
+    if (frame.type === "query" && !management) throw new RelayError("bad_args", t("Request failed"))
+    const policyFor = management ? managementAccess : adminAccess
     const mode = policyFor(server, identity, token)
     if (!current()) throw new RelayError("closed", t("Connection closed"))
     if (!unsigned(frame)) throw new RelayError("admin_required", t("Admin token required"))

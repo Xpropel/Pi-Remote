@@ -125,10 +125,10 @@ class ViewerQueries {
       }
       // Registration always needs an administrator. No token or signed
       // proof is retained in the receipt or sent to a device.
-      if (write && isDeviceAdminMutation(frame.op)) {
+      if ((write && isDeviceAdminMutation(frame.op)) || frame.op === "viewers.list") {
         const code = scope.adminProblem(socket, frame);
         if (code) return refuse(socket, frame, config, code);
-        const data = scope.deviceAdmin.apply(scope, socket, frame);
+        const data = write ? scope.deviceAdmin.apply(scope, socket, frame) : scope.deviceAdmin.viewers.page(scope, frame.params);
         return respond(socket, frame, config, data);
       }
       if (write && config.requireAdminForCommands) {

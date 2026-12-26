@@ -22,7 +22,9 @@ const wireBytes = value => Buffer.byteLength(JSON.stringify(value));
 function contentMode(ctl) {
   const key = ctl.archiveAckKey();
   const tag = sessionContentTag(key, ctl.deviceKeys || ctl.authMode === "key");
-  if (ctl.libraryIndexes && ctl.libraryIndexes.tag !== tag) ctl.libraryIndexes = null;
+  const cache = ctl.libraryIndexes;
+  if (cache && (cache.tag !== tag || cache.policy !== history.selection(ctl) ||
+      cache.sources !== ctl.advertisedSources)) ctl.libraryIndexes = null;
   return { key, tag };
 }
 
@@ -101,13 +103,33 @@ function authenticate(ctl, handshake) {
   return true;
 }
 
-// Leave first discovery and ordinary small files on the zero-cache
-// path. Every reuse starts from an authorized, acknowledged observation.
-function prepareIndex(ctl, record, tag, version) {
+const MEDIUM = 512 * 1024;
+
+// Leave first discovery, one-off medium edits and short conversations
+// uncached. Only repeated live growth promotes a smaller session.
+function prepareIndex(ctl, record, tag, version, live) {
   if (!record || record.generation !== ctl.manifestBatch?.generation || record.contentTag !== tag ||
-      record.row.sizeBytes <= LARGE || ctl.uncertainSessions.has(record.id)) return;
-  ctl.libraryIndexes ??= new SessionIndexes(tag);
-  return ctl.libraryIndexes.begin(record.file, record.stamp, version);
+      ctl.uncertainSessions.has(record.id)) return;
+  const medium = record.row.sizeBytes <= LARGE;
+  if (medium && version === record.stamp) {
+    // A sequential preview is cheaper than reopening each short entry
+    // in a dense medium file. Never build an index merely for this read.
+    if (SessionIndexes.sequentialPreview(record.row.messageCount) ||
+        ctl.libraryIndexes?.entries.get(record.file)?.stamp !== version) return;
+  } else if (medium && (!live || !record.liveWeight)) return;
+  const cache = ctl.libraryIndexes ??= new SessionIndexes(tag, history.selection(ctl), ctl.advertisedSources);
+  const batch = medium && live ? live.hints.size : 0;
+  if (batch) {
+    if (!cache.canLearn(record.file, record.liveWeight, batch)) return;
+    if (!cache.entries.has(record.file)) {
+      // Spread initial indexing over turns when several terminals write at once.
+      if (live.promoted) return;
+      live.promoted = true;
+    }
+  }
+  const index = cache.begin(record.file, record.stamp, version, batch);
+  if (batch && !index.prior && SessionIndexes.sequentialPreview(record.row.messageCount)) index.startLinear = true;
+  return index;
 }
 
 function observedFile(file) {
@@ -179,7 +201,11 @@ async function observe(ctl, op, scope, file, refresh) {
       !!prior.row.projectFile === !!owners) {
     record = prior;
   } else {
-    const index = op.commit ? null : prepareIndex(ctl, prior, op.content.tag, currentStamp);
+    const append = op.hints && prior && stat.size >= MEDIUM && stat.size > prior.row.sizeBytes;
+    const index = op.commit || (observed && !append) ? null :
+      prepareIndex(ctl, prior, op.content.tag, currentStamp, append ? op : null);
+    if (index) op.indexed = true;
+    if (index?.prior) index.reuseExcerpt = !!(prior.row.firstMessage || prior.row.firstMessageEnc || op.content.tag === "locked");
     const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index, observed, admit);
     if (!archive) {
       if (!excluded) return unrelated(ctl, op, file, prior, project, refresh);
@@ -192,6 +218,12 @@ async function observe(ctl, op, scope, file, refresh) {
     if (!validId(archive.id) || (!defer && currentStamp !== stamp(file))) throw new Error("Session changed while reading");
     if (defer) op.verifyNew = true;
     const row = ctl.manifestWire(archive, op.content.key);
+    // The old bytes and first active user entry have both been verified.
+    // Keep the published projection, including its original ciphertext.
+    if (index?.sameExcerpt) {
+      row.firstMessage = prior.row.firstMessage;
+      if (prior.row.firstMessageEnc) row.firstMessageEnc = prior.row.firstMessageEnc;
+    }
     row.fileRevision = sessionFileRevision(file, currentStamp, op.content.tag);
     if (scope.allowed) {
       const cwd = scope.allowed.get(project);
@@ -209,6 +241,7 @@ async function observe(ctl, op, scope, file, refresh) {
     if (owners) row.projectFile = true;
     if (index && catalog.current(ctl, op)) index.commit();
     record = { file, id: row.id, project, contentTag: op.content.tag, stamp: currentStamp, row };
+    if (append && observed) record.liveWeight = index?.weight ?? prior.liveWeight ?? SessionIndexes.estimate(row.messageCount);
   }
   const { id } = record;
   const active = op.online.has(id);
@@ -322,10 +355,12 @@ function verifiedMissing(ctl, scope, id) {
   } catch { return false; }
 }
 
+function hintScope(ctl, op) {
+  return history.forRecords(ctl, Array.from(op.hints, id => ctl.publishedSessions.get(id)));
+}
+
 async function scan(ctl, op) {
-  const scope = op.hints?.size
-    ? history.forRecords(ctl, Array.from(op.hints, id => ctl.publishedSessions.get(id)))
-    : history.folders(ctl);
+  const scope = op.hints?.size ? hintScope(ctl, op) : history.folders(ctl);
   // A full workspace observation may change the effective history
   // locations. Notify the relay before the first replacement page, even
   // if every session in one project became unavailable. A hint covers
@@ -422,6 +457,7 @@ async function scan(ctl, op) {
   if (!catalog.current(ctl, op)) return;
   if ((op.full || records.length || missing.length) &&
       (!op.authorized() || !sameScope(scope, history.folders(ctl)))) {
+    ctl.libraryIndexes = null;
     op.recheck = true;
     return;
   }
@@ -503,7 +539,12 @@ function retryAppend(ctl, op, prior) {
 // An unknown, moved or ambiguous file goes through ordinary discovery.
 async function scanHints(ctl, op, scope) {
   const updates = [];
+  let slice = performance.now();
   for (const id of op.hints) {
+    if (performance.now() - slice >= 4) {
+      await yieldTurn();
+      slice = performance.now();
+    }
     if (!catalog.current(ctl, op)) return;
     const prior = ctl.publishedSessions.get(id);
     if (!prior || prior.generation !== op.generation || prior.contentTag !== op.content.tag ||
@@ -521,8 +562,13 @@ async function scanHints(ctl, op, scope) {
       if (!retryAppend(ctl, op, prior)) schedule(ctl);
     }
   }
-  if (!updates.length || !catalog.current(ctl, op)) return;
+  if (!catalog.current(ctl, op) || (!updates.length && !op.indexed)) return;
   if (contentMode(ctl).tag !== op.content.tag) return schedule(ctl, true);
+  if (op.indexed && !sameScope(scope, hintScope(ctl, op))) {
+    ctl.libraryIndexes = null;
+    return schedule(ctl, true);
+  }
+  if (!updates.length) return;
   op.coverage = "listed";
   op.updatedAt = Date.now();
   await catalog.upsert(ctl, op, updates, record => remember(ctl, record));

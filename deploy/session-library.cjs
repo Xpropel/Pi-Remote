@@ -242,9 +242,14 @@ function trimNonEmpty(raw, maxLen = 200) {
 /** Extract the last-used model and thinking level along the active branch (in root -> leaf order).
  *  Covers model_change / thinking_level_change as well as provider / model / thinkingLevel on assistant messages. */
 function extractSessionModelMeta(branch) {
-  let lastModel = null;
-  let lastModelChange = null;
-  let lastThinkingLevel = null;
+  const { lastModel, lastThinkingLevel } = modelState(branch);
+  return { lastModel, lastThinkingLevel };
+}
+
+function modelState(branch, prior) {
+  let lastModel = prior?.lastModel ?? null;
+  let lastModelChange = prior?.lastModelChange ?? null;
+  let lastThinkingLevel = prior?.lastThinkingLevel ?? null;
   for (const entry of branch) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.type === "model_change") {
@@ -272,7 +277,7 @@ function extractSessionModelMeta(branch) {
       if (msgThinking) lastThinkingLevel = msgThinking;
     }
   }
-  return { lastModel, lastThinkingLevel };
+  return { lastModel, lastModelChange, lastThinkingLevel };
 }
 
 function clipPreview(value, limit) {
@@ -311,23 +316,34 @@ function* archiveSteps(file, options) {
   const stat = options.observed ?? fs.lstatSync(file);
   if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
   let parsed;
-  if (stat.size > stream.LARGE) {
+  const index = options.index;
+  const learn = options.metadataOnly && index?.startLinear && stat.size <= stream.LARGE;
+  if ((index && !learn) || stat.size > stream.LARGE) {
     parsed = yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage,
-      index: options.index, admit: options.admit });
+      index, admit: options.admit, metadataOnly: options.metadataOnly });
     if (!parsed) return null;
   } else {
-    const raw = yield* stream.contents(file, stat, false, options.admit);
+    const raw = yield* stream.contents(file, stat, false, options.admit, false, learn ? index : null);
     if (raw === null) return null;
     parsed = yield* parseSessionRaw(raw, { strict: false });
+    if (learn) {
+      parsed.endsWithNewline = raw.endsWith("\n");
+      index.next.parsed = parsed;
+    }
   }
   const { header, entries, byId, leafId, name } = parsed;
   if (options.requireHeader && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
     throw diskError("bad_args", "Missing Pi session header");
   }
-  const branch = yield* buildActiveBranch(entries, { byId, leafId });
-  const { lastModel, lastThinkingLevel } = extractSessionModelMeta(branch);
+  const next = index?.next;
+  const previous = next?.retained?.linear;
+  const branch = previous ? entries : yield* buildActiveBranch(entries, { byId, leafId });
+  const models = modelState(branch, previous?.models);
+  const { lastModel, lastThinkingLevel } = models;
   const messages = [];
-  let messageCount = 0, firstMessage = null;
+  let messageCount = previous?.messageCount || 0, firstMessage = null;
+  let firstUser;
+  if (previous?.hasFirstUser) index.sameExcerpt = true;
   for (const entry of branch) {
     if (entry?.type !== "message" || !entry.message) continue;
     const role = entry.message.role;
@@ -335,11 +351,31 @@ function* archiveSteps(file, options) {
     const text = parsed.streamed ? "" : clipPreview(textOf(entry.message).trim(), perMessage);
     const length = parsed.streamed ? entry.chars : text.length;
     if (!length) continue;
-    if (role === "user" && !firstMessage) {
-      firstMessage = parsed.streamed ? entry.summary || readFirstExcerpt(file, stat, entry) : clipPreview(text, 80);
+    if (role === "user" && !firstUser && !previous?.hasFirstUser) {
+      firstUser = entry;
+      if (!parsed.streamed) firstMessage = clipPreview(text, 80);
     }
     messageCount++;
     if (!options.metadataOnly) messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
+  }
+  if (next) {
+    // The active totals can stand in for the prefix only when its
+    // parent chain reaches a real root and the selected leaf is known.
+    const compact = options.metadataOnly && stat.size <= stream.LARGE &&
+      stream.SessionIndexes.sequentialPreview(messageCount);
+    if (compact && (previous || (branch[0]?.parentId === null &&
+        byId.get(leafId) === branch.at(-1) && hasTreeEntries(branch)))) {
+      next.linear = { messageCount, models, hasFirstUser: !!(previous?.hasFirstUser || firstUser) };
+    } else if (learn) index.next = null;
+    else next.firstUser = firstUser;
+  }
+  if (parsed.streamed && firstUser) {
+    // Retained entries preserve identity only after the full old byte
+    // prefix matched. A branch switch can still select a different user.
+    if (options.metadataOnly && index?.reuseExcerpt && next?.retained?.firstUser === firstUser) {
+      index.sameExcerpt = true;
+    } else if (firstUser.summary) firstMessage = firstUser.summary;
+    else if (options.metadataOnly) firstMessage = readFirstExcerpt(file, stat, firstUser);
   }
   const mtime = Number(stat.mtimeMs);
   const headerTs = header ? parseTimestampMs(header.timestamp) : undefined;
@@ -383,10 +419,16 @@ function* archiveSteps(file, options) {
       const { id, role, entry, text } = messages[n];
       const body = fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry, true).message).trim(), perMessage);
       const timestamp = parseTimestampMs(entry.timestamp);
+      if (entry === firstUser && !metadata.firstMessage) metadata.firstMessage = clipPreview(body, 80);
       kept.push({ id, role, text: body, ...(timestamp !== undefined && { timestamp }) });
       if (fd !== null) yield;
     }
-    if (fd !== null) stream.check(fd, stat);
+    if (fd !== null) {
+      if (firstUser && !metadata.firstMessage) {
+        metadata.firstMessage = clipPreview(textOf(stream.readEntry(fd, firstUser, true).message).trim(), 80);
+      }
+      stream.check(fd, stat);
+    }
   } finally { if (fd !== null) fs.closeSync(fd); }
   return {
     ...metadata,

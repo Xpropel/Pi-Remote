@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { accessUpdate, adminAccess, authorizeWrites, managementAccess, viewerManagementFrame } from "./adminAccess.ts"
+import { accessUpdate, adminAccess, authorizeWrites, managementAccess } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
 import { viewerEndpoints, isUpdateFrame, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
@@ -41,7 +41,6 @@ import {
   roomDeviceId,
   rosterActive,
   samePath,
-  viewerListRefusal,
   type Device,
   type DirListResult,
   type ListedSession,
@@ -121,9 +120,9 @@ import {
 import { prepareInitialPrompt, expectedChoice, type SendContext, type PromptSelection } from "./initialPrompt"
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
-import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, viewerHandshake, viewerLoginFailure, viewerAuthFrame, type ServerInfo } from "./protocol"
+import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, hasCap, isCid, newCid, viewerHandshake, viewerLoginFailure, viewerAuthFrame, type ServerInfo } from "./protocol"
 import type { PairLookupInfo } from "./pairLink"
-import { setViewerIdentityTransport, viewerIdentity as viewerIdentityFacade } from "./viewerIdentity"
+import { setViewerIdentityTransport } from "./viewerIdentity"
 import { useViewerIdentityBinding } from "./useViewerIdentityBinding"
 import {
   RoomKeyCache,
@@ -179,7 +178,6 @@ import {
   type RoomCryptoStatus,
   type SessionRecordInput,
   type UsageState,
-  type ViewerListWaiter,
 } from "./relayTypes"
 import {
   buildListedSession,
@@ -220,9 +218,6 @@ import {
   handleAuthChallengeFrame,
   handleContentKeyGrantFrame,
   handleContentKeyRequestFrame,
-  handleViewerListFrame,
-  requestViewerRoster,
-  closeViewerRequests,
 } from "./relaySocketHelpers"
 import { useFileLimit } from "./useFileLimit"
 import { useRelayCrypto } from "./useRelayCrypto"
@@ -321,18 +316,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
    *  (ack_report or content_key_request): at most once per connection,
    *  mirroring the device bridge. */
   const ackSettledGenRef = useRef(0)
-  /** Pending list_viewers waiters, keyed by the request id the relay echoes
-   *  back on the viewer_list frame. */
-  const viewerListWaitersRef = useRef(new Map<string, ViewerListWaiter>())
-  /** Fail a pending roster read at once with the relay's own refusal reason. */
-  const failViewerListWaiter = (id: string, reason: string, code?: unknown): boolean => {
-    const waiter = viewerListWaitersRef.current.get(id)
-    if (!waiter) return false
-    viewerListWaitersRef.current.delete(id)
-    window.clearTimeout(waiter.timer)
-    waiter.reject(viewerListRefusal(reason, code))
-    return true
-  }
   const pairLookupStashRef = useRef<{ code: string; info: PairLookupInfo } | null>(null)
   const roomKeyCacheRef = useRef(new RoomKeyCache())
   const archivesRef = useRef(new Map<string, ArchiveSession>())
@@ -569,11 +552,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
 
   const serverRef = useRef<ServerInfo>(SIGNED_OUT_SERVER)
   const tokenRef = useRef(token)
-  /** Mirror of the admin token for socket-side closures (identity transport). */
-  const adminTokenRef = useRef(adminToken)
-  useEffect(() => {
-    adminTokenRef.current = adminToken
-  }, [adminToken])
   const roomRef = useRef(roomId)
   /** Last viewed room: auto-reopened when device returns online after attach expiry/disconnect cleared active room */
   const lastRoomRef = useRef("")
@@ -643,44 +621,49 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const grantRef = useRef(viewerGrant)
   useLayoutEffect(() => { grantRef.current = viewerGrant }, [viewerGrant])
 
+  const viewerCurrent = useCallback(() =>
+    loginId === loginSession.id && loginSession.admin === adminToken && serverRef.current === server &&
+    grantRef.current === viewerGrant && authedRef.current && viewerGrant.mode !== "offline",
+  [loginId, loginSession, adminToken, server, viewerGrant])
+  const viewerScope = useCallback(() => {
+    if (!viewerCurrent()) throw new RelayError("offline", t("Connection closed"))
+    return { ifAccountId: server.accountId, ifBoot: server.boot }
+  }, [server, viewerCurrent])
   useLayoutEffect(() => {
-    const pending = viewerListWaitersRef.current
     let active = true
-    const current = () => active && loginId === loginSession.id && loginSession.admin === adminToken &&
-      serverRef.current === server && authedRef.current && viewerGrant.mode !== "offline"
-    const authorize = (frame: Record<string, unknown>) => {
-      if (!current()) throw new RelayError("closed", t("Connection closed"))
-      return viewerManagementFrame(server, identityCoreRef.current?.snapshot(), adminToken, frame)
-    }
+    const current = () => active && viewerCurrent()
     setViewerIdentityTransport({
-      sendAdminCommand: async (frame, registrationToken) => {
+      registerViewer: async (params, token) => {
         if (!current()) throw new RelayError("offline", t("Connection closed"))
-        if (registrationToken && hasTeamCredential(registrationToken)) throw new RelayError("admin_required", teamCredentialHint())
-        const signed = frame.type === "viewer_register"
-          ? frameWithAdminToken(frame, registrationToken || adminToken)
-          : authorize(frame)
-        return channel.raw(signed, t("No response received; result unknown. Please check again later"))
-      },
-      requestViewerList: (frame) => {
-        const id = 'vl_' + newCid()
-        return requestViewerRoster(pending, id, () => {
-          if (keyAuthBlockedFpRef.current) throw new RelayError("auth_failed", t("Key login was rejected by the relay service. Unable to read the viewer roster"))
-          const granted = authorize(frame)
-          const ws = wsRef.current
-          if (!ws || ws.readyState !== WebSocket.OPEN) throw new RelayError("offline", t("Connection closed"))
-          const data = JSON.stringify({ ...granted, id })
-          if (!channel.acceptsFrame(data)) throw new RelayError("payload_too_large", payloadLimitMessage())
-          ws.send(data)
-          return true
-        })
+        if (token && hasTeamCredential(token)) throw new RelayError("admin_required", teamCredentialHint())
+        const scope = viewerScope()
+        const result = await dataClient.registerViewer({ ...scope, ...params }, current, token?.trim())
+        if (!current() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot ||
+            result.viewerId !== params.viewerId) throw new RelayError("result_unknown", t("Save result could not be confirmed"))
+        return result
       },
     })
     return () => {
       active = false
-      closeViewerRequests(pending)
+      dataClient.retireViewerReads()
       setViewerIdentityTransport(null)
     }
-  }, [adminToken, channel, identityCoreRef, loginId, loginSession, keyAuthBlockedFpRef, server, viewerGrant])
+  }, [dataClient, viewerCurrent, viewerScope])
+  const listViewers = useCallback(async (cursor?: string, signal?: AbortSignal) => {
+    if (keyAuthBlockedFpRef.current) throw new RelayError("auth_failed", t("Key login was rejected by the relay service. Unable to read the viewer roster"))
+    const page = await dataClient.query("viewers.list", { ...viewerScope(), ...(cursor && { cursor }) }, { signal })
+    if (!viewerCurrent()) throw new RelayError("closed", t("Connection closed"))
+    return page
+  }, [dataClient, keyAuthBlockedFpRef, viewerCurrent, viewerScope])
+  const revokeViewer = useCallback(async (viewerId: string, ifRegistration: string) => {
+    const scope = viewerScope()
+    const result = await dataClient.mutate("viewers.revoke", { ...scope, viewerId, ifRegistration }, viewerCurrent)
+    if (!viewerCurrent() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot ||
+        result.viewerId !== viewerId || result.registration !== ifRegistration) {
+      throw new RelayError("result_unknown", t("Save result could not be confirmed"))
+    }
+    return result
+  }, [viewerScope, dataClient, viewerCurrent])
   /** Sync cursor for active room mirror: drives incremental reconnect, duplicate drop, and gap backfill */
   const syncRef = useRef<SyncState>(emptySync())
   const snapshotOwner = useRef("")
@@ -2416,9 +2399,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         // Invalidate work prepared under the old grant, including signatures
         // still being produced, without replacing the chat connection.
         serverRef.current = next
-        adminTokenRef.current = ""
         setAdminToken("")
-        closeViewerRequests(viewerListWaitersRef.current)
+        dataClient.retireViewerReads()
         setServer(next)
         syncIdentityState()
         return
@@ -2490,7 +2472,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           if (serverRef.current.accountId && (ownerChanged || info.auth !== serverRef.current.auth ||
               info.viewerId !== serverRef.current.viewerId || info.viewerAdmin !== serverRef.current.viewerAdmin ||
               info.requireAdminForCommands !== serverRef.current.requireAdminForCommands)) {
-            adminTokenRef.current = ""
             setAdminToken("")
           }
           if (ownerChanged) {
@@ -2555,9 +2536,11 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           let resubscribed = false
           // Commands suspended while disconnected: resend with dedupeKey if relay process stayed up to retrieve result
           channel.attach(ws, commandTarget, id => historyRevision(devicesRef.current.find(device => device.id === id)), syncRoster.withdraw, roomCommandKey)
+          // The tab session updates synchronously. A parent passive effect
+          // would run after a child using the newly entered credential.
           const authorize = authorizeWrites(
             () => serverRef.current, () => currentConnection() && authedRef.current,
-            () => identityCoreRef.current, () => adminTokenRef.current,
+            () => identityCoreRef.current, () => loginSession.admin,
           )
           dataClient.connect(ws, channel, authorize, syncRoster.withdraw, info.accountId)
           const owner = profileOwner(relayId, info.accountId, login)
@@ -2728,10 +2711,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         })
         return
       }
-      if (type === "viewer_list") {
-        handleViewerListFrame(msg, viewerListWaitersRef.current)
-        return
-      }
       if (type === "buffer_replay" || type === "history") return
       // ack / command_accepted are room-independent and must run **before** room filtering:
       // session may have swapped rooms (roomRef updated while ack still carries old room id).
@@ -2744,12 +2723,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           else settleAction(ackId, msg, null)
           return
         }
-        if (!channel.ack(msg) && ackId && msg.ok === false) {
-          // A refused list_viewers comes back as this failure ack (the relay
-          // never acks a successful one -- it sends viewer_list instead):
-          // fail the roster waiter with the real reason, not a timeout.
-          failViewerListWaiter(ackId, typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Relay service rejected the viewer roster request"), msg.code)
-        }
+        channel.ack(msg)
         return
       }
       if (type === "command_accepted") {
@@ -2787,9 +2761,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         }
         // Command rejected (rate_limited, etc. with request id): fail matching command immediately instead of timing out
         if (qid && channel.error(msg)) return
-        // A roster read refused with an id-bearing error frame (rather than
-        // an ack) fails its waiter the same way: real reason, no timeout.
-        if (qid && failViewerListWaiter(qid, message, code)) return
         if (code === "no_room" && msg.room && msg.room !== roomRef.current) return
         // Subscribed room no longer exists (stale id in sessionStorage): clear and pick an online room,
         // otherwise roomId lingers disconnected and leaves composer permanently disabled.
@@ -3009,7 +2980,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         keyAuthBlockedFpRef.current = core.snapshot().keyFp
         syncIdentityState()
       }
-      adminTokenRef.current = ""
       setAdminToken("")
       setAuthError(typeof error === "string" && error ? localizeServerMessage(error) : t("Viewer key login rejected"))
       setStatus(t("Not connected"))
@@ -3059,7 +3029,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     }
     bindDisconnect(ws, gen, () => {
       syncRoster.dispose()
-      closeViewerRequests(viewerListWaitersRef.current, true)
       dataClient.disconnect()
       profiles.disconnect()
       models.disconnect()
@@ -3287,7 +3256,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     if (!token) return
     stopRef.current = false
     connectRef.current()
-    const rosterRequests = viewerListWaitersRef.current
     const stopHeartbeat = watchRelayHeartbeat(
       () => wsRef.current, () => authedRef.current, () => receivedRef.current, reconnect, suspendConnection,
     )
@@ -3310,7 +3278,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       mcp.disconnect()
       checks.disconnect()
       library.disconnect()
-      closeViewerRequests(rosterRequests)
       setRetryAt(null)
       cancelOffline()
       channel.dispose(t("Connection closed"))
@@ -3353,7 +3320,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     setInbox([])
     schedulesRef.current = EMPTY_SCHEDULES
     setSchedulesByRoom(EMPTY_SCHEDULES)
-    adminTokenRef.current = ""
     pairLookupStashRef.current = null
     setAdminToken("")
     tokenRef.current = ""
@@ -4482,7 +4448,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       if (expectedSelection) {
         const expected = await prepareInitialPrompt({
           run: commandSendRef.current, roomId: send.sessionId, active: isStillActive, ...expectedSelection,
-          canSetTools: adminAccess(serverRef.current, identityCoreRef.current?.snapshot(), adminTokenRef.current) !== "required",
+          canSetTools: adminAccess(serverRef.current, identityCoreRef.current?.snapshot(), loginSession.admin) !== "required",
         })
         if (!expected || !isStillActive()) return
         args.expectedSelection = expected
@@ -4517,7 +4483,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         setFailurePulse(true)
       }
     }
-  }, [clearLazyTimers, noteLocalEchoCid, setLazySend, dispatch, noteSendAccepted, setNotice, commandTarget, identityCoreRef])
+  }, [clearLazyTimers, noteLocalEchoCid, setLazySend, dispatch, noteSendAccepted, setNotice, commandTarget, identityCoreRef, loginSession])
 
   /** Target room confirmed online: advance waiting -> sending and schedule one submit (also applies staged model/thinking even without queued send). */
   const markLazyRoomReady = useCallback((roomId: string, deviceId: string) => {
@@ -4656,7 +4622,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
 
   const { createPairCode, cancelPairCode, pairingTicket, pairingBusy, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
     grant: viewerGrant, grantRef, devicesRef, mutate: dataClient.mutate,
-    loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
+    loginId, loginSession, channel, setAdminToken, authedRef, serverRef,
     pairLookupStashRef, identityCoreRef,
   })
 
@@ -4952,7 +4918,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       const host = rooms.find(item => item.id === roomId)?.hostRevision
       return () => !stopRef.current && loginSession.id === loginId && selection.active() &&
         socket === wsRef.current && authed === authedRef.current && serverRef.current === server &&
-        loginSession.admin === adminToken && adminTokenRef.current === adminToken &&
+        loginSession.admin === adminToken &&
         grant === grantRef.current && selectedDeviceRef.current === selectedDeviceId && roomRef.current === roomId &&
         (!selectedDeviceId || revision === library.accessRevision(selectedDeviceId)) &&
         host === roomsRef.current.find(item => item.id === roomId)?.hostRevision
@@ -5029,10 +4995,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       // the old key session and report the restored key at authentication.
       if (next !== previous) retryViewerIdentityAuth()
     },
-    /** Authorized-viewer roster via the identity admin channel. */
-    listViewers: viewerIdentityFacade.listViewers,
-    /** Revoke one viewer via the identity admin channel. */
-    revokeViewer: viewerIdentityFacade.revokeViewer,
+    listViewers,
+    revokeViewer,
   }
 }
 

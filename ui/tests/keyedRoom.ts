@@ -6,7 +6,32 @@ import { sealRoomKey } from "../src/relay/contentDecrypt"
 import { createIdentityBackup } from "../src/pi/settings/pages/identityBackup"
 import { openDataRelay } from "../../test/helpers/data-relay.mjs"
 
-export async function register(page: Page, relay: Awaited<ReturnType<typeof openDataRelay>>["relay"], admin: string) {
+type TestRelay = Awaited<ReturnType<typeof openDataRelay>>["relay"]
+type Controller = Pick<Awaited<ReturnType<Awaited<ReturnType<typeof openDataRelay>>["connect"]>>, "auth" | "send" | "next">
+
+// Use an independent local administrator to change a reviewed enrollment
+// through the same operations as a browser. Keep the original socket open.
+export async function changeViewer(relay: TestRelay, controller: Controller, viewerId: string, admin: boolean | null) {
+  const { auth, send, next } = controller
+  const scope = { ifAccountId: auth.accountId, ifBoot: auth.boot }
+  const adminToken = relay.cfg.adminToken
+  const request = async (frame: Record<string, unknown>) => {
+    const id = randomUUID()
+    send({ ...frame, id, adminToken })
+    const reply = await next((message: { id?: string }) => message.id === id)
+    expect(reply.ok).toBe(true)
+    return reply.data
+  }
+  const { viewers } = await request({ type: "query", op: "viewers.list", params: scope })
+  const { registration } = viewers.find((v: { viewerId: string }) => v.viewerId === viewerId)
+  const params = { ...scope, viewerId, ifRegistration: registration }
+  const mutation = { type: "mutation", idempotencyKey: randomUUID() }
+  if (admin === null) return request({ ...mutation, op: "viewers.revoke", params })
+  const { signPub, boxPub } = relay.index.getViewerRow(auth.accountId, viewerId)
+  return request({ ...mutation, op: "viewers.register", params: { ...params, signPub, boxPub, admin } })
+}
+
+export async function register(page: Page, relay: TestRelay, admin: string) {
   const requests: string[] = []
   const received: string[] = []
   // Observe protocol decisions only. Never collect credentials, public-key
@@ -25,7 +50,10 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
       const frame = JSON.parse(String(raw))
       const { type } = frame
       if (type === "auth") attempts.push(frame.keyFp ? "key" : "token")
-      if (type === "viewer_register") viewerId = frame.viewerId
+      if (type === "mutation" && frame.op === "viewers.register") {
+        viewerId = frame.params.viewerId
+        requests.push(frame.op)
+      }
       if (type === "approval_gate_switch" || (type === "command" &&
           ["get_active_tools", "get_all_tools", "get_approval_policy", "set_active_tools", "set_approval_policy"].includes(frame.command))) {
         const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId &&
@@ -33,12 +61,12 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
         policyAuth.push((frame.command ?? type) + ":" + (signed ? "signature" :
           ("adminToken" in frame || "adminSig" in frame) ? "other" : "none"))
       }
-      if (type === "list_viewers" || type === "viewer_revoke") {
+      if (frame.op === "viewers.list" || frame.op === "viewers.revoke") {
         const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId && Number.isSafeInteger(frame.adminTs)
-        authority.push(type + ":" + (signed && !("adminToken" in frame) ? "signature" :
+        authority.push(frame.op + ":" + (signed && !("adminToken" in frame) ? "signature" :
           !("adminSig" in frame) && !!frame.adminToken ? "token" : "invalid"))
       }
-      if (["ack_report", "content_key_request", "content_key_grant", "viewer_register"].includes(type)) requests.push(type)
+      if (["ack_report", "content_key_request", "content_key_grant"].includes(type)) requests.push(type)
       server.send(raw)
     })
     server.onMessage(raw => {
@@ -46,7 +74,7 @@ export async function register(page: Page, relay: Awaited<ReturnType<typeof open
       const { type } = frame
       if (type === "update" && frame.op === "viewer.access") access.push(frame.data.viewerAdmin)
       if (type === "auth_result" && !frame.ok) failures.push(frame.code)
-      if (type === "viewer_list" && holdList) {
+      if (type === "result" && frame.op === "viewers.list" && holdList) {
         holdList = false
         resume = () => client.send(raw)
         return

@@ -6,13 +6,13 @@ import { USAGE_VIEWER_TIMEOUT_MS } from "../../pi/usage/types.ts"
 import { payloadLimitMessage, type CommandChannel, type SocketLike } from "../commands.ts"
 import { COPY, GET_SESSIONS_TIMEOUT_MS, RelayError } from "../devices.ts"
 import { RequestReaders } from "../requestReaders.ts"
-import { MutationClient, type AuthorizeMutation } from "./mutationClient.ts"
+import { MutationClient, type AuthorizeOperation } from "./mutationClient.ts"
 import { ControllerFeed } from "./controllerFeed.ts"
 import { ComputerUsage } from "./computerUsage.ts"
 import { PreviewStream, type WatchPreview } from "./previewStream.ts"
-import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp } from "./contract.generated.ts"
+import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp, type QueryFrame } from "./contract.generated.ts"
 
-const READS = ["sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
+const READS = ["viewers.list", "sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
   "mcp.servers", "models.providers", "models.list", "models.discover", "schedules.list", "schedules.text"] as const satisfies readonly QueryOp[]
 export type ReadOp = typeof READS[number]
 export type Params<O extends ReadOp> = QueryMap[O]["params"]
@@ -20,7 +20,7 @@ export type Data<O extends ReadOp> = QueryMap[O]["data"]
 export type ReadOptions = { signal?: AbortSignal; background?: boolean }
 export type Query = <O extends ReadOp>(op: O, params: Params<O>, options?: ReadOptions) => Promise<Data<O>>
 
-type Connection = { withdraw?: WithdrawHistory; socket: SocketLike; channel: Pick<CommandChannel, "acceptsFrame"> }
+type Connection = { authorize?: AuthorizeOperation; withdraw?: WithdrawHistory; socket: SocketLike; channel: Pick<CommandChannel, "acceptsFrame"> }
 type Job = {
   key: string
   op: ReadOp
@@ -64,6 +64,7 @@ export class QueryClient {
   private readonly preview = new PreviewStream()
   private readonly writes = new MutationClient()
   readonly mutate = this.writes.mutate
+  readonly registerViewer = this.writes.registerViewer
   private serial = 0
   private jobs = new Map<string, Job>()
   private waiting = new Set<Job>()
@@ -75,9 +76,9 @@ export class QueryClient {
 
   get size() { return this.jobs.size }
 
-  connect(socket: SocketLike, channel: Connection["channel"], authorize?: AuthorizeMutation, withdraw?: WithdrawHistory, accountId?: string) {
+  connect(socket: SocketLike, channel: Connection["channel"], authorize?: AuthorizeOperation, withdraw?: WithdrawHistory, accountId?: string) {
     this.disconnect()
-    this.connection = { socket, channel, withdraw }
+    this.connection = { socket, channel, withdraw, authorize }
     this.writes.connect({ socket, channel, authorize, withdraw })
     if (accountId) this.controllers.connect({ socket, channel, accountId })
   }
@@ -93,6 +94,21 @@ export class QueryClient {
     this.resumeAt = 0
     this.foregroundRuns = 0
     for (const job of this.jobs.values()) job.readers.reject(offline())
+  }
+
+  /** End every queued, signing or issued directory read when a viewer
+   * changes authority. Ignore delayed replies from the previous grant. */
+  retireViewerReads() {
+    const pumping = this.pumping
+    this.pumping = true
+    try {
+      for (const job of this.jobs.values()) {
+        if (job.op === "viewers.list") job.readers.reject(new RelayError("closed", t("Connection closed")))
+      }
+    } finally {
+      this.pumping = pumping
+      if (!pumping && this.waiting.size) queueMicrotask(() => this.pump())
+    }
   }
 
   /** Drop one device's history work before publishing an access change.
@@ -180,8 +196,22 @@ export class QueryClient {
       return true
     }
     const data = frame.data
+    if (frame.op === "viewers.list") {
+      const input = job.params as Params<"viewers.list">
+      const page = frame.data
+      const position = input.cursor?.split(".")
+      const end = page.offset + page.viewers.length
+      if (page.accountId !== input.ifAccountId || page.boot !== input.ifBoot ||
+          (position && page.revision !== position[0]) || page.offset !== Number(position?.[1] ?? 0) ||
+          new Set(page.viewers.map(row => row.viewerId)).size !== page.viewers.length ||
+          page.viewers.length > (input.limit ?? 40) || end > page.total || (!page.viewers.length && page.total > 0) ||
+          page.nextCursor !== (end < page.total ? page.revision + "." + end : null)) {
+        job.readers.reject(invalidData())
+        return true
+      }
+    }
     if (("deviceId" in job.params && (!("deviceId" in data) || job.params.deviceId !== data.deviceId)) ||
-        (frame.op === "schedules.list" && (!("ifAccountId" in job.params) || !matchingSchedules(job.params, frame.data))) ||
+        (frame.op === "schedules.list" && (!("roomId" in job.params) || !("ifAccountId" in job.params) || !matchingSchedules(job.params, frame.data))) ||
         (frame.op === "schedules.text" && (!("scheduleId" in job.params) || frame.data.id !== job.params.scheduleId ||
           frame.data.roomId !== job.params.roomId)) ||
         ("snapshot" in data && data.snapshot.deviceId !== data.deviceId) ||
@@ -248,6 +278,17 @@ export class QueryClient {
     return foreground
   }
 
+  private async sendDirectory(link: Connection, request: QueryFrame<"viewers.list">, job: Job) {
+    if (!link.authorize) throw new RelayError("admin_required", t("Admin token required"))
+    const frame = await link.authorize(request)
+    if (this.connection !== link || this.active.get(request.id) !== job) return
+    if (frame.id !== request.id || frame.op !== request.op || !isQueryFrame(frame)) throw invalidData()
+    if (link.socket.readyState !== 1) throw offline()
+    const wire = JSON.stringify(frame)
+    if (!link.channel.acceptsFrame(wire)) throw new RelayError("payload_too_large", payloadLimitMessage())
+    link.socket.send(wire)
+  }
+
   private pump() {
     if (this.pumping) return
     this.pumping = true
@@ -261,6 +302,15 @@ export class QueryClient {
         const id = "read-" + ++this.serial
         const request = { type: "query", id, op: job.op, params: job.params }
         if (!isQueryFrame(request)) { job.readers.reject(new RelayError("bad_args", t("Request failed"))); continue }
+        if (request.op === "viewers.list") {
+          this.active.set(id, job)
+          job.id = id
+          job.attempts++
+          void this.sendDirectory(this.connection, request, job).catch(error => {
+            if (this.active.get(id) === job) job.readers.reject(error)
+          })
+          continue
+        }
         const wire = JSON.stringify(request)
         if (!channel.acceptsFrame(wire)) {
           job.readers.reject(new RelayError("payload_too_large", payloadLimitMessage()))

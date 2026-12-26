@@ -1,4 +1,5 @@
 "use strict";
+const { viewerList, viewerChange, revokeViewer, reviewed } = require("./helpers/viewer-admin.cjs");
 const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Crypto Phase 2 - viewer identity (design A sections 3.2-3.5 / 7), relay side, e2e:
@@ -75,10 +76,10 @@ test("viewer registration + tokenless key login; roster row persisted", async (t
   assert.equal(row.signPub, keys.signPub);
   assert.equal(row.boxPub, keys.boxPub);
 
-  // list_viewers shows the row with the contract fields.
-  admin.send({ type: "list_viewers", id: "lv-1", adminToken: ADMIN_TOKEN });
-  const list = await admin.type("viewer_list", (f) => f.id === "lv-1");
-  const entry = list.viewers.find((v) => v.viewerId === "viewer-web-1");
+  // viewers.list shows the row with the contract fields.
+  admin.send(viewerList(admin, "lv-1", ADMIN_TOKEN));
+  const list = await admin.type("result", (f) => f.id === "lv-1");
+  const entry = list.data.viewers.find((v) => v.viewerId === "viewer-web-1");
   assert.ok(entry);
   assert.equal(entry.keyFp, keyFingerprint(keys.signPub));
   assert.equal(entry.admin, false);
@@ -105,7 +106,7 @@ test("registration validation: Ed25519 viewer sign key rejected; active re-key r
   const devKeys = genDeviceKeys();
   const bad = await registerViewer(admin, { viewerId: "viewer-bad", keys: devKeys, id: "reg-bad" });
   assert.equal(bad.ok, false);
-  assert.equal(bad.code, "bad_args");
+  assert.equal(bad.error.code, "bad_args");
 
   const keys = genViewerKeys();
   const ok = await registerViewer(admin, { viewerId: "viewer-web-2", keys, id: "reg-2" });
@@ -115,13 +116,13 @@ test("registration validation: Ed25519 viewer sign key rejected; active re-key r
   const other = genViewerKeys();
   const rekey = await registerViewer(admin, { viewerId: "viewer-web-2", keys: other, id: "reg-3" });
   assert.equal(rekey.ok, false);
-  assert.equal(rekey.code, "device_mismatch");
+  assert.equal(rekey.error.code, "device_mismatch");
 
   // Registration without any admin proof is refused.
-  admin.send({ type: "viewer_register", id: "reg-4", viewerId: "viewer-x", signPub: other.signPub, boxPub: other.boxPub });
-  const denied = await admin.type("ack", (f) => f.id === "reg-4");
+  admin.send(viewerChange(admin, "viewers.register", "reg-4", undefined, { viewerId: "viewer-x", signPub: other.signPub, boxPub: other.boxPub }));
+  const denied = await admin.type("result", (f) => f.id === "reg-4");
   assert.equal(denied.ok, false);
-  assert.equal(denied.code, "admin_required");
+  assert.equal(denied.error.code, "admin_required");
 });
 
 test("forged viewer signature rejected (auth_failed); unknown fingerprint rejected pre-challenge", async (t) => {
@@ -154,11 +155,11 @@ test("revoked viewer: live connection dropped, key login refused with device_rev
   const { conn } = await viewerKeyAuth(relay, "viewer-web-4", keys);
   t.after(() => conn.close());
 
-  admin.send({ type: "viewer_revoke", id: "rev-1", adminToken: ADMIN_TOKEN, viewerId: "viewer-web-4" });
-  const ack = await admin.type("ack", (f) => f.id === "rev-1");
+  admin.send(revokeViewer(admin, "rev-1", ADMIN_TOKEN, "viewer-web-4"));
+  const ack = await admin.type("result", (f) => f.id === "rev-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   assert.equal(ack.data.ackRotationRequired, true);
-  assert.match(ack.data.hint, /ACK/);
+  assert.equal(ack.data.registration, reviewed(admin, "viewer-web-4"));
   assert.ok(ack.data.closed >= 1, "the live keyed connection must be dropped");
 
   const dropped = await conn.type("error", (f) => f.code === "device_revoked");
@@ -169,9 +170,9 @@ test("revoked viewer: live connection dropped, key login refused with device_rev
   assert.equal(again.result.code, "device_revoked");
   again.conn.close();
 
-  admin.send({ type: "list_viewers", id: "lv-9", adminToken: ADMIN_TOKEN });
-  const list = await admin.type("viewer_list", (f) => f.id === "lv-9");
-  const entry = list.viewers.find((v) => v.viewerId === "viewer-web-4");
+  admin.send(viewerList(admin, "lv-9", ADMIN_TOKEN));
+  const list = await admin.type("result", (f) => f.id === "lv-9");
+  const entry = list.data.viewers.find((v) => v.viewerId === "viewer-web-4");
   assert.ok(entry.revokedAt > 0);
 });
 
@@ -198,7 +199,7 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   assert.ok(ack.data.code, "a pair code must be issued");
 
   // Regression (live breakage): the web identity core signs the frame BEFORE
-  // any id exists; the transports (channel.raw / requestViewerList) stamp the
+  // any id exists; the client transports can stamp the
   // request id on afterwards. The relay must still verify the signature --
   // the id is a transport correlation handle, not signed intent.
   const preId = { ...issuePairing(relay, undefined, undefined, { name: "signed before transport id" }), ...proof() };
@@ -207,12 +208,12 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   assert.equal(ackT.ok, true, JSON.stringify(ackT));
   assert.ok(ackT.data.code, "a pair code must be issued");
 
-  // The exact flow that broke live: list_viewers signed without an id, the
-  // transport-stamped id echoed back on the viewer_list reply.
-  const lvShape = { type: "list_viewers", ...proof() };
+  // The exact flow that broke live: viewers.list signed without an id, the
+  // transport-stamped id echoed back on the query result.
+  const lvShape = { ...viewerList(va), ...proof() };
   va.send({ ...lvShape, id: "lv-sig-1", adminSig: adminSign(lvShape, adminKeys) });
-  const lv = await va.type("viewer_list", (f) => f.id === "lv-sig-1");
-  assert.ok(lv.viewers.some((v) => v.viewerId === "viewer-admin"));
+  const lv = await va.type("result", (f) => f.id === "lv-sig-1");
+  assert.ok(lv.data.viewers.some((v) => v.viewerId === "viewer-admin"));
 
   // Only the id sits outside the signature: a signature made over different
   // signed content (another name) is still rejected.
@@ -232,11 +233,11 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, "admin_required");
 
-  // viewer_revoke via adminSig also works (revoking the plain viewer). The signer is
+  // viewers.revoke via adminSig also works (revoking the plain viewer). The signer is
   // named by adminBy: on this frame viewerId is the revocation target, not the signer.
-  const rev = { type: "viewer_revoke", id: "rev-sig-1", viewerId: "viewer-plain", ...proof() };
+  const rev = { ...revokeViewer(va, "rev-sig-1", undefined, "viewer-plain", lv.data.viewers.find(v => v.viewerId === "viewer-plain").registration), ...proof() };
   va.send({ ...rev, adminSig: adminSign(rev, adminKeys) });
-  const revAck = await va.type("ack", (f) => f.id === "rev-sig-1");
+  const revAck = await va.type("result", (f) => f.id === "rev-sig-1");
   assert.equal(revAck.ok, true, JSON.stringify(revAck));
   assert.equal(revAck.data.ackRotationRequired, true);
 });
@@ -947,8 +948,8 @@ for (const resolution of ["disconnect", "revoke"]) {
     assert.equal(b.frames.some(f => f.type === "content_key_request"), false);
     if (resolution === "disconnect") b.close();
     else {
-      admin.send({ type: "viewer_revoke", viewerId: b.viewerId, adminToken: ADMIN_TOKEN, id: "revoke" });
-      assert.ok((await admin.type("ack", f => f.id === "revoke")).ok);
+      admin.send(revokeViewer(admin, "revoke", ADMIN_TOKEN, b.viewerId));
+      assert.ok((await admin.type("result", f => f.id === "revoke")).ok);
     }
     const request = await a.type("content_key_request");
     assert.equal(request.from, keyFingerprint(keys.signPub));
@@ -1085,7 +1086,7 @@ test("viewer login and live permissions follow the saved role on every connectio
     await Promise.all([keyBarrier(other), keyBarrier(admin)]);
     for (const connection of [other, admin]) assert.ok(!connection.frames.some(role));
   }
-  assert.equal((await setRole("true", "invalid")).code, "bad_args");
+  assert.equal((await setRole("true", "invalid")).error.code, "bad_args");
   assert.ok((await setRole(true, "promote")).ok);
   await expectRole(true);
   const promoted = await viewerKeyAuth(relay, viewerId, keys);
@@ -1094,15 +1095,15 @@ test("viewer login and live permissions follow the saved role on every connectio
   owned.push(promoted.conn);
   assert.ok((await setRole(true, "unchanged")).ok);
   const list = (conn, id) => {
-    const data = { type: "list_viewers", id, adminBy: viewerId, adminTs: Date.now(), adminNonce: crypto.randomUUID() };
+    const data = { ...viewerList(conn, id), adminBy: viewerId, adminTs: Date.now(), adminNonce: crypto.randomUUID() };
     conn.send({ ...data, adminSig: adminSign(data, keys) });
   };
   list(owned[0], "before-change");
-  await owned[0].type("viewer_list", frame => frame.id === "before-change");
+  await owned[0].type("result", frame => frame.id === "before-change");
   assert.ok((await setRole(false, "demote")).ok);
   list(owned[0], "after-change");
-  const denied = await owned[0].type("ack", f => f.id === "after-change");
-  assert.equal(denied.code, "admin_required");
+  const denied = await owned[0].type("result", f => f.id === "after-change");
+  assert.equal(denied.error.code, "admin_required");
   await expectRole(false);
   for (const conn of owned) assert.equal(conn.frames.filter(role).length, conn === promoted.conn ? 1 : 2);
 });
@@ -1113,12 +1114,12 @@ test("re-registration following revocation starts without the prior admin role o
   const admin = await control(t, relay);
   const viewerId = "replaceable";
   assert.ok((await registerViewer(admin, { viewerId, keys: genViewerKeys(), admin: true, id: "first" })).ok);
-  admin.send({ type: "viewer_revoke", id: "revoke", viewerId, adminToken: ADMIN_TOKEN });
-  assert.ok((await admin.type("ack", f => f.id === "revoke")).ok);
+  admin.send(revokeViewer(admin, "revoke", ADMIN_TOKEN, viewerId));
+  assert.ok((await admin.type("result", f => f.id === "revoke")).ok);
   const keys = genViewerKeys();
-  admin.send({ type: "viewer_register", id: "fresh", viewerId, adminToken: ADMIN_TOKEN,
-    signPub: keys.signPub, boxPub: keys.boxPub });
-  const saved = await admin.type("ack", f => f.id === "fresh");
+  admin.send(viewerChange(admin, "viewers.register", "fresh", ADMIN_TOKEN, { viewerId,
+    signPub: keys.signPub, boxPub: keys.boxPub }));
+  const saved = await admin.type("result", f => f.id === "fresh");
   assert.ok(saved.ok);
   assert.equal(saved.data.admin, false);
   const auth = await viewerKeyAuth(relay, viewerId, keys);
@@ -1138,13 +1139,13 @@ test("a temporarily unreadable viewer roster requests retry, preserves identity 
   const valid = fs.readFileSync(file);
   fs.appendFileSync(file, '{"kind":"viewer","id":"incomplete"}\n');
   const damaged = fs.readFileSync(file);
-  for (const type of ["list_viewers", "viewer_revoke"]) {
-    admin.send({ type, viewerId, id: type, adminToken: ADMIN_TOKEN });
-    const ack = await admin.type("ack", f => f.id === type);
-    assert.equal(ack.code, "server_error");
-    assert.ok(!admin.frames.some(f => f.type === "viewer_list"));
+  for (const frame of [viewerList(admin, "read", ADMIN_TOKEN), revokeViewer(admin, "write", ADMIN_TOKEN, viewerId)]) {
+    admin.send(frame);
+    const result = await admin.type("result", f => f.id === frame.id);
+    assert.equal(result.error.code, "server_error");
+    assert.ok(!admin.frames.some(f => f.op === "viewers.list" && f.ok));
   }
-  assert.equal((await registerViewer(admin, { viewerId: "other", keys: genViewerKeys(), id: "blocked" })).code, "server_error");
+  assert.equal((await registerViewer(admin, { viewerId: "other", keys: genViewerKeys(), id: "blocked" })).error.code, "server_error");
   for (let i = 0; i < 2; i++) {
     const { conn, result } = await viewerKeyAuth(relay, viewerId, keys);
     t.after(() => conn.close());
@@ -1179,8 +1180,8 @@ for (const action of ["demote", "revoke"]) {
       assert.ok((await registerViewer(admin, { viewerId, keys, admin: false, id: action })).ok);
       await conn.type("update", f => f.op === "viewer.access" && !f.data.viewerAdmin);
     } else {
-      admin.send({ type: "viewer_revoke", id: action, adminToken: ADMIN_TOKEN, viewerId });
-      assert.ok((await admin.type("ack", f => f.id === action)).ok);
+      admin.send(revokeViewer(admin, action, ADMIN_TOKEN, viewerId));
+      assert.ok((await admin.type("result", f => f.id === action)).ok);
     }
     const use = async offer => {
       const pc = client(relay.localPort);
@@ -1193,3 +1194,128 @@ for (const action of ["demote", "revoke"]) {
     assert.equal((await use(other)).ok, true);
   });
 }
+
+function submitViewerFrame(peer, frame) {
+  peer.send(frame);
+  return peer.type("result", f => f.id === frame.id);
+}
+
+test("a delayed revocation cannot apply to a fresh viewer registration, including after a lost reply", async t => {
+  const relay = await boot({ requireAdminForCommands: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.__dir, { recursive: true, force: true }); });
+  const admin = await control(t, relay);
+  const other = await control(t, relay);
+  const viewerId = "desk";
+  const first = genViewerKeys();
+  const request = viewerChange(admin, "viewers.register", "start", ADMIN_TOKEN, {
+    viewerId, signPub: first.signPub, boxPub: first.boxPub, name: "Old", admin: true,
+  });
+  const saved = await submitViewerFrame(admin, request);
+  assert.ok(saved.ok);
+  const file = relay.index._viewersFile("admin");
+  const original = fs.statSync(file, { bigint: true });
+  const retry = await submitViewerFrame(other, { ...request, id: "retry" });
+  assert.deepEqual(retry.data, saved.data);
+  assert.equal((await submitViewerFrame(other, { ...request, id: "changed",
+    params: { ...request.params, admin: false } })).error.code, "idempotency_conflict");
+  assert.equal((await submitViewerFrame(other, { ...request, id: "no-credential", adminToken: undefined })).error.code, "admin_required");
+  const same = await submitViewerFrame(admin, { ...request, id: "same", idempotencyKey: crypto.randomUUID() });
+  assert.deepEqual(same.data, saved.data);
+  const before = fs.statSync(file, { bigint: true });
+  assert.equal(before.ino, original.ino);
+  assert.equal(before.mtimeNs, original.mtimeNs);
+  const retired = revokeViewer(admin, "retire", ADMIN_TOKEN, viewerId);
+  const delayed = revokeViewer(admin, "delayed", ADMIN_TOKEN, viewerId);
+  const done = await submitViewerFrame(other, retired);
+  assert.ok(done.ok);
+  assert.equal(done.data.ackRotationRequired, true);
+  const next = genViewerKeys();
+  const fresh = await submitViewerFrame(other, viewerChange(other, "viewers.register", "again", ADMIN_TOKEN,
+    { viewerId, signPub: next.signPub, boxPub: next.boxPub }));
+  assert.notEqual(fresh.data.registration, saved.data.registration);
+  assert.equal(fresh.data.admin, false);
+  const login = await viewerKeyAuth(relay, viewerId, next);
+  t.after(() => login.conn.close());
+  assert.ok(login.result.ok);
+  assert.equal((await submitViewerFrame(admin, delayed)).error.code, "access_changed");
+  assert.deepEqual((await submitViewerFrame(admin, { ...retired, id: "lost" })).data, done.data);
+  assert.equal((await submitViewerFrame(admin, { ...request, id: "old-register" })).error.code, "access_changed");
+  await keyBarrier(login.conn);
+  assert.equal(login.conn.ws.readyState, WebSocket.OPEN);
+  const active = relay.index.getViewerRow("admin", viewerId);
+  assert.equal(active.signPub, next.signPub);
+  assert.equal(active.revokedAt, null);
+  assert.equal(fs.readFileSync(file, "utf8").includes(fresh.data.registration), false);
+});
+
+test("a paged viewer list shares one verified revision while live presence changes independently", async t => {
+  const relay = await boot({ requireAdminForCommands: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.__dir, { recursive: true, force: true }); });
+  const admin = await control(t, relay);
+  const key = genViewerKeys();
+  for (let i = 1; i <= 5; i++) {
+    const { signPub, boxPub } = i === 5 ? key : genViewerKeys();
+    relay.index.upsertViewer("admin", { viewerId: "view-" + i, signPub, boxPub }, i);
+  }
+  const list = (id, params) => submitViewerFrame(admin, viewerList(admin, id, ADMIN_TOKEN, { limit: 2, ...params }));
+  const first = (await list("first")).data;
+  const cursor = first.nextCursor;
+  assert.equal(first.total, 5);
+  assert.equal(first.offset, 0);
+  assert.equal(cursor, first.revision + ".2");
+  assert.deepEqual(first.viewers.map(v => v.viewerId), ["view-5", "view-4"]);
+  assert.equal(first.viewers[0].online, false);
+  assert.deepEqual(Object.keys(first.viewers[0]).sort(),
+    ["admin", "createdAt", "keyFp", "name", "online", "registration", "revokedAt", "viewerId"]);
+  assert.ok(!JSON.stringify(first).includes(key.boxPub));
+  const { conn } = await viewerKeyAuth(relay, "view-5", key);
+  t.after(() => conn.close());
+  const again = (await list("again")).data;
+  assert.equal(again.viewers[0].online, true);
+  assert.equal(again.viewers[0].registration, first.viewers[0].registration);
+  assert.equal(again.nextCursor, cursor);
+  const second = (await list("second", { cursor })).data;
+  assert.equal(second.offset, 2);
+  assert.deepEqual(second.viewers.map(v => v.viewerId), ["view-3", "view-2"]);
+  const end = (await list("end", { cursor: second.nextCursor })).data;
+  assert.equal(end.nextCursor, null);
+  assert.equal(end.viewers[0].viewerId, "view-1");
+  assert.equal((await list("offset", { cursor: first.revision + ".5" })).error.code, "stale_cursor");
+  assert.equal((await list("malformed", { cursor: first.revision + ".01" })).error.code, "bad_args");
+  assert.equal((await list("over", { limit: 65 })).error.code, "bad_args");
+  assert.equal((await list("old", { ifBoot: "previous" })).error.code, "stale_generation");
+  assert.equal((await list("other", { ifAccountId: "wrong" })).error.code, "session_switched");
+  const change = { viewerId: "view-5", signPub: key.signPub, boxPub: key.boxPub, admin: true };
+  const amend = (id, data) => submitViewerFrame(admin, viewerChange(admin, "viewers.register", id, ADMIN_TOKEN, data));
+  assert.equal((await amend("without-review", change)).error.code, "access_changed");
+  const ifRegistration = first.viewers[0].registration;
+  const promoted = (await amend("promote", { ...change, ifRegistration })).data;
+  assert.notEqual(promoted.registration, ifRegistration);
+  assert.equal((await amend("stale-edit", { ...change, ifRegistration, name: "Stale" })).error.code, "access_changed");
+  assert.equal((await list("stale", { cursor })).error.code, "stale_cursor");
+  const updated = (await list("updated")).data;
+  assert.equal(updated.viewers[0].admin, true);
+  assert.equal(updated.viewers[1].registration, first.viewers[1].registration);
+  assert.notEqual(updated.revision, first.revision);
+});
+
+test("personal viewers use one management query and two mutations, even with unrestricted room commands", async t => {
+  const relay = await boot({ requireAdminForCommands: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.__dir, { recursive: true, force: true }); });
+  const admin = await control(t, relay);
+  const viewerId = "reading";
+  const keys = genViewerKeys();
+  const saved = await registerViewer(admin, { viewerId, keys, id: "test" });
+  assert.ok(saved.ok);
+  for (const frame of [viewerList(admin, "denied"), revokeViewer(admin, "denied-write", undefined, viewerId)]) {
+    assert.equal((await submitViewerFrame(admin, frame)).error.code, "admin_required");
+  }
+  for (const type of ["viewer_register", "viewer_revoke", "list_viewers"]) {
+    admin.send({ type, viewerId, adminToken: ADMIN_TOKEN, id: type });
+    const result = await admin.type("error", f => f.id === type);
+    assert.equal(result.code, "unknown_type");
+  }
+  const page = await submitViewerFrame(admin, viewerList(admin, "check", ADMIN_TOKEN));
+  assert.equal(page.data.viewers[0].registration, saved.data.registration);
+  assert.equal(page.data.viewers[0].revokedAt, null);
+});

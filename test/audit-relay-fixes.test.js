@@ -516,11 +516,10 @@ test("H-6: adminSig rejected on viewerToken-only socket; adminTs/adminNonce repl
   t.after(() => tokV.close());
 
   const adminKeys = genViewerKeys();
-  tokV.send({
-    type: "viewer_register", id: "reg-h6", adminToken: ADMIN_TOKEN,
-    viewerId: "v-admin-h6", signPub: adminKeys.signPub, boxPub: adminKeys.boxPub, admin: true,
-  });
-  assert.equal((await tokV.type("ack", (f) => f.id === "reg-h6")).ok, true);
+  tokV.send({ type: "mutation", op: "viewers.register", id: "reg-h6", adminToken: ADMIN_TOKEN, idempotencyKey: crypto.randomUUID(),
+    params: { ifBoot: relay.rooms.boot, ifAccountId: "admin", viewerId: "v-admin-h6",
+      signPub: adminKeys.signPub, boxPub: adminKeys.boxPub, admin: true } });
+  assert.equal((await tokV.type("result", (f) => f.id === "reg-h6")).ok, true);
 
   // Token-only viewer trying to replay a valid adminSig with adminBy -> MUST fail!
   const replayOnToken = { ...issuePairing(relay, undefined, undefined, { name: "wrong connection" }), adminBy: "v-admin-h6",
@@ -927,8 +926,9 @@ test("M-4: closing one connection of a multi-connection device does not drop the
   await sleep(120);
 
   const viewKeys = genViewerKeys();
-  admin.send({ type: "viewer_register", id: "reg-m4", adminToken: ADMIN_TOKEN, viewerId: "v-m4", signPub: viewKeys.signPub, boxPub: viewKeys.boxPub });
-  assert.equal((await admin.type("ack", (f) => f.id === "reg-m4")).ok, true);
+  admin.send({ type: "mutation", op: "viewers.register", id: "reg-m4", adminToken: ADMIN_TOKEN, idempotencyKey: crypto.randomUUID(),
+    params: { ifAccountId: "admin", ifBoot: relay.rooms.boot, viewerId: "v-m4", signPub: viewKeys.signPub, boxPub: viewKeys.boxPub } });
+  assert.equal((await admin.type("result", (f) => f.id === "reg-m4")).ok, true);
   const { v: keyV, auth } = await keyAuthViewer(relay, "v-m4", viewKeys);
   t.after(() => keyV.close());
   assert.equal(auth.ackFp, FP_A, "remaining active connection's ackFp must survive sibling disconnect");

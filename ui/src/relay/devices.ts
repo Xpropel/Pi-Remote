@@ -93,11 +93,6 @@ export class RelayError extends Error {
   }
 }
 
-/** Viewer roster read rejected: preserve RelayError when relay supplied an error code (Settings checks code for "admin only"), else message only. */
-export function viewerListRefusal(reason: string, code?: unknown): Error {
-  return typeof code === "string" && code ? new RelayError(code, reason) : new Error(reason)
-}
-
 /** room.dialogs (P9 A) single pending dialog summary: carries aggregation fields only, no options/message/prefill body. */
 export type RoomWaiting = {
   dialogId: string

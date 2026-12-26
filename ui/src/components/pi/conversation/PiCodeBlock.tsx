@@ -1,10 +1,11 @@
-import { Fragment, memo, useEffect, useRef, useState } from "react"
+import { createContext, Fragment, memo, useContext, useEffect, useRef, useState, type RefObject } from "react"
 import { GhostIconButton, SyntaxHighlight } from "@/components/kit"
 import { Check, Copy } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { usePiStatic } from "@/components/pi/shared/layers"
-import { highlightLabelOf, highlightRouteOf, type HighlightLine } from "@/pi/model/highlight"
-import { useCachedHighlightLines } from "./useCachedHighlightLines"
+import { canHighlightSource, highlightLabelOf, highlightRouteOf, type HighlightLine } from "@/pi/model/highlight"
+import { observeTranscript } from "./observeTranscript"
+import { useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { T_SECONDARY } from "./styles"
@@ -75,15 +76,43 @@ function foldedCode(text: string, rows: number): string | null {
   return end < 0 ? text : text.slice(0, end)
 }
 
-const CodeLines = memo(function CodeLines({ text, lang, streaming }: { text: string; lang: string; streaming?: boolean }) {
+// Defer only token decoration. The unmodified code, heading and controls
+// remain in the document immediately, including for find and screen readers.
+export const DeferredCodeHighlight = createContext(false)
+type CodeBox = RefObject<HTMLDivElement | null>
+
+function useNearCode(box: CodeBox, useful: boolean) {
+  const deferred = useContext(DeferredCodeHighlight)
+  const [ready, setReady] = useState(() => !deferred || typeof IntersectionObserver === "undefined")
+  useEffect(() => {
+    const el = box.current
+    if (!el || ready || !useful) return
+    const root = el.closest<HTMLElement>("[data-pi-scroller],[data-cw-scroller]")
+    if (!root) { setReady(true); return }
+    return observeTranscript(root, el, near => { if (near) setReady(true) })
+  }, [box, ready, useful])
+  return ready
+}
+
+const CodeLines = memo(function CodeLines({ box, text, lang, streaming }: { box: CodeBox; text: string; lang: string; streaming?: boolean }) {
   const route = highlightRouteOf(lang)
   // Minified files and very large expanded fences are still selectable and
   // searchable. Avoid creating a DOM element for every token on a phone.
-  const highlight = text.length <= 32 * 1024
+  const eligible = canHighlightSource(text, lang)
+  const near = useNearCode(box, eligible && route.via !== "plain")
+  const highlight = near && eligible
   const viaShiki = route.via === "shiki" && !streaming && highlight
   const shiki = useCachedHighlightLines(viaShiki ? text : null, viaShiki ? route.lang : null)
-  if (highlight && route.via === "kit") return <SyntaxHighlight block code={text} lang={route.lang} />
-  if (!shiki) return <code className={PLAIN_CODE}>{text}</code>
+  const paint = useCodeColors(box, highlight && (route.via === "kit" || !!shiki))
+  if (eligible && route.via === "kit") {
+    if (paint) return <SyntaxHighlight block code={text} lang={route.lang} />
+    return (
+      <code className={cn(PLAIN_CODE, "text-[length:var(--cw-diff-code-size,var(--cw-text-code-block))] leading-[var(--cw-diff-row-h,var(--cw-leading-code))]")}>
+        {text}
+      </code>
+    )
+  }
+  if (!paint || !shiki) return <code className={PLAIN_CODE}>{text}</code>
   return (
     <code data-highlight="shiki" className={PLAIN_CODE}>
       {shiki.map((line, i) => (
@@ -103,6 +132,7 @@ const CodeLines = memo(function CodeLines({ text, lang, streaming }: { text: str
  */
 export function PiCodeBlock({ code: text, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
   const isStatic = usePiStatic(staticProp)
+  const box = useRef<HTMLDivElement>(null)
   const peek = foldedCode(text, foldAfter)
   const foldable = peek !== null
   const [open, setOpen] = useState(false)
@@ -141,9 +171,10 @@ export function PiCodeBlock({ code: text, lang = "plain", foldAfter = 12, copied
       <div className="relative">
         <div
           className={CODE_SCROLL}
+          ref={box}
           style={clipped ? { maxHeight: `calc(8px + ${foldAfter} * var(--cw-leading-code) + ${CARD_PEEK}px)`, overflowY: "hidden" } : undefined}
         >
-          <CodeLines text={clipped ? peek : text} lang={lang} streaming={streaming} />
+          <CodeLines box={box} text={clipped ? peek : text} lang={lang} streaming={streaming} />
         </div>
         {clipped && <PiCardPeekFade />}
       </div>

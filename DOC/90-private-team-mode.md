@@ -181,7 +181,9 @@ The server asks for the acting member’s own key to confirm administrative writ
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
 - A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
 
-Filter tasks by status on the current page. Turning a page keeps the filter. When you return from a full request, the app restores the selected task if it is still on that page.
+Search by session title across all pages of a task list. In **Reviews** you can also enter the requester's name. To recover a missed scheduled request, open **History**, choose **Missed** under **Status** and enter part of the session title. The search excludes prompts and rejection reasons. Use **Clear search** and choose **All** to see the whole list again.
+
+Turning a page keeps your filters. When you return from a full request, the app restores the selected task if it is still on that page.
 
 ### Check usage
 

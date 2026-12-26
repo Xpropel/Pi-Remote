@@ -4,13 +4,13 @@ const day = 86_400_000
 const full = "完整的任务说明 · Project delivery notes\n".repeat(480)
 const encoder = new TextEncoder()
 let latest = 80
-const states = ["failed", "rejected", "interrupted", "missed"] as const
+const states = ["failed", "rejected", "failed", "interrupted", "failed", "missed"] as const
 function item(seq: number): Pending {
   const long = seq === 64
   const preview = long ? full.slice(0, 300) : "任务 " + seq + " · Plan the release, compare estimates and check the data with the team."
   return {
     id: String(seq), revision: 1, seq, threadId: "plans", title: "Release " + seq, author: "小白",
-    own: true, memberId: "local", state: states[seq % 4], issue: null,
+    own: true, memberId: "local", state: states[seq % states.length], issue: null,
     preview, promptBytes: encoder.encode(long ? full : preview).length, due: null, updated: null, created: now - (80 - seq) * 1000,
   }
 }
@@ -19,14 +19,20 @@ export function addHistory(amount: number) { latest += amount }
 const pending = ["running", "queued"].map((state, index) => ({
   ...item(102 - index), threadId: "notes", state,
 }))
-export function taskData(key: string, taskId?: string, query: { before?: string; days?: string } = {}) {
+export function taskData(key: string, taskId?: string, query: { before?: string; after?: string; state?: string; days?: string } = {}) {
   taskReads.push(key)
   if (key === "summary") return { projectId: "Studio", total: latest + pending.length, pending, history: latest, reviews: 0 }
   if (key === "active") return { total: pending.length, items: pending, page: {} }
   if (key === "history") {
-    const start = query.before ? Number(query.before) : latest
-    const length = Math.min(start, 40)
-    return { total: latest, items: Array.from({ length }, (_, i) => item(start - i)), page: { next: start > length ? String(start - length) : null, previous: query.before ? "first" : null } }
+    const rows = Array.from({ length: latest }, (_, i) => item(latest - i))
+      .filter(row => !query.state || row.state === query.state)
+    const start = query.before ? rows.findIndex(row => row.seq < Number(query.before))
+      : query.after ? Math.max(0, rows.findIndex(row => row.seq <= Number(query.after)) - 40) : 0
+    const items = rows.slice(start, start + 40)
+    return { total: rows.length, items, page: {
+      next: start + items.length < rows.length ? items.at(-1)?.id : null,
+      previous: start > 0 ? items[0]?.id : null,
+    } }
   }
   if (key === "task") return { ...item(Number(taskId)), projectId: "Studio" }
   if (key === "taskPrompt") return { taskId, revision: 1, threadId: "plans", projectId: "Studio", prompt: full, reviewId: null }

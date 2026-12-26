@@ -35,11 +35,17 @@ function pageValid(data: { items: unknown[]; page: Page; total?: number }, { que
 function descending(rows: { seq: number }[]) {
   return rows.every((item, i) => !i || item.seq < rows[i - 1].seq)
 }
+export function taskMatches(row: TaskItem, term: string, review: boolean) {
+  return !term || searchKey(row.title).includes(term) || (review && searchKey(row.author).includes(term))
+}
 function tasks<K extends "active" | "reviews" | "history">(section: K): Validate<K> {
   return (data, c) => {
     if (data.projectId !== c.params.projectId || !pageValid(data, c) || !unique(data.items) || !descending(data.items)) return false
+    const term = typeof c.query.q === "string" ? searchKey(c.query.q) : ""
     return data.items.every((row: TaskItem) => {
       if (row.own !== (row.memberId === c.account?.id)) return false
+      if (c.query.state && row.state !== c.query.state) return false
+      if (!taskMatches(row, term, section === "reviews")) return false
       if (row.rejectionReason && (section !== "history" || !row.own || row.state !== "rejected")) return false
       const size = utf8Length(row.preview)
       if (row.promptBytes <= limits.taskPreviewBytes ? size !== row.promptBytes : size < limits.taskPreviewBytes - 3) return false

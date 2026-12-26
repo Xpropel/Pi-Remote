@@ -293,6 +293,15 @@ test("runtime validation refuses wrong identities, impossible grants, mixed page
   const tasks = { ...params, items: [item], total: 1, page }
   payload = tasks
   assert.deepEqual(await client.read("active", params), tasks)
+  assert.deepEqual(await client.read("active", params, { q: " oNE ", state: "queued" }), tasks)
+  for (const query of [{ q: "Owner" }, { q: "Test" }, { state: "running" }]) {
+    await assert.rejects(client.read("active", params, query), invalid)
+  }
+  payload = { ...tasks, items: [{ ...item, own: false, memberId: wrong, author: "Élise", state: "approval" }] }
+  assert.deepEqual(await client.read("reviews", params, { q: "e\u0301LISE" }), payload)
+  await assert.rejects(client.read("reviews", params, { q: "Test" }), invalid)
+  payload = { ...tasks, items: [{ ...item, state: "failed" }] }
+  await assert.rejects(client.read("history", params, { state: "missed" }), invalid)
   await reject("active", params, {}, { ...tasks, total: -1 }, { ...tasks, projectId: wrong },
     { ...tasks, items: [{ ...item, memberId: wrong }] }, { ...tasks, page: { ...page, next: "still-more" } },
     { ...tasks, total: 2, items: [item, { ...item, id: wrong }] })

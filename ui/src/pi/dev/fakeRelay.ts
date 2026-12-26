@@ -238,8 +238,8 @@ function defaults(): Relay {
     exportViewerAck: async () => null,
     importViewerAck: resolved,
     markViewerBackup: resolved,
-    listViewers: async () => [],
-    revokeViewer: resolved,
+    listViewers: async () => ({ accountId: "demo", boot: "preview", offset: 0, total: 0, nextCursor: null, viewers: [], revision: "0".repeat(32) }),
+    revokeViewer: async (viewerId, registration) => ({ accountId: "demo", boot: "preview", viewerId, registration, closed: 0, ackRotationRequired: true }),
     revokeDevice: resolved,
     subscribeShellEvents: () => () => {},
   }

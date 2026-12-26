@@ -66,7 +66,7 @@ function readHeader(fd, size) {
   return null;
 }
 
-function* contents(file, stat, strict = false, admit, pauseBetweenReads = false) {
+function* contents(file, stat, strict = false, admit, pauseBetweenReads = false, index) {
   const fd = open(file, stat);
   try {
     const size = Number(stat.size);
@@ -80,6 +80,13 @@ function* contents(file, stat, strict = false, admit, pauseBetweenReads = false)
       if (!n) throw new Error("Session changed during read");
       offset += n;
       if (offset < size) yield pauseBetweenReads;
+    }
+    if (index) {
+      // The regular parser is faster for dense small records. Hash the
+      // exact original bytes here, before any decoding or normalization.
+      const hash = createHash("sha256").update(bytes.subarray(0, CHUNK));
+      const first = hash.copy().digest("hex");
+      index.next = { stat: fs.fstatSync(fd), first, digest: hash.update(bytes.subarray(CHUNK)).digest("hex") };
     }
     check(fd, stat);
     return strict ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString("utf8");
@@ -149,52 +156,110 @@ function stringsCost(fields) {
   return cost;
 }
 
+// Construct a checkpoint without modifying the one another caller may
+// be using. Only commit() adopts the IDs from a completed continuation.
+function checkpoint(file, stamp, next) {
+  const { parsed, stat, digest, first, retained, linear } = next;
+  const { id, cwd, timestamp, parentSession } = parsed.header;
+  const header = { type: "session", id, cwd, timestamp, parentSession };
+  const { entries, byId, leafId, name, endsWithNewline } = parsed;
+  const models = linear?.models;
+  const base = 4096 + stringsCost([file, id, cwd, timestamp, parentSession, leafId, name,
+      models?.lastModel?.provider, models?.lastModel?.modelId, models?.lastThinkingLevel,
+      models?.lastModelChange?.provider, models?.lastModelChange?.modelId]);
+  let rows = retained?.rows || 0;
+  if (linear) {
+    // Dense medium previews read sequentially. Keep just the active
+    // totals and IDs for the next append. Retain no raw message objects.
+    if (!retained?.linear) rows = 0;
+    for (const key of byId.keys()) {
+      rows += 96 + 2 * key.length;
+      if (key.length > 4096 || rows + base > INDEX_LIMIT) return;
+    }
+    linear.models = JSON.parse(JSON.stringify(models));
+  } else {
+    if (!parsed.streamed) return;
+    for (let i = retained?.parsed.entries?.length || 0; i < entries.length; i++) {
+      const e = entries[i], m = e.message;
+      // A malformed metadata field could itself be a large object.
+      rows += 512 + (e[position].images?.length || 0) * 96 +
+        stringsCost([e.type, e.id, e.timestamp, e.parentId, e.provider, e.modelId, e.thinkingLevel,
+          m?.role, m?.provider, m?.modelId, m?.thinkingLevel]);
+      if (rows + base > INDEX_LIMIT) return;
+      if (e.summary) e.summary = undefined;
+    }
+  }
+  const weight = rows + base;
+  if (weight > INDEX_LIMIT) return;
+  return { stamp, stat, digest, first, rows, weight, usedAt: performance.now(),
+    firstUser: linear ? undefined : next.firstUser, linear,
+    parsed: { streamed: true, header, ...(!linear && { entries, byId }), leafId,
+      name: JSON.parse(JSON.stringify(name)), endsWithNewline } };
+}
+
 class SessionIndexes {
-  constructor(tag) {
+  constructor(tag, policy, sources) {
     this.tag = tag;
+    this.policy = policy;
+    this.sources = sources;
     this.entries = new Map();
     this.bytes = 0;
+    this.scratch = null;
+  }
+  static sequentialPreview(messages) {
+    return messages > 128;
+  }
+  static estimate(messages) {
+    // This is an admission hint only. Account for the fixed metadata
+    // and typical strings. Commit still charges every row and span.
+    return 4096 + messages * (SessionIndexes.sequentialPreview(messages) ? 128 : 640);
+  }
+  // Do not churn every offset map when several terminals outnumber
+  // the cache. A new medium log can displace a cold index on demand.
+  canLearn(file, cost, batch) {
+    if (this.entries.has(file)) return true;
+    if (batch > INDEX_FILES || cost > INDEX_LIMIT) return false;
+    if (this.entries.size < INDEX_FILES && this.bytes + cost <= INDEX_LIMIT) return true;
+    return performance.now() - this.entries.values().next().value.usedAt >= 60000;
   }
   delete(file) {
     const current = this.entries.get(file);
     if (current) {
       this.entries.delete(file);
       this.bytes -= current.weight;
+      if (!this.entries.size) this.scratch = null;
     }
   }
-  begin(file, previousStamp, stamp) {
+  begin(file, previousStamp, stamp, batch = 0) {
     const existing = this.entries.get(file);
     const prior = existing?.stamp === previousStamp ? existing : null;
     if (prior) {
+      prior.usedAt = performance.now();
       this.entries.delete(file);
       this.entries.set(file, prior);
     }
-    const index = { prior, unchanged: previousStamp === stamp, next: null };
+    const index = { prior, unchanged: previousStamp === stamp, next: null, pool: this };
     index.commit = () => {
       // An older preview can finish after this file was replaced or
       // removed. Its in-memory checkpoint must not replace a newer one.
       if (!index.next || this.entries.get(file) !== existing) return;
-      const { parsed, stat, digest, first, retained } = index.next;
-      const { id, cwd, timestamp, parentSession } = parsed.header;
-      const header = { type: "session", id, cwd, timestamp, parentSession };
-      const { entries, byId, leafId, name, endsWithNewline } = parsed;
-      let rows = retained?.rows || 0;
-      const base = 4096 + stringsCost([file, id, cwd, timestamp, parentSession, leafId, name]);
-      for (let i = retained?.parsed.entries.length || 0; i < entries.length; i++) {
-        const e = entries[i], m = e.message;
-        // A malformed metadata field could itself be a large object.
-        rows += 512 + (e[position].images?.length || 0) * 96 + stringsCost([e.type, e.id, e.timestamp, e.parentId, e.provider, e.modelId, e.thinkingLevel,
-          m?.role, m?.provider, m?.modelId, m?.thinkingLevel]);
-        if (rows + base > INDEX_LIMIT) return;
-        if (e.summary) e.summary = undefined;
-      }
-      const weight = rows + base;
-      if (weight > INDEX_LIMIT) return;
+      const entry = checkpoint(file, stamp, index.next);
+      index.weight = entry?.weight ?? INDEX_LIMIT + 1;
+      if (!entry || (batch && !existing && !this.canLearn(file, entry.weight, batch))) return;
+      const scratch = this.scratch;
       this.delete(file);
-      while (this.entries.size >= INDEX_FILES || this.bytes + weight > INDEX_LIMIT) this.delete(this.entries.keys().next().value);
-      this.entries.set(file, { stamp, stat, digest, first, rows, weight,
-        parsed: { streamed: true, header, entries, byId, leafId, name: JSON.parse(JSON.stringify(name)), endsWithNewline } });
-      this.bytes += weight;
+      if (entry.linear) {
+        // Move the verified ID set only once the previous slot is retired.
+        const ids = index.next.retained?.linear?.ids ?? new Set();
+        for (const key of index.next.parsed.byId.keys()) ids.add(key);
+        entry.linear.ids = ids;
+      }
+      while (this.entries.size >= INDEX_FILES || this.bytes + entry.weight > INDEX_LIMIT) {
+        this.delete(this.entries.keys().next().value);
+      }
+      this.entries.set(file, entry);
+      this.bytes += entry.weight;
+      this.scratch = this.bytes + CHUNK <= INDEX_LIMIT ? scratch : null;
     };
     return index;
   }
@@ -203,8 +268,21 @@ class SessionIndexes {
 // File growth is not evidence of append. Confirm every old byte from
 // the already checked descriptor before reusing even one parent link.
 // A mismatch simply falls back to the ordinary full parser.
-function* prefixMatches(fd, prior, hash) {
-  const buf = Buffer.allocUnsafe(CHUNK);
+function* prefixMatches(fd, prior, hash, pool) {
+  if (!pool) return yield* verifyPrefix(fd, prior, hash, Buffer.allocUnsafe(CHUNK));
+  // A group of busy terminals would otherwise allocate a full chunk
+  // per write. Loan one scratch buffer per host. An in-flight buffer
+  // never belongs to the cache, including on errors and cancellation.
+  const bytes = pool.scratch || Buffer.allocUnsafe(CHUNK);
+  pool.scratch = null;
+  try { return yield* verifyPrefix(fd, prior, hash, bytes); }
+  finally {
+    bytes.fill(0);
+    if (pool.entries.size && pool.bytes + CHUNK <= INDEX_LIMIT) pool.scratch = bytes;
+  }
+}
+
+function* verifyPrefix(fd, prior, hash, buf) {
   for (let offset = 0; offset < prior.stat.size;) {
     const n = fs.readSync(fd, buf, 0, Math.min(buf.length, prior.stat.size - offset), offset);
     if (!n) throw new Error("Session file changed while checking previous content");
@@ -218,10 +296,21 @@ function* prefixMatches(fd, prior, hash) {
   return hash.copy().digest("hex") === prior.digest;
 }
 
-function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index, admit }) {
-  if (strict) index = null;
+function continuesBranch(prior, entries, byId, leafId) {
+  let parent = prior.parsed.leafId;
+  for (const entry of entries) {
+    if (entry.type === "leaf" || !entry.id || entry.parentId !== parent ||
+        prior.linear.ids.has(entry.id) || byId.get(entry.id) !== entry) return false;
+    parent = entry.id;
+  }
+  return parent === leafId;
+}
+
+function* scan(file, observed, options) {
+  const { strict, textOf, clipPreview, perMessage, admit } = options;
+  const index = strict ? null : options.index;
   const prior = index?.prior;
-  if (index?.unchanged && prior && sameVersion(stat, prior.stat)) {
+  if (index?.unchanged && prior && !prior.linear && sameVersion(observed, prior.stat)) {
     if (admit && !admit(prior.parsed.header)) return null;
     return prior.parsed;
   }
@@ -281,17 +370,25 @@ function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index, adm
     entries.push(entry);
   };
   let carry = [], span = 0, start = 0, last = 0;
-  const fd = open(file, stat);
+  const fd = open(file, observed);
+  let stat;
   try {
+    // Keep the original nanosecond observation for both file checks.
+    // Only the offset index needs numeric sizes and timestamps.
+    stat = typeof observed.size === "bigint" ? fs.fstatSync(fd) : observed;
     if (admit && !admit(readHeader(fd, stat.size)?.header ?? null)) return null;
-    if (hash && prior?.digest && prior.parsed.endsWithNewline && stat.size > prior.stat.size &&
+    const usable = !prior?.linear || (options.metadataOnly && stat.size <= LARGE &&
+      (index.reuseExcerpt || !prior.linear.hasFirstUser));
+    if (hash && prior?.digest && usable && prior.parsed.endsWithNewline && stat.size > prior.stat.size &&
         stat.dev === prior.stat.dev && stat.ino === prior.stat.ino) {
-      if (yield* prefixMatches(fd, prior, hash)) {
+      if (yield* prefixMatches(fd, prior, hash, index.pool)) {
         retained = prior;
         first = prior.first;
         ({ header, leafId, name } = prior.parsed);
-        entries = prior.parsed.entries.slice();
-        byId = new Map(prior.parsed.byId);
+        if (!prior.linear) {
+          entries = prior.parsed.entries.slice();
+          byId = new Map(prior.parsed.byId);
+        }
         start = prior.stat.size;
       } else hash = null;
     }
@@ -322,8 +419,13 @@ function* scan(file, stat, { strict, textOf, clipPreview, perMessage, index, adm
       yield;
     }
     if (span) consume(Buffer.concat(carry, span), start);
-    check(fd, stat);
+    check(fd, observed);
   } finally { fs.closeSync(fd); }
+  if (retained?.linear && !continuesBranch(retained, entries, byId, leafId)) {
+    // A new leaf, gap or duplicate ID requires the full parent walk.
+    index.prior = null;
+    return yield* scan(file, observed, options);
+  }
   if (!header) throw new Error("Missing Pi session header");
   const parsed = { header, entries, byId, labels, name, leafId, endsWithNewline: last === 10, streamed: true };
   if (index) index.next = { parsed, stat, first, digest: hash?.digest("hex"), retained };

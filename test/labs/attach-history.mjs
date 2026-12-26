@@ -27,16 +27,20 @@ const median = values => values.sort((a, b) => a - b)[Math.floor(values.length /
 function seed(file, cwd, kind, bytes) {
   const write = data => fs.appendFileSync(file, data, { mode: 0o600 })
   write(row({ type: "session", version: 3, id, cwd }))
-  const image = kind === "image"
+  const image = kind === "image", opening = kind === "longQuestion", dense = kind === "dense"
   const question = image ? [
     { type: "text", text: "question 0" },
     { type: "image", mimeType: "image/png", data: "A".repeat(bytes) },
-  ] : "question 0"
+  ] : "question 0" + (opening ? "x".repeat(bytes) : "")
   write(message("q", null, "user", question))
-  const count = kind === "blocks" ? 128 : 1
-  const output = "x".repeat(image ? 512 : Math.ceil(bytes / count))
-  for (let i = 0; i < count; i++) write(message("t" + i, i ? "t" + (i - 1) : "q", "toolResult", output))
+  const count = dense ? Math.ceil(bytes / 256) : kind === "blocks" ? 128 : 1
+  const output = "x".repeat(dense ? 108 : image || opening ? 512 : Math.ceil(bytes / count))
+  for (let i = 0; i < count; i++) {
+    const role = dense ? (i % 2 ? "user" : "assistant") : "toolResult"
+    write(message("t" + i, i ? "t" + (i - 1) : "q", role, output))
+  }
   write(message("reply", "t" + (count - 1), "assistant", "reply"))
+  return dense ? count + 2 : 2
 }
 
 function rewriteAndGrow(file, append) {
@@ -91,6 +95,8 @@ async function sample(name, repetitions, prepare, action) {
     medianMs: rounded(median(elapsed)), medianCpuMs: rounded(median(cpu)),
     medianReadBytes: median(reads), worstGapMs: rounded(Math.max(...peak)),
     retainedHeapMiB: rounded(process.memoryUsage().heapUsed / MiB),
+    // This is the process high-water mark, including earlier samples.
+    processPeakRssMiB: rounded(process.resourceUsage().maxRSS / 1024),
   }
 }
 
@@ -103,7 +109,8 @@ async function history(kind, bytes) {
   try {
     fs.mkdirSync(cwd)
     fs.mkdirSync(folder, { recursive: true })
-    seed(file, cwd, kind, bytes)
+    const initialMessages = seed(file, cwd, kind, bytes)
+    const fileBytes = fs.statSync(file).size
     ctl = new AttachController({
       agentDir, env: { HOME: home, PI_CODING_AGENT_DIR: agentDir },
       sessionAccess: "projects", projects: [cwd], deviceId: "office", accountId: "admin",
@@ -121,30 +128,42 @@ async function history(kind, bytes) {
     async function hint() {
       ctl.handleMessage({ type: "session_changed", deviceId: ctl.deviceId, sessionId: id })
       await library.runScan(ctl, false, null, null, true)
-      assert.equal(rowOf()?.messageCount, 2 + n)
+      assert.equal(rowOf()?.messageCount, initialMessages + n)
+      frames.length = 0
     }
     async function read(i) {
       await preview(ctl, id, "preview" + i)
       assert.equal(frames.at(-1).type, "session_archive")
-      assert.equal(frames.at(-1).session.messageCount, 2 + n)
+      const session = frames.at(-1).session
+      assert.equal(session.messageCount, initialMessages + n)
+      assert.equal(session.messages.at(-1).text, n ? "Update " + n : "reply")
+      frames.length = 0
     }
     const measurements = []
     measurements.push(await sample("initial", 1, null, () => ctl.publishLibrary()))
-    assert.equal(rowOf()?.messageCount, 2)
+    assert.equal(rowOf()?.messageCount, initialMessages)
     measurements.push(await sample("firstPreview", 1, null, read))
     measurements.push(await sample("firstChange", 1, append, hint))
-    measurements.push(await sample("append", kind === "short" ? 41 : 7, append, hint))
+    measurements.push(await sample("secondChange", 1, append, hint))
+    measurements.push(await sample("append", bytes <= MiB ? 41 : 7, append, hint))
     measurements.push(await sample("preview", 5, null, read))
     measurements.push(await sample("rewriteThenAppend", 1, () => rewriteAndGrow(file, append), hint))
     assert.ok(rowOf().firstMessage.startsWith("question 1"), "prefix change must be visible")
     measurements.push(await sample("appendAfterRewrite", 3, append, hint))
-    console.log(JSON.stringify({ kind, bytes, measurements }))
+    const indexBytes = ctl.libraryIndexes?.bytes || 0
+    const scratchBytes = ctl.libraryIndexes?.scratch?.byteLength || 0
+    assert.ok(indexBytes + scratchBytes <= 8 * MiB)
+    if (kind === "short") assert.equal(indexBytes + scratchBytes, 0)
+    console.log(JSON.stringify({ kind, bytes, fileBytes, initialMessages, indexBytes, scratchBytes, measurements }))
   } finally {
     ctl?.shutdown()
     fs.rmSync(home, { recursive: true, force: true })
   }
 }
 
-for (const [kind, bytes] of [["short", 24 * 1024], ["blocks", 32 * MiB], ["image", 12 * MiB], ["single", 24 * MiB]]) {
+for (const [kind, bytes] of [
+  ["short", 24 * 1024], ["dense", 768 * 1024], ["longQuestion", MiB],
+  ["blocks", 32 * MiB], ["image", 12 * MiB], ["single", 24 * MiB],
+]) {
   await history(kind, bytes)
 }

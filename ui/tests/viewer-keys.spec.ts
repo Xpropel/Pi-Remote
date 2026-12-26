@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test"
 import { randomBytes, randomUUID } from "node:crypto"
 import { openDataRelay } from "../../test/helpers/data-relay.mjs"
-import { openKeyedRoom, register, restoreBackup } from "./keyedRoom"
+import { changeViewer, openKeyedRoom, register, restoreBackup } from "./keyedRoom"
 
 test("a newly trusted viewer receives one key without a room, then reconnects with only a report", async ({ page, browser }) => {
   const admin = randomUUID()
@@ -15,9 +15,9 @@ test("a newly trusted viewer receives one key without a room, then reconnects wi
     await expect(page.getByRole("button", { name: "Export backup", exact: true })).toBeVisible()
     await expect.poll(() => waiting.requests.at(-1)).toBe("ack_report")
     expect(waiting.received).toEqual(["content_key_grant"])
-    expect(waiting.requests).toEqual(["viewer_register", "content_key_request", "ack_report"])
+    expect(waiting.requests).toEqual(["viewers.register", "content_key_request", "ack_report"])
     expect(provider.received).toEqual(["content_key_request"])
-    expect(provider.requests).toEqual(["viewer_register", "content_key_request", "ack_report", "content_key_grant"])
+    expect(provider.requests).toEqual(["viewers.register", "content_key_request", "ack_report", "content_key_grant"])
     await holder.close()
     await page.reload()
     await expect.poll(() => waiting.requests.length).toBe(4)
@@ -87,20 +87,12 @@ test("viewer privileges change in place and a delayed list cannot outlive its gr
     const authority = page.locator("[data-viewer-access]")
     const manage = authority.getByRole("button", { name: "Manage viewers" })
     const setRole = async (admin: boolean) => {
-      // The same synthetic registration is re-authorized with a changed
-      // role by another local administrator. Only public enrollment fields
-      // are part of the update. The browser connection stays open.
-      const { viewerId } = viewer
-      const { signPub, boxPub } = host.relay.index.getViewerRow("admin", viewerId)
-      const id = randomUUID()
-      control.send({ type: "viewer_register", viewerId, signPub, boxPub, id, adminToken, admin })
-      const result = await control.next((frame: { id?: string }) => frame.id === id)
-      expect(result.ok).toBe(true)
+      await changeViewer(host.relay, control, viewer.viewerId, admin)
       await expect.poll(() => viewer.access.at(-1)).toBe(admin)
     }
     await expect(rows).toHaveCount(1)
     // Viewing settings before registration must never submit an empty admin token.
-    expect(viewer.authority).toEqual(["list_viewers:signature"])
+    expect(viewer.authority).toEqual(["viewers.list:signature"])
     const connections = viewer.attempts.length
     await setRole(false)
     await expect(rows).toHaveCount(0)
@@ -116,7 +108,7 @@ test("viewer privileges change in place and a delayed list cannot outlive its gr
     await authority.getByLabel("Admin token", { exact: true }).fill(adminToken)
     await authority.getByRole("button", { name: "Use in this tab" }).click()
     await expect(rows).toHaveCount(1)
-    expect(viewer.authority).toEqual(["list_viewers:signature", "list_viewers:signature", "list_viewers:token"])
+    expect(viewer.authority).toEqual(["viewers.list:signature", "viewers.list:signature", "viewers.list:token"])
     const stored = await page.evaluate(token => [localStorage, sessionStorage].some(store =>
       Object.values(store).some(value => typeof value === "string" && value.includes(token))), adminToken)
     expect(stored).toBe(false)
@@ -124,7 +116,7 @@ test("viewer privileges change in place and a delayed list cannot outlive its gr
     await expect(rows).toHaveCount(0)
     await setRole(true)
     await expect(rows).toHaveCount(1)
-    expect(viewer.authority.at(-1)).toBe("list_viewers:signature")
+    expect(viewer.authority.at(-1)).toBe("viewers.list:signature")
     expect(viewer.attempts).toHaveLength(connections)
     expect(viewer.failures).toEqual([])
   } finally {
@@ -158,8 +150,8 @@ test("a temporary registry failure retries the same key without deleting the ide
     await viewer.open()
     await expect(page.getByRole("button", { name: "Export backup", exact: true })).toBeVisible()
     await expect(page.locator("[data-settings-viewer]")).toHaveCount(1)
-    expect(viewer.requests.filter(item => item === "viewer_register")).toHaveLength(1)
-    expect(viewer.authority.every(item => item === "list_viewers:signature")).toBe(true)
+    expect(viewer.requests.filter(item => item === "viewers.register")).toHaveLength(1)
+    expect(viewer.authority.every(item => item === "viewers.list:signature")).toBe(true)
   } finally {
     await page.close()
     await host.close()
@@ -186,10 +178,7 @@ for (const screen of ["desktop", "phone"]) test(screen + " revoked viewer retain
     await expect(page.locator('[data-settings-device="pc"]')).toBeVisible()
     const initial = viewer.attempts.length
     const control = await host.connect()
-    const id = randomUUID()
-    control.send({ type: "viewer_revoke", viewerId: viewer.viewerId, id, adminToken: admin })
-    const answer = await control.next((frame: { id?: string }) => frame.id === id)
-    expect(answer.ok).toBe(true)
+    await changeViewer(host.relay, control, viewer.viewerId, null)
     const blocked = page.locator('[data-viewer-recovery="revoked"]')
     await expect(blocked.getByRole("alert")).toContainText("Access for this viewer was revoked.")
     await expect(page.locator("[data-settings-viewer]")).toHaveCount(0)
@@ -241,7 +230,7 @@ for (const screen of ["desktop", "phone"]) test(screen + " revoked viewer retain
     await expect(form).toHaveCount(0)
     await expect(page.getByText("Passphrase backup created", { exact: false })).toBeVisible()
     expect(viewer.attempts.slice(rejected)).toEqual(["key"])
-    expect(viewer.requests.filter(item => item === "viewer_register")).toHaveLength(1)
+    expect(viewer.requests.filter(item => item === "viewers.register")).toHaveLength(1)
     await page.keyboard.press("Escape")
     await expect(blocked).toBeVisible()
   } finally {
@@ -260,7 +249,7 @@ test("phone viewer administration requires explicit temporary access, separate f
       const server = client.connectToServer()
       client.onMessage(raw => {
         const frame = JSON.parse(String(raw))
-        if (frame.type === "list_viewers") reads.push(frame.adminToken === adminToken ? "accepted" : "other")
+        if (frame.op === "viewers.list") reads.push(frame.adminToken === adminToken ? "accepted" : "other")
         server.send(raw)
       })
       server.onMessage(raw => client.send(raw))
@@ -299,6 +288,79 @@ test("phone viewer administration requires explicit temporary access, separate f
     await expect(manage).toBeVisible()
     expect(reads).toEqual(["other", "accepted"])
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+for (const screen of ["desktop", "phone"]) test(screen + " pages viewer enrollments and rechecks the exact row before revocation", async ({ page }) => {
+  const admin = randomUUID()
+  const host = await openDataRelay({ adminToken: admin })
+  try {
+    const { genViewerKeys } = (await import("node:module")).createRequire(import.meta.url)("../../test/helpers/key-room.cjs")
+    const index = host.relay.index
+    for (let i = 1; i <= 81; i++) {
+      const { signPub, boxPub } = genViewerKeys()
+      index.upsertViewer("admin", { viewerId: "reader-" + i, name: "Reader " + i, signPub, boxPub }, i)
+    }
+    const viewer = await register(page, host.relay, admin)
+    if (screen === "phone") {
+      await page.setViewportSize({ width: 320, height: 700 })
+      const settings = page.locator("[data-pi-settings-mobile]")
+      await expect(settings).toBeVisible()
+      if (await settings.getAttribute("data-pi-settings-page") !== "devices") {
+        await settings.getByRole("button", { name: "Device", exact: true }).click()
+      }
+    }
+    const row = screen === "phone" ? "data-sm-viewer" : "data-settings-viewer"
+    const rows = page.locator("[" + row + "]")
+    const pages = page.locator("[data-viewer-pages]")
+    const position = pages.getByRole("status")
+    const next = pages.getByRole("button", { name: "Next page" })
+    const previous = pages.getByRole("button", { name: "Previous page" })
+    await expect(position).toHaveText("1–40 / 82")
+    await expect(rows).toHaveCount(40)
+    await expect(previous).toBeDisabled()
+    await next.click()
+    await expect(position).toHaveText("41–80 / 82")
+    await next.click()
+    await expect(position).toHaveText("81–82 / 82")
+    await expect(rows).toHaveCount(2)
+    await expect(next).toBeDisabled()
+    await previous.click()
+    await expect(position).toHaveText("41–80 / 82")
+    // A concurrent edit invalidates the cursor. Resume at the first
+    // page and require fresh confirmation instead of mixing pages.
+    index.upsertViewer("admin", { viewerId: "reader-81", name: "Reviewed" })
+    await next.click()
+    await expect(position).toHaveText("1–40 / 82")
+    const target = page.locator("[" + row + '="reader-81"]')
+    const revoke = target.getByRole("button", { name: "Revoke", exact: true })
+    const confirm = page.getByRole("button", { name: "Confirm revocation" })
+    await expect(target).toContainText("Reviewed")
+    await revoke.click()
+    await expect(confirm).toBeInViewport()
+    const confirmation = page.getByRole("group", { name: /Revoke viewer “Reviewed”/ })
+    await expect(confirmation).toContainText(/([a-f0-9]{4} ){3}[a-f0-9]{4}/)
+    const cancel = confirmation.getByRole("button", { name: "Cancel" })
+    await expect(cancel).toBeFocused()
+    await cancel.press("Escape")
+    await expect(confirm).toHaveCount(0)
+    await expect(revoke).toBeFocused()
+    await revoke.click()
+    await expect(confirm).toBeInViewport()
+    index.upsertViewer("admin", { viewerId: "reader-81", name: "Changed after review" })
+    await confirm.click()
+    await expect(target).toContainText("Changed after review")
+    expect(index.getViewerRow("admin", "reader-81").revokedAt).toBeFalsy()
+    await expect(confirm).toHaveCount(0)
+    await revoke.click()
+    await confirm.click()
+    await expect.poll(() => !!index.getViewerRow("admin", "reader-81").revokedAt).toBe(true)
+    await expect(target).toHaveCount(0)
+    expect(viewer.authority.filter(op => op.startsWith("viewers.revoke"))).toEqual(["viewers.revoke:signature", "viewers.revoke:signature"])
+    expect(await pages.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
   } finally {
     await page.close()
     await host.close()

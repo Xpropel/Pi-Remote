@@ -671,6 +671,13 @@ class AccountIndex {
     return { ok: true, stale: false, row };
   }
 
+  // The version belongs to one verified registry file. A replacement
+  // invalidates page cursors, while unchanged rows keep their identities.
+  viewerRecords(accountId) {
+    const records = this._map(this._viewersFile(accountId));
+    return { version: this.credentials.versions.get(records) || records, rows: records.values() };
+  }
+
   listViewers(accountId) {
     const rows = [...this._map(this._viewersFile(accountId)).values()].filter((row) => row && row.kind === "viewer");
     rows.sort((left, right) => (Number(left.createdAt) || 0) - (Number(right.createdAt) || 0) || String(left.id).localeCompare(String(right.id)));

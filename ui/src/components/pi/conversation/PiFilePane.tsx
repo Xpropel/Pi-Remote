@@ -6,13 +6,13 @@ import { piBaseName, piBytes } from "@/components/pi/shared/format"
 import { PiSegmentedControl } from "@/components/pi/shared/PiSegmentedControl"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
-import { fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
+import { canHighlightSource, fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
 import { resolveRelativeFilePath } from "@/shell/filePreview"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "./actions"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { PiHighlightTokens } from "./PiCodeBlock"
 import { PiProse } from "./PiProse"
-import { useCachedHighlightLines } from "./useCachedHighlightLines"
+import { useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import type { PiFileResult } from "@/components/pi/shared/types"
 import { t } from "../../../i18n/index.ts"
@@ -48,12 +48,15 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
   const rootRef = useRef<HTMLDivElement>(null)
   const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text])
   const route = highlightRouteOf(lang)
-  const kitLang = route.via === "kit" ? route.lang : "text"
-  const tokens = useMemo(() => tokenizeLines(lines, kitLang), [lines, kitLang])
-  const shiki = useCachedHighlightLines(route.via === "shiki" ? lines.join("\n") : null, route.via === "shiki" ? route.lang : null)
+  const eligible = useMemo(() => canHighlightSource(text, lang ?? ""), [text, lang])
+  const kitLang = eligible && route.via === "kit" ? route.lang : null
+  const tokens = useMemo(() => kitLang ? tokenizeLines(lines, kitLang) : null, [lines, kitLang])
+  const shikiLang = eligible && route.via === "shiki" ? route.lang : null
+  const shiki = useCachedHighlightLines(shikiLang ? lines.join("\n") : null, shikiLang)
   const gutter = `${Math.max(2, String(lines.length).length) + 1}ch`
   // Ignore shiki output if line count disagrees with lines (should not happen) to avoid misaligned line numbers
-  const shikiLines = shiki && shiki.length === lines.length ? shiki : null
+  const paint = useCodeColors(rootRef, shiki?.length === lines.length)
+  const shikiLines = paint ? shiki : null
   const highlightStart = highlightRange?.start
   const highlightEnd = highlightRange?.end
   useEffect(() => {
@@ -65,6 +68,7 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
   // Render a single space on empty lines to preserve line height (matching token-count check)
   const lineNode = (i: number): ReactNode => {
     if (shikiLines) return shikiLines[i].length > 0 ? <PiHighlightTokens line={shikiLines[i]} /> : " "
+    if (!tokens) return lines[i] || " "
     const kit = tokens[i] ?? []
     return kit.length > 0 ? <SyntaxTokens tokens={kit} /> : " "
   }

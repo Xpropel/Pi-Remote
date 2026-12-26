@@ -179,35 +179,32 @@ test("identity state shaping: backup status text follows the phase", () => {
   assert.equal(backupStatusTextOf(waiting), "")
 })
 
-test("authorized viewers: row shaping, wrapping shapes, revoked sorting", () => {
-  const rows = authorizedViewerRowsOf({
-    viewers: [
-      { viewerId: "v-old", name: "Old browser", createdAt: 1000, revokedAt: 2000 },
-      { viewerId: "v-admin", name: "Primary browser", admin: true, createdAt: 3000, signFp: "3f9ac41d77b002e5" },
-      { name: "Row without id" },
-      { viewerId: "v-plain", createdAt: 2500 },
-    ],
-  })
+const registration = "a".repeat(32)
+const enrolled = { viewerId: "v-1", name: "", createdAt: 1, admin: false, online: false, keyFp: null, revokedAt: null, registration }
+
+test("authorized viewers keep the validated page order, registration and fingerprint", () => {
+  const rows = authorizedViewerRowsOf([
+    { ...enrolled, viewerId: "v-admin", name: "Primary browser", admin: true, createdAt: 3000, keyFp: "3f9ac41d77b002e5" },
+    { ...enrolled, viewerId: "v-plain", createdAt: 3000 },
+    { ...enrolled, viewerId: "v-old", name: "Old browser", createdAt: 1000, revokedAt: 2000 },
+  ])
   assert.equal(rows.length, 3)
   assert.equal(rows[0].viewerId, "v-admin")
   assert.equal(rows[0].admin, true)
   assert.equal(rows[0].keyFp, "3f9ac41d77b002e5")
-  assert.equal(rows[1].viewerId, "v-plain")
+  assert.equal(rows[0].registration, registration)
   assert.equal(rows[1].name, "v-plain")
-  assert.equal(rows[2].viewerId, "v-old")
   assert.equal(rows[2].revoked, true)
-
-  assert.deepEqual(authorizedViewerRowsOf([{ viewerId: "v-1" }]).length, 1)
-  assert.deepEqual(authorizedViewerRowsOf(null), [])
-  assert.equal(authorizedViewerRowOf({ name: "No id" }), null)
+  assert.deepEqual(authorizedViewerRowsOf([]), [])
 })
 
 test("authorized viewers: status text and self detection", () => {
   const now = 1761715200000
-  const admin = authorizedViewerRowOf({ viewerId: "v-1", admin: true, createdAt: now - 60_000 })
-  assert.match(viewerStatusTextOf(admin, now), /Manageable/)
+  const admin = authorizedViewerRowOf({ ...enrolled, admin: true, online: true, createdAt: now - 60_000 })
+  assert.match(viewerStatusTextOf(admin, now), /Online/)
+  assert.match(viewerStatusTextOf(admin, now), /Administrator/)
   assert.match(viewerStatusTextOf(admin, now), /Registered/)
-  const revoked = authorizedViewerRowOf({ viewerId: "v-2", revokedAt: now - 1000 })
+  const revoked = authorizedViewerRowOf({ ...enrolled, viewerId: "v-2", revokedAt: now - 1000 })
   assert.match(viewerStatusTextOf(revoked, now), /Revoked/)
 
   const view = identityStateViewOf({ viewerId: "v-1", registered: true })
@@ -216,7 +213,7 @@ test("authorized viewers: status text and self detection", () => {
 })
 
 test("authorized viewers: a non-admin refusal is a permission note, not a read failure", () => {
-  assert.equal(viewerRosterAdminOnlyOf(new Error("Admin token required")), true, "relay refusal text arrives without a code")
+  assert.equal(viewerRosterAdminOnlyOf(new Error("Admin token required")), false, "display text cannot select an authentication path")
   assert.equal(viewerRosterAdminOnlyOf(Object.assign(new Error("x"), { code: "admin_required" })), true)
   assert.equal(viewerRosterAdminOnlyOf(new Error("Timed out reading viewer roster")), false)
   assert.equal(viewerRosterAdminOnlyOf(null), false)
@@ -237,9 +234,9 @@ test("mandatory honesty copy: unrecoverable-history warning is not softened", ()
 })
 
 test("mandatory honesty copy: revoke notice admits the ACK copy stays valid", () => {
-  assert.match(VIEWER_REVOKE_ACK_NOTICE, /does not invalidate/)
+  assert.match(VIEWER_REVOKE_ACK_NOTICE, /keeps any messages and keys/)
   assert.match(VIEWER_REVOKE_ACK_NOTICE, /rotate/)
-  assert.match(VIEWER_REVOKE_ACK_NOTICE, /will not pretend/)
+  assert.match(VIEWER_REVOKE_ACK_NOTICE, /only with trusted devices/)
 })
 
 test("mandatory honesty copy: waiting state and phase note stay truthful", () => {

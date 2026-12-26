@@ -95,13 +95,6 @@ export interface PendingBackfill {
   targetRoomId?: string
 }
 
-export interface ViewerListWaiter {
-  sent: boolean
-  resolve: (value: unknown) => void
-  reject: (error: Error) => void
-  timer: number
-}
-
 export type LastCompaction = {
   tokensBefore?: number
   estimatedTokensAfter?: number

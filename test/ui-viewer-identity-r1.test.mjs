@@ -27,8 +27,7 @@ function testPlatform(store) {
 }
 
 const adminTransport = {
-  sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "unused", admin: true }),
-  requestViewerList: async () => [],
+  registerViewer: async (frame) => ({ viewerId: frame.viewerId, keyFp: crypto.createHash("sha256").update(base64ToBytes(frame.signPub)).digest("hex").slice(0, 16), accountId: "admin", admin: true }),
 }
 
 async function registeredCore(store) {
