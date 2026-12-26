@@ -11,7 +11,7 @@ import { openDataRelay } from "./helpers/data-relay.mjs"
 const caps = ["session.batch", "session.resync", "session.preview"]
 const row = id => ({ id, path: "/sessions/" + id + ".jsonl", updatedAt: 10, name: "Entry " + id })
 const part = (index, changes = {}) => ({
-  type: "session_manifest", deviceId: "pc", full: true, truncated: true, scope: "device", root: "/sessions",
+  type: "session_manifest", deviceId: "pc", full: true, truncated: true, scope: "device", root: "/sessions", coverage: "flat",
   updatedAt: 50, sessions: [row("file" + index)], batch: { id: "1a".repeat(16), index, count: 3, total: 3 },
   ...changes,
 })
@@ -22,10 +22,10 @@ async function barrier(source) {
   await pong
 }
 
-async function setup(t, options) {
+async function setup(t, options, capabilities = caps) {
   const { relay, close, connect } = await openDataRelay(options)
   t.after(close)
-  const source = await connect(caps, "local")
+  const source = await connect(capabilities, "local")
   source.send({ type: "device_register", device: { id: "pc", name: "Workstation", platform: process.platform } })
   await barrier(source)
   const index = relay.index
@@ -116,6 +116,7 @@ test("batch coverage and budget validation is fail-closed and releases every res
   const collector = manifestBatch(budget, { failed: id => { assert.equal(id, "pc"); failures++ } })
   const accept = (value, allowed = policy) => collector.accept(value, size(value), allowed, () => marker)
   for (const [i, malformed] of [
+    part(1, { coverage: undefined }), part(1, { coverage: "tree" }), part(1, { coverage: "unknown" }),
     part(2), part(1, { root: "/other" }), part(1, { updatedAt: 51 }), part(1, { full: false }),
     part(1, { sessions: [row("file0")] }), part(1, { removed: ["old"] }), part(1, { sessions: [null] }),
     part(1, { batch: { ...part(1).batch, total: 9 } }), part(1, { sessions: [{ ...row("x"), name: "x".repeat(1024) }] }),
@@ -221,4 +222,31 @@ test("only the device's verified custom-project rows restore a previously remove
   await barrier(source)
   assert.deepEqual(read(), ["custom", "incremental"])
   assert.equal(relay.index.getSession("admin", "pc", "custom").clearedAt, 100)
+})
+
+test("negotiated scans without explicit coverage never infer deletion from a parent path", async t => {
+  for (const extra of [
+    { coverage: undefined }, { coverage: "anything" }, { coverage: "tree", truncated: "true" },
+    { coverage: "tree", truncated: true, removed: ["old"] }, { coverage: undefined, removed: ["old"] },
+  ]) {
+    const { seed, read, source } = await setup(t)
+    seed([row("old"), { ...row("nested"), path: "/sessions/group/old.jsonl" }])
+    source.send({ ...part(0), sessions: [row("fresh")], batch: undefined, truncated: false, ...extra })
+    await barrier(source)
+    assert.deepEqual(read(), ["fresh", "nested", "old"])
+  }
+  const { seed, read, source } = await setup(t)
+  seed([row("old"), { ...row("deep"), path: "/sessions/outside/sub/old.jsonl" }])
+  for (const i of [0, 1, 2]) source.send(part(i, { coverage: undefined }))
+  await barrier(source)
+  assert.deepEqual(read(), ["deep", "old"])
+})
+
+test("a legacy complete attach scan retains its original root contract", async t => {
+  const { seed, read, source } = await setup(t, {}, ["session.resync"])
+  assert.equal(source.auth.manifestBatch, undefined)
+  seed([row("old"), { ...row("outside"), path: "/other/session.jsonl" }])
+  source.send({ ...part(0), batch: undefined, coverage: undefined, truncated: false })
+  await barrier(source)
+  assert.deepEqual(read(), ["file0", "outside"])
 })

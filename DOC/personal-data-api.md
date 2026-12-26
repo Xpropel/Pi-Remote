@@ -82,6 +82,8 @@ The attach window reads the `manifestBatch` limits on its authenticated local co
 
 For a complete multi-part scan, send contiguous `session_manifest` frames with `full:true`, `truncated:true`, `scope:"device"` and the same `root`, `coverage`, `deviceId` and `updatedAt`. Each part has `batch:{id,index,count,total}`. The ID is 32 lowercase hex characters, index starts at zero, count is the number of parts and total is the number of distinct session rows. Only the last part may carry a repair `resyncId`.
 
+On the negotiated attach link, a single full scan with missing or unknown coverage can only supply upserts. The relay rejects a multi-part scan without valid coverage on every part. Older clients keep their original single-root contract.
+
 The relay retains at most 8 MiB per transfer and 24 MiB of staged wire data overall. Only the final verified part applies the scan. A mismatched page, missing tail, duplicate ID, intervening write or socket change discards the staged scan. A five-second idle period releases unfinished staging and requests a new observation using the existing `session.resync` backoff. This affects only file metadata uploads. Model runs continue independently.
 
 The relay sends `session_manifest_applied{deviceId,batchId}` after committing the index. Before sending any separate removal for that scan, the device checks the directory again. Lost acknowledgements force a fresh observation. Never infer file deletion from an unavailable drive, a partial scan or a folder removed from settings.

@@ -1673,7 +1673,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               // P9 B: full manifests from attach include scope:"device" + root so relay reconciles missing rows under root.
               const deviceScope = fromWindow && frame.scope === "device" && typeof frame.root === "string" && frame.root
                 ? { root: frame.root, platform: dev ? dev.platform : "",
-                    coverage: hasCap(socket, "session.batch") ? frame.coverage : undefined }
+                    coverage: hasCap(socket, "session.batch") ? frame.coverage ?? "listed" : undefined }
                 : null;
               // Normalize cwd to device platform form (older extensions emit forward slashes on Windows).
               const platform = dev ? dev.platform : "";

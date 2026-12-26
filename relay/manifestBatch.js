@@ -7,6 +7,7 @@ const { hasCap } = require("./wire");
 // Limit pending *wire* bytes across all devices in this relay. Store
 // compact UTF-8 pages, not arbitrary graphs of client-supplied objects.
 const SHARED_BYTES = 3 * limits.manifestBatchBytes;
+const COVERAGE = new Set(["tree", "flat", "both", "listed"]);
 
 function batchPolicy(socket, config) {
   if (!hasCap(socket, "session.batch") || !hasCap(socket, "session.resync")) return undefined;
@@ -39,6 +40,16 @@ function manifestBatch(budget, catalog) {
   function accept(frame, bytes, policy, version) {
     const batch = frame.batch;
     if (batch === undefined) {
+      // Only pre-batch attach clients have an implicit, recursive scope.
+      // A negotiated single-page scan lacking its scope is upsert-only.
+      // It cannot complete a pending repair or include a deletion list.
+      const badScope = policy && frame.full === true && (frame.scope !== "device" ||
+        typeof frame.root !== "string" || !frame.root.trim() || !COVERAGE.has(frame.coverage));
+      if (badScope || (frame.truncated !== undefined && typeof frame.truncated !== "boolean")) {
+        frame = { ...frame, truncated: true, removed: undefined, resyncId: undefined };
+      } else if (policy && frame.full && frame.truncated && frame.removed !== undefined) {
+        frame = { ...frame, removed: undefined };
+      }
       if (pending) {
         // A new complete scan supersedes all unfinished work. An
         // incremental edit can apply, but still requires a fresh scan.
@@ -48,8 +59,7 @@ function manifestBatch(budget, catalog) {
       return frame;
     }
     const { root, deviceId, updatedAt, sessions, coverage } = frame;
-    if (!policy || frame.scope !== "device" || !root || typeof root !== "string" ||
-        (coverage !== undefined && !["tree", "flat", "both", "listed"].includes(coverage)) ||
+    if (!policy || frame.scope !== "device" || typeof root !== "string" || !root.trim() || !COVERAGE.has(coverage) ||
         frame.full !== true || frame.truncated !== true || !Number.isSafeInteger(updatedAt) || updatedAt <= 0 ||
         !Array.isArray(sessions) || !sessions.length || frame.removed !== undefined ||
         !batch || typeof batch.id !== "string" || !/^[\da-f]{32}$/.test(batch.id) ||
