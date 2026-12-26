@@ -32,7 +32,7 @@ const VENDOR_GROUPS = [
   // Shared endpoint helpers and appearance preferences must stay separate
   // from the personal connection lifecycle. The transcript is only needed
   // when a conversation can actually open.
-  { name: "mode-shared", test: /[\\/]src[\\/](?:relay[\\/](?:credentials|relayEndpoint|schedule)|pi[\\/]model[\\/]prefs)\.ts$/ },
+  { name: "mode-shared", test: /[\\/]src[\\/](?:relay[\\/](?:credentials|relayEndpoint|schedule)|pi[\\/]model[\\/]prefs|platform[\\/]mediaQuery)\.ts$/ },
   { name: "shared-transcript", test: /[\\/]src[\\/]conversation[\\/]remoteImage\.ts$/ },
   // Separate relay protocol / crypto / transcript layer into a stable chunk so UI edits don't bust protocol cache and PiApp entry stays < 900KB
   { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]/ },
