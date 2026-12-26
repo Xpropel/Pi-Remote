@@ -146,7 +146,7 @@ export function MobileDrawerNav({
   if (phase === "closed") return null
   return (
     <div className="pm-drawer-layer" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-02" data-closing={phase === "closing" ? "" : undefined}>
-      <button type="button" className="pm-drawer-mask" aria-label={t("Close sidebar")} onClick={beginClose} />
+      <button type="button" className="pm-drawer-mask" data-pi-mobile-drawer-close="" aria-label={t("Close sidebar")} onClick={beginClose} />
       <aside ref={asideRef} className="pm-drawer" role="dialog" aria-modal="true" aria-label={t("Sidebar")} data-pi-mobile-surface="P11-MOB-03">
         <div className="pm-drawer-head">
           <span className="pm-topbar-title">Pi-Remote</span>

@@ -266,6 +266,11 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
           }
         }
         const cur = androidStateRef.current
+        // Native Back dismisses a phone drawer before leaving the chat.
+        if (cur.isPhone && !cur.ui.dialog && !cur.ui.sheet && !cur.ui.menu && typeof document !== "undefined") {
+          const close = document.querySelector<HTMLButtonElement>("[data-pi-mobile-drawer-close]")
+          if (close) { close.click(); return true }
+        }
         const drawer = sidebarDrawerState()
         const action = resolveAndroidBackAction({
           hasPairEntry: !!cur.pairEntry,

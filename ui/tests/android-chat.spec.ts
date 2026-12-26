@@ -4,15 +4,15 @@ const header = '[data-pi-topbar="phone-chat"]'
 const body = '.pm-session-host [data-pi-phone-body]'
 const scroller = body + ' > [data-pi-scroller]'
 
-async function connectToList(page: Page, theme: "light" | "dark", native: boolean) {
-  await page.addInitScript(({ native, theme }) => {
+async function connectToList(page: Page, theme: "light" | "dark", native: boolean, mobileNav: "list" | "drawer" = "list") {
+  await page.addInitScript(({ native, theme, mobileNav }) => {
     if (native) {
       Object.defineProperty(window, "androidBridge", { value: { postMessage() {} } })
       localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
     }
-    localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme }))
+    localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme, mobileNav }))
     sessionStorage.setItem("pi_room", "weekly")
-  }, { native, theme })
+  }, { native, theme, mobileNav })
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
     const send = (frame: object) => ws.send(JSON.stringify(frame))
     ws.onMessage(raw => {
@@ -103,6 +103,21 @@ for (const theme of ["dark", "light"] as const) {
     await expect(sessionDialog).toBeVisible()
     await page.keyboard.press("Escape")
     await expect(sessionDialog).toBeHidden()
+  })
+}
+
+for (const native of [false, true]) {
+  test((native ? "Android" : "mobile web") + " honors the saved drawer preference in a live chat", async ({ page }) => {
+    await connectToList(page, "dark", native, "drawer")
+    await page.locator('[data-pi-row-key="weekly"]').first().click()
+    const toggle = page.getByRole("button", { name: /Open sidebar/ })
+    await toggle.click()
+    const sidebar = page.getByRole("dialog", { name: "Sidebar" })
+    await expect(sidebar).toBeVisible()
+    await expect(sidebar.locator('[data-pi-row-key="weekly"]')).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(sidebar).toBeHidden()
+    await expect(toggle).toBeVisible()
   })
 }
 
