@@ -294,3 +294,27 @@ test("constrained manifest budgets apply to UTF-8 incremental titles, removals a
   assert.equal(frames.length, before);
   assert.ok(frames.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 1900));
 });
+
+test("an in-place Pi file replacement retires only its prior ID and keeps scanning other folders", async t => {
+  const { ctl, cwd, profile, save, frames } = setup(t);
+  const first = path.join(profile, "sessions", "--one--");
+  const second = path.join(profile, "sessions", "--two--");
+  const file = save(first, "before");
+  const other = save(second, "delete-first");
+  const last = save(second, "delete-next");
+  await ctl.publishLibrary();
+  frames.length = 0;
+  save(first, "after", cwd, path.basename(file));
+  fs.unlinkSync(other);
+  await ctl.rescanOnce();
+  assert.deepEqual(frames.flatMap(f => f.removed || []).sort(), ["before", "delete-first"]);
+  assert.equal(ctl.publishedFiles.get(file)?.id, "after");
+  assert.equal(ctl.publishedPaths.get("after"), file);
+  assert.ok(!ctl.publishedPaths.has("before"));
+  fs.unlinkSync(last);
+  frames.length = 0;
+  await ctl.rescanOnce();
+  assert.deepEqual(frames.flatMap(f => f.removed || []), ["delete-next"]);
+  assert.deepEqual([...ctl.publishedIds], ["after"]);
+  assert.equal(ctl.libraryIncomplete, false);
+});

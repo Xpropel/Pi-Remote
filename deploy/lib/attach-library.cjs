@@ -112,7 +112,7 @@ function replay(ctl, records, socket) {
 
 function remember(ctl, record) {
   const prior = ctl.publishedPaths.get(record.id);
-  if (prior && prior !== record.file) ctl.publishedFiles.delete(prior);
+  if (prior && prior !== record.file && ctl.publishedFiles.get(prior)?.id === record.id) ctl.publishedFiles.delete(prior);
   ctl.publishedPaths.set(record.id, record.file);
   ctl.publishedFiles.set(record.file, record);
   ctl.publishedIds.add(record.id);
@@ -122,7 +122,8 @@ function remember(ctl, record) {
 function forget(ctl, id) {
   ctl.publishedIds.delete(id);
   ctl.publishedMtimes.delete(id);
-  ctl.publishedFiles.delete(ctl.publishedPaths.get(id));
+  const file = ctl.publishedPaths.get(id);
+  if (ctl.publishedFiles.get(file)?.id === id) ctl.publishedFiles.delete(file);
   ctl.publishedPaths.delete(id);
   ctl.archiveSentAt.delete(id);
 }
@@ -275,6 +276,7 @@ async function scan(ctl, op, full) {
   const updates = [...seen.values()].filter(r => r && !r.live && !op.changed.has(r.id));
   incomplete ||= op.changed.size > 0;
   const missing = [];
+  const observedFiles = new Map(updates.filter(record => record.stamp).map(record => [record.file, record]));
   if (!incomplete) for (const id of ctl.publishedIds) {
     if (seen.has(id) || online.has(id)) continue;
     const file = ctl.publishedPaths.get(id);
@@ -285,9 +287,16 @@ async function scan(ctl, op, full) {
       forget(ctl, id);
       continue;
     }
-    // A file recreated during the scan must be read on the next pass.
+    // A replacement with a different verified Pi header is a new
+    // identity at this path. A file recreated after the read, however,
+    // must wait for a fresh observation before retiring the old ID.
     try {
-      if (fs.lstatSync(file, { throwIfNoEntry: false })) { incomplete = true; break; }
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      const replacement = observedFiles.get(file);
+      if (stat && (!stat.isFile() || replacement?.id === id || replacement?.stamp !== stamp(stat))) {
+        incomplete = true;
+        break;
+      }
     } catch { incomplete = true; break; }
     missing.push(id);
   }
