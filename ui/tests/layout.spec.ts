@@ -90,3 +90,54 @@ test("the dual-pane drawer never reopens on a round trip through another room, l
     }
   }
 })
+
+test("settings scroll and Escape cancel a tooltip even before its hover delay", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-11-01T00:00:00Z") })
+  await page.clock.pauseAt(new Date("2026-11-01T00:01:00Z"))
+  await page.goto("http://127.0.0.1/?settings")
+  const label = page.getByText("Details", { exact: true })
+  const tooltip = page.getByRole("tooltip")
+  for (const cancel of ["scroll", "escape", "show"]) {
+    await label.dispatchEvent("mouseover")
+    await page.clock.runFor(1400)
+    await expect(tooltip).toHaveCount(0)
+    if (cancel === "scroll") await page.evaluate(() => window.dispatchEvent(new Event("scroll")))
+    if (cancel === "escape") await page.keyboard.press("Escape")
+    await page.clock.runFor(200)
+    if (cancel === "show") {
+      await expect(tooltip).toHaveText("More information")
+      await page.keyboard.press("Escape")
+    }
+    await expect(tooltip).toHaveCount(0)
+    await label.dispatchEvent("mouseout")
+  }
+})
+
+test("color picker restores keyboard focus and discards its menu when access changes", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?settings")
+  const trigger = page.getByRole("button", { name: "Accent" })
+  const menu = page.getByRole("radiogroup")
+  await trigger.press("Enter")
+  await expect(page.getByRole("radio", { name: "Blue" })).toBeFocused()
+  await page.keyboard.press("ArrowRight")
+  const green = page.getByRole("radio", { name: "Green" })
+  await expect(green).toBeChecked()
+  await page.keyboard.press("Escape")
+  await expect(trigger).toBeFocused()
+  await expect(menu).toHaveCount(0)
+  await trigger.press("Space")
+  await expect(green).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(trigger).toBeFocused()
+  await trigger.click()
+  const change = page.getByText("Change access")
+  await change.evaluate((el: HTMLButtonElement) => el.click())
+  await expect(trigger).toBeDisabled()
+  await expect(menu).toHaveCount(0)
+  await change.click()
+  await expect(trigger).toHaveAttribute("aria-expanded", "false")
+  await trigger.press("Enter")
+  await page.keyboard.press("Tab")
+  await expect(page.getByText("Next", { exact: true })).toBeFocused()
+  await expect(menu).toHaveCount(0)
+})
