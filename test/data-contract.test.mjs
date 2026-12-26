@@ -247,3 +247,50 @@ test("a live approval edit carries the exact reviewed policy revision and return
     assert.ok(protocol.sealedRoomCommands.includes(command))
   }
 })
+
+test("multiline search excludes NUL everywhere in the input, wire query and published schema", () => {
+  const { ContentQuery, ContentInput } = JSON.parse(readFileSync(new URL("../protocol/personal-v5.schema.json", import.meta.url))).$defs
+  const patterns = [ContentQuery, ContentInput].map(shape => new RegExp(shape.properties.query.anyOf[0].pattern, "u"))
+  for (const separator of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+    for (const [query, expected] of [
+      ["π" + separator + "🧭", true],
+      ["ab\0" + separator + "cd", false],
+      ["ab" + separator + "\0cd", false],
+      ["ab" + separator + "c\0d", false],
+      ["ab" + separator + "cd\0", false],
+    ]) {
+      for (const client of implementations) {
+        assert.equal(client.isContentInput({ deviceId, query, limit: 3 }), expected, JSON.stringify(query))
+        assert.equal(client.isQueryFrame({ type: "query", id: "read", op: "sessions.searchContent",
+          params: { deviceId, accessRevision, query } }), expected, JSON.stringify(query))
+      }
+      for (const pattern of patterns) assert.equal(pattern.test(query), expected)
+    }
+  }
+})
+
+test("label, absolute workspace and rename validators agree on controls while keeping distinct name policies", () => {
+  const invalid = [...Array.from({ length: 32 }, (_, n) => String.fromCharCode(n)), "\x7f", "\u2028", "\u2029"]
+  const patterns = source.dataSchema().$defs
+  for (const client of implementations) {
+    const accept = (op, params) => client.isQueryFrame({ type: "query", op, id: "request", params: { deviceId, ...params } })
+    for (const [name, valid, reserved = false] of [
+      ...invalid.map(c => ["a" + c + "b", false]),
+      ["valid 🧭 名称", true], ["a\u0080b", true], ["a\u009fb", true], ["extra ", false],
+      ...["__proto__", "prototype", "constructor"].map(text => [text, true, true]),
+    ]) {
+      assert.equal(accept("models.discover", { provider: name, ifRevision: catalog.revision }), valid && !reserved, name)
+      assert.equal(accept("profile.read", { workspace: "/" + name }), valid, name)
+      assert.equal(client.isSessionFileData("sessions.rename", { deviceId, sessionId: "a", fileRevision: "R", name }), valid, name)
+      assert.equal(new RegExp(patterns.ProviderId.pattern, "u").test(name), valid && !reserved)
+      assert.equal(new RegExp(patterns.Workspace.pattern, "u").test("/" + name), valid)
+      assert.equal(new RegExp(patterns.Renamed.properties.name.pattern, "u").test(name), valid)
+    }
+    for (const workspace of ["/", "C:\\folder name\\file", "D:/folder", "\\\\server\\folder", "/根目录/🧭"]) {
+      assert.ok(accept("profile.read", { workspace }), workspace)
+    }
+    for (const workspace of ["dir/file", "C:folder", "/home/ ", " /relative"]) {
+      assert.equal(accept("profile.read", { workspace }), false, workspace)
+    }
+  }
+})

@@ -9622,7 +9622,7 @@
               "type": "string",
               "minLength": 2,
               "maxLength": 100,
-              "pattern": "^(?!.*\\x00)(?=\\S)[\\s\\S]*\\S$"
+              "pattern": "^(?![\\s\\S]*\\0)(?=\\S)[\\s\\S]*\\S$"
             },
             {
               "type": "object",
@@ -9672,7 +9672,7 @@
               "type": "string",
               "minLength": 2,
               "maxLength": 100,
-              "pattern": "^(?!.*\\x00)(?=\\S)[\\s\\S]*\\S$"
+              "pattern": "^(?![\\s\\S]*\\0)(?=\\S)[\\s\\S]*\\S$"
             },
             {
               "type": "object",

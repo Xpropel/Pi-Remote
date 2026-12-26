@@ -2251,6 +2251,17 @@ test("the viewer, relay and extension validate one complete message including ev
       ...[{}, { provider: "", modelId: "a" }, { provider: "p", modelId: "a\nb" }, { provider: "a", modelId: "b", key: "x" }]
         .map(model => ({ ...send, expectedSelection: { model } })),
     ]) check(kind, args, false);
+    const labels = [
+      ...Array.from({ length: 32 }, (_, n) => ["a" + String.fromCharCode(n) + "b", false]),
+      ...["a\x7fb", "a\u2028b", "a\u2029b", "constructor", "prototype", "__proto__", " a", "a "].map(v => [v, false]),
+      ["中 文 🧭", true], ["a\u0080b", true], ["a\u009fb", true],
+    ];
+    for (const [field, bound] of [["provider", 120], ["modelId", 160]]) {
+      for (const [value, valid] of [...labels, ["p".repeat(bound), true], ["p".repeat(bound + 1), false]]) {
+        const model = { provider: "local", modelId: "one", [field]: value };
+        check(kind, { ...send, expectedSelection: { model } }, valid);
+      }
+    }
     check(kind, { ...send, streamingBehavior: "steer" }, kind === "prompt");
     check(kind, { ...send, streamingBehavior: "followUp" }, kind === "prompt");
     check(kind, { ...send, message: "/command", expandPromptTemplates: true }, kind === "prompt");

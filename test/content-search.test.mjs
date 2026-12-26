@@ -423,3 +423,17 @@ test("a changed path cannot claim a preview or export on an unchanged revision s
   assert.equal(latest.data.session.messages[0].text, "current")
   assert.equal(JSON.stringify(a.messages).includes("obsolete"), false)
 })
+
+test("the relay rejects a multiline query containing NUL before it reaches the computer", async t => {
+  const { a, pc, read, reply } = await fixture(t)
+  const bad = await a.request(op, { ...params, query: "first\nsecond\0line" })
+  assert.equal(bad.error.code, "bad_args")
+  await barrier(pc)
+  assert.equal(pc.messages.some(offered), false)
+  const query = "first\nsecond line"
+  const good = a.call(op, { ...params, query })
+  const job = await read()
+  assert.equal(job.query, query)
+  reply(job)
+  assert.deepEqual((await good).results, [])
+})

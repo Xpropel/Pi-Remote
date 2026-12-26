@@ -395,8 +395,13 @@ function modelPair   (value          ) {
     Object.hasOwn(v, "defaultProvider") === Object.hasOwn(v, "defaultModel"))
 }
 
-const safeLabel = /^(?!(?:__proto__|constructor|prototype)$)(?!.*[\x00-\x1f\x7f])\S(?:.*\S)?$/
-const workspace = named("Workspace", text(1, 4096, /^(?=\/|[A-Za-z]:[\\/]|\\\\)(?!.*[\x00-\x1f\x7f]).*\S$/))
+// Share the same C0/DEL exclusion in the runtime and the JSON Schema.
+// These fields are single lines. Session names and paths may use words reserved for object keys.
+const singleLineGuard = String.raw`(?!.*[\x00-\x1f\x7f])`
+const trimmedName = String.raw`${singleLineGuard}\S(?:.*\S)?`
+const safeLabel = new RegExp(String.raw`^(?!(?:__proto__|constructor|prototype)$)${trimmedName}$`)
+const absolutePath = new RegExp(String.raw`^(?=\/|[A-Za-z]:[\\/]|\\\\)${singleLineGuard}.*\S$`)
+const workspace = named("Workspace", text(1, 4096, absolutePath))
 const profileTarget = { deviceId: sessionId, workspace: optional(workspace) }
 const profileKey = named("ProfileKey", text(1, 200, safeLabel))
 const thinking = named("ThinkingLevel", choices("off", "minimal", "low", "medium", "high", "xhigh", "max"))
@@ -484,7 +489,8 @@ export const isProfilePatch = profilePatch.is
 export const isProjectPatch = projectPatch.is
 export const isProfileUpdate = profileUpdate.data.is
 
-const contentText = text(2, 100, /^(?!.*\x00)(?=\S)[\s\S]*\S$/)
+// Content queries can span lines. Check for NUL across the entire value.
+const contentText = text(2, 100, /^(?![\s\S]*\0)(?=\S)[\s\S]*\S$/)
 const sealedQuery = object({ enc: literal(1), ct: text(1, 4096) })
 const sealedHits = object({ enc: literal(1), ct: text(1, 524288) })
 const contentHit = named("ContentHit", object({
@@ -520,7 +526,7 @@ const fileTarget = { ...sessionFile, clearedAt: count, accessRevision }
 const roomSwitch = named("RoomSwitch", object({ sessionId, fileRevision, clearedAt: count }))
 
 export const isRoomSwitch = roomSwitch.is
-const nameEdit = { name: text(1, 200, /^(?!.*[\x00-\x1f\x7f])\S(?:.*\S)?$/) }
+const nameEdit = { name: text(1, 200, new RegExp(`^${trimmedName}$`)) }
 const forkPoint = { entryId: sessionId, position: optional(choices("at", "before")) }
 const deleteMode = { requireTrash: bool }
 const exportFormat = choices("text", "jsonl")
